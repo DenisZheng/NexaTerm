@@ -60,6 +60,7 @@ if (updaterEndpoints.some((value) => /syscryer\/mxterm/i.test(String(value)))) {
 for (const needle of [
   "DenisZheng/NexaTerm",
   "NexaTerm-portable",
+
   "NEXATERM_CREATE_UPDATER_ARTIFACTS",
 ]) {
   if (!release.includes(needle)) fail(`release workflow missing canonical surface: ${needle}`);
@@ -138,7 +139,7 @@ if (!mcp.includes('const MCP_SIDECAR_PROCESS_NAMES: [&str; 2] = ["nexaterm-mcp.e
 
 // Windows portable ZIP 只允许显式 allowlist；禁止整目录复制 target/release 构建残留，也不再用 Compress-Archive（会产生反斜杠条目）。
 for (const needle of [
-  "for required in nexaterm.exe nexaterm-mcp.exe mxterm-mcp.exe; do",
+  "for required in nexaterm.exe nexaterm-mcp.exe; do",
   'cp -R "$release_root/_up_" "$portable_root/_up_"',
   'cp LICENSE THIRD_PARTY_LICENSES.md "$portable_root/"',
   '> "$portable_root/portable.marker"',
