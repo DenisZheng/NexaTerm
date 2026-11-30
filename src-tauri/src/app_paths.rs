@@ -35,7 +35,7 @@ pub fn app_data_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
 /// Tauri AppHandle. This follows the same override and portable-marker rules as
 /// `app_data_dir`, then falls back to the platform's normal application-data
 /// location.
-pub fn default_app_data_dir() -> Result<PathBuf, AppError> {
+pub fn app_data_dir_from_environment_or_executable() -> Result<PathBuf, AppError> {
     if let Some(path) = configured_data_dir() {
         return Ok(path);
     }
