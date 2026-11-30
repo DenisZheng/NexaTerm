@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 
 use crate::app_error::AppError;
 
