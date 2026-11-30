@@ -98,14 +98,7 @@ impl StorageRepository {
     }
 
     pub fn open_app(app: &AppHandle) -> Result<Self, AppError> {
-        let app_data_dir = app.path().app_data_dir().map_err(|error| {
-            AppError::new(
-                "sqlite_store_path_failed",
-                "SQLite 存储路径获取失败。",
-                error,
-                true,
-            )
-        })?;
+        let app_data_dir = crate::app_paths::app_data_dir(app)?;
         Self::open_root(app_data_dir, app.state::<VaultState>().secret_store()?)
     }
 

@@ -177,14 +177,7 @@ fn vault_secret_store(app: &AppHandle) -> Result<Arc<dyn SecretStore>, AppError>
 }
 
 fn ssh_app_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, AppError> {
-    app.path().app_data_dir().map_err(|error| {
-        AppError::new(
-            "sqlite_store_path_failed",
-            "SQLite 存储路径获取失败。",
-            error,
-            true,
-        )
-    })
+    crate::app_paths::app_data_dir(app)
 }
 
 #[derive(Clone)]

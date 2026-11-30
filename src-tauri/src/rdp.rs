@@ -1973,14 +1973,7 @@ fn main_window_hwnd(app: &AppHandle) -> Result<windows::Win32::Foundation::HWND,
 
 #[cfg(windows)]
 fn rdp_host_window_state_path(app: &AppHandle) -> Result<PathBuf, AppError> {
-    let dir = app.path().app_data_dir().map_err(|error| {
-        AppError::new(
-            "rdp_window_state_dir_failed",
-            "RDP 窗口状态目录获取失败。",
-            error.to_string(),
-            true,
-        )
-    })?;
+    let dir = crate::app_paths::app_data_dir(app)?;
     Ok(dir.join("rdp-host-window-state.json"))
 }
 

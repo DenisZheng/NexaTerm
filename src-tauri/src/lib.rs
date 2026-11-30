@@ -1,4 +1,5 @@
 mod ai_assistant;
+mod app_paths;
 mod brand_migration;
 pub mod app_error;
 mod command_library;

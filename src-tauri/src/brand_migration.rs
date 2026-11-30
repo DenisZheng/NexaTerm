@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 
 use crate::app_error::AppError;
 
@@ -105,14 +104,7 @@ pub fn legacy_app_data_migration_rollback(
 }
 
 fn current_app_data_root(app: &tauri::AppHandle) -> Result<PathBuf, AppError> {
-    app.path().app_data_dir().map_err(|error| {
-        AppError::new(
-            "brand_migration_path_failed",
-            "无法定位 NexaTerm 数据目录。",
-            error,
-            true,
-        )
-    })
+    crate::app_paths::app_data_dir(app)
 }
 
 fn legacy_root_from_current(current_root: &Path) -> Option<PathBuf> {

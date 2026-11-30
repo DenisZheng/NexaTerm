@@ -10,6 +10,7 @@ const buildPlatform = readFileSync(new URL("../scripts/build-platform.mjs", impo
 const buildRs = readFileSync(new URL("../src-tauri/build.rs", import.meta.url), "utf8");
 const prepareSidecar = readFileSync(new URL("../scripts/prepare-mcp-sidecar.mjs", import.meta.url), "utf8");
 const mcp = readFileSync(new URL("../src-tauri/src/mcp.rs", import.meta.url), "utf8");
+const appPaths = readFileSync(new URL("../src-tauri/src/app_paths.rs", import.meta.url), "utf8");
 const sidecar = readFileSync(new URL("../src-tauri/src/bin/mxterm_mcp.rs", import.meta.url), "utf8");
 
 function fail(message) {
@@ -136,9 +137,20 @@ if (!mcp.includes('const MCP_SIDECAR_PROCESS_NAMES: [&str; 2] = ["nexaterm-mcp.e
   fail("Windows updater blocker must recognize canonical and legacy MCP process names");
 }
 
+// Portable data is rooted beside the executable only when the marker is present.
+for (const needle of [
+  'const PORTABLE_MARKER_FILE: &str = "portable.marker";',
+  'const PORTABLE_DATA_DIRECTORY: &str = "data";',
+  "portable_data_dir_for_executable",
+  '"NEXATERM_DATA_DIR"',
+  '"MXTERM_DATA_DIR"',
+]) {
+  if (!appPaths.includes(needle)) fail(`portable data resolver missing contract: ${needle}`);
+}
+
 // Windows portable ZIP 只允许显式 allowlist；禁止整目录复制 target/release 构建残留，也不再用 Compress-Archive（会产生反斜杠条目）。
 for (const needle of [
-  "for required in nexaterm.exe nexaterm-mcp.exe mxterm-mcp.exe; do",
+  "for required in nexaterm.exe nexaterm-mcp.exe; do",
   'cp -R "$release_root/_up_" "$portable_root/_up_"',
   'cp LICENSE THIRD_PARTY_LICENSES.md "$portable_root/"',
   '> "$portable_root/portable.marker"',

@@ -749,58 +749,7 @@ pub fn exposed_connections(
 }
 
 pub fn default_app_data_dir() -> Result<PathBuf, AppError> {
-    // NEXATERM_DATA_DIR is the canonical override after the brand transition.
-    // Keep MXTERM_DATA_DIR as a compatibility alias for existing scripts.
-    for variable in ["NEXATERM_DATA_DIR", "MXTERM_DATA_DIR"] {
-        if let Ok(value) = env::var(variable) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed));
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        let appdata = env::var_os("APPDATA").ok_or_else(|| {
-            AppError::new(
-                "mcp_data_dir_missing",
-                "无法定位 NexaTerm 数据目录。",
-                "APPDATA missing",
-                true,
-            )
-        })?;
-        return Ok(PathBuf::from(appdata).join("com.nexaterm.app"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let home = env::var_os("HOME").ok_or_else(|| {
-            AppError::new(
-                "mcp_data_dir_missing",
-                "无法定位 NexaTerm 数据目录。",
-                "HOME missing",
-                true,
-            )
-        })?;
-        return Ok(PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("com.nexaterm.app"));
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let base = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-            .ok_or_else(|| {
-                AppError::new(
-                    "mcp_data_dir_missing",
-                    "无法定位 NexaTerm 数据目录。",
-                    "HOME missing",
-                    true,
-                )
-            })?;
-        Ok(base.join("com.nexaterm.app"))
-    }
+    crate::app_paths::app_data_dir_from_environment_or_executable()
 }
 
 pub fn local_secret_store(root: &Path) -> Result<Arc<dyn SecretStore>, AppError> {
@@ -2276,14 +2225,7 @@ pub fn mcp_settings_output(
 }
 
 fn app_data_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
-    app.path().app_data_dir().map_err(|error| {
-        AppError::new(
-            "mcp_data_dir_missing",
-            "无法定位 NexaTerm 数据目录。",
-            error,
-            true,
-        )
-    })
+    crate::app_paths::app_data_dir(app)
 }
 
 fn settings_repository_for_app(app: &AppHandle) -> Result<StorageRepository, AppError> {

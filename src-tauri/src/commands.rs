@@ -3062,14 +3062,7 @@ mod window_material {
 }
 
 fn app_data_dir(app: &AppHandle) -> Result<PathBuf, AppError> {
-    app.path().app_data_dir().map_err(|error| {
-        AppError::new(
-            "sqlite_store_path_failed",
-            "SQLite 存储路径获取失败。",
-            error,
-            true,
-        )
-    })
+    crate::app_paths::app_data_dir(app)
 }
 
 pub(crate) fn detect_distribution_mode(

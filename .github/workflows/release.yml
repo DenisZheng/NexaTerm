@@ -253,7 +253,7 @@ jobs:
             portable_root="release-assets/NexaTerm-portable"
             mkdir -p "$portable_root"
 
-            for required in nexaterm.exe nexaterm-mcp.exe mxterm-mcp.exe; do
+            for required in nexaterm.exe nexaterm-mcp.exe; do
               if [ ! -f "$release_root/$required" ]; then
                 echo "::error::Portable bundle is missing required file: $release_root/$required"
                 exit 1
@@ -280,7 +280,7 @@ jobs:
             (
               cd "$portable_root"
               "$bsdtar" -a -cf ../NexaTerm-portable-windows-x64.zip \
-                nexaterm.exe nexaterm-mcp.exe mxterm-mcp.exe _up_ \
+                nexaterm.exe nexaterm-mcp.exe _up_ \
                 LICENSE THIRD_PARTY_LICENSES.md portable.marker
             )
             rm -rf "$portable_root"

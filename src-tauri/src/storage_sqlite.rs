@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::app_error::AppError;
 
@@ -497,14 +497,7 @@ impl SqliteStore {
 }
 
 pub fn sqlite_store_path(app: &AppHandle) -> Result<PathBuf, AppError> {
-    let app_data_dir = app.path().app_data_dir().map_err(|error| {
-        AppError::new(
-            "sqlite_store_path_failed",
-            "SQLite 存储路径获取失败。",
-            error,
-            true,
-        )
-    })?;
+    let app_data_dir = crate::app_paths::app_data_dir(app)?;
     Ok(app_data_dir.join("mxterm.db"))
 }
 

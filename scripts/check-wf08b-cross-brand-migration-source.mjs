@@ -11,6 +11,7 @@ const probeWindow = readFileSync(new URL("../src/features/migration/LegacySettin
 const commands = readFileSync(new URL("../src/shared/tauri/commands.ts", import.meta.url), "utf8");
 const capability = readFileSync(new URL("../src-tauri/capabilities/legacy-settings-probe.json", import.meta.url), "utf8");
 const mcp = readFileSync(new URL("../src-tauri/src/mcp.rs", import.meta.url), "utf8");
+const appPaths = readFileSync(new URL("../src-tauri/src/app_paths.rs", import.meta.url), "utf8");
 
 function requireAll(source, needles, label) {
   for (const needle of needles) {
@@ -112,10 +113,13 @@ if (gate.includes("legacyAppDataMigrationApply();\n  }, []")) {
   throw new Error("WF-08B migration must never auto-apply on mount");
 }
 
-requireAll(mcp, [
+requireAll(appPaths, [
   '"NEXATERM_DATA_DIR"',
   '"MXTERM_DATA_DIR"',
   'join("com.nexaterm.app")',
-], "MCP data-dir brand compatibility");
+], "shared app data-dir brand compatibility");
+requireAll(mcp, [
+  "app_data_dir_from_environment_or_executable()",
+], "MCP shared data-dir resolver");
 
 console.log("PASS  WF-08B cross-brand migration contract");
