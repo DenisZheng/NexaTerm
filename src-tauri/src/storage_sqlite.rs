@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::app_error::AppError;
 
