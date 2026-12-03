@@ -148,19 +148,29 @@ for (const needle of [
   if (!appPaths.includes(needle)) fail(`portable data resolver missing contract: ${needle}`);
 }
 
-// Windows portable ZIP 只允许显式 allowlist；Sidecar 先从 Tauri externalBin 的 target-triple 文件复制为运行时规范名称。
+// Windows portable ZIP 只允许显式 allowlist；Sidecar 使用 target-triple 文件，Tauri 的 ../ 资源按运行时规则放入 _up_。
 for (const needle of [
   'if [ ! -f "$release_root/nexaterm.exe" ]; then',
   'windows_target="$(rustc -vV | sed -n \'s/^host: //p\')"',
   'sidecar_source="src-tauri/binaries/nexaterm-mcp-$windows_target.exe"',
   'cp "$sidecar_source" "$portable_root/nexaterm-mcp.exe"',
-  'cp -R "$release_root/_up_" "$portable_root/_up_"',
-  'cp LICENSE THIRD_PARTY_LICENSES.md "$portable_root/"',
+  'mkdir -p "$portable_root/_up_"',
+  'for resource in LICENSE THIRD_PARTY_LICENSES.md; do',
+  'cp "$resource" "$portable_root/_up_/$resource"',
+  'cp "$resource" "$portable_root/$resource"',
   '> "$portable_root/portable.marker"',
   'nexaterm.exe nexaterm-mcp.exe _up_ \\',
   "-a -cf ../NexaTerm-portable-windows-x64.zip",
 ]) {
   if (!release.includes(needle)) fail(`portable ZIP allowlist drifted: ${needle}`);
+}
+if (!Array.isArray(tauri?.bundle?.resources) ||
+    !tauri.bundle.resources.includes("../LICENSE") ||
+    !tauri.bundle.resources.includes("../THIRD_PARTY_LICENSES.md")) {
+  fail("Tauri resource config must keep the two files recreated under portable _up_");
+}
+if (release.includes('cp -R "$release_root/_up_" "$portable_root/_up_"')) {
+  fail("portable ZIP must recreate Tauri _up_ resources from their configured source files");
 }
 if (release.includes("for required in nexaterm.exe nexaterm-mcp.exe; do")) {
   fail("portable ZIP must not look for a non-existent unsuffixed sidecar in target/release");
