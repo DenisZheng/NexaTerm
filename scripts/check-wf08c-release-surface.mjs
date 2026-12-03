@@ -148,15 +148,22 @@ for (const needle of [
   if (!appPaths.includes(needle)) fail(`portable data resolver missing contract: ${needle}`);
 }
 
-// Windows portable ZIP 只允许显式 allowlist；禁止整目录复制 target/release 构建残留，也不再用 Compress-Archive（会产生反斜杠条目）。
+// Windows portable ZIP 只允许显式 allowlist；Sidecar 先从 Tauri externalBin 的 target-triple 文件复制为运行时规范名称。
 for (const needle of [
-  "for required in nexaterm.exe nexaterm-mcp.exe; do",
+  'if [ ! -f "$release_root/nexaterm.exe" ]; then',
+  'windows_target="$(rustc -vV | sed -n \'s/^host: //p\')"',
+  'sidecar_source="src-tauri/binaries/nexaterm-mcp-$windows_target.exe"',
+  'cp "$sidecar_source" "$portable_root/nexaterm-mcp.exe"',
   'cp -R "$release_root/_up_" "$portable_root/_up_"',
   'cp LICENSE THIRD_PARTY_LICENSES.md "$portable_root/"',
   '> "$portable_root/portable.marker"',
+  'nexaterm.exe nexaterm-mcp.exe _up_ \\',
   "-a -cf ../NexaTerm-portable-windows-x64.zip",
 ]) {
   if (!release.includes(needle)) fail(`portable ZIP allowlist drifted: ${needle}`);
+}
+if (release.includes("for required in nexaterm.exe nexaterm-mcp.exe; do")) {
+  fail("portable ZIP must not look for a non-existent unsuffixed sidecar in target/release");
 }
 for (const forbidden of [
   "find src-tauri/target/release -mindepth 1 -maxdepth 1",
