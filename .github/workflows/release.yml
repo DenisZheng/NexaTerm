@@ -269,13 +269,17 @@ jobs:
             fi
             cp "$sidecar_source" "$portable_root/nexaterm-mcp.exe"
 
-            if [ ! -d "$release_root/_up_" ]; then
-              echo "::error::Portable bundle is missing Tauri resources: $release_root/_up_"
-              exit 1
-            fi
-            cp -R "$release_root/_up_" "$portable_root/_up_"
-
-            cp LICENSE THIRD_PARTY_LICENSES.md "$portable_root/"
+            # Tauri maps ../LICENSE and ../THIRD_PARTY_LICENSES.md to _up_/ in the runtime resource directory.
+            # The Windows NSIS build embeds these resources in the installer, so recreate that same layout for the portable ZIP.
+            mkdir -p "$portable_root/_up_"
+            for resource in LICENSE THIRD_PARTY_LICENSES.md; do
+              if [ ! -f "$resource" ]; then
+                echo "::error::Portable bundle is missing configured Tauri resource: $resource"
+                exit 1
+              fi
+              cp "$resource" "$portable_root/_up_/$resource"
+              cp "$resource" "$portable_root/$resource"
+            done
             printf "portable\n" > "$portable_root/portable.marker"
 
             # 用 Windows 自带 bsdtar 生成标准 zip（条目使用正斜杠分隔符）；
