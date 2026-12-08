@@ -8385,7 +8385,6 @@ export function WorkspaceShell() {
                 onDeleteEntries={requestDeleteRemoteEntries} onDeleteEntry={requestDeleteRemoteEntry} onDownloadEntries={downloadRemoteFiles} onDownloadEntry={downloadRemoteFile}
                 onOpenFile={openRemoteFile} onRenameEntry={requestRenameRemoteEntry} onShowProperties={showRemoteFileProperties}
                 onUploadDirectory={uploadRemoteDirectory} onUploadFile={uploadRemoteFile} onUploadItems={uploadRemoteItems}
-                onUploadLocalPaths={uploadNativeDroppedPaths}
                 resolveTerminalPath={() => resolveTerminalLocatePath(workspaceSidebarFileContext.tabId)} />
             </div>
           ) : null}
