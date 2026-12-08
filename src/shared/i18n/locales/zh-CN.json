@@ -2693,5 +2693,6 @@
   "workspace.time.hourAgo": "{count} 小时前",
   "workspace.terminalClose.failed": "有 {count} 个终端会话未能正常关闭，已保留清理记录。",
   "workspace.terminalClose.retry": "重试清理",
-  "workspace.terminalClose.retrying": "正在重试清理..."
+  "workspace.terminalClose.retrying": "正在重试清理...",
+  "files.panel.dropHint": "释放以上传到 {path}"
 }
