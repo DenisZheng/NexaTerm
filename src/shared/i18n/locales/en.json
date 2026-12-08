@@ -2693,5 +2693,6 @@
   "workspace.time.hourAgo": "{count} hour ago",
   "workspace.terminalClose.failed": "Could not close {count} terminal session(s). They remain queued for cleanup.",
   "workspace.terminalClose.retry": "Retry cleanup",
-  "workspace.terminalClose.retrying": "Retrying cleanup..."
+  "workspace.terminalClose.retrying": "Retrying cleanup...",
+  "files.panel.dropHint": "Release to upload to {path}"
 }
