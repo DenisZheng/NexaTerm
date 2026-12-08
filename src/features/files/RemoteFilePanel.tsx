@@ -106,7 +106,6 @@ interface RemoteFilePanelProps {
   onUploadDirectory?: (parentPath: string) => void;
   onUploadFile?: (parentPath: string) => void;
   onUploadItems?: (parentPath: string, items: RemoteFileUploadItem[]) => void;
-  onUploadLocalPaths?: (parentPath: string, paths: string[]) => void;
   transferOwnerInstanceId?: string | null;
   stateKey?: string;
   terminalPath?: string | null;
@@ -233,7 +232,6 @@ function RemoteFilePanelComponent({
   onUploadDirectory,
   onUploadFile,
   onUploadItems,
-  onUploadLocalPaths,
   transferOwnerInstanceId,
   stateKey,
   terminalPath,
