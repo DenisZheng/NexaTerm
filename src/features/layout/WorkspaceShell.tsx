@@ -2456,6 +2456,8 @@ export function WorkspaceShell() {
     showSessionWorkspace,
     showWorkspaceToolPane,
     canAcceptSidebarFileDrop,
+    workspaceSidebarFileBinding?.tabId,
+    workspaceSidebarFileBinding?.path,
   ]);
 
   const updateTabStatus = useCallback((tabId: string, status: string) => {
