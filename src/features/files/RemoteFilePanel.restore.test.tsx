@@ -85,9 +85,33 @@ describe("WF-07 Files 目录恢复", () => {
       }
       return element;
     });
-    const file = new File(["fixture"], "upload.txt", { type: "text/plain" });
+    const first = new File(["fixture"], "upload.txt", { type: "text/plain" });
+    const second = new File(["fixture"], "config.json", { type: "application/json" });
 
     fireEvent.drop(target, {
+      dataTransfer: {
+        files: [first, second],
+        items: [],
+        types: ["Files"],
+      },
+    });
+
+    await waitFor(() => expect(onUploadItems).toHaveBeenCalledExactlyOnceWith("/", [
+      { file: first, relativePath: "upload.txt" },
+      { file: second, relativePath: "config.json" },
+    ]));
+  });
+
+  it("uploads a dropped file into the directory row it is released on", async () => {
+    mocks.list.mockResolvedValue([{ name: "var", path: "/var", type: "directory" }]);
+    const onUploadItems = vi.fn();
+    render(<RemoteFilesView active connection={connection} onUploadItems={onUploadItems} />);
+    await screen.findByText("var");
+    const target = document.querySelector('[data-remote-file-drop-target="/var"]');
+    expect(target).toBeTruthy();
+    const file = new File(["fixture"], "upload.txt", { type: "text/plain" });
+
+    fireEvent.drop(target!, {
       dataTransfer: {
         files: [file],
         items: [],
@@ -95,7 +119,7 @@ describe("WF-07 Files 目录恢复", () => {
       },
     });
 
-    await waitFor(() => expect(onUploadItems).toHaveBeenCalledExactlyOnceWith("/", [
+    await waitFor(() => expect(onUploadItems).toHaveBeenCalledExactlyOnceWith("/var", [
       { file, relativePath: "upload.txt" },
     ]));
   });
