@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getLocale, setLocalePreference, type Locale } from "../../shared/i18n";
 import { defaultAdvancedConfig, defaultJumpConfig, defaultProxyConfig, type ConnectionProfile } from "../connections/connectionTypes";
 import { getWorkspaceRemoteFileNavigation, getWorkspaceRemoteFileRevision, seedWorkspaceRemoteFileDirectories, workspaceRemoteFileDirectories } from "../workspace/restore/remoteFileSnapshotBridge";
-import { LOCAL_FILE_DROP_TYPE } from "./LocalFilePanel";
 
 const mocks = vi.hoisted(() => ({ list: vi.fn() }));
 vi.mock("../../shared/tauri/runtime", () => ({ hasTauriRuntime: () => true }));
@@ -74,10 +73,10 @@ describe("WF-07 Files 目录恢复", () => {
     expect(workspaceRemoteFileDirectories(["restarted"])).toEqual({ "ssh:restarted": "/srv/app" });
   });
 
-  it("routes an in-app local path drop to the existing upload dispatcher", async () => {
+  it("uploads files dropped from the desktop into the current remote directory", async () => {
     mocks.list.mockResolvedValue([{ name: "var", path: "/var", type: "directory" }]);
-    const onUploadLocalPaths = vi.fn();
-    render(<RemoteFilesView active connection={connection} onUploadLocalPaths={onUploadLocalPaths} />);
+    const onUploadItems = vi.fn();
+    render(<RemoteFilesView active connection={connection} onUploadItems={onUploadItems} />);
     await screen.findByText("var");
     const target = await waitFor(() => {
       const element = document.querySelector('[data-remote-file-drop-target="/"]');
@@ -86,18 +85,28 @@ describe("WF-07 Files 目录恢复", () => {
       }
       return element;
     });
+    const file = new File(["fixture"], "upload.txt", { type: "text/plain" });
 
     fireEvent.drop(target, {
       dataTransfer: {
-        files: [],
+        files: [file],
         items: [],
-        types: [LOCAL_FILE_DROP_TYPE],
-        getData: (type: string) => type === LOCAL_FILE_DROP_TYPE
-          ? JSON.stringify({ paths: ["/workspace/README.md"] })
-          : "",
+        types: ["Files"],
       },
     });
 
-    expect(onUploadLocalPaths).toHaveBeenCalledWith("/", ["/workspace/README.md"]);
+    await waitFor(() => expect(onUploadItems).toHaveBeenCalledExactlyOnceWith("/", [
+      { file, relativePath: "upload.txt" },
+    ]));
+  });
+
+  it("shows a native desktop drop hint and highlights the targeted remote folder", async () => {
+    mocks.list.mockResolvedValue([{ name: "var", path: "/var", type: "directory" }]);
+    render(<RemoteFilesView active connection={connection} nativeDropTargetPath="/var" />);
+    await screen.findByText("var");
+
+    const target = document.querySelector('[data-remote-file-drop-target="/var"]');
+    expect(target?.classList.contains("is-drop-target")).toBe(true);
+    expect(screen.getByRole("status").textContent).toContain("释放以上传到 /var");
   });
 });
