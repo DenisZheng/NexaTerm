@@ -39,12 +39,21 @@ for (const needle of [
 
 for (const needle of [
   "files={workspaceSidebarFileContext ? (",
+  '<div className="workspace-sidebar-remote-files">',
   "<RemoteFilesView",
   "key={workspaceSidebarFileContext.tabId}",
   'setWorkspaceSidebarView("files")',
   'availableTools={["monitor", "commands", "tools", "tunnels", "ai"]}',
+  "const canAcceptSidebarFileDrop",
+  "getCurrentWebview().onDragDropEvent",
+  "function resolveNativeFileDropTargetPath",
+  "function handleNativeFileDropEvent",
+  "uploadNativeDroppedPaths(targetPath, event.paths)",
 ]) {
   if (!shell.includes(needle)) throw new Error(`WF-03 shell Files wiring missing: ${needle}`);
+}
+for (const stale of ["LocalFilePanel", "workspace-sidebar-file-panes", "RemoteFileDrop"]) {
+  if (shell.includes(stale)) throw new Error(`WF-09-02 sidebar must not retain local file browser wiring: ${stale}`);
 }
 
 for (const needle of [
@@ -166,9 +175,27 @@ if ((shell.match(/availableTools=\{\["monitor", "commands", "tools", "tunnels", 
 }
 for (const needle of [
   ".workspace-sidebar-files.is-live",
+  ".workspace-sidebar-remote-files",
   ".remote-files-view",
+  ".file-drop-hint",
 ]) {
   if (!css.includes(needle)) throw new Error(`WF-03 sidebar Files layout missing: ${needle}`);
+}
+for (const stale of [".workspace-sidebar-file-panes", ".local-file-panel"]) {
+  if (css.includes(stale)) throw new Error(`WF-09-02 sidebar CSS must not retain local file browser layout: ${stale}`);
+}
+for (const needle of [
+  "nativeDropTargetPath?: string | null",
+  "data-remote-file-drop-target={activeDirectoryPath}",
+  "data-remote-file-drop-target={isDirectory ? entry.path : undefined}",
+  't("files.panel.dropHint", { path: effectiveDropTargetPath })',
+  "function handleDropUpload",
+  "extractUploadItems(event.dataTransfer)",
+]) {
+  if (!remote.includes(needle)) throw new Error(`WF-09-02 remote file drop upload contract missing: ${needle}`);
+}
+for (const stale of ["LOCAL_FILE_DROP_TYPE", "REMOTE_FILE_DROP_TYPE", "readLocalPathDrop"]) {
+  if (remote.includes(stale)) throw new Error(`WF-09-02 remote-only Files must not depend on the removed local panel drop protocol: ${stale}`);
 }
 
 console.log("WF-03A/03B/03C Files source gate passed");

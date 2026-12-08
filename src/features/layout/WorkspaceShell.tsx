@@ -241,8 +241,6 @@ const WORKSPACE_IDLE_PREWARM_BATCHES: Array<{
   },
 ];
 import type { RemoteFileEditorTab } from "../editor/remoteFileEditorTypes";
-import { LocalFilePanel } from "../files/LocalFilePanel";
-import type { RemoteFileDrop } from "../files/remoteFileDrop";
 import { RemoteFileIcon } from "../files/RemoteFileIcon";
 import type { RemoteFileTool, RemoteFileUploadItem } from "../files/RemoteFilePanel";
 import { RemoteFileTransferPanel } from "../files/RemoteFileTransferPanel";
@@ -676,7 +674,6 @@ interface DirectoryTransferRunOptions extends TransferRunOptions {
   keepArchive?: boolean;
 }
 interface DownloadTransferRunOptions extends TransferRunOptions {
-  downloadRoot?: string;
   input?: Omit<RemoteFileDownloadToLocalInput, "transferId">;
   transferId?: string;
 }
@@ -1958,6 +1955,8 @@ export function WorkspaceShell() {
     workspaceSidebarFileBinding, openSessionEntries, terminalTabs,
     terminalSplitActive ? terminalSplitPanes.findIndex((pane) => pane.id === focusedTerminalPaneId) + 1 : null, t,
   );
+  const canAcceptSidebarFileDrop =
+    !leftPaneCollapsed && workspaceSidebarView === "files" && Boolean(workspaceSidebarFileBinding);
   const remoteFileConnection =
     showSessionWorkspace && activeConnectedTerminalTab ? activeConnection : null;
   const remoteFilePanelKey = showingRdp
@@ -2456,6 +2455,9 @@ export function WorkspaceShell() {
     settings.fileTransfer.keepArchives,
     showSessionWorkspace,
     showWorkspaceToolPane,
+    canAcceptSidebarFileDrop,
+    workspaceSidebarFileBinding?.tabId,
+    workspaceSidebarFileBinding?.path,
   ]);
 
   const updateTabStatus = useCallback((tabId: string, status: string) => {
@@ -3454,8 +3456,7 @@ export function WorkspaceShell() {
   }
 
   function handleNativeFileDropEvent(event: DragDropEvent) {
-    const leftFilesActive = !leftPaneCollapsed && workspaceSidebarView === "files" && workspaceSidebarFileBinding;
-    if (!leftFilesActive) {
+    if (!canAcceptSidebarFileDrop) {
       setNativeFileDropTargetPath(null);
       return;
     }
@@ -3956,12 +3957,6 @@ export function WorkspaceShell() {
     triggerRemoteFileRefresh(connectionId, remotePathParent(result.path));
   }
 
-  function downloadRemoteFileToDirectory(source: RemoteFileDrop, downloadRoot: string) {
-    const connection = connectionForTransfer(source.connectionId);
-    if (!connection || !canStartOwnedTransfer(source.ownerInstanceId, source.connectionId)) return;
-    void runRemoteFileDownload(source.entry, { connection, ownerInstanceId: source.ownerInstanceId, downloadRoot });
-  }
-
   function downloadRemoteFile(entry: RemoteFileEntry) {
     downloadRemoteFiles([entry]);
   }
@@ -4015,10 +4010,9 @@ export function WorkspaceShell() {
       if (!connection) return;
       let stopPulse: (() => void) | null = null;
       try {
-        const downloadOptions = options.input ? { ...options.input, connectionId: connection.id } : {
-          ...downloadTargetOptions(connection, entry),
-          ...(options.downloadRoot ? { downloadRoot: options.downloadRoot, groupBySession: false, timestampDirectory: false } : {}),
-        };
+        const downloadOptions = options.input
+          ? { ...options.input, connectionId: connection.id }
+          : downloadTargetOptions(connection, entry);
         const conflictPolicy = options.input?.conflictPolicy ?? await resolveDownloadConflictPolicy(downloadOptions, transferId);
         if (conflictPolicy === "failed") {
           return;
@@ -8383,18 +8377,15 @@ export function WorkspaceShell() {
           activeView={workspaceSidebarView}
           fileContext={workspaceSidebarFileContext}
           files={workspaceSidebarFileContext ? (
-            <div className="workspace-sidebar-file-panes">
-              <LocalFilePanel active={!leftPaneCollapsed && workspaceSidebarView === "files"} onDownload={downloadRemoteFileToDirectory} />
+            <div className="workspace-sidebar-remote-files">
               <RemoteFilesView key={workspaceSidebarFileContext.tabId} active={!leftPaneCollapsed && workspaceSidebarView === "files"} connection={connectionById.get(workspaceSidebarFileContext.connectionId) || null}
                 locateRequest={remoteFileLocateRequest} refreshRequest={remoteFileRefreshRequest} nativeDropTargetPath={nativeFileDropTargetPath}
                 stateKey={`ssh-file-panel:${workspaceSidebarFileContext.tabId}`} terminalPath={workspaceSidebarFileContext.path}
-                transferOwnerInstanceId={`ssh:${workspaceSidebarFileContext.tabId}`}
                 transferPanel={<RemoteFileTransferPanel queuePaused={queuePaused} onPauseQueue={pauseQueue} onResumeQueue={resumeQueue} onCancel={requestCancelTransfer} onCopyPath={copyRemotePath} onRemove={removeRemoteFileTransfer} onRetry={retryRemoteFileTransfer} onOpenLocalPath={openLocalTransferPath} onRevealLocalPath={revealLocalTransferPath} />}
                 onCopyPath={copyRemotePath} onCreateDirectory={requestCreateRemoteDirectory} onCreateFile={requestCreateRemoteFile}
                 onDeleteEntries={requestDeleteRemoteEntries} onDeleteEntry={requestDeleteRemoteEntry} onDownloadEntries={downloadRemoteFiles} onDownloadEntry={downloadRemoteFile}
                 onOpenFile={openRemoteFile} onRenameEntry={requestRenameRemoteEntry} onShowProperties={showRemoteFileProperties}
                 onUploadDirectory={uploadRemoteDirectory} onUploadFile={uploadRemoteFile} onUploadItems={uploadRemoteItems}
-                onUploadLocalPaths={uploadNativeDroppedPaths}
                 resolveTerminalPath={() => resolveTerminalLocatePath(workspaceSidebarFileContext.tabId)} />
             </div>
           ) : null}

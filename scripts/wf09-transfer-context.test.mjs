@@ -70,21 +70,42 @@ test("batch downloads keep their initial owner across an asynchronous boundary",
   assert.equal(calls[1][1], target);
 });
 
-test("remote-to-local drop rejects a closed owner and pins an open source", () => {
-  let open = false;
-  const source = { connectionId: "same", ownerInstanceId: "ssh:a", entry: { name: "file", path: "/file", type: "file" } };
-  const connection = { id: "same" }, calls = [];
-  const api = runtime(["downloadRemoteFileToDirectory"], {
-    connectionForTransfer: () => connection, canStartOwnedTransfer: () => open,
-    runRemoteFileDownload: (...args) => calls.push(args),
+test("native desktop drop uploads to the directory under the pointer", () => {
+  const calls = [], targetUpdates = [];
+  const api = runtime(["handleNativeFileDropEvent"], {
+    canAcceptSidebarFileDrop: true,
+    resolveNativeFileDropTargetPath: () => "/var/www",
+    setNativeFileDropTargetPath: (path) => targetUpdates.push(path),
+    uploadNativeDroppedPaths: (...args) => calls.push(args),
   });
-  api.downloadRemoteFileToDirectory(source, "/local");
+
+  api.handleNativeFileDropEvent({
+    type: "drop",
+    position: { x: 120, y: 240 },
+    paths: ["/fixture/app.js", "/fixture/assets"],
+  });
+
+  assert.deepEqual(calls, [["/var/www", ["/fixture/app.js", "/fixture/assets"]]]);
+  assert.deepEqual(targetUpdates, [null]);
+});
+
+test("native desktop drop clears feedback and ignores drops outside the active Files view", () => {
+  const calls = [], targetUpdates = [];
+  const api = runtime(["handleNativeFileDropEvent"], {
+    canAcceptSidebarFileDrop: false,
+    resolveNativeFileDropTargetPath: assert.fail,
+    setNativeFileDropTargetPath: (path) => targetUpdates.push(path),
+    uploadNativeDroppedPaths: (...args) => calls.push(args),
+  });
+
+  api.handleNativeFileDropEvent({
+    type: "drop",
+    position: { x: 120, y: 240 },
+    paths: ["/fixture/app.js"],
+  });
+
   assert.equal(calls.length, 0);
-  open = true;
-  api.downloadRemoteFileToDirectory(source, "/local");
-  assert.equal(calls[0][0], source.entry);
-  assert.equal(calls[0][1].ownerInstanceId, "ssh:a");
-  assert.equal(calls[0][1].downloadRoot, "/local");
+  assert.deepEqual(targetUpdates, [null]);
 });
 
 test("queued upload uses the saved connection after a temporary owner is rebound", async () => {
