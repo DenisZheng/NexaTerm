@@ -8381,6 +8381,7 @@ export function WorkspaceShell() {
               <RemoteFilesView key={workspaceSidebarFileContext.tabId} active={!leftPaneCollapsed && workspaceSidebarView === "files"} connection={connectionById.get(workspaceSidebarFileContext.connectionId) || null}
                 locateRequest={remoteFileLocateRequest} refreshRequest={remoteFileRefreshRequest} nativeDropTargetPath={nativeFileDropTargetPath}
                 stateKey={`ssh-file-panel:${workspaceSidebarFileContext.tabId}`} terminalPath={workspaceSidebarFileContext.path}
+                autoLocateOnLogin={terminalTabs.some((tab) => tab.id === workspaceSidebarFileContext.tabId && tab.type === "terminal" && Boolean(tab.sessionId))}
                 transferPanel={<RemoteFileTransferPanel queuePaused={queuePaused} onPauseQueue={pauseQueue} onResumeQueue={resumeQueue} onCancel={requestCancelTransfer} onCopyPath={copyRemotePath} onRemove={removeRemoteFileTransfer} onRetry={retryRemoteFileTransfer} onOpenLocalPath={openLocalTransferPath} onRevealLocalPath={revealLocalTransferPath} />}
                 onCopyPath={copyRemotePath} onCreateDirectory={requestCreateRemoteDirectory} onCreateFile={requestCreateRemoteFile}
                 onDeleteEntries={requestDeleteRemoteEntries} onDeleteEntry={requestDeleteRemoteEntry} onDownloadEntries={downloadRemoteFiles} onDownloadEntry={downloadRemoteFile}

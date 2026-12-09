@@ -1,0 +1,3 @@
+{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": "docs/WORKFLOW_SPEC.md", "reason": "WS-E04 / WS-F01–F05: 实例归属、定位与持续跟随"}
+{"file": ".trellis/spec/frontend/workspace-restore.md", "reason": "保持恢复目录与跟随状态"}

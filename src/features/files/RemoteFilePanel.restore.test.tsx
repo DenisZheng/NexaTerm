@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getLocale, setLocalePreference, type Locale } from "../../shared/i18n";
@@ -20,6 +20,93 @@ const connection: ConnectionProfile = {
 let previousLocale: Locale;
 beforeEach(() => { previousLocale = getLocale(); setLocalePreference("zh-CN"); });
 afterEach(() => { cleanup(); vi.clearAllMocks(); setLocalePreference(previousLocale); });
+
+describe("SSH 登录后 Files 首次定位", () => {
+  const input = () => screen.getByRole<HTMLInputElement>("textbox", { name: "远程路径" });
+  beforeEach(() => { mocks.list.mockResolvedValue([]); });
+  afterEach(() => vi.useRealTimers());
+
+  it("首次定位到终端目录，之后默认不跟随 cd", async () => {
+    const props = { active: true, autoLocateOnLogin: true, connection, stateKey: "ssh-file-panel:initial-path" };
+    const view = render(<RemoteFilesView {...props} terminalPath="/home/fixture" />);
+    expect(input().value).toBe("/home/fixture");
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledWith(connection.id, "/home/fixture"));
+    expect(screen.getByRole("button", { name: "跟随终端目录" }).getAttribute("aria-pressed")).toBe("false");
+    view.rerender(<RemoteFilesView {...props} terminalPath="/var/log" />);
+    expect(input().value).toBe("/home/fixture");
+    fireEvent.click(screen.getByRole("button", { name: "跟随终端目录" }));
+    expect(input().value).toBe("/var/log");
+  });
+
+  it("连接前不尝试，连接后稍等迟到的提示符，并沿用准星的定位逻辑", async () => {
+    vi.useFakeTimers();
+    const resolveTerminalPath = vi.fn<() => string | null>().mockReturnValue(null);
+    const props = { active: true, connection, resolveTerminalPath, stateKey: "ssh-file-panel:delayed-prompt" };
+    const view = render(<RemoteFilesView {...props} />);
+    expect(resolveTerminalPath).not.toHaveBeenCalled();
+    view.rerender(<RemoteFilesView {...props} autoLocateOnLogin />);
+    expect(input().value).toBe("/");
+    resolveTerminalPath.mockReturnValue("/srv/login");
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(input().value).toBe("/srv/login");
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(resolveTerminalPath).toHaveBeenCalledTimes(2);
+  });
+
+  it("已手动浏览的目录不会被迟到的提示符或重新挂载覆盖", async () => {
+    vi.useFakeTimers();
+    const resolveTerminalPath = vi.fn<() => string | null>().mockReturnValue(null);
+    const props = { active: true, autoLocateOnLogin: true, connection, resolveTerminalPath, stateKey: "ssh-file-panel:manual-first" };
+    const first = render(<RemoteFilesView {...props} />);
+    const field = input();
+    fireEvent.change(field, { target: { value: "/srv/manual" } });
+    resolveTerminalPath.mockReturnValue("/home/fixture");
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(input().value).toBe("/srv/manual");
+    fireEvent.submit(field.closest("form")!);
+    expect(input().value).toBe("/srv/manual");
+    first.unmount();
+
+    const calls = resolveTerminalPath.mock.calls.length;
+    const second = render(<RemoteFilesView {...props} />);
+    expect(input().value).toBe("/srv/manual");
+    expect(resolveTerminalPath).toHaveBeenCalledTimes(calls);
+    second.unmount();
+
+    // 同一连接配置的另一实例仍有自己的首次定位。
+    render(<RemoteFilesView {...props} stateKey="ssh-file-panel:another-instance" />);
+    expect(input().value).toBe("/home/fixture");
+  });
+
+  it("未识别时停止尝试并保留根目录，之后仍可手动定位", async () => {
+    vi.useFakeTimers();
+    const resolveTerminalPath = vi.fn<() => string | null>().mockReturnValue(null);
+    const props = { active: true, autoLocateOnLogin: true, connection, resolveTerminalPath, stateKey: "ssh-file-panel:unknown-prompt" };
+    const first = render(<RemoteFilesView {...props} />);
+    await act(() => vi.advanceTimersByTimeAsync(2500));
+    const calls = resolveTerminalPath.mock.calls.length;
+    expect(calls).toBeGreaterThan(1);
+    expect(input().value).toBe("/");
+    first.unmount();
+
+    resolveTerminalPath.mockReturnValue("/srv/later");
+    render(<RemoteFilesView {...props} />);
+    expect(input().value).toBe("/");
+    expect(resolveTerminalPath).toHaveBeenCalledTimes(calls);
+    fireEvent.click(screen.getByRole("button", { name: "定位到当前终端目录" }));
+    expect(input().value).toBe("/srv/later");
+  });
+
+  it("恢复已保存的目录时不重新定位", async () => {
+    seedWorkspaceRemoteFileDirectories({ "ssh:preserve-snapshot": "/srv/restored" });
+    const resolveTerminalPath = vi.fn(() => "/home/fixture");
+    render(<RemoteFilesView active autoLocateOnLogin connection={connection}
+      stateKey="ssh-file-panel:preserve-snapshot" resolveTerminalPath={resolveTerminalPath} />);
+    expect(input().value).toBe("/srv/restored");
+    expect(resolveTerminalPath).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledWith(connection.id, "/srv/restored"));
+  });
+});
 
 describe("WF-07 Files 目录恢复", () => {
   it("只切换跟随开关也会发布实例状态并触发快照更新", async () => {

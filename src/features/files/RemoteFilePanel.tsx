@@ -30,6 +30,7 @@ import {
   memo,
   startTransition,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -79,6 +80,7 @@ export interface RemoteFileUploadItem {
 interface RemoteFilePanelProps {
   active: boolean;
   hideToolTabs?: boolean;
+  autoLocateOnLogin?: boolean;
   activeTool: RemoteFileTool;
   availableTools?: RemoteFileTool[];
   connection: ConnectionProfile | null;
@@ -184,12 +186,15 @@ const previewDirectoryEntries: Record<string, RemoteFileEntry[]> = {
 };
 
 const defaultRemotePath = "/";
+const initialLocateRetryMs = 200;
+const initialLocateMaxAttempts = 11;
 const loadingIndicatorDelayMs = 180;
 const remoteFileInfoDelayMs = 2000;
 const remoteFileInfoTooltipId = "remote-file-info-tooltip";
 const defaultRemoteFileTools: RemoteFileTool[] = ["files", "monitor", "commands", "tools", "tunnels", "ai"];
 
 interface RemoteFilePanelStateSnapshot {
+  awaitingInitialLocate: boolean;
   activeDirectoryPath: string;
   currentPath: string;
   directoryEntries: Record<string, RemoteFileEntry[]>;
@@ -203,6 +208,7 @@ const remoteFilePanelStateCache = new Map<string, RemoteFilePanelStateSnapshot>(
 
 function RemoteFilePanelComponent({
   active = true,
+  autoLocateOnLogin = false,
   hideToolTabs = false,
   activeTool,
   availableTools,
@@ -247,6 +253,7 @@ function RemoteFilePanelComponent({
           (restoredNavigation
             ? {
                 activeDirectoryPath: restoredNavigation.path,
+                awaitingInitialLocate: false,
                 currentPath: defaultRemotePath,
                 directoryEntries: {},
                 expandedDirectories: {},
@@ -258,6 +265,7 @@ function RemoteFilePanelComponent({
       : null,
   );
   const initialState = initialStateRef.current;
+  const awaitingInitialLocateRef = useRef(initialState?.awaitingInitialLocate ?? true);
   const [currentPath, setCurrentPath] = useState(initialState?.currentPath || defaultRemotePath);
   const [activeDirectoryPath, setActiveDirectoryPath] = useState(
     initialState?.activeDirectoryPath || defaultRemotePath,
@@ -351,6 +359,7 @@ function RemoteFilePanelComponent({
       return;
     }
 
+    awaitingInitialLocateRef.current = true;
     directoryEntriesRef.current = {};
     setDirectoryEntries({});
     setExpandedDirectories({});
@@ -370,6 +379,7 @@ function RemoteFilePanelComponent({
     }
     remoteFilePanelStateCache.set(stateKey, {
       activeDirectoryPath,
+      awaitingInitialLocate: awaitingInitialLocateRef.current,
       currentPath,
       directoryEntries,
       expandedDirectories,
@@ -471,6 +481,31 @@ function RemoteFilePanelComponent({
     navigateToPath(path);
   }, [active, connectionId, effectiveActiveTool, locateRequest?.connectionId, locateRequest?.id, locateRequest?.path]);
 
+  const tryInitialLocate = useEffectEvent((lastAttempt: boolean) => {
+    if (!awaitingInitialLocateRef.current) return true;
+
+    const path = terminalDirectory || resolveTerminalPath?.();
+    if (!path && !lastAttempt) return false;
+
+    finishInitialLocate();
+    if (path) revealDirectoryPath(path, true);
+    return true;
+  });
+
+  useEffect(() => {
+    if (!active || effectiveActiveTool !== "files" || !connectionId || !autoLocateOnLogin) return;
+
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function locate() {
+      if (!tryInitialLocate(++attempts >= initialLocateMaxAttempts)) {
+        timer = setTimeout(locate, initialLocateRetryMs);
+      }
+    }
+    locate();
+    return () => clearTimeout(timer);
+  }, [active, autoLocateOnLogin, connectionId, effectiveActiveTool, ownerKey]);
+
   useEffect(() => {
     if (
       !active ||
@@ -482,6 +517,7 @@ function RemoteFilePanelComponent({
     ) {
       return;
     }
+    finishInitialLocate();
     revealDirectoryPath(terminalDirectory, true);
   }, [
     active,
@@ -557,6 +593,7 @@ function RemoteFilePanelComponent({
             canLocateTerminalDirectory={Boolean(terminalDirectory || resolveTerminalPath)}
             uploadMenuOpen={uploadMenuOpen}
             onLocateTerminalDirectory={revealTerminalDirectory}
+            onPathEdit={finishInitialLocate}
             onPathSubmit={navigateToPath}
             onRefresh={() => void loadDirectory(activeDirectoryPath, true)}
             onCollapseExpandedDirectories={collapseExpandedDirectories}
@@ -775,7 +812,15 @@ function RemoteFilePanelComponent({
     }
   }
 
+  function finishInitialLocate() {
+    awaitingInitialLocateRef.current = false;
+    // 即使目录仍为 /，切换标签再回来也不应重试已结束的首次定位。
+    const snapshot = stateKey ? remoteFilePanelStateCache.get(stateKey) : undefined;
+    if (snapshot) snapshot.awaitingInitialLocate = false;
+  }
+
   function navigateToPath(path: string) {
+    finishInitialLocate();
     const normalizedPath = normalizeRemotePath(path);
     setFollowTerminalDirectory((enabled) =>
       followStateAfterManualBrowse(enabled, currentRemoteFileFollowPolicy),
@@ -789,6 +834,7 @@ function RemoteFilePanelComponent({
       return;
     }
 
+    finishInitialLocate();
     revealDirectoryPath(resolvedTerminalDirectory, true);
   }
 
@@ -1000,6 +1046,7 @@ function RemoteFilePanelComponent({
     entry: RemoteFileEntry,
     isDirectory: boolean,
   ) {
+    finishInitialLocate();
     if (event.shiftKey) {
       event.preventDefault();
       selectEntryRange(entry, event.ctrlKey || event.metaKey);
@@ -1021,6 +1068,7 @@ function RemoteFilePanelComponent({
   }
 
   function handleEntryContextMenu(entry: RemoteFileEntry) {
+    finishInitialLocate();
     const path = normalizeRemotePath(entry.path);
     if (!selectedEntriesByPath[path]) {
       selectSingleEntry(entry);
@@ -1501,6 +1549,7 @@ function FilePanelShell({
   canLocateTerminalDirectory,
   uploadMenuOpen,
   onLocateTerminalDirectory,
+  onPathEdit,
   onPathSubmit,
   onRefresh,
   onCollapseExpandedDirectories,
@@ -1528,6 +1577,7 @@ function FilePanelShell({
   canLocateTerminalDirectory: boolean;
   uploadMenuOpen: boolean;
   onLocateTerminalDirectory: () => void;
+  onPathEdit: () => void;
   onPathSubmit: (path: string) => void;
   onRefresh: () => void;
   onCollapseExpandedDirectories: () => void;
@@ -1578,7 +1628,10 @@ function FilePanelShell({
               title={path}
               value={pathInput}
               aria-label={t("files.panel.toolbar.pathAria")}
-              onChange={(event) => setPathInput(event.target.value)}
+              onChange={(event) => {
+                onPathEdit();
+                setPathInput(event.target.value);
+              }}
             />
           </form>
         </div>
