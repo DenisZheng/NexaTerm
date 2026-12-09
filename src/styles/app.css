@@ -13288,6 +13288,14 @@ body.vnc-runner-window-body {
   font-size: 11px;
 }
 
+.file-list-viewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .file-list {
   flex: 1 1 0;
   min-height: 0;
@@ -13302,15 +13310,14 @@ body.vnc-runner-window-body {
 }
 
 .file-drop-hint {
-  position: sticky;
-  top: 0;
+  position: absolute;
+  inset: 8px 8px auto;
   z-index: 2;
   min-width: 0;
   min-height: 30px;
   display: flex;
   align-items: center;
   gap: 7px;
-  margin: -2px 0 8px;
   padding: 6px 9px;
   border: 1px solid color-mix(in srgb, var(--mx-primary) 38%, var(--mx-line));
   border-radius: 7px;

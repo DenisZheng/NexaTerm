@@ -131,6 +131,11 @@ describe("WF-07 Files 目录恢复", () => {
 
     const target = document.querySelector('[data-remote-file-drop-target="/var"]');
     expect(target?.classList.contains("is-drop-target")).toBe(true);
-    expect(screen.getByRole("status").textContent).toContain("释放以上传到 /var");
+    const hint = screen.getByRole("status");
+    expect(hint.textContent).toContain("释放以上传到 /var");
+    const list = target?.closest(".file-list");
+    expect(list).toBeTruthy();
+    expect(hint.parentElement).toBe(list?.parentElement);
+    expect(list?.contains(hint)).toBe(false);
   });
 });
