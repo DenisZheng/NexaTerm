@@ -223,7 +223,7 @@ export function TerminalSplitSyncMenu({
                 <span className="terminal-split-menu-check" aria-hidden="true">
                   {checked ? <Check className="ui-icon" /> : null}
                 </span>
-                <span>{pane.label}</span>
+                <span className="terminal-split-menu-pane-label" title={pane.label}>{pane.label}</span>
               </button>
             );
           })}

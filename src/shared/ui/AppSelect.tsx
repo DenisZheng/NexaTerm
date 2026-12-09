@@ -13,6 +13,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
+import { readMenuPosition, type MenuPosition } from "./popupMenuPosition";
 
 export interface AppSelectOption<T extends string> {
   disabled?: boolean;
@@ -37,20 +38,6 @@ interface AppSelectProps<T extends string> {
   value: T;
   onChange: (value: T) => void;
   onOpenChange?: (open: boolean) => void;
-}
-
-interface MenuPosition {
-  left: number;
-  maxHeight: number;
-  top: number;
-  width: number;
-}
-
-interface MenuPositionOptions {
-  groupCount: number;
-  menuMinWidth?: number;
-  optionCount: number;
-  searchable?: boolean;
 }
 
 export function AppSelect<T extends string>({
@@ -364,48 +351,6 @@ export function AppSelect<T extends string>({
         : null}
     </div>
   );
-}
-
-function readMenuPosition(
-  trigger: HTMLButtonElement | null,
-  { groupCount, menuMinWidth = 0, optionCount, searchable = false }: MenuPositionOptions,
-): MenuPosition | null {
-  if (!trigger) {
-    return null;
-  }
-
-  const rect = trigger.getBoundingClientRect();
-  const viewportPadding = 12;
-  const gap = 5;
-  const optionHeight = 34;
-  const menuPaddingY = 16;
-  const menuBorderY = 2;
-  const menuChromeHeight =
-    menuPaddingY + menuBorderY + 2 + groupCount * 22 + (searchable ? 38 : 0);
-  const menuWidth = Math.max(rect.width, menuMinWidth);
-  const minimumMenuHeight = optionHeight + menuChromeHeight;
-  const desiredHeight = Math.min(
-    260,
-    Math.max(minimumMenuHeight, optionCount * optionHeight + menuChromeHeight),
-  );
-  const spaceBelow = window.innerHeight - rect.bottom - viewportPadding;
-  const spaceAbove = rect.top - viewportPadding;
-  const openAbove = spaceBelow < desiredHeight && spaceAbove > spaceBelow;
-  const availableHeight = Math.max(
-    minimumMenuHeight,
-    (openAbove ? spaceAbove : spaceBelow) - gap,
-  );
-  const maxHeight = Math.min(260, desiredHeight, availableHeight);
-
-  return {
-    left: Math.min(
-      Math.max(viewportPadding, rect.left),
-      Math.max(viewportPadding, window.innerWidth - menuWidth - viewportPadding),
-    ),
-    maxHeight,
-    top: openAbove ? rect.top - gap - maxHeight : rect.bottom + gap,
-    width: menuWidth,
-  };
 }
 
 function countOptionGroups<T extends string>(options: Array<AppSelectOption<T>>) {

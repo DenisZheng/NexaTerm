@@ -49,9 +49,7 @@
   width: max-content;
   min-width: min(240px, calc(100vw - 16px));
   max-width: min(380px, calc(100vw - 16px));
-  max-height: min(460px, var(--radix-menubar-content-available-height, var(--radix-dropdown-menu-content-available-height, calc(100vh - 16px))));
-  overflow: auto;
-  overscroll-behavior: contain;
+  max-height: var(--radix-popper-available-height, calc(100vh - 16px));
   font-family: var(--font-ui);
   font-size: 12px;
   line-height: 1.5;
@@ -64,8 +62,9 @@
   gap: 8px;
   padding: 4px 8px;
   font-size: inherit;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
+.app-entry-menu .title-new-session-menu-heading { overflow-wrap: anywhere; }
 .app-entry-menu .dropdown-menu-item > .ui-icon { flex: 0 0 auto; }
 /* 文本节点不计入 :last-child，单个前导图标不能当作尾部箭头。 */
 .app-entry-menu .dropdown-menu-item > .ui-icon:last-child:not(:first-child) { margin-left: auto; }
