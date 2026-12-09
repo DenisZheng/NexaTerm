@@ -574,57 +574,53 @@ function RemoteFilePanelComponent({
             ) : (
               <>
                 {error ? <p className="file-panel-error">{error}</p> : null}
-                {!fileTreeReady ? (
-                  <div
-                    className={`file-list ${effectiveDropTargetPath === activeDirectoryPath ? "is-drop-target" : ""}`}
-                    data-remote-file-drop-target={activeDirectoryPath}
-                  >
-                    {effectiveDropTargetPath ? (
-                      <div className="file-drop-hint" role="status" title={effectiveDropTargetPath}>
-                        <Upload className="ui-icon" aria-hidden="true" />
-                        <span>{t("files.panel.dropHint", { path: effectiveDropTargetPath })}</span>
-                      </div>
-                    ) : null}
-                    <section className="remote-file-tree" aria-label={t("rightPanel.treeAria")}>
-                      <p className="file-panel-empty">{t("rightPanel.restoring")}</p>
-                    </section>
-                  </div>
-                ) : (
-                  <ContextMenu.Root>
-                    <ContextMenu.Trigger asChild>
-                      <div
-                        ref={fileListRef}
-                        className={`file-list ${effectiveDropTargetPath === activeDirectoryPath ? "is-drop-target" : ""}`}
-                        data-remote-file-drop-target={activeDirectoryPath}
-                        onDragEnter={(event) => handleLocalDragEnter(event, activeDirectoryPath)}
-                        onDragLeave={(event) => handleLocalDragLeave(event, activeDirectoryPath)}
-                        onDragOver={(event) => handleLocalDragOver(event, activeDirectoryPath)}
-                        onDrop={(event) => handleDropUpload(event, activeDirectoryPath)}
-                      >
-                        {effectiveDropTargetPath ? (
-                          <div className="file-drop-hint" role="status" title={effectiveDropTargetPath}>
-                            <Upload className="ui-icon" aria-hidden="true" />
-                            <span>{t("files.panel.dropHint", { path: effectiveDropTargetPath })}</span>
-                          </div>
-                        ) : null}
-                        <section className="remote-file-tree" aria-label={t("rightPanel.treeAria")}>
-                          {entries.length ? (
-                            renderRows(entries, 0)
-                          ) : showCurrentPathLoading ? (
-                            <p className="file-panel-empty">{t("rightPanel.reading")}</p>
-                          ) : isCurrentPathLoading ? null : (
-                            <p className="file-panel-empty">{t("rightPanel.emptyDirectory")}</p>
-                          )}
-                        </section>
-                      </div>
-                    </ContextMenu.Trigger>
-                    <ContextMenu.Portal>
-                      <ContextMenu.Content className="context-menu-content">
-                        {renderBlankMenu()}
-                      </ContextMenu.Content>
-                    </ContextMenu.Portal>
-                  </ContextMenu.Root>
-                )}
+                <div className="file-list-viewport">
+                  {!fileTreeReady ? (
+                    <div
+                      className={`file-list ${effectiveDropTargetPath === activeDirectoryPath ? "is-drop-target" : ""}`}
+                      data-remote-file-drop-target={activeDirectoryPath}
+                    >
+                      <section className="remote-file-tree" aria-label={t("rightPanel.treeAria")}>
+                        <p className="file-panel-empty">{t("rightPanel.restoring")}</p>
+                      </section>
+                    </div>
+                  ) : (
+                    <ContextMenu.Root>
+                      <ContextMenu.Trigger asChild>
+                        <div
+                          ref={fileListRef}
+                          className={`file-list ${effectiveDropTargetPath === activeDirectoryPath ? "is-drop-target" : ""}`}
+                          data-remote-file-drop-target={activeDirectoryPath}
+                          onDragEnter={(event) => handleLocalDragEnter(event, activeDirectoryPath)}
+                          onDragLeave={(event) => handleLocalDragLeave(event, activeDirectoryPath)}
+                          onDragOver={(event) => handleLocalDragOver(event, activeDirectoryPath)}
+                          onDrop={(event) => handleDropUpload(event, activeDirectoryPath)}
+                        >
+                          <section className="remote-file-tree" aria-label={t("rightPanel.treeAria")}>
+                            {entries.length ? (
+                              renderRows(entries, 0)
+                            ) : showCurrentPathLoading ? (
+                              <p className="file-panel-empty">{t("rightPanel.reading")}</p>
+                            ) : isCurrentPathLoading ? null : (
+                              <p className="file-panel-empty">{t("rightPanel.emptyDirectory")}</p>
+                            )}
+                          </section>
+                        </div>
+                      </ContextMenu.Trigger>
+                      <ContextMenu.Portal>
+                        <ContextMenu.Content className="context-menu-content">
+                          {renderBlankMenu()}
+                        </ContextMenu.Content>
+                      </ContextMenu.Portal>
+                    </ContextMenu.Root>
+                  )}
+                  {effectiveDropTargetPath ? (
+                    <div className="file-drop-hint" role="status" title={effectiveDropTargetPath}>
+                      <Upload className="ui-icon" aria-hidden="true" />
+                      <span>{t("files.panel.dropHint", { path: effectiveDropTargetPath })}</span>
+                    </div>
+                  ) : null}
+                </div>
               </>
             )}
             {transferPanel ? <div className="file-transfer-dock-wrap">{transferPanel}</div> : null}
