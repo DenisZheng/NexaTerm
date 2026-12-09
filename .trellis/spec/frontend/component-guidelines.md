@@ -181,6 +181,10 @@ replacing package has shipped.
 - Floating menu height calculations must include the menu chrome, especially
   padding and border. Do not size a menu only from option row heights; otherwise
   Windows/WebKit can show a fake scrollbar for one- or two-item menus.
+- Radix action and context menus should fit their contents up to the
+  available viewport height. Avoid fixed height caps for command menus; keep
+  vertical scrolling for genuine overflow and wrap labels instead of scrolling
+  horizontally. Data pickers may keep a deliberate compact list height.
 - Floating menus rendered through `document.body` portals must carry their own
   light scrollbar treatment, including hidden WebKit scrollbar buttons. They do
   not inherit `.app-shell *` scrollbar rules because they sit outside the app

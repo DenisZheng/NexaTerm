@@ -26,11 +26,20 @@ test("下拉菜单和上下文菜单共用完整的浮层间距与层级", () =>
 test("统一入口菜单的图标、主标签和尾部提示不落入两列网格", () => {
   const item = rule(actionbarCss, ".app-entry-menu .dropdown-menu-item");
   assert.match(item, /display:\s*flex;/);
-  assert.match(item, /white-space:\s*nowrap;/);
+  assert.match(item, /overflow-wrap:\s*anywhere;/);
   assert.match(rule(actionbarCss, ".app-entry-menu .dropdown-menu-item > .ui-icon:last-child:not(:first-child)"), /margin-left:\s*auto;/);
   assert.match(rule(actionbarCss, ".app-entry-reason"), /white-space:\s*normal;/);
 });
 
 test("只有前导图标加文本节点的菜单项仍靠左", () => {
   assert.equal(rule(actionbarCss, ".app-entry-menu .dropdown-menu-item > .ui-icon:last-child"), "");
+});
+
+test("动作菜单和右键菜单按实际可用高度收缩，只有实际溢出才滚动", () => {
+  for (const [source, selector] of [[actionbarCss, ".app-entry-menu"], [appCss, ".context-menu-content"]]) {
+    assert.match(rule(source, selector), /max-height:\s*var\(--radix-popper-available-height,/);
+  }
+  const scrollable = rule(appCss, ":is(.app-select-menu, .app-entry-menu, .context-menu-content, .local-terminal-profile-menu, .terminal-split-menu-content)");
+  assert.match(scrollable, /overflow-x:\s*hidden;/);
+  assert.match(scrollable, /overflow-y:\s*auto;/);
 });
