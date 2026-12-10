@@ -481,6 +481,10 @@ function RemoteFilePanelComponent({
     navigateToPath(path);
   }, [active, connectionId, effectiveActiveTool, locateRequest?.connectionId, locateRequest?.id, locateRequest?.path]);
 
+  useLayoutEffect(() => {
+    if (active && nativeDropTargetPath) finishInitialLocate();
+  }, [active, nativeDropTargetPath]);
+
   const tryInitialLocate = useEffectEvent((lastAttempt: boolean) => {
     if (!awaitingInitialLocateRef.current) return true;
 
@@ -599,7 +603,10 @@ function RemoteFilePanelComponent({
             onCollapseExpandedDirectories={collapseExpandedDirectories}
             onToggleHidden={() => setShowHidden((value) => !value)}
             onToggleFollowTerminalDirectory={() => setFollowTerminalDirectory((value) => !value)}
-            onToggleUploadMenu={() => setUploadMenuOpen((open) => !open)}
+            onToggleUploadMenu={() => {
+              finishInitialLocate();
+              setUploadMenuOpen((open) => !open);
+            }}
             onCreateDirectory={connection ? onCreateDirectory : undefined}
             onCreateFile={connection ? onCreateFile : undefined}
             onCopyCurrentPath={connection ? () => onCopyPath?.(activeDirectoryPath) : undefined}
@@ -813,6 +820,7 @@ function RemoteFilePanelComponent({
   }
 
   function finishInitialLocate() {
+    if (!awaitingInitialLocateRef.current) return;
     awaitingInitialLocateRef.current = false;
     // 即使目录仍为 /，切换标签再回来也不应重试已结束的首次定位。
     const snapshot = stateKey ? remoteFilePanelStateCache.get(stateKey) : undefined;
@@ -1379,6 +1387,7 @@ function RemoteFilePanelComponent({
     if (!hasLocalFileDrop(event.dataTransfer)) {
       return;
     }
+    finishInitialLocate();
     event.preventDefault();
     event.stopPropagation();
     setDropTargetPath(path);
@@ -1403,6 +1412,7 @@ function RemoteFilePanelComponent({
     if (!hasLocalFileDrop(event.dataTransfer)) {
       return;
     }
+    finishInitialLocate();
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
@@ -1420,6 +1430,7 @@ function RemoteFilePanelComponent({
     if (!hasLocalFileDrop(event.dataTransfer)) {
       return;
     }
+    finishInitialLocate();
     event.preventDefault();
     event.stopPropagation();
     setDropTargetPath(null);

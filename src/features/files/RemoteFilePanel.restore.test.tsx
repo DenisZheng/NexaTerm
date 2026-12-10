@@ -97,6 +97,40 @@ describe("SSH 登录后 Files 首次定位", () => {
     expect(input().value).toBe("/srv/later");
   });
 
+  it("keeps the native drop target stable when the login prompt appears during drag", async () => {
+    vi.useFakeTimers();
+    const resolveTerminalPath = vi.fn<() => string | null>().mockReturnValue(null);
+    const props = { active: true, autoLocateOnLogin: true, connection, resolveTerminalPath, stateKey: "ssh-file-panel:initial-drag" };
+    const view = render(<RemoteFilesView {...props} />);
+    view.rerender(<RemoteFilesView {...props} nativeDropTargetPath="/" />);
+    await act(() => vi.advanceTimersByTimeAsync(32));
+    expect(screen.getByRole("status").textContent).toContain("释放以上传到 /");
+    expect(document.querySelector(".file-list")?.getAttribute("data-remote-file-drop-target")).toBe("/");
+
+    resolveTerminalPath.mockReturnValue("/home/fixture");
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(document.querySelector(".file-list")?.getAttribute("data-remote-file-drop-target")).toBe("/");
+    expect(input().value).toBe("/");
+    view.rerender(<RemoteFilesView {...props} />);
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(input().value).toBe("/");
+  });
+
+  it("keeps the upload menu open when the login prompt arrives", async () => {
+    vi.useFakeTimers();
+    const resolveTerminalPath = vi.fn<() => string | null>().mockReturnValue(null);
+    render(<RemoteFilesView active autoLocateOnLogin connection={connection}
+      resolveTerminalPath={resolveTerminalPath} stateKey="ssh-file-panel:initial-upload-menu" />);
+    const upload = screen.getByRole("button", { name: "上传" });
+    fireEvent.click(upload);
+    expect(upload.getAttribute("aria-expanded")).toBe("true");
+
+    resolveTerminalPath.mockReturnValue("/home/fixture");
+    await act(() => vi.advanceTimersByTimeAsync(200));
+    expect(upload.getAttribute("aria-expanded")).toBe("true");
+    expect(input().value).toBe("/");
+  });
+
   it("恢复已保存的目录时不重新定位", async () => {
     seedWorkspaceRemoteFileDirectories({ "ssh:preserve-snapshot": "/srv/restored" });
     const resolveTerminalPath = vi.fn(() => "/home/fixture");
