@@ -4246,8 +4246,6 @@ button {
 }
 .home-start-hint, .home-quick-connect .pane-error { margin: 6px 0 0; font-size: 11px; line-height: 1.5; }
 .home-start-hint { color: var(--mx-muted); }
-.home-start-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.home-start-actions .text-tool-button { display: inline-flex; align-items: center; gap: 6px; }
 .home-session-start button:focus-visible { outline: 2px solid var(--mx-primary); outline-offset: 2px; }
 
 .session-workbench {

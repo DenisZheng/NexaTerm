@@ -63,13 +63,11 @@ export const actionReasonKeys: Readonly<Record<ActionDisabledReason, ActionMessa
   "split-unavailable": "actionBar.reason.split",
   "tunnel-unavailable": "actionBar.reason.tunnels",
 };
-export const splitActionIds = ["terminal.splitRight", "terminal.splitDown", "terminal.splitFour"] as const;
 export interface ToolbarEntry { readonly id: string; readonly priority: number }
 export const toolbarEntries: readonly ToolbarEntry[] = [
-  { id: "new-session", priority: 0 }, { id: "split", priority: 1 },
-  { id: "terminal.multiExec", priority: 2 },
-  { id: "tools.tunnels", priority: 4 }, { id: "tools.x11", priority: 5 },
-  { id: "connection.quickOpen", priority: 6 }, { id: "settings.open", priority: 7 },
+  { id: "terminal.multiExec", priority: 0 },
+  { id: "tools.x11", priority: 1 },
+  { id: "settings.open", priority: 2 },
 ];
 
 /** Width is the toolbar's available space AFTER the menubar, not the viewport width. */

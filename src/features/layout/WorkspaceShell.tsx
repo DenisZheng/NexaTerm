@@ -1824,7 +1824,6 @@ export function WorkspaceShell() {
     wslProviderStatus,
     onCreateConnection: (protocol?: ConnectionProtocol) => createConnection(undefined, protocol),
     onOpenLocalProfile: (profile: LocalTerminalProfile) => void openLocalTerminalByProfile(profile),
-    onQuickOpen: () => setConnectionSearchOpen(true),
   };
   const navigationItems = useMemo(
     () => selectWorkspaceItems({ localTerminalTabs, rdpSessions, terminalTabs, vncSessions }, workspaceItemOrder, null),
@@ -8361,9 +8360,7 @@ export function WorkspaceShell() {
         onToggleLeftPane={() => setLeftPaneCollapsed((collapsed) => !collapsed)}
       />
       <AppActionBar executor={actionExecutor} newSession={newSessionEntry} activeActions={{
-        split: terminalSplitActive,
         "terminal.multiExec": showMultiExecBar,
-        "tools.tunnels": showWorkspaceToolPane && !rightPaneCollapsed && rightTool === "tunnels",
         "settings.open": activeView === "settings",
       }} />
 
@@ -8414,7 +8411,6 @@ export function WorkspaceShell() {
                 entries={openSessionEntries.filter((entry) => entry.connectionId === connection.id)}
                 onSelect={selectWorkspaceItem} />}
               onOpenSearch={() => setConnectionSearchOpen(true)}
-              onOpenSettings={() => openSettingsSection()}
               onPreloadCreate={preloadCreateConnectionDialog}
               onRefresh={reload}
               onSelect={selectConnection}
@@ -8454,7 +8450,7 @@ export function WorkspaceShell() {
             onImportConnections={() => setConnectionTransferMode("import")}
             onRefresh={reload}
             hidden={!showingHome}
-            start={<HomeSessionStart newSession={newSessionEntry} onQuickConnect={openQuickConnect} />}
+            start={<HomeSessionStart onQuickConnect={openQuickConnect} />}
           />
 
           {hasSessionWorkspace ? (

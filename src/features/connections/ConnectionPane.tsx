@@ -33,7 +33,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Settings,
   Star,
   Trash2,
   X,
@@ -67,7 +66,6 @@ interface ConnectionPaneProps {
   onOpen: (connection: ConnectionProfile) => void;
   renderOpenSessions?: (connection: ConnectionProfile) => ReactNode;
   onOpenSearch: () => void;
-  onOpenSettings: () => void;
   onPreloadCreate?: () => void;
   onRefresh: () => void;
   onSelect: (connection: ConnectionProfile) => void;
@@ -134,7 +132,6 @@ export function ConnectionPane({
   onOpen,
   renderOpenSessions,
   onOpenSearch,
-  onOpenSettings,
   onPreloadCreate,
   onRefresh,
   onSelect,
@@ -369,20 +366,6 @@ export function ConnectionPane({
           controller={batchConnect}
           groups={customGroups}
         />
-
-        <footer className="settings-foot">
-          <Tooltip label={t("connectionPane.settings")}>
-            <button
-              className="icon-button settings-entry-button"
-              type="button"
-              aria-label={t("connectionPane.settings")}
-              onClick={onOpenSettings}
-            >
-              <Settings className="ui-icon" aria-hidden="true" />
-              <span>{t("connectionPane.settings")}</span>
-            </button>
-          </Tooltip>
-        </footer>
 
         {draggedConnection && mouseDrag ? (
           <div

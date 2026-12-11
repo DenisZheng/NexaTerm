@@ -29,7 +29,7 @@
   "actionBar.action.commandSender": "Command Sender",
   "actionBar.action.tunnels": "隧道",
   "actionBar.action.x11": "X11",
-  "actionBar.action.settings": "偏好设置…",
+  "actionBar.action.settings": "设置…",
   "actionBar.action.shortcuts": "快捷键一览",
   "actionBar.action.about": "关于 NexaTerm",
   "actionBar.reason.workspaceInactive": "请先切换到工作区。",
