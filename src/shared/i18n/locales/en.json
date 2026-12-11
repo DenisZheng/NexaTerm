@@ -961,6 +961,7 @@
   "files.panel.action.rename": "Rename",
   "files.panel.action.copyAbsolutePath": "Copy absolute path",
   "files.panel.action.insertPathIntoTerminal": "Insert path into terminal (POSIX shell)",
+  "files.panel.action.middlePathInsertion": "Middle-click inserts a path (this Files pane)",
   "files.panel.pathInsertion.invalid": "This path cannot be inserted safely. Use Copy absolute path.",
   "files.panel.pathInsertion.stale": "The original SSH terminal is no longer available. Reopen the menu in the intended session.",
   "files.panel.pathInsertion.unsupported": "The terminal is not accepting bracketed paste. Use Copy absolute path.",

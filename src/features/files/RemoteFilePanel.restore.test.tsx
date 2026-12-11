@@ -182,3 +182,50 @@ it("offers a local-only text copy for single regular files and reports open fail
   expect(open).toHaveBeenCalledExactlyOnceWith({ name: "fixture.conf", path: "/fixture.conf", type: "file" }, "choose");
   expect((await screen.findByRole("alert")).textContent).toContain("打开已取消或未能确认");
 });
+
+it("requires opt-in and keeps a middle-button path insertion bound to the press target", async () => {
+  mocks.list.mockResolvedValue([
+    { name: "fixture.txt", path: "/fixture.txt", type: "file" },
+    { name: "other.txt", path: "/other.txt", type: "file" },
+  ]);
+  const original = vi.fn().mockResolvedValue("stale");
+  const replacement = vi.fn().mockResolvedValue("inserted");
+  const onOpenFile = vi.fn();
+  const capturePathInsertion = vi.fn().mockReturnValue(original);
+  render(<RemoteFilesView active connection={connection} stateKey="ssh-file-panel:middle-path"
+    capturePathInsertion={capturePathInsertion} onOpenFile={onOpenFile} />);
+  const row = await screen.findByRole("button", { name: "fixture.txt" });
+  const other = screen.getByRole("button", { name: "other.txt" });
+  const aux = (target: HTMLElement) =>
+    fireEvent(target, new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+
+  fireEvent.mouseDown(row, { button: 1 });
+  aux(row);
+  expect(capturePathInsertion).not.toHaveBeenCalled();
+
+  fireEvent.contextMenu(row.closest(".file-list")!);
+  const menuItem = await screen.findByRole("menuitemcheckbox", { name: /中键插入路径/ });
+  expect(menuItem.getAttribute("aria-checked")).toBe("false");
+  fireEvent.click(menuItem);
+
+  fireEvent.mouseDown(row, { button: 1 });
+  aux(other);
+  expect(original).not.toHaveBeenCalled();
+
+  fireEvent.mouseDown(row, { button: 1 });
+  capturePathInsertion.mockReturnValue(replacement);
+  aux(row);
+  aux(row);
+  expect(original).toHaveBeenCalledExactlyOnceWith("/fixture.txt");
+  expect(replacement).not.toHaveBeenCalled();
+  expect(onOpenFile).not.toHaveBeenCalled();
+  expect((await screen.findByRole("alert")).textContent).toMatch(/原 SSH 终端已不可用/);
+
+  fireEvent.contextMenu(row.closest(".file-list")!);
+  const checked = await screen.findByRole("menuitemcheckbox", { name: /中键插入路径/ });
+  expect(checked.getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(checked);
+  fireEvent.mouseDown(row, { button: 1 });
+  aux(row);
+  expect(replacement).not.toHaveBeenCalled();
+});

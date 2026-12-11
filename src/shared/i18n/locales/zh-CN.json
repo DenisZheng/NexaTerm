@@ -961,6 +961,7 @@
   "files.panel.action.rename": "重命名",
   "files.panel.action.copyAbsolutePath": "复制绝对路径",
   "files.panel.action.insertPathIntoTerminal": "插入路径到终端（POSIX Shell）",
+  "files.panel.action.middlePathInsertion": "中键插入路径（仅当前 Files 窗格）",
   "files.panel.pathInsertion.invalid": "无法安全插入此路径，请使用「复制绝对路径」。",
   "files.panel.pathInsertion.stale": "原 SSH 终端已不可用，请在目标会话重新打开菜单。",
   "files.panel.pathInsertion.unsupported": "当前终端未启用括号粘贴，请使用「复制绝对路径」。",
