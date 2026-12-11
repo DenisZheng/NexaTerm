@@ -7,8 +7,7 @@ import { terminalLogStart, terminalLogStatus, terminalLogStop, type TerminalLogS
 import { selectTerminalLogSavePath } from "../../shared/tauri/dialog";
 import { hasTauriRuntime } from "../../shared/tauri/runtime";
 
-const active = (status: TerminalLogStatus | null) => Boolean(status &&
-  ["starting", "recording", "stopping"].includes(status.state));
+import { isTerminalLogActive as active, TERMINAL_LOG_POLL_MS, usePreviousTerminalLog } from "./usePreviousTerminalLog";
 
 export function TerminalLogControls({
   sessionId, supported = true, surface,
@@ -33,6 +32,7 @@ export function TerminalLogControls({
   const [target, setTarget] = useState(sessionId);
   const [status, setStatus] = useState<TerminalLogStatus | null>(null);
   const [checking, setChecking] = useState(true);
+  const previousLog = usePreviousTerminalLog();
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [confirmTarget, setConfirmTarget] = useState<string | null>(null);
@@ -47,7 +47,8 @@ export function TerminalLogControls({
     operation.current += 1;
     setConfirmTarget(null);
     setBusy(false);
-    if (sessionId) {
+    if (sessionId && sessionId !== target) {
+      if (target && status) previousLog.track(target, status);
       setTarget(sessionId);
       setStatus(null);
       setFailed(false);
@@ -68,7 +69,7 @@ export function TerminalLogControls({
         if (cancelled || operation.current !== generation) return;
         setStatus(next);
         setChecking(false);
-        if (active(next)) timer = setTimeout(() => void poll(), 750);
+        if (active(next)) timer = setTimeout(() => void poll(), TERMINAL_LOG_POLL_MS);
       } catch {
         if (!cancelled && operation.current === generation) {
           setFailed(true);
@@ -97,7 +98,11 @@ export function TerminalLogControls({
       const path = await selectTerminalLogSavePath();
       if (!path || consent !== consentEpoch.current || !interactive.current || !mounted.current || current.current !== pinned || generation !== operation.current) return;
       const next = await terminalLogStart(pinned, path);
-      if (!mounted.current || current.current !== pinned || generation !== operation.current) return;
+      if (!mounted.current) return;
+      if (current.current !== pinned || generation !== operation.current) {
+        previousLog.track(pinned, next);
+        return;
+      }
       setTarget(pinned);
       setStatus(next);
       setFailed(false);
@@ -138,18 +143,24 @@ export function TerminalLogControls({
       status ? `${t(`terminal.log.${status.state}`)} · ${status.bytes_written.toLocaleString()} B` : t("terminal.log.idle")}</span>
     {failed ? <button type="button" disabled={busy} onClick={() => { setFailed(false); setChecking(true); setRefresh((value) => value + 1); }}>
       {t("terminal.log.retry")}</button> : null}
+    {previousLog.issue ? <>
+      <span role="alert">{t("terminal.log.previousIssue", { result: t(`terminal.log.${previousLog.issue}`) })}</span>
+      <button type="button" onClick={previousLog.dismissIssue}>{t("terminal.log.dismissIssue")}</button>
+    </> : null}
     <ConfirmDialog open={Boolean(confirmTarget)} title={t("terminal.log.start")}
       description={t("terminal.log.warning")} confirmLabel={t("terminal.log.choose")}
       onConfirm={start} onOpenChange={(open) => { if (!open) setConfirmTarget(null); }} />
   </div>;
   if (!surface) return controls;
-  const showIndicator = failed || (status && status.state !== "stopped");
+  const showIndicator = failed || previousLog.issue || (status && status.state !== "stopped");
   return <>
     {surface.visible && !surface.open && showIndicator ? (
       <button className="terminal-live-log-indicator" type="button" onClick={() => surface.onOpenChange(true)}
         aria-label={t("terminal.log.manage")}>
         <FileText className="ui-icon" aria-hidden="true" />
-        {failed ? t("terminal.log.unknown") : t(`terminal.log.${status!.state}`)}
+        {failed ? t("terminal.log.unknown")
+          : status && status.state !== "stopped" ? t(`terminal.log.${status.state}`)
+          : t("terminal.log.previousIssueIndicator")}
       </button>
     ) : null}
     <Dialog.Root open={surface.visible && surface.open} onOpenChange={surface.onOpenChange}>

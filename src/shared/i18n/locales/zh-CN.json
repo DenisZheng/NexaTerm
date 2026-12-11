@@ -2760,5 +2760,8 @@
   "terminal.log.unsupported": "仅已连接的 SSH 会话可录制",
   "terminal.log.manage": "管理实时输出录制",
   "terminal.log.close": "关闭",
+  "terminal.log.previousIssue": "上一次录制：{result}",
+  "terminal.log.dismissIssue": "关闭上一次录制提示",
+  "terminal.log.previousIssueIndicator": "上一次录制需要检查",
   "terminal.log.unknown": "无法获取 SSH 输出录制状态"
 }

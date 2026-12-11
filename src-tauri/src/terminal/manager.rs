@@ -478,6 +478,7 @@ fn spawn_reader(
                 return;
             }
         };
+        let logs = app.state::<super::session_log_runtime::SessionLogs>();
         let mut decode_error = None;
         let mut output_batcher = TerminalOutputBatcher::new();
 
@@ -502,7 +503,7 @@ fn spawn_reader(
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     match decoder.decode(&data, false) {
                         Ok(decoded) => {
-                            for batch in output_batcher.push(&decoded) {
+                            for batch in capture_and_batch_ssh_output(&logs, &session_id, &mut output_batcher, &decoded) {
                                 emit_terminal_output(&app, &session_id, &request_id, batch);
                             }
                         }
@@ -530,7 +531,7 @@ fn spawn_reader(
             }
             None => match decoder.decode(&[], true) {
                 Ok(tail) => {
-                    for batch in output_batcher.push(&tail) {
+                    for batch in capture_and_batch_ssh_output(&logs, &session_id, &mut output_batcher, &tail) {
                         emit_terminal_output(&app, &session_id, &request_id, batch);
                     }
                     if let Some(batch) = output_batcher.flush() {
@@ -546,7 +547,6 @@ fn spawn_reader(
             },
         }
 
-        let logs = app.state::<super::session_log_runtime::SessionLogs>();
         finish_session_reader(&sessions, &session_id, |session| {
             logs.close(&session_id);
             async move { session.close_after_reader_exit().await }
@@ -696,13 +696,23 @@ fn spawn_serial_reader(
     });
 }
 
+pub(super) fn capture_and_batch_ssh_output(
+    logs: &super::session_log_runtime::SessionLogs,
+    session_id: &str,
+    output_batcher: &mut TerminalOutputBatcher,
+    decoded: &[u8],
+) -> Vec<Vec<u8>> {
+    // Start/Stop synchronize with the capture enqueue, independent of display batching.
+    logs.output(session_id, decoded);
+    output_batcher.push(decoded)
+}
+
 fn emit_terminal_output(
     app: &AppHandle,
     session_id: &str,
     request_id: &Option<String>,
     data: Vec<u8>,
 ) {
-    app.state::<super::session_log_runtime::SessionLogs>().output(session_id, &data);
     let _ = app.emit(
         crate::events::TERMINAL_OUTPUT,
         TerminalOutputEvent {

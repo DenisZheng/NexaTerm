@@ -153,3 +153,31 @@ it("invalidates a delayed native picker when a hidden pane is reopened", async (
   await act(async () => choose("/private/new.log"));
   expect(terminalLogStart).not.toHaveBeenCalled();
 });
+
+it("keeps a late failure from the old capture distinct after reconnect", async () => {
+  let finishOld!: (status: TerminalLogStatus) => void;
+  const lastOldStatus = new Promise<TerminalLogStatus>((resolve) => { finishOld = resolve; });
+  let oldStatus: TerminalLogStatus | Promise<TerminalLogStatus> = snapshot();
+  vi.mocked(terminalLogStatus).mockImplementation(async (id) => id === "old" ? oldStatus : null);
+
+  const view = render(<TerminalLogControls sessionId="old" />);
+  await screen.findByRole("button", { name: "Stop log" });
+  oldStatus = snapshot("stopping");
+  view.rerender(<TerminalLogControls sessionId={null} />);
+  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Finishing log"));
+
+  oldStatus = lastOldStatus;
+  view.rerender(<TerminalLogControls sessionId="new" />);
+  await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start log" }).disabled).toBe(false));
+  expect(screen.getByRole("status").textContent).toContain("Logging off");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => finishOld(snapshot("failed")));
+
+  expect((await screen.findByRole("alert")).textContent).toContain("Previous recording: Log failed");
+  expect(screen.getByRole("status").textContent).toContain("Logging off");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start log" }).disabled).toBe(false);
+  expect(terminalLogStart).not.toHaveBeenCalled();
+  expect(terminalLogStop).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss previous recording notice" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});

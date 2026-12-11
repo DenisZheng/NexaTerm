@@ -2760,5 +2760,8 @@
   "terminal.log.unsupported": "Recording is available for active SSH sessions",
   "terminal.log.manage": "Manage live output recording",
   "terminal.log.close": "Close",
+  "terminal.log.previousIssue": "Previous recording: {result}",
+  "terminal.log.dismissIssue": "Dismiss previous recording notice",
+  "terminal.log.previousIssueIndicator": "Previous recording needs attention",
   "terminal.log.unknown": "SSH output recording status is unavailable"
 }

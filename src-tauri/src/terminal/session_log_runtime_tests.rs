@@ -61,6 +61,23 @@ fn actual_worker_pins_session_and_drains_on_stop() {
 }
 
 #[test]
+fn capture_start_and_stop_are_independent_of_display_flush() {
+    use crate::terminal::{manager::capture_and_batch_ssh_output, session::TerminalOutputBatcher};
+    let dir = Directory::new();
+    let logs = SessionLogs::default();
+    let path = dir.0.join("recorded.log");
+    let mut display = TerminalOutputBatcher::new();
+    assert!(capture_and_batch_ssh_output(&logs, "one", &mut display, b"before start;").is_empty());
+    let capture = logs.start("one", path.clone()).unwrap();
+    assert!(capture_and_batch_ssh_output(&logs, "one", &mut display, b"during recording;").is_empty());
+    logs.stop("one", &capture.capture_id).unwrap();
+    assert!(capture_and_batch_ssh_output(&logs, "one", &mut display, b"after stop").is_empty());
+    assert_eq!(display.flush().unwrap(), b"before start;during recording;after stop");
+    assert_eq!(finished(&logs, "one").state, CaptureState::Stopped);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "during recording;");
+}
+
+#[test]
 fn disconnect_flushes_and_retains_final_status() {
     let dir = Directory::new();
     let logs = SessionLogs::default();
