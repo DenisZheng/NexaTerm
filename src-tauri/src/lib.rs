@@ -17,6 +17,7 @@ mod events;
 mod known_hosts;
 mod legacy_webview_settings;
 mod local_files;
+mod local_text_copy;
 mod mobaxterm_import;
 pub mod mcp;
 mod network_tools;
@@ -176,6 +177,7 @@ pub fn run() {
             commands::set_window_material,
             commands::remote_file_list,
             commands::remote_file_read,
+            local_text_copy::remote_file_open_local_text_copy,
             commands::remote_file_write,
             commands::remote_file_save_as::remote_file_save_as,
             commands::remote_file_create_file,

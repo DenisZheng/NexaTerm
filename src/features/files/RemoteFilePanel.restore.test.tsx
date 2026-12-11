@@ -118,3 +118,21 @@ it("captures the single-terminal endpoint at context-menu open and surfaces stal
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toMatch(/原 SSH 终端已不可用/);
 });
+
+it("offers a local-only text copy for single regular files and reports open failure after saving", async () => {
+  mocks.list.mockResolvedValue([
+    { name: "fixture.conf", path: "/fixture.conf", type: "file" },
+    { name: "linked.conf", path: "/linked.conf", type: "symlink" },
+  ]);
+  const open = vi.fn().mockResolvedValue({ status: "saved_not_opened", local_path: "C:\\temp\\copy.txt" });
+  render(<RemoteFilesView active connection={connection} stateKey="ssh-file-panel:local-text-copy" onOpenLocalTextCopy={open} />);
+  fireEvent.contextMenu(await screen.findByRole("button", { name: "linked.conf" }));
+  await screen.findByRole("menu");
+  expect(screen.queryByRole("menuitem", { name: /保存本地文本副本/ })).toBeNull();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+  fireEvent.contextMenu(await screen.findByRole("button", { name: "fixture.conf" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /保存本地文本副本/ }));
+  expect(open).toHaveBeenCalledExactlyOnceWith({ name: "fixture.conf", path: "/fixture.conf", type: "file" });
+  expect((await screen.findByRole("alert")).textContent).toContain("无法启动 Windows 记事本");
+});
