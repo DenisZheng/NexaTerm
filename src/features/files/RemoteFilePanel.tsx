@@ -2,6 +2,7 @@ import {
   Activity,
   ArrowUp,
   Bot,
+  Check,
   ChevronDown,
   ChevronUp,
   ChevronRight,
@@ -59,6 +60,7 @@ import {
   sortRemoteFileEntries,
 } from "./remoteFilePaths";
 import type { RemoteFileEntry, RemoteFileEntryMetadata } from "./remoteFileTypes";
+import { useMiddlePathInsertion } from "./useMiddlePathInsertion";
 import { RemoteLocalTextCopyMenu } from "./RemoteLocalTextCopyMenu";
 import type { RemoteLocalTextCopyResult } from "./remoteFileLocalTextCopy";
 import {
@@ -294,6 +296,7 @@ function RemoteFilePanelComponent({
   const [pathInsertionError, setPathInsertionError] = useState<string | null>(null);
   const [localTextCopyPending, setLocalTextCopyPending] = useState(false);
   const [localTextCopyNotice, setLocalTextCopyNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const middlePath = useMiddlePathInsertion(active, capturePathInsertion, insertPath);
   const [pathInsertion, setPathInsertion] = useState<{ path: string; invoke: InsertTerminalPath } | null>(null);
   const [pendingRevealScrollPath, setPendingRevealScrollPath] = useState<string | null>(null);
   const [selectedEntriesByPath, setSelectedEntriesByPath] = useState<Record<string, RemoteFileEntry>>({});
@@ -1100,6 +1103,8 @@ function RemoteFilePanelComponent({
               aria-pressed={isSelected}
               aria-current={isLocatedDirectory ? "location" : isActiveDirectory ? "page" : undefined}
               onClick={(event) => handleEntryClick(event, entry, isDirectory)}
+              onMouseDown={(event) => middlePath.begin(event, entry.path)}
+              onAuxClick={(event) => middlePath.finish(event, entry.path)}
               onBlur={(event) => {
                 if (!event.currentTarget.matches(":hover")) {
                   closeRemoteFileInfo();
@@ -1190,6 +1195,12 @@ function RemoteFilePanelComponent({
     });
   }
 
+  function insertPath(invoke: InsertTerminalPath, path: string) {
+    void invoke(path).then((result) => {
+      setPathInsertionError(result === "inserted" ? null : t(`files.panel.pathInsertion.${result}`));
+    });
+  }
+
   function captureEntryPathInsertion(open: boolean, path: string) {
     const invoke = open ? capturePathInsertion?.() : null;
     setPathInsertion(invoke ? { path, invoke } : null);
@@ -1199,12 +1210,7 @@ function RemoteFilePanelComponent({
     if (!capturePathInsertion) return null;
     const invoke = pathInsertion?.path === path ? pathInsertion.invoke : null;
     return (
-      <ContextMenu.Item className="context-menu-item" disabled={!invoke} onSelect={() => {
-        if (!invoke) return;
-        void invoke(path).then((result) => {
-          setPathInsertionError(result === "inserted" ? null : t(`files.panel.pathInsertion.${result}`));
-        });
-      }}>
+      <ContextMenu.Item className="context-menu-item" disabled={!invoke} onSelect={() => { if (invoke) insertPath(invoke, path); }}>
         <Terminal className="ui-icon" aria-hidden="true" />
         {t("files.panel.action.insertPathIntoTerminal")}
       </ContextMenu.Item>
@@ -1399,6 +1405,13 @@ function RemoteFilePanelComponent({
           <Clipboard className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.copyCurrent")}
         </ContextMenu.Item>
+        {capturePathInsertion ? (
+          <ContextMenu.CheckboxItem className="context-menu-item" checked={middlePath.enabled}
+            onCheckedChange={middlePath.setOptIn}>
+            <span className="ui-icon" aria-hidden="true"><ContextMenu.ItemIndicator asChild><Check className="ui-icon" /></ContextMenu.ItemIndicator></span>
+            {t("files.panel.action.middlePathInsertion")}
+          </ContextMenu.CheckboxItem>
+        ) : null}
       </>
     );
   }
