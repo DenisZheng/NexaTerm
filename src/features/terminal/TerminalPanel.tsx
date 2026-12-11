@@ -7,6 +7,8 @@ import * as ContextMenu from "@radix-ui/react-context-menu";
 import {
   Bot,
   CaseSensitive,
+  Circle,
+  ListVideo,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
@@ -100,6 +102,7 @@ interface TerminalPanelProps {
   initialSessionId: string;
   layoutRevision?: number;
   onPaneFocus?: () => void;
+  onMacro?: (tabId: string, sessionId: string, mode: "record" | "review", returnFocus: () => void) => void;
   searchCaseSensitive?: boolean;
   searchNavigationRequest?: TerminalSearchNavigationRequest | null;
   searchOpen?: boolean;
@@ -146,6 +149,7 @@ export function TerminalPanel({
   onCurrentDirectoryChange,
   onPromptDirectorySnapshotChange,
   onPaneFocus,
+  onMacro,
   onRecentOutput,
   onSearchClose,
   onSearchOpen,
@@ -212,7 +216,8 @@ export function TerminalPanel({
   const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
   const [savingScrollback, setSavingScrollback] = useState(false);
   const saveScrollbackInFlight = useRef(false);
-  const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | null>(null);
+  const macroMenuSession = useRef<string | null>(null);
+  const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | "macro" | null>(null);
   const lifecycleScope = connection && (connection.protocol ?? "ssh") === "ssh"
     ? `${tabId}\0${connection.id}`
     : null;
@@ -1076,6 +1081,15 @@ export function TerminalPanel({
     }
   }
 
+  function openMacroFromMenu(mode: "record" | "review") {
+    const pinned = macroMenuSession.current;
+    if (!onMacro || !pinned || pinned !== sessionIdRef.current) return;
+    menuFocusDestination.current = "macro";
+    onMacro(tabId, pinned, mode, () => {
+      if (visibleRef.current && sessionIdRef.current === pinned) terminalRef.current?.focus();
+    });
+  }
+
   return (
     <section
       className={`terminal-panel ${visible ? "" : "is-hidden"} ${searchOpen ? "terminal-search-open" : ""} ${
@@ -1187,6 +1201,7 @@ export function TerminalPanel({
         onOpenChange={(open) => {
           if (open) {
             setContextMenuSelection(terminalRef.current?.getSelection() || "");
+            macroMenuSession.current = sessionIdRef.current;
           }
         }}
       >
@@ -1276,6 +1291,16 @@ export function TerminalPanel({
                       <ClipboardList className="ui-icon" aria-hidden="true" />
                       <span>{t("terminal.menu.eventLog")}</span>
                     </ContextMenu.Item>
+                    {onMacro ? <>
+                      <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
+                        onSelect={() => openMacroFromMenu("record")}>
+                        <Circle className="ui-icon" aria-hidden="true" />{t("macros.record.menu")}
+                      </ContextMenu.Item>
+                      <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
+                        onSelect={() => openMacroFromMenu("review")}>
+                        <ListVideo className="ui-icon" aria-hidden="true" />{t("macros.reviewMenu")}
+                      </ContextMenu.Item>
+                    </> : null}
                     <ContextMenu.Separator className="context-menu-separator" />
                   </>
                 ) : null}

@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   save: vi.fn(),
   write: vi.fn(),
   searchOpen: vi.fn(),
+  macroOpen: vi.fn(),
   selectAll: vi.fn(),
   closeListeners: new Set<(event: TerminalStateChangedEvent) => void>(),
 }));
@@ -83,7 +84,7 @@ function twoPanes() {
           key={name} active={name === "A"} visible autoConnect={false}
           tabId={name} initialSessionId={name} connection={connection}
           fontFamily="Mono" fontSize={14} theme={{}} title={name}
-          onStatusChange={() => {}} onSearchOpen={mocks.searchOpen}
+          onStatusChange={() => {}} onSearchOpen={mocks.searchOpen} onMacro={mocks.macroOpen}
         />
       ))}
     </>,
@@ -104,6 +105,13 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("SSH terminal scrollback context actions", () => {
+  it("opens the macro confirmation for the originating pane without a PTY write", () => {
+    twoPanes();
+    fireEvent.click(openMenuFor("pane-B separate").getByText("macros.record.menu"));
+    expect(mocks.macroOpen).toHaveBeenCalledExactlyOnceWith("B", "B", "record", expect.any(Function));
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
   it("copies only the triggering pane, without changing selection or writing to a PTY", async () => {
     mocks.copy.mockResolvedValue(true);
     twoPanes();

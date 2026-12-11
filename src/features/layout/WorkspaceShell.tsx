@@ -1,3 +1,4 @@
+import { useTerminalMacros } from "../macros/useTerminalMacros";
 import { terminalPathInsertion } from "../terminal/terminalPathInsertion";
 import { useConnectionGroups } from "../connections/useConnectionGroups";
 import {
@@ -468,6 +469,7 @@ import {
 import { splitGroupInsertionIndex } from "../workspace/split/anchor";
 import {
   buildMultiExecTargets,
+  resolvePinnedMultiExecTarget,
   type MultiExecTarget,
 } from "../workspace/multiExec/targets";
 import { writeMultiExecLiveInput } from "../workspace/multiExec/live";
@@ -1519,7 +1521,12 @@ export function WorkspaceShell() {
       }),
     [localTerminalTabs, terminalTabs],
   );
-  const commandSenderTargets = useMemo(
+  const macros = useTerminalMacros(resolveCurrentMultiExecTarget, multiExecRuntimeTargets, (target) => {
+    const tab = terminalTabsRef.current.find((item) => item.id === target.tabId);
+    if (tab) activateTerminalTab(tab);
+    openCommandSenderAndPrepareTargets();
+  });
+  const availableCommandSenderTargets = useMemo(
     () =>
       buildCommandSenderTargets({
         connectionById,
@@ -1536,7 +1543,10 @@ export function WorkspaceShell() {
       multiExecRuntimeTargets,
     ],
   );
-  const selectedCommandTargetKeySet = multiExecTargets;
+  const commandSenderTargets = macros.senderScope
+    ? availableCommandSenderTargets.filter(({ key, sessionId }) => key === macros.senderScope?.key && sessionId === macros.senderScope.sessionId)
+    : availableCommandSenderTargets;
+  const selectedCommandTargetKeySet = macros.senderScope ? new Set([macros.senderScope.key]) : multiExecTargets;
   const selectedCommandTargets = commandSenderTargets.filter((target) =>
     selectedCommandTargetKeySet.has(target.key),
   );
@@ -1547,20 +1557,20 @@ export function WorkspaceShell() {
   const commandSenderPartiallySelected =
     commandSenderSelectedCount > 0 && !commandSenderAllSelected;
   const commandSenderCanSend =
-    commandSenderInput.trim().length > 0 && selectedCommandTargets.length > 0;
+    commandSenderInput.trim().length > 0 && selectedCommandTargets.length > 0 && (!macros.senderScope || macros.recording && !macros.busy);
   const commandSenderRisky = useMemo(
     () => isCommandSenderRisky(commandSenderInput),
     [commandSenderInput],
   );
   useEffect(() => {
-    const availableKeys = new Set(commandSenderTargets.map((target) => target.key));
+    const availableKeys = new Set(availableCommandSenderTargets.map((target) => target.key));
     setCommandSenderDeliveryByKey((deliveryByKey) => {
       const entries = Object.entries(deliveryByKey).filter(([key]) => availableKeys.has(key));
       return entries.length === Object.keys(deliveryByKey).length
         ? deliveryByKey
         : Object.fromEntries(entries);
     });
-  }, [commandSenderTargets]);
+  }, [availableCommandSenderTargets]);
 
   useEffect(() => {
     if (
@@ -1710,6 +1720,7 @@ export function WorkspaceShell() {
     commandSenderOpen && (terminalSplitActive || showTerminalScopedActions);
   useEffect(() => {
     if (isUnifiedFileTabActive && commandSenderOpen) {
+      macros.closeSender();
       setCommandSenderOpen(false);
       if (multiExecMode === "send") {
         setMultiExecMode("off");
@@ -5752,7 +5763,7 @@ export function WorkspaceShell() {
   }
 
   async function recordTerminalInputHistoryCommand(tabId: string, command: string) {
-    if (!settings.command.recordTerminalInputHistory || !hasTauriRuntime()) {
+    if (macros.suppressHistory(terminalPaneBindingKey({ kind: "ssh", tabId })) || !settings.command.recordTerminalInputHistory || !hasTauriRuntime()) {
       return;
     }
 
@@ -6061,6 +6072,7 @@ export function WorkspaceShell() {
   }
 
   function closeCommandSender() {
+    macros.closeSender();
     setCommandSenderOpen(false);
     if (multiExecMode === "send") {
       setMultiExecMode("off");
@@ -6123,7 +6135,7 @@ export function WorkspaceShell() {
     appendEnter: boolean,
     snippetId: string | null,
     targetsOverride?: CommandSenderTarget[],
-    options: { clearInput?: boolean; setSendMode?: boolean } = {},
+    options: { clearInput?: boolean; setSendMode?: boolean; macroCapture?: boolean } = {},
   ) {
     const historyCommand = command.trim();
     const targets = targetsOverride ?? selectedCommandTargets;
@@ -6147,7 +6159,10 @@ export function WorkspaceShell() {
 
     const deliveries = await writeMultiExecCommand({
       data: payload,
-      resolveTarget: resolveCurrentMultiExecTarget,
+      resolveTarget: (key) => {
+        const expected = targetByKey.get(key);
+        return expected ? resolvePinnedMultiExecTarget(expected, resolveCurrentMultiExecTarget) : null;
+      },
       targetKeys: targets.map((target) => target.key),
       write: async (sessionId, data) => {
         if (!hasTauriRuntime()) {
@@ -6184,7 +6199,7 @@ export function WorkspaceShell() {
     );
     const disconnectedCount = disconnectedKeys.size;
 
-    if (disconnectedCount > 0) {
+    if (!options.macroCapture && disconnectedCount > 0) {
       setMultiExecTargets(
         (current) => new Set(Array.from(current).filter((key) => !disconnectedKeys.has(key))),
       );
@@ -6199,7 +6214,7 @@ export function WorkspaceShell() {
       clearCommandSenderInput();
     }
 
-    if (successCount > 0 && historyCommand && hasTauriRuntime()) {
+    if (!options.macroCapture && successCount > 0 && historyCommand && hasTauriRuntime()) {
       try {
         const historyEntry = await commandHistoryRecord({
           append_enter: appendEnter,
@@ -6229,6 +6244,7 @@ export function WorkspaceShell() {
         }
       }
     }
+    return successCount > 0;
   }
 
   async function sendCommandToTargets(appendEnter: boolean) {
@@ -6236,6 +6252,12 @@ export function WorkspaceShell() {
       return;
     }
 
+    if (macros.senderScope) {
+      const target = selectedCommandTargets[0];
+      if (appendEnter && target) await macros.record(commandSenderInput, async (pinned) =>
+        target.sessionId === pinned.sessionId && Boolean(await sendCommandTextToTargets(commandSenderInput, true, null, [target], { macroCapture: true })));
+      return;
+    }
     await sendCommandTextToTargets(commandSenderInput, appendEnter, selectedCommandSnippetId);
   }
 
@@ -8187,6 +8209,7 @@ export function WorkspaceShell() {
                     <input
                       type="checkbox"
                       checked={commandSenderAllSelected}
+                      disabled={Boolean(macros.senderScope)}
                       onChange={toggleCommandSenderAllTargets}
                     />
                     <span>{commandSenderAllSelected ? tr("workspace.command.clearSelection") : tr("workspace.command.selectAll")}</span>
@@ -8218,6 +8241,7 @@ export function WorkspaceShell() {
                             className="command-target-checkbox"
                             type="checkbox"
                             checked={selected}
+                            disabled={Boolean(macros.senderScope)}
                             onChange={() => toggleCommandSenderTarget(target)}
                           />
                           <span className="command-target-copy">
@@ -8271,6 +8295,10 @@ export function WorkspaceShell() {
                   {commandLibraryUnavailableReason}
                 </div>
               ) : null}
+              {macros.hint ? <div className="command-library-notice" role="status">{macros.hint}
+                <button type="button" className="text-tool-button" disabled={!macros.canReview}
+                  onClick={(event) => { const button = event.currentTarget; macros.reviewCapture(() => button.focus()); }}>
+                  {tr("macros.record.review")}</button></div> : null}
               {commandSenderRisky ? (
                 <div className="command-risk-warning command-sender-risk-warning show" role="status">
                   {tr("workspace.command.risk")}
@@ -8297,7 +8325,7 @@ export function WorkspaceShell() {
                   <button
                     className="secondary-button command-sender-secondary"
                     type="button"
-                    disabled={!commandSenderCanSend}
+                    disabled={!commandSenderCanSend || Boolean(macros.senderScope)}
                     onClick={() => void sendCommandToTargets(false)}
                   >
                     {tr("workspace.command.sendNoEnter")}
@@ -8334,6 +8362,7 @@ export function WorkspaceShell() {
       data-window-material={effectiveWindowMaterial}
       style={appShellStyle}
     >
+      {macros.dialog}
       {secretVault.requiresUnlock ? (
         <SecretVaultGate
           error={secretVault.error}
@@ -8831,6 +8860,8 @@ export function WorkspaceShell() {
                           onSearchOpen={toggleTerminalSearch}
                           onSearchCaseSensitiveToggle={toggleTerminalSearchCaseSensitive}
                           onSearchQueryChange={updateTerminalSearchQuery}
+                          onMacro={(tabId, sessionId, mode, focus) =>
+                            macros.open(terminalPaneBindingKey({ kind: "ssh", tabId }), sessionId, mode, focus)}
                           onSendSelectionToAi={sendTerminalSelectionToAi}
                           onSessionIdChange={updateTerminalRuntimeSession}
                           onStatusChange={updateTabStatus}
