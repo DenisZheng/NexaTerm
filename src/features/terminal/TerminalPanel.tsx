@@ -11,6 +11,7 @@ import {
   ChevronUp,
   ClipboardPaste,
   Copy,
+  ClipboardList,
   Download,
   RefreshCw,
   ScanText,
@@ -44,6 +45,8 @@ import {
 } from "./terminalInputDirectory";
 import { promptSnapshotLinesToDirectory } from "./terminalPromptDirectory";
 import { matchesTerminalEvent } from "./terminalEventScope";
+import { TerminalEventLogDialog } from "./TerminalEventLogDialog";
+import { appendTerminalLifecycleEvent, type TerminalLifecycleEvent, type TerminalLifecycleEventKind } from "./terminalEventLog";
 import { terminalPathInsertion } from "./terminalPathInsertion";
 import { snapshotTerminalScrollback } from "./terminalScrollback";
 import {
@@ -206,7 +209,36 @@ export function TerminalPanel({
   const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
   const [savingScrollback, setSavingScrollback] = useState(false);
   const saveScrollbackInFlight = useRef(false);
-  const focusSearchOnMenuClose = useRef(false);
+  const menuFocusDestination = useRef<"search" | "eventLog" | null>(null);
+  const lifecycleScope = connection && (connection.protocol ?? "ssh") === "ssh"
+    ? `${tabId}\0${connection.id}`
+    : null;
+  const hasSshScrollbackActions = Boolean(lifecycleScope);
+  const lifecycleScopeRef = useRef(lifecycleScope);
+  lifecycleScopeRef.current = lifecycleScope;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const [openEventLogScope, setOpenEventLogScope] = useState<string | null>(null);
+  const [lifecycle, setLifecycle] = useState<{
+    scope: string;
+    entries: readonly TerminalLifecycleEvent[];
+  } | null>(null);
+
+  function recordLifecycle(kind: TerminalLifecycleEventKind, exitCode?: number | null) {
+    if (!lifecycleScope || lifecycleScopeRef.current !== lifecycleScope) return;
+    const at = Date.now();
+    setLifecycle((previous) => {
+      const existing = previous?.scope === lifecycleScope ? previous.entries : [];
+      const entries = appendTerminalLifecycleEvent(existing, kind, at, exitCode);
+      return previous?.entries === entries ? previous : { scope: lifecycleScope, entries };
+    });
+  }
+
+  useEffect(() => {
+    if (openEventLogScope && (!visible || openEventLogScope !== lifecycleScope)) {
+      setOpenEventLogScope(null);
+    }
+  }, [visible, lifecycleScope, openEventLogScope]);
 
   useEffect(() => {
     if (!menuFeedback) return;
@@ -457,7 +489,9 @@ export function TerminalPanel({
     if (initialSessionId) {
       sessionIdRef.current = initialSessionId;
       setSessionId(initialSessionId);
-      setStatus(hasTauriRuntime() ? "已连接" : "预览");
+      const nativeRuntime = hasTauriRuntime();
+      setStatus(nativeRuntime ? "已连接" : "预览");
+      recordLifecycle(nativeRuntime ? "attached" : "preview");
       if (initialOutput.length > 0) {
         writeDecodedOutput(decoderRef.current.decode(Uint8Array.from(initialOutput), { stream: true }));
         initialOutputWrittenLengthRef.current = initialOutput.length;
@@ -555,9 +589,15 @@ export function TerminalPanel({
       });
 
       const stateListener = listenTerminalStateChanged((event) => {
-        if (!matchesTerminalEvent(event, sessionIdRef.current, activeRequestIdRef.current)) {
+        const boundSession = sessionIdRef.current;
+        // Once a session is bound, a stale close carrying only the same request ID
+        // must not close the current pane or enter its event log.
+        if (disposed || (boundSession
+          ? event.session_id !== boundSession
+          : !matchesTerminalEvent(event, null, activeRequestIdRef.current))) {
           return;
         }
+        if (boundSession) recordLifecycle("disconnected", event.exit_status);
         sessionIdRef.current = null;
         setSessionId(null);
         const suffix =
@@ -596,6 +636,7 @@ export function TerminalPanel({
         if (disposed) {
           return;
         }
+        recordLifecycle("listenerFailed");
         setStatus("事件监听失败");
         terminal.writeln(`\r\n${currentT("terminal.output.listenerFailed", { message: formatError(error) })}`);
       });
@@ -801,6 +842,7 @@ export function TerminalPanel({
 
     startedRef.current = true;
     if (!hasTauriRuntime()) {
+      recordLifecycle("preview");
       setStatus("预览");
       terminal.writeln(`\r\n${currentT("terminal.output.preview")}`);
       return;
@@ -811,6 +853,7 @@ export function TerminalPanel({
     fitAndSyncTerminalSize(terminal, fitAddon, sessionIdRef.current, lastSyncedSizeRef);
     terminal.clear();
     terminal.writeln(currentT("terminal.output.connecting", { user: connection.username, host: connection.host, port: connection.port }));
+    recordLifecycle("connecting");
     setStatus("连接中");
 
     void terminalConnect({
@@ -829,10 +872,16 @@ export function TerminalPanel({
         sessionIdRef.current = nextSessionId;
         setSessionId(nextSessionId);
         onSessionIdChangeRef.current?.(tabId, nextSessionId, connectRequestId);
+        if (terminalRef.current === terminal && activeRequestIdRef.current === connectRequestId) {
+          recordLifecycle("connected");
+        }
         setStatus("已连接");
         terminal.focus();
       })
       .catch((error) => {
+        if (terminalRef.current === terminal && activeRequestIdRef.current === connectRequestId) {
+          recordLifecycle("connectFailed");
+        }
         setSessionId(null);
         setStatus("连接失败");
         terminal.writeln(`\r\n${currentT("terminal.output.connectFailed", { message: formatError(error) })}`);
@@ -863,7 +912,6 @@ export function TerminalPanel({
   }, [layoutRevision, visible]);
 
   const hasContextMenuSelection = contextMenuSelection.trim().length > 0;
-  const hasSshScrollbackActions = Boolean(connection && (connection.protocol ?? "ssh") === "ssh");
 
   async function exportScrollback(action: "copy" | "save") {
     if (action === "save" && saveScrollbackInFlight.current) return;
@@ -941,6 +989,7 @@ export function TerminalPanel({
 
     reconnectingRef.current = true;
     setReconnecting(true);
+    recordLifecycle("reconnecting");
 
     const previousSessionId = sessionIdRef.current;
     const previousRequestId = activeRequestIdRef.current;
@@ -991,6 +1040,7 @@ export function TerminalPanel({
       sessionIdRef.current = nextSessionId;
       setSessionId(nextSessionId);
       onSessionIdChangeRef.current?.(tabId, nextSessionId, reconnectRequestId);
+      recordLifecycle("reconnected");
       setStatus("已连接");
       fitAndSyncTerminalSize(terminal, fitAddon, nextSessionId, lastSyncedSizeRef);
       terminal.focus();
@@ -1006,6 +1056,7 @@ export function TerminalPanel({
       activeRequestIdRef.current = previousRequestId;
       sessionIdRef.current = previousSessionId;
       setSessionId(previousSessionId);
+      recordLifecycle("reconnectFailed");
       setStatus("重新连接失败");
       terminal.writeln(`\r\n${currentT("terminal.output.reconnectFailed", { message: formatError(error) })}`);
     } finally {
@@ -1137,10 +1188,13 @@ export function TerminalPanel({
           <ContextMenu.Content
             className="context-menu-content"
             onCloseAutoFocus={(event) => {
-              if (!focusSearchOnMenuClose.current) return;
-              focusSearchOnMenuClose.current = false;
+              const destination = menuFocusDestination.current;
+              menuFocusDestination.current = null;
+              if (!destination) return;
               event.preventDefault();
-              window.requestAnimationFrame(() => searchInputRef.current?.focus());
+              if (destination === "search") {
+                window.requestAnimationFrame(() => searchInputRef.current?.focus());
+              }
             }}
           >
             <ContextMenu.Item
@@ -1179,7 +1233,7 @@ export function TerminalPanel({
                       className="context-menu-item"
                       disabled={!onSearchOpen}
                       onSelect={() => {
-                        focusSearchOnMenuClose.current = true;
+                        menuFocusDestination.current = "search";
                         if (!searchOpen) onSearchOpen?.(tabId);
                       }}
                     >
@@ -1193,6 +1247,16 @@ export function TerminalPanel({
                     >
                       <Download className="ui-icon" aria-hidden="true" />
                       <span>{t("terminal.menu.saveScrollback")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item
+                      className="context-menu-item"
+                      onSelect={() => {
+                        menuFocusDestination.current = "eventLog";
+                        setOpenEventLogScope(lifecycleScope);
+                      }}
+                    >
+                      <ClipboardList className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.eventLog")}</span>
                     </ContextMenu.Item>
                     <ContextMenu.Separator className="context-menu-separator" />
                   </>
@@ -1219,6 +1283,15 @@ export function TerminalPanel({
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>
+      {visible && lifecycleScope && openEventLogScope === lifecycleScope ? (
+        <TerminalEventLogDialog
+          entries={lifecycle?.scope === lifecycleScope ? lifecycle.entries : []}
+          onClose={() => setOpenEventLogScope(null)}
+          onReturnFocus={() => {
+            if (visibleRef.current && lifecycleScopeRef.current === lifecycleScope) terminalRef.current?.focus();
+          }}
+        />
+      ) : null}
       {menuFeedback ? <p className="terminal-menu-feedback" role="status">{menuFeedback.text}</p> : null}
     </section>
   );
