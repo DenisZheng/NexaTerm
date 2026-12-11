@@ -187,7 +187,7 @@ const previewDirectoryEntries: Record<string, RemoteFileEntry[]> = {
 
 const defaultRemotePath = "/";
 const initialLocateRetryMs = 200;
-const initialLocateMaxAttempts = 11;
+const initialLocateMaxAttempts = 17;
 const loadingIndicatorDelayMs = 180;
 const remoteFileInfoDelayMs = 2000;
 const remoteFileInfoTooltipId = "remote-file-info-tooltip";
@@ -488,7 +488,7 @@ function RemoteFilePanelComponent({
   const tryInitialLocate = useEffectEvent((lastAttempt: boolean) => {
     if (!awaitingInitialLocateRef.current) return true;
 
-    const path = terminalDirectory || resolveTerminalPath?.();
+    const path = resolvedTerminalDirectory();
     if (!path && !lastAttempt) return false;
 
     finishInitialLocate();
@@ -836,14 +836,18 @@ function RemoteFilePanelComponent({
     revealDirectoryPath(normalizedPath, false);
   }
 
+  function resolvedTerminalDirectory() {
+    return resolveTerminalPath ? resolveTerminalPath() : terminalDirectory;
+  }
+
   function revealTerminalDirectory() {
-    const resolvedTerminalDirectory = resolveTerminalPath?.() || terminalDirectory;
-    if (!resolvedTerminalDirectory) {
+    const path = resolvedTerminalDirectory();
+    if (!path) {
       return;
     }
 
     finishInitialLocate();
-    revealDirectoryPath(resolvedTerminalDirectory, true);
+    revealDirectoryPath(path, true);
   }
 
   function revealDirectoryPath(path: string, markLocated: boolean) {

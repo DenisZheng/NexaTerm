@@ -305,6 +305,13 @@ impl TerminalManager {
         Ok(session_id)
     }
 
+    pub async fn home_directory(&self, session_id: &str) -> Result<Option<String>, AppError> {
+        match self.session(session_id).await? {
+            ManagedTerminalSession::Ssh(session) => Ok(session.home_directory().await),
+            _ => Ok(None),
+        }
+    }
+
     pub async fn write(&self, request: TerminalWriteRequest) -> Result<(), AppError> {
         match self.session(&request.session_id).await? {
             ManagedTerminalSession::Ssh(session) => session.write(request.data).await,

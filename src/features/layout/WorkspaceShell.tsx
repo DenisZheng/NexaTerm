@@ -1041,7 +1041,6 @@ export function WorkspaceShell() {
   const [terminalClearRequest, setTerminalClearRequest] = useState<TerminalClearRequest | null>(null);
   const terminalClearRequestRef = useRef(0);
   const [terminalDirectories, setTerminalDirectories] = useState<Record<string, string>>({});
-  const terminalDirectoriesRef = useRef<Record<string, string>>({});
   const terminalPromptDirectorySnapshotReadersRef = useRef(
     new Map<string, TerminalPromptDirectorySnapshotReader>(),
   );
@@ -1158,9 +1157,6 @@ export function WorkspaceShell() {
     terminalTabsRef.current = terminalTabs;
   }, [terminalTabs]);
 
-  useEffect(() => {
-    terminalDirectoriesRef.current = terminalDirectories;
-  }, [terminalDirectories]);
 
   useEffect(() => {
     rdpSessionsRef.current = rdpSessions;
@@ -2514,12 +2510,9 @@ export function WorkspaceShell() {
   const updateTerminalDirectory = useCallback((tabId: string, path: string) => {
     setTerminalDirectories((directories) => {
       if (directories[tabId] === path) {
-        terminalDirectoriesRef.current = directories;
         return directories;
       }
-      const nextDirectories = { ...directories, [tabId]: path };
-      terminalDirectoriesRef.current = nextDirectories;
-      return nextDirectories;
+      return { ...directories, [tabId]: path };
     });
   }, []);
 
@@ -2535,13 +2528,13 @@ export function WorkspaceShell() {
   }, []);
 
   const resolveTerminalLocatePath = useCallback((tabId: string) => {
-    const snapshotPath = terminalPromptDirectorySnapshotReadersRef.current.get(tabId)?.() || null;
+    const snapshotPath = terminalPromptDirectorySnapshotReadersRef.current.get(tabId)?.() ?? null;
     if (snapshotPath) {
       const normalizedPath = normalizeRemotePath(snapshotPath);
       updateTerminalDirectory(tabId, normalizedPath);
       return normalizedPath;
     }
-    return terminalDirectoriesRef.current[tabId] || null;
+    return null;
   }, [updateTerminalDirectory]);
 
   const appendTerminalRecentOutput = useCallback((tabId: string, output: string) => {

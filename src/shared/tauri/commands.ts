@@ -819,6 +819,10 @@ export function terminalResize(sessionId: string, cols: number, rows: number) {
   });
 }
 
+export function terminalHomeDirectory(sessionId: string) {
+  return invoke<string | null>("terminal_home_directory", { sessionId });
+}
+
 export function terminalClose(sessionId: string) {
   return invoke<void>("terminal_close", { sessionId });
 }

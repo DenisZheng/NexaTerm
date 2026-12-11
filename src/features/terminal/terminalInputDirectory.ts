@@ -88,17 +88,6 @@ export function applyTerminalInputDirectoryData(
   return { directory, state };
 }
 
-export function inferRemoteHomeDirectory(username: string | null | undefined) {
-  const normalizedUsername = username?.trim();
-  if (!normalizedUsername || !/^[A-Za-z0-9._-]+$/.test(normalizedUsername)) {
-    return null;
-  }
-  if (normalizedUsername === "root") {
-    return "/root";
-  }
-  return `/home/${normalizedUsername}`;
-}
-
 export function resolveTerminalInputDirectoryLine(
   line: string,
   currentDirectory: string | null,

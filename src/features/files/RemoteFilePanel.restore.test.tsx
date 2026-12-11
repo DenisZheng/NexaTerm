@@ -83,7 +83,7 @@ describe("SSH 登录后 Files 首次定位", () => {
     const resolveTerminalPath = vi.fn<() => string | null>().mockReturnValue(null);
     const props = { active: true, autoLocateOnLogin: true, connection, resolveTerminalPath, stateKey: "ssh-file-panel:unknown-prompt" };
     const first = render(<RemoteFilesView {...props} />);
-    await act(() => vi.advanceTimersByTimeAsync(2500));
+    await act(() => vi.advanceTimersByTimeAsync(3500));
     const calls = resolveTerminalPath.mock.calls.length;
     expect(calls).toBeGreaterThan(1);
     expect(input().value).toBe("/");
@@ -129,6 +129,27 @@ describe("SSH 登录后 Files 首次定位", () => {
     await act(() => vi.advanceTimersByTimeAsync(200));
     expect(upload.getAttribute("aria-expanded")).toBe("true");
     expect(input().value).toBe("/");
+  });
+
+  it("uses the same confirmed directory for first locate and the crosshair after a failed cd", () => {
+    const props = { active: true, autoLocateOnLogin: true, connection,
+      terminalPath: "/mnt/localhome/fixture/missing", resolveTerminalPath: () => "/mnt/localhome/fixture",
+      stateKey: "ssh-file-panel:uses-confirmed-directory" };
+    render(<RemoteFilesView {...props} />);
+    expect(input().value).toBe("/mnt/localhome/fixture");
+    fireEvent.click(screen.getByRole("button", { name: "定位到当前终端目录" }));
+    expect(input().value).toBe("/mnt/localhome/fixture");
+  });
+
+  it("never navigates to an unconfirmed typed path when the real home is unavailable", async () => {
+    vi.useFakeTimers();
+    render(<RemoteFilesView active autoLocateOnLogin connection={connection}
+      terminalPath="/home/guess" resolveTerminalPath={() => null}
+      stateKey="ssh-file-panel:no-confirmed-home" />);
+    await act(() => vi.advanceTimersByTimeAsync(3500));
+    fireEvent.click(screen.getByRole("button", { name: "定位到当前终端目录" }));
+    expect(input().value).toBe("/");
+    expect(mocks.list).not.toHaveBeenCalledWith(connection.id, "/home/guess");
   });
 
   it("恢复已保存的目录时不重新定位", async () => {
