@@ -128,11 +128,16 @@ it("offers a local-only text copy for single regular files and reports open fail
   render(<RemoteFilesView active connection={connection} stateKey="ssh-file-panel:local-text-copy" onOpenLocalTextCopy={open} />);
   fireEvent.contextMenu(await screen.findByRole("button", { name: "linked.conf" }));
   await screen.findByRole("menu");
-  expect(screen.queryByRole("menuitem", { name: /保存本地文本副本/ })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: /打开本地文本副本/ })).toBeNull();
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
   fireEvent.contextMenu(await screen.findByRole("button", { name: "fixture.conf" }));
-  fireEvent.click(await screen.findByRole("menuitem", { name: /保存本地文本副本/ }));
-  expect(open).toHaveBeenCalledExactlyOnceWith({ name: "fixture.conf", path: "/fixture.conf", type: "file" });
-  expect((await screen.findByRole("alert")).textContent).toContain("无法启动 Windows 记事本");
+  const submenu = await screen.findByRole("menuitem", { name: /打开本地文本副本/ });
+  expect(open).not.toHaveBeenCalled();
+  fireEvent.keyDown(submenu, { key: "ArrowRight" });
+  expect(await screen.findByRole("menuitem", { name: "记事本…" })).toBeDefined();
+  expect(await screen.findByRole("menuitem", { name: "Windows 默认文本程序…" })).toBeDefined();
+  fireEvent.click(await screen.findByRole("menuitem", { name: "选择 Windows 程序…" }));
+  expect(open).toHaveBeenCalledExactlyOnceWith({ name: "fixture.conf", path: "/fixture.conf", type: "file" }, "choose");
+  expect((await screen.findByRole("alert")).textContent).toContain("打开已取消或未能确认");
 });
