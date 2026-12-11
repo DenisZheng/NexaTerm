@@ -1,10 +1,19 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::WebviewWindow;
 
 use crate::app_error::AppError;
 
 #[cfg(any(windows, test))]
 mod destination;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum LocalTextCopyApp {
+    Notepad,
+    Associated,
+    Choose,
+}
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -21,6 +30,7 @@ pub(crate) async fn remote_file_open_local_text_copy(
     text: String,
     dialog_title: String,
     filter_label: String,
+    app: LocalTextCopyApp,
 ) -> Result<LocalTextCopyResult, AppError> {
     #[cfg(windows)]
     {
@@ -57,7 +67,13 @@ pub(crate) async fn remote_file_open_local_text_copy(
                 AppError::new("remote_file_local_copy_save", message, error, true)
             })?;
             let local_path = destination.to_string_lossy().into_owned();
-            if open_in_system_notepad(&destination).is_ok() {
+            let opened = match app {
+                LocalTextCopyApp::Notepad => open_in_system_notepad(&destination).is_ok(),
+                LocalTextCopyApp::Associated | LocalTextCopyApp::Choose => {
+                    open_through_windows(&window, &destination, matches!(app, LocalTextCopyApp::Choose))
+                }
+            };
+            if opened {
                 Ok(LocalTextCopyResult::Opened { local_path })
             } else {
                 // The copy was already explicitly placed by the user; retain it.
@@ -71,9 +87,9 @@ pub(crate) async fn remote_file_open_local_text_copy(
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, text, dialog_title, filter_label);
+        let _ = (window, text, dialog_title, filter_label, app);
         Err(AppError::new(
-            "remote_file_local_copy_unsupported", "本地文本副本暂仅支持 Windows 记事本。",
+            "remote_file_local_copy_unsupported", "本地文本副本暂仅支持 Windows。",
             "not Windows", false,
         ))
     }
@@ -107,4 +123,61 @@ fn open_in_system_notepad(path: &std::path::Path) -> std::io::Result<()> {
         .arg(path)
         .spawn()?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn open_through_windows(
+    window: &WebviewWindow,
+    path: &std::path::Path,
+    choose: bool,
+) -> bool {
+    use std::{iter, os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::S_OK,
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::{
+            Shell::{SHOpenWithDialog, ShellExecuteW, OAIF_EXEC, OPENASINFO},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+
+    let Ok(parent) = window.hwnd() else {
+        return false;
+    };
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(iter::once(0)).collect();
+
+    // SAFETY: COM initialization and teardown happen on this same worker thread.
+    let hr = unsafe {
+        CoInitializeEx(ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32)
+    };
+    if hr < 0 {
+        return false;
+    }
+
+    // SAFETY: the parent belongs to the app window; path is the OS-selected, newly
+    // created .txt file, null-terminated and alive for these synchronous calls.
+    // Remote names, extensions, and content are never used as a verb or argument.
+    let opened = unsafe {
+        if choose {
+            let info = OPENASINFO {
+                pcszFile: wide_path.as_ptr(),
+                pcszClass: ptr::null(),
+                oaifInFlags: OAIF_EXEC,
+            };
+            SHOpenWithDialog(parent.0.cast(), &info) == S_OK
+        } else {
+            ShellExecuteW(
+                parent.0.cast(),
+                windows_sys::w!("open"),
+                wide_path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            ) as usize > 32
+        }
+    };
+    unsafe { CoUninitialize() };
+    opened
 }

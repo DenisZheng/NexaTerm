@@ -377,7 +377,7 @@ import {
   remoteFileDeleteUploadTemp,
   remoteFilePrepareUploadTemp,
   remoteFileRead,
-  remoteFileOpenLocalTextCopy,
+  remoteFileOpenLocalTextCopy, type LocalTextCopyApp,
   remoteFileRename,
   remoteFileUploadLocalArchive,
   remoteFileUploadLocalFile,
@@ -3972,13 +3972,13 @@ export function WorkspaceShell() {
     void runRemoteFileDownload(source.entry, { connection, ownerInstanceId: source.ownerInstanceId, downloadRoot });
   }
 
-  async function openRemoteFileInLocalNotepad(entry: RemoteFileEntry, { tabId, connectionId }: { tabId: string; connectionId: string }) {
+  async function openRemoteFileInLocalApp(entry: RemoteFileEntry, app: LocalTextCopyApp, { tabId, connectionId }: { tabId: string; connectionId: string }) {
     const currentSession = () => terminalTabsRef.current.find((tab) => tab.id === tabId && tab.connectionId === connectionId)?.sessionId || null;
     const sessionId = currentSession();
     if (!sessionId) return { status: "stale_source" as const };
     return openRemoteLocalTextCopy({ connectionId, path: entry.path, sessionId }, {
       currentSession, readText: remoteFileRead,
-      saveAndOpen: (text) => remoteFileOpenLocalTextCopy(text, tr("dialog.saveLocalTextCopy"), tr("dialog.localTextCopyFile")),
+      saveAndOpen: (text) => remoteFileOpenLocalTextCopy(text, tr("dialog.saveLocalTextCopy"), tr("dialog.localTextCopyFile"), app),
     });
   }
 
@@ -8413,7 +8413,7 @@ export function WorkspaceShell() {
                 onCopyPath={copyRemotePath} onCreateDirectory={requestCreateRemoteDirectory} onCreateFile={requestCreateRemoteFile}
                 capturePathInsertion={() => terminalPathInsertion.capture(workspaceSidebarFileContext.tabId)}
                 onOpenLocalTextCopy={desktopPlatform === "windows" && hasTauriRuntime()
-                  ? (entry) => openRemoteFileInLocalNotepad(entry, workspaceSidebarFileContext) : undefined}
+                  ? (entry, app) => openRemoteFileInLocalApp(entry, app, workspaceSidebarFileContext) : undefined}
                 onDeleteEntries={requestDeleteRemoteEntries} onDeleteEntry={requestDeleteRemoteEntry} onDownloadEntries={downloadRemoteFiles} onDownloadEntry={downloadRemoteFile}
                 onOpenFile={openRemoteFile} onRenameEntry={requestRenameRemoteEntry} onShowProperties={showRemoteFileProperties}
                 onUploadDirectory={uploadRemoteDirectory} onUploadFile={uploadRemoteFile} onUploadItems={uploadRemoteItems}

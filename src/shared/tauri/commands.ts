@@ -1176,8 +1176,10 @@ export type LocalTextCopyResult =
   | { status: "cancelled" }
   | { status: "opened" | "saved_not_opened"; local_path: string };
 
-export function remoteFileOpenLocalTextCopy(text: string, dialogTitle: string, filterLabel: string) {
-  return invoke<LocalTextCopyResult>("remote_file_open_local_text_copy", { text, dialogTitle, filterLabel });
+export type LocalTextCopyApp = "notepad" | "associated" | "choose";
+
+export function remoteFileOpenLocalTextCopy(text: string, dialogTitle: string, filterLabel: string, app: LocalTextCopyApp) {
+  return invoke<LocalTextCopyResult>("remote_file_open_local_text_copy", { text, dialogTitle, filterLabel, app });
 }
 
 export function remoteFileWrite({

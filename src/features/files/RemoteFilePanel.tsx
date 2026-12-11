@@ -43,7 +43,7 @@ import {
 
 import type { ConnectionProfile } from "../connections/connectionTypes";
 import type { InsertTerminalPath } from "../terminal/terminalPathInsertion";
-import { remoteFileList, remoteFileMetadata } from "../../shared/tauri/commands";
+import { remoteFileList, remoteFileMetadata, type LocalTextCopyApp } from "../../shared/tauri/commands";
 import { hasTauriRuntime } from "../../shared/tauri/runtime";
 import { Tooltip } from "../../shared/ui/Tooltip";
 import { useI18n, type Translate } from "../../shared/i18n";
@@ -59,6 +59,7 @@ import {
   sortRemoteFileEntries,
 } from "./remoteFilePaths";
 import type { RemoteFileEntry, RemoteFileEntryMetadata } from "./remoteFileTypes";
+import { RemoteLocalTextCopyMenu } from "./RemoteLocalTextCopyMenu";
 import type { RemoteLocalTextCopyResult } from "./remoteFileLocalTextCopy";
 import {
   canApplyRemoteFileDirectoryResponse,
@@ -104,7 +105,7 @@ interface RemoteFilePanelProps {
   onDownloadEntries?: (entries: RemoteFileEntry[]) => void;
   onDownloadEntry?: (entry: RemoteFileEntry) => void;
   onOpenFile?: (entry: RemoteFileEntry) => void;
-  onOpenLocalTextCopy?: (entry: RemoteFileEntry) => Promise<RemoteLocalTextCopyResult>;
+  onOpenLocalTextCopy?: (entry: RemoteFileEntry, app: LocalTextCopyApp) => Promise<RemoteLocalTextCopyResult>;
   onRenameEntry?: (entry: RemoteFileEntry) => void;
   onShowProperties?: (entry: RemoteFileEntry) => void;
   onToolChange?: (tool: RemoteFileTool) => void;
@@ -1198,12 +1199,12 @@ function RemoteFilePanelComponent({
     );
   }
 
-  async function openLocalTextCopy(entry: RemoteFileEntry) {
+  async function openLocalTextCopy(entry: RemoteFileEntry, app: LocalTextCopyApp) {
     if (!onOpenLocalTextCopy || localTextCopyPending || entry.type !== "file") return;
     setLocalTextCopyPending(true);
     setLocalTextCopyNotice(null);
     try {
-      const result = await onOpenLocalTextCopy(entry);
+      const result = await onOpenLocalTextCopy(entry, app);
       if (result.status === "cancelled") return;
       const hasLocalPath = "local_path" in result;
       setLocalTextCopyNotice({
@@ -1231,10 +1232,7 @@ function RemoteFilePanelComponent({
           {t("files.panel.action.open")}
         </ContextMenu.Item>
         {onOpenLocalTextCopy && entry.type === "file" ? (
-          <ContextMenu.Item className="context-menu-item" disabled={localTextCopyPending} onSelect={() => void openLocalTextCopy(entry)}>
-            <FileText className="ui-icon" aria-hidden="true" />
-            {t("files.panel.action.openLocalTextCopy")}
-          </ContextMenu.Item>
+          <RemoteLocalTextCopyMenu busy={localTextCopyPending} onSelect={(app) => void openLocalTextCopy(entry, app)} />
         ) : null}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onDownloadEntry?.(entry)}>
           <Download className="ui-icon" aria-hidden="true" />
