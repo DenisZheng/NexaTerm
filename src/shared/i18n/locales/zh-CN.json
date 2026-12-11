@@ -2823,5 +2823,18 @@
   "terminal.display.loading": "正在加载显示设置…",
   "terminal.display.catalogLoading": "正在加载终端配色…",
   "terminal.display.catalogFailed": "无法加载配色，其他设置仍可使用。",
-  "terminal.display.retry": "重试"
+  "terminal.display.retry": "重试",
+  "terminal.keywords.menu": "关键词高亮…",
+  "terminal.keywords.title": "关键词高亮",
+  "terminal.keywords.add": "添加关键词",
+  "terminal.keywords.remove": "删除规则 {index}",
+  "terminal.keywords.text": "关键词 {index}",
+  "terminal.keywords.color": "规则 {index} 的颜色",
+  "terminal.keywords.error": "错误（红色）",
+  "terminal.keywords.warning": "警告（琥珀色）",
+  "terminal.keywords.success": "成功（绿色）",
+  "terminal.keywords.clear": "清空规则",
+  "terminal.keywords.help": "最多 {count} 条纯文本规则，不区分大小写，并保留服务器设置的颜色。",
+  "terminal.keywords.duplicate": "关键词不能重复。",
+  "terminal.keywords.invalid": "请输入 1 到 {length} 个字符，不含首尾空格或控制字符。"
 }

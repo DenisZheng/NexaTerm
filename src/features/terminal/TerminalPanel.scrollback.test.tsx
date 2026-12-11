@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   copy: vi.fn(),
   save: vi.fn(),
   write: vi.fn(),
+  keywordUpdate: vi.fn(),
   searchOpen: vi.fn(),
   macroOpen: vi.fn(),
   connect: vi.fn(),
@@ -52,7 +53,9 @@ vi.mock("@xterm/addon-search", () => ({ SearchAddon: class {
 vi.mock("@xterm/addon-unicode11", () => ({ Unicode11Addon: class {} }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 vi.mock("./terminalSemanticHighlight", () => ({
-  createTerminalSemanticHighlighter: () => ({ dispose() {}, setPalette() {} }),
+  createTerminalSemanticHighlighter: (terminal: { text: string }) => ({
+    dispose() {}, setPalette() {}, setKeywordRules: (rules: unknown) => mocks.keywordUpdate(terminal.text, rules),
+  }),
   getTerminalSemanticHighlightPalette: () => ({}),
 }));
 vi.mock("../../shared/i18n", () => ({
@@ -146,6 +149,23 @@ describe("SSH terminal scrollback context actions", () => {
     expect(mocks.paneOptions.get("pane-B separate")).toMatchObject({ fontSize: 14, cursorBlink: true });
     await waitFor(() => expect(background("pane-B separate")).toBe(""));
     expect(mocks.paneOptions.get("pane-A 中文")).toMatchObject({ fontSize: 14, cursorBlink: true });
+  });
+
+  it("applies keyword rules to B only and invalidates them on disconnect", async () => {
+    twoPanes();
+    fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.keywords.menu"));
+    const dialog = within(await screen.findByRole("dialog", { name: "terminal.keywords.title" }));
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.keywords.add" }));
+    fireEvent.change(dialog.getByRole("textbox"), { target: { value: "[ERR].*" } });
+    mocks.keywordUpdate.mockClear();
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.display.apply" }));
+    expect(mocks.keywordUpdate).toHaveBeenCalledExactlyOnceWith("pane-B separate", [{ text: "[ERR].*", kind: "error" }]);
+    await waitFor(() => expect(mocks.closeListeners.size).toBe(2));
+    act(() => mocks.closeListeners.forEach((listener) => listener({
+      session_id: "B", request_id: "B", state: "closed", exit_status: 0,
+    })));
+    expect(mocks.keywordUpdate).toHaveBeenLastCalledWith("pane-B separate", []);
+    expect(mocks.write).not.toHaveBeenCalled();
   });
 
   it("opens the macro confirmation for the originating pane without a PTY write", () => {

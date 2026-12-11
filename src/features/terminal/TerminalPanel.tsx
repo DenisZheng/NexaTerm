@@ -19,6 +19,7 @@ import {
   RefreshCw,
   ScanText,
   Settings2,
+  Highlighter,
   Search,
   X,
 } from "lucide-react";
@@ -68,6 +69,10 @@ import type { TerminalCursorStyle } from "../settings/settingsTypes";
 
 import { resolveTerminalPresentation, type SessionDisplayOverrides } from "./terminalDisplayOverrides";
 
+import type { TerminalKeywordRule } from "./terminalKeywordRules";
+
+const TerminalKeywordDialog = lazy(() => import("./TerminalKeywordDialog").then((m) => ({ default: m.TerminalKeywordDialog })));
+const noKeywordRules: readonly TerminalKeywordRule[] = [];
 const TerminalDisplayDialog = lazy(async () => ({ default: (await import("./TerminalDisplayDialog")).TerminalDisplayDialog }));
 const TerminalLogControls = lazy(() => import("./TerminalLogControls").then((module) => ({ default: module.TerminalLogControls })));
 
@@ -216,6 +221,12 @@ export function TerminalPanel({
   const previousSearchOpenRef = useRef(searchOpen);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [displaySession, setDisplaySession] = useState<string | null>(null);
+  const [displayMode, setDisplayMode] = useState<"display" | "keywords">("display");
+  const [keywords, setKeywords] = useState<{ sessionId: string; rules: readonly TerminalKeywordRule[] } | null>(null);
+  const activeKeywordRules = sessionId && keywords?.sessionId === sessionId ? keywords.rules : noKeywordRules;
+  useEffect(() => {
+    if (keywords && keywords.sessionId !== sessionId) setKeywords(null);
+  }, [keywords, sessionId]);
   const [displayOverrides, setDisplayOverrides] = useState<SessionDisplayOverrides | null>(null);
   const display = resolveTerminalPresentation({ fontFamily, fontSize, cursorStyle, cursorBlink, theme }, sessionId, displayOverrides);
   // The viewport, canvas gutters and host share the same scoped background token.
@@ -818,6 +829,10 @@ export function TerminalPanel({
   }, [display.theme]);
 
   useEffect(() => {
+    semanticHighlighterRef.current?.setKeywordRules(activeKeywordRules);
+  }, [activeKeywordRules]);
+
+  useEffect(() => {
     const terminal = terminalRef.current;
     if (!terminal) return;
     const geometryChanged = terminal.options.fontFamily !== display.fontFamily || terminal.options.fontSize !== display.fontSize;
@@ -1072,6 +1087,14 @@ export function TerminalPanel({
     }
   }
 
+  function openDisplayMenu(mode: "display" | "keywords") {
+    const pinned = contextMenuSession.current;
+    if (!pinned || pinned !== sessionIdRef.current) return;
+    menuFocusDestination.current = "display";
+    setDisplayMode(mode);
+    setDisplaySession(pinned);
+  }
+
   function openMacroFromMenu(mode: "record" | "review") {
     const pinned = contextMenuSession.current;
     if (!onMacro || !pinned || pinned !== sessionIdRef.current) return;
@@ -1283,13 +1306,12 @@ export function TerminalPanel({
                       <span>{t("terminal.menu.eventLog")}</span>
                     </ContextMenu.Item>
                     <ContextMenu.Item className="context-menu-item" disabled={!sessionId}
-                      onSelect={() => {
-                        const pinned = contextMenuSession.current;
-                        if (!pinned || pinned !== sessionIdRef.current) return;
-                        menuFocusDestination.current = "display";
-                        setDisplaySession(pinned);
-                      }}>
+                      onSelect={() => openDisplayMenu("display")}>
                       <Settings2 className="ui-icon" aria-hidden="true" />{t("terminal.display.menu")}
+                    </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId}
+                      onSelect={() => openDisplayMenu("keywords")}>
+                      <Highlighter className="ui-icon" aria-hidden="true" />{t("terminal.keywords.menu")}
                     </ContextMenu.Item>
                     {onMacro ? <>
                       <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
@@ -1328,7 +1350,15 @@ export function TerminalPanel({
       </ContextMenu.Root>
       {visible && lifecycleScope && displaySession && sessionId === displaySession ? (
         <Suspense fallback={<p className="terminal-menu-feedback" role="status">{t("terminal.display.loading")}</p>}>
-          <TerminalDisplayDialog key={displaySession} title={title}
+          {displayMode === "keywords" ? <TerminalKeywordDialog key={displaySession} title={title} rules={activeKeywordRules}
+            onApply={(rules) => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) setKeywords({ sessionId: displaySession, rules });
+              setDisplaySession(null);
+            }}
+            onClose={() => setDisplaySession(null)}
+            onReturnFocus={() => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
+            }} /> : <TerminalDisplayDialog key={displaySession} title={title}
             value={displayOverrides?.sessionId === displaySession ? displayOverrides.options : {}}
             onApply={(options) => {
               if (visibleRef.current && sessionIdRef.current === displaySession) {
@@ -1339,7 +1369,7 @@ export function TerminalPanel({
             onClose={() => setDisplaySession(null)}
             onReturnFocus={() => {
               if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
-            }} />
+            }} />}
         </Suspense>
       ) : null}
       {visible && lifecycleScope && openEventLogScope === lifecycleScope ? (
