@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConnectionProfile } from "../connections/connectionTypes";
 import { TerminalPanel } from "./TerminalPanel";
+import type { TerminalStateChangedEvent } from "./terminalTypes";
 
 const mocks = vi.hoisted(() => ({
   nextPane: 0,
@@ -12,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn(),
   searchOpen: vi.fn(),
   selectAll: vi.fn(),
+  closeListeners: new Set<(event: TerminalStateChangedEvent) => void>(),
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -34,6 +36,7 @@ vi.mock("@xterm/xterm", () => ({
     onData() { return { dispose() {} }; }
     onResize() { return { dispose() {} }; }
     write(_data: string, done?: () => void) { done?.(); }
+    writeln() {}
     focus() {}
     dispose() {}
   },
@@ -65,7 +68,10 @@ vi.mock("../../shared/tauri/commands", () => ({
 vi.mock("../../shared/tauri/events", () => ({
   listenTerminalConnectProgress: async () => () => {},
   listenTerminalOutput: async () => () => {},
-  listenTerminalStateChanged: async () => () => {},
+  listenTerminalStateChanged: async (handler: (event: TerminalStateChangedEvent) => void) => {
+    mocks.closeListeners.add(handler);
+    return () => mocks.closeListeners.delete(handler);
+  },
 }));
 
 const connection = { id: "same-profile", protocol: "ssh", username: "fixture" } as ConnectionProfile;
@@ -92,6 +98,7 @@ function openMenuFor(pane: "pane-A 中文" | "pane-B separate") {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.nextPane = 0;
+  mocks.closeListeners.clear();
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
@@ -111,6 +118,31 @@ describe("SSH terminal scrollback context actions", () => {
     twoPanes();
     fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.menu.find"));
     await waitFor(() => expect(mocks.searchOpen).toHaveBeenCalledExactlyOnceWith("B"));
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("shows only the chosen pane lifecycle; a stale request match does not close it", async () => {
+    twoPanes();
+    await waitFor(() => expect(mocks.closeListeners.size).toBe(2));
+    act(() => {
+      const stale = { session_id: "other-session", request_id: "B", state: "closed", exit_status: 99 } as const;
+      mocks.closeListeners.forEach((listener) => listener(stale));
+      const actual = { session_id: "B", request_id: "B", state: "closed", exit_status: 7 } as const;
+      mocks.closeListeners.forEach((listener) => listener(actual));
+    });
+
+    fireEvent.click(openMenuFor("pane-A 中文").getByText("terminal.menu.eventLog"));
+    let log = within(await screen.findByRole("dialog", { name: "terminal.menu.eventLog" }));
+    expect(log.getAllByRole("listitem")).toHaveLength(1);
+    expect(log.getByText("terminal.eventLog.attached")).toBeDefined();
+    fireEvent.click(log.getByRole("button", { name: "terminal.eventLog.close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.menu.eventLog"));
+    log = within(await screen.findByRole("dialog", { name: "terminal.menu.eventLog" }));
+    expect(log.getAllByRole("listitem")).toHaveLength(2);
+    expect(log.getByText("terminal.eventLog.disconnectedWithCode")).toBeDefined();
+    expect(log.queryByText(/pane-A 中文|pane-B separate|other-session|99/)).toBeNull();
     expect(mocks.write).not.toHaveBeenCalled();
   });
 
