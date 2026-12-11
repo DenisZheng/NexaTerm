@@ -11,6 +11,7 @@ import {
   ChevronUp,
   ClipboardPaste,
   Copy,
+  Download,
   RefreshCw,
   ScanText,
   Search,
@@ -25,6 +26,7 @@ import {
   terminalClose,
   terminalConnect,
   terminalResize,
+  terminalScrollbackSave,
   terminalWrite,
 } from "../../shared/tauri/commands";
 import { copyTextToClipboard, readTextFromClipboard } from "../../shared/clipboard";
@@ -42,6 +44,8 @@ import {
 } from "./terminalInputDirectory";
 import { promptSnapshotLinesToDirectory } from "./terminalPromptDirectory";
 import { matchesTerminalEvent } from "./terminalEventScope";
+import { terminalPathInsertion } from "./terminalPathInsertion";
+import { snapshotTerminalScrollback } from "./terminalScrollback";
 import {
   createTerminalSemanticHighlighter,
   getTerminalSemanticHighlightPalette,
@@ -108,6 +112,7 @@ interface TerminalPanelProps {
   ) => void;
   onSearchCaseSensitiveToggle?: (tabId: string) => void;
   onSearchClose?: (tabId: string) => void;
+  onSearchOpen?: (tabId: string) => void;
   onSearchQueryChange?: (tabId: string, query: string) => void;
   onRecentOutput?: (tabId: string, output: string) => void;
   onSendSelectionToAi?: (tabId: string, selectedText: string) => void;
@@ -137,6 +142,7 @@ export function TerminalPanel({
   onPaneFocus,
   onRecentOutput,
   onSearchClose,
+  onSearchOpen,
   onSearchCaseSensitiveToggle,
   onSearchQueryChange,
   onSendSelectionToAi,
@@ -197,6 +203,16 @@ export function TerminalPanel({
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [listenersReady, setListenersReady] = useState(!hasTauriRuntime());
   const [contextMenuSelection, setContextMenuSelection] = useState("");
+  const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
+  const [savingScrollback, setSavingScrollback] = useState(false);
+  const saveScrollbackInFlight = useRef(false);
+  const focusSearchOnMenuClose = useRef(false);
+
+  useEffect(() => {
+    if (!menuFeedback) return;
+    const timeout = window.setTimeout(() => setMenuFeedback(null), 7000);
+    return () => window.clearTimeout(timeout);
+  }, [menuFeedback]);
   const [reconnecting, setReconnecting] = useState(false);
   const [searchResultLabel, setSearchResultLabel] = useState("");
   const [status, setStatus] = useState(connection ? "待连接" : "空闲");
@@ -241,6 +257,31 @@ export function TerminalPanel({
       homeDirectory,
     });
   }, [connection?.id, connection?.username]);
+
+  useEffect(() => {
+    if (!hasTauriRuntime() || !connection || (connection.protocol ?? "ssh") !== "ssh") return;
+    return terminalPathInsertion.register(tabId, {
+      current: () => {
+        const terminal = terminalRef.current;
+        const sessionId = sessionIdRef.current;
+        if (!terminal || !sessionId || !listenersReadyRef.current || reconnectingRef.current || !activeRef.current) {
+          return null;
+        }
+        return {
+          sessionId,
+          bracketedPasteReady: terminal.buffer.active.type === "normal" && terminal.modes.bracketedPasteMode,
+          focus: () => terminal.focus(),
+        };
+      },
+      write: (sessionId, data) => {
+        // This scoped write bypasses onData. The next Enter must not log or
+        // infer a directory from an input buffer now missing the inserted path.
+        inputHistoryStateRef.current = { ...inputHistoryStateRef.current, dirty: true };
+        inputDirectoryStateRef.current = { ...inputDirectoryStateRef.current, dirty: true };
+        return terminalWrite(sessionId, data);
+      },
+    });
+  }, [connection?.id, connection?.protocol, tabId]);
 
   useEffect(() => {
     if (!onPromptDirectorySnapshotChange) {
@@ -822,6 +863,41 @@ export function TerminalPanel({
   }, [layoutRevision, visible]);
 
   const hasContextMenuSelection = contextMenuSelection.trim().length > 0;
+  const hasSshScrollbackActions = Boolean(connection && (connection.protocol ?? "ssh") === "ssh");
+
+  async function exportScrollback(action: "copy" | "save") {
+    if (action === "save" && saveScrollbackInFlight.current) return;
+    const snapshot = snapshotTerminalScrollback(terminalRef.current?.buffer.active);
+    if (snapshot.kind !== "text") {
+      setMenuFeedback({ text: t(snapshot.kind === "empty" ? "terminal.menu.noScrollback" : "terminal.menu.scrollbackTooLarge") });
+      return;
+    }
+
+    try {
+      if (action === "copy") {
+        const copied = await copyTextToClipboard(snapshot.text);
+        setMenuFeedback({ text: t(copied ? "terminal.menu.scrollbackCopied" : "terminal.menu.scrollbackCopyFailed") });
+        return;
+      }
+
+      saveScrollbackInFlight.current = true;
+      setSavingScrollback(true);
+      setMenuFeedback(null);
+      const saved = await terminalScrollbackSave(snapshot.text, t("terminal.menu.saveScrollback"), t("dialog.logFile"));
+      if (saved) setMenuFeedback({ text: t("terminal.menu.scrollbackSaved") });
+    } catch (error) {
+      setMenuFeedback({
+        text: action === "copy"
+          ? t("terminal.menu.scrollbackCopyFailed")
+          : t("terminal.menu.scrollbackSaveFailed", { message: formatError(error) }),
+      });
+    } finally {
+      if (action === "save") {
+        saveScrollbackInFlight.current = false;
+        setSavingScrollback(false);
+      }
+    }
+  }
   const canPasteFromMenu = Boolean(sessionId);
   const canReconnectFromMenu = Boolean(connection) && hasTauriRuntime() && listenersReady && !reconnecting;
 
@@ -1058,7 +1134,15 @@ export function TerminalPanel({
           <div className="terminal-host" ref={hostRef} />
         </ContextMenu.Trigger>
         <ContextMenu.Portal>
-          <ContextMenu.Content className="context-menu-content">
+          <ContextMenu.Content
+            className="context-menu-content"
+            onCloseAutoFocus={(event) => {
+              if (!focusSearchOnMenuClose.current) return;
+              focusSearchOnMenuClose.current = false;
+              event.preventDefault();
+              window.requestAnimationFrame(() => searchInputRef.current?.focus());
+            }}
+          >
             <ContextMenu.Item
               className="context-menu-item"
               disabled={!hasContextMenuSelection}
@@ -1085,6 +1169,34 @@ export function TerminalPanel({
             {connection ? (
               <>
                 <ContextMenu.Separator className="context-menu-separator" />
+                {hasSshScrollbackActions ? (
+                  <>
+                    <ContextMenu.Item className="context-menu-item" onSelect={() => void exportScrollback("copy")}>
+                      <Copy className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.copyScrollback")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item
+                      className="context-menu-item"
+                      disabled={!onSearchOpen}
+                      onSelect={() => {
+                        focusSearchOnMenuClose.current = true;
+                        if (!searchOpen) onSearchOpen?.(tabId);
+                      }}
+                    >
+                      <Search className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.find")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item
+                      className="context-menu-item"
+                      disabled={savingScrollback || !hasTauriRuntime()}
+                      onSelect={() => void exportScrollback("save")}
+                    >
+                      <Download className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.saveScrollback")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Separator className="context-menu-separator" />
+                  </>
+                ) : null}
                 <ContextMenu.Item
                   className="context-menu-item"
                   disabled={!canReconnectFromMenu}
@@ -1107,6 +1219,7 @@ export function TerminalPanel({
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>
+      {menuFeedback ? <p className="terminal-menu-feedback" role="status">{menuFeedback.text}</p> : null}
     </section>
   );
 }

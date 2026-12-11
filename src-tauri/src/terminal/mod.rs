@@ -7,5 +7,6 @@ pub mod manager;
 pub mod private_key;
 pub mod pty;
 pub mod serial;
+pub mod scrollback;
 pub mod session;
 pub mod telnet;

@@ -21,6 +21,7 @@ import {
   Pencil,
   RefreshCw,
   Trash2,
+  Terminal,
   Upload,
   Wrench,
   X,
@@ -41,6 +42,7 @@ import {
 } from "react";
 
 import type { ConnectionProfile } from "../connections/connectionTypes";
+import type { InsertTerminalPath } from "../terminal/terminalPathInsertion";
 import { remoteFileList, remoteFileMetadata } from "../../shared/tauri/commands";
 import { hasTauriRuntime } from "../../shared/tauri/runtime";
 import { Tooltip } from "../../shared/ui/Tooltip";
@@ -93,6 +95,7 @@ interface RemoteFilePanelProps {
   commandPanel?: ReactNode;
   tunnelPanel?: ReactNode;
   onCopyPath?: (path: string) => void;
+  capturePathInsertion?: () => InsertTerminalPath | null;
   onCreateDirectory?: (parentPath: string) => void;
   onCreateFile?: (parentPath: string) => void;
   onDeleteEntries?: (entries: RemoteFileEntry[]) => void;
@@ -220,6 +223,7 @@ function RemoteFilePanelComponent({
   commandPanel,
   tunnelPanel,
   onCopyPath,
+  capturePathInsertion,
   onCreateDirectory,
   onCreateFile,
   onDeleteEntries,
@@ -285,6 +289,8 @@ function RemoteFilePanelComponent({
   const [loadingPath, setLoadingPath] = useState<string | null>(null);
   const [visibleLoadingPath, setVisibleLoadingPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pathInsertionError, setPathInsertionError] = useState<string | null>(null);
+  const [pathInsertion, setPathInsertion] = useState<{ path: string; invoke: InsertTerminalPath } | null>(null);
   const [pendingRevealScrollPath, setPendingRevealScrollPath] = useState<string | null>(null);
   const [selectedEntriesByPath, setSelectedEntriesByPath] = useState<Record<string, RemoteFileEntry>>({});
   const [selectionAnchorPath, setSelectionAnchorPath] = useState<string | null>(null);
@@ -579,6 +585,7 @@ function RemoteFilePanelComponent({
             ) : (
               <>
                 {error ? <p className="file-panel-error">{error}</p> : null}
+                {pathInsertionError ? <p className="file-panel-error" role="alert">{pathInsertionError}</p> : null}
                 {!fileTreeReady ? (
                   <div
                     className={`file-list ${effectiveDropTargetPath === activeDirectoryPath ? "is-drop-target" : ""}`}
@@ -1043,7 +1050,7 @@ function RemoteFilePanelComponent({
       const isLocatedDirectory = entry.path === locatedDirectoryPath;
       const isSelected = isEntrySelected(entry);
       const row = (
-        <ContextMenu.Root key={entry.path}>
+        <ContextMenu.Root key={entry.path} onOpenChange={(open) => captureEntryPathInsertion(open, entry.path)}>
           <ContextMenu.Trigger asChild>
             <button
               className={`remote-file-row ${isSelected ? "is-selected" : ""} ${
@@ -1163,6 +1170,27 @@ function RemoteFilePanelComponent({
     });
   }
 
+  function captureEntryPathInsertion(open: boolean, path: string) {
+    const invoke = open ? capturePathInsertion?.() : null;
+    setPathInsertion(invoke ? { path, invoke } : null);
+  }
+
+  function renderPathInsertionMenuItem(path: string) {
+    if (!capturePathInsertion) return null;
+    const invoke = pathInsertion?.path === path ? pathInsertion.invoke : null;
+    return (
+      <ContextMenu.Item className="context-menu-item" disabled={!invoke} onSelect={() => {
+        if (!invoke) return;
+        void invoke(path).then((result) => {
+          setPathInsertionError(result === "inserted" ? null : t(`files.panel.pathInsertion.${result}`));
+        });
+      }}>
+        <Terminal className="ui-icon" aria-hidden="true" />
+        {t("files.panel.action.insertPathIntoTerminal")}
+      </ContextMenu.Item>
+    );
+  }
+
   function renderFileMenu(entry: RemoteFileEntry) {
     const parentPath = remotePathParent(entry.path);
     const menuEntries = selectionMenuEntries(entry);
@@ -1193,6 +1221,7 @@ function RemoteFilePanelComponent({
           <Clipboard className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.copyAbsolutePath")}
         </ContextMenu.Item>
+        {renderPathInsertionMenuItem(entry.path)}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onShowProperties?.(entry)}>
           <Info className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.properties")}
@@ -1253,6 +1282,7 @@ function RemoteFilePanelComponent({
           <Clipboard className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.copyAbsolutePath")}
         </ContextMenu.Item>
+        {renderPathInsertionMenuItem(entry.path)}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onShowProperties?.(entry)}>
           <Info className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.properties")}

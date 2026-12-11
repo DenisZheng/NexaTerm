@@ -101,3 +101,20 @@ describe("WF-07 Files 目录恢复", () => {
     expect(onUploadLocalPaths).toHaveBeenCalledWith("/", ["/workspace/README.md"]);
   });
 });
+
+it("captures the single-terminal endpoint at context-menu open and surfaces stale failure", async () => {
+  mocks.list.mockResolvedValue([{ name: "fixture.txt", path: "/fixture.txt", type: "file" }]);
+  const captured = vi.fn(async (_path: string) => "stale" as const);
+  const replacement = vi.fn(async (_path: string) => "inserted" as const);
+  const capturePathInsertion = vi.fn().mockReturnValueOnce(captured).mockReturnValue(replacement);
+  render(<RemoteFilesView active connection={connection} stateKey="ssh-file-panel:path-insertion" capturePathInsertion={capturePathInsertion} />);
+  const row = await screen.findByRole("button", { name: "fixture.txt" });
+  fireEvent.contextMenu(row);
+  const insert = await screen.findByRole("menuitem", { name: "插入路径到终端（POSIX Shell）" });
+  fireEvent.click(insert);
+  expect(capturePathInsertion).toHaveBeenCalledOnce();
+  expect(captured).toHaveBeenCalledExactlyOnceWith("/fixture.txt");
+  expect(replacement).not.toHaveBeenCalled();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(/原 SSH 终端已不可用/);
+});

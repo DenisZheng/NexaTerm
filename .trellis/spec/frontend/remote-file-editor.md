@@ -74,3 +74,7 @@ dirty: false;
 savedContent: submittedContent;
 dirty: item.content !== submittedContent;
 ```
+
+### Read-only comparison (1.0)
+
+A comparison is a snapshot, captured when the user opens it. Its read is independent of the writable tab's read/write lifecycle: it must not touch saved content, version metadata, dirty state, or the conflict latch. The SSH read takes the owning file tab's connection and path, not a workspace-global selection. Dispose both scratch models on close, drop late reads, and show read errors instead of substituting stale saved text. The original and modified models are both read-only; only the main editor may persist edits through the existing guarded save.

@@ -1,5 +1,6 @@
-import { AlertTriangle, Copy, FolderOpen, Loader2, RefreshCw, RotateCcw, Save, Search, X } from "lucide-react";
+import { AlertTriangle, Copy, Ellipsis, FileDiff, FolderOpen, Loader2, RefreshCw, RotateCcw, Save, Search, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as monaco from "monaco-editor";
 import CssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
 import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
@@ -15,6 +16,7 @@ import {
   registerRemoteFileEditorLanguages,
   remoteFileLanguageForPath,
 } from "./remoteFileLanguages";
+import { RemoteFileCompareDialog, type RemoteFileCompareRequest } from "./RemoteFileCompareDialog";
 import type { RemoteFileEditorTab } from "./remoteFileEditorTypes";
 import { canSaveAsRemoteFileEditor, canSaveRemoteFileEditor, remoteFileEditorIsReadOnly } from "./remoteFileEditorState";
 
@@ -54,6 +56,7 @@ interface RemoteFileEditorProps {
   onDiscard: (tabId: string) => void;
   onLocateFolder: (tabId: string) => void;
   onReload: (tabId: string) => void;
+  onReadRemoteForComparison: (tabId: string) => Promise<string>;
   onSave: (tabId: string) => void;
   onSaveAs: (tabId: string) => void;
 }
@@ -68,12 +71,16 @@ export function RemoteFileEditor({
   onDiscard,
   onLocateFolder,
   onReload,
+  onReadRemoteForComparison,
   onSave,
   onSaveAs,
   tab,
   themeMode,
 }: RemoteFileEditorProps) {
   const { t } = useI18n();
+  const [comparison, setComparison] = useState<RemoteFileCompareRequest | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const compareButton = useRef<HTMLButtonElement>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const modelRef = useRef<monaco.editor.ITextModel | null>(null);
@@ -230,6 +237,34 @@ export function RemoteFileEditor({
     return () => observer.disconnect();
   }, [scheduleEditorLayout]);
 
+  useEffect(() => {
+    if (!active) setComparison(null);
+  }, [active, tab.id]);
+
+  function runEditorAction(actionId: string) {
+    const editor = editorRef.current;
+    const action = editor?.getAction(actionId);
+    if (!editor || !action) {
+      setActionError(t("files.editor.actionUnavailable"));
+      return;
+    }
+    setActionError(null);
+    // Let Radix finish returning focus to the menu trigger before moving it into Monaco.
+    requestAnimationFrame(() => {
+      if (editorRef.current !== editor) return;
+      editor.focus();
+      if (!action.isSupported()) {
+        setActionError(t("files.editor.actionUnavailable"));
+        return;
+      }
+      void action.run().catch(() => setActionError(t("files.editor.actionUnavailable")));
+    });
+  }
+
+  const formattingLanguage = ["json", "javascript", "typescript", "html", "css", "scss", "less"]
+    .includes(remoteFileLanguageForPath(tab.path));
+  const canModifyDraft = !remoteFileEditorIsReadOnly(tab) && tab.saveState !== "saving";
+
   return (
     <section
       className={`remote-file-editor ${active ? "" : "is-hidden"}`}
@@ -245,7 +280,7 @@ export function RemoteFileEditor({
             {tab.saveState === "error" || tab.saveState === "conflict" ? (
               <AlertTriangle className="ui-icon" aria-hidden="true" />
             ) : null}
-            <span>{remoteFileStatusLabel(tab, t)}</span>
+            <span title={actionError ?? undefined}>{actionError ?? remoteFileStatusLabel(tab, t)}</span>
           </span>
         </div>
         <div className="remote-file-editor-toolbar" aria-label={t("files.editor.toolbar")}>
@@ -311,6 +346,48 @@ export function RemoteFileEditor({
               <Search className="ui-icon" aria-hidden="true" />
             </button>
           </Tooltip>
+          <Tooltip label={t("files.editor.compare")}>
+            <button
+              ref={compareButton}
+              className="mini-action"
+              type="button"
+              aria-label={t("files.editor.compare")}
+              disabled={tab.saveState === "loading" || tab.saveState === "saving"}
+              onClick={() => {
+                const draft = modelRef.current?.getValue() ?? tab.content;
+                if (new TextEncoder().encode(draft).length > 2 * 1024 * 1024) {
+                  setActionError(t("files.editor.compareTooLarge"));
+                  return;
+                }
+                setActionError(null);
+                setComparison({
+                  path: tab.path,
+                  connectionName: tab.connectionName,
+                  draft,
+                  readRemote: () => onReadRemoteForComparison(tab.id),
+                });
+              }}
+            ><FileDiff className="ui-icon" aria-hidden="true" /></button>
+          </Tooltip>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button className="mini-action" type="button" aria-label={t("files.editor.more")}>
+                <Ellipsis className="ui-icon" aria-hidden="true" />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content className="dropdown-menu-content" align="end" sideOffset={4}>
+                <DropdownMenu.Item className="dropdown-menu-item" disabled={!canModifyDraft}
+                  onSelect={() => runEditorAction("editor.action.startFindReplaceAction")}>
+                  {t("files.editor.replace")}
+                </DropdownMenu.Item>
+                <DropdownMenu.Item className="dropdown-menu-item" disabled={!canModifyDraft || !formattingLanguage}
+                  onSelect={() => runEditorAction("editor.action.formatDocument")}>
+                  {t("files.editor.format")}
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
           <Tooltip label={t("files.editor.close")}>
             <button className="mini-action" type="button" aria-label={t("files.editor.close")} onClick={() => onClose(tab.id)}>
               <X className="ui-icon" aria-hidden="true" />
@@ -319,6 +396,12 @@ export function RemoteFileEditor({
         </div>
       </header>
       <div className="remote-file-monaco" ref={hostRef} />
+      {active && comparison ? (
+        <RemoteFileCompareDialog request={comparison} fontFamily={fontFamily} fontSize={fontSize}
+          onClose={() => setComparison(null)} onReturnFocus={() => {
+            if (active) compareButton.current?.focus();
+          }} />
+      ) : null}
     </section>
   );
 }
