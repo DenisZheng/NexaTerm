@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use russh::{ChannelMsg, ChannelReadHalf};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 
 use crate::app_error::AppError;
@@ -334,10 +334,34 @@ impl TerminalManager {
         }
     }
 
-    pub async fn close(&self, session_id: String) -> Result<(), AppError> {
+    pub async fn start_log(
+        &self,
+        logs: &super::session_log_runtime::SessionLogs,
+        session_id: &str,
+        path: std::path::PathBuf,
+    ) -> Result<super::session_log_runtime::CaptureStatus, AppError> {
+        validate_session_id(session_id)?;
+        let unavailable = || AppError::new(
+            "terminal_log_session_unavailable", "日志目标 SSH 会话不可用。", "session unavailable", false,
+        );
+        let entry = self.sessions.lock().await.get(session_id).cloned().ok_or_else(unavailable)?;
+        let lifecycle = entry.lifecycle.lock().await;
+        if lifecycle.cleanup_started || !matches!(&entry.session, ManagedTerminalSession::Ssh(_)) {
+            return Err(unavailable());
+        }
+        let sessions = self.sessions.lock().await;
+        if !sessions.get(session_id).is_some_and(|current| Arc::ptr_eq(&current.lifecycle, &entry.lifecycle)) {
+            return Err(unavailable());
+        }
+        logs.start(session_id, path)
+    }
+
+    pub async fn close(&self, app: &AppHandle, session_id: String) -> Result<(), AppError> {
         validate_session_id(&session_id)?;
-        close_session_entry(&self.sessions, &session_id, |session| async move {
-            session.close().await
+        let logs = app.state::<super::session_log_runtime::SessionLogs>();
+        close_session_entry(&self.sessions, &session_id, |session| {
+            logs.close(&session_id);
+            async move { session.close().await }
         })
         .await
     }
@@ -436,8 +460,10 @@ fn spawn_reader(
             Ok(decoder) => decoder,
             Err(error) => {
                 emit_terminal_error(&app, &session_id, &request_id, &error);
-                finish_session_reader(&sessions, &session_id, |session| async move {
-                    session.close_after_reader_exit().await
+                let logs = app.state::<super::session_log_runtime::SessionLogs>();
+                finish_session_reader(&sessions, &session_id, |session| {
+                    logs.close(&session_id);
+                    async move { session.close_after_reader_exit().await }
                 })
                 .await;
                 let _ = app.emit(
@@ -520,8 +546,10 @@ fn spawn_reader(
             },
         }
 
-        finish_session_reader(&sessions, &session_id, |session| async move {
-            session.close_after_reader_exit().await
+        let logs = app.state::<super::session_log_runtime::SessionLogs>();
+        finish_session_reader(&sessions, &session_id, |session| {
+            logs.close(&session_id);
+            async move { session.close_after_reader_exit().await }
         })
         .await;
         let _ = app.emit(
@@ -674,6 +702,7 @@ fn emit_terminal_output(
     request_id: &Option<String>,
     data: Vec<u8>,
 ) {
+    app.state::<super::session_log_runtime::SessionLogs>().output(session_id, &data);
     let _ = app.emit(
         crate::events::TERMINAL_OUTPUT,
         TerminalOutputEvent {
@@ -701,6 +730,16 @@ fn emit_terminal_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn log_start_rejects_missing_live_instance() {
+        let manager = TerminalManager::default();
+        let logs = super::super::session_log_runtime::SessionLogs::default();
+        let result = manager.start_log(&logs, "missing", std::env::temp_dir().join("unused-session-log")).await;
+        assert!(result.is_err());
+        assert!(logs.status("missing").is_none());
+    }
+
 
     fn valid_request() -> TerminalConnectRequest {
         TerminalConnectRequest {
