@@ -25,11 +25,13 @@ for (const needle of [
 ]) {
   if (!registry.includes(needle)) throw new Error(`WF-06A tunnel action registry missing: ${needle}`);
 }
-for (const needle of [
-  '{ id: "tools.tunnels", priority: 4 }',
-  '"tools.tunnels": { group: "tools"',
-]) {
-  if (!presentation.includes(needle)) throw new Error(`WF-06A top tunnel entry missing: ${needle}`);
+if (!presentation.includes('"tools.tunnels": { group: "tools"') ||
+    !shell.includes('setRightTool("tunnels")') ||
+    !/availableTools=\{\[[^\]]*"tunnels"/.test(shell)) {
+  throw new Error("WF-06A must expose Tunnels in the Tools menu and the dedicated right-side tab.");
+}
+if (/\{ id: "tools\.tunnels", priority:/.test(presentation)) {
+  throw new Error("WF-06A must not add a third Tunnels entry in the global toolbar.");
 }
 for (const needle of [
   '"local"',
