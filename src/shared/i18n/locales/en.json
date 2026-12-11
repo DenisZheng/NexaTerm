@@ -2823,5 +2823,18 @@
   "terminal.display.loading": "Loading display settings…",
   "terminal.display.catalogLoading": "Loading color schemes…",
   "terminal.display.catalogFailed": "Could not load color schemes. Other settings are still available.",
-  "terminal.display.retry": "Retry"
+  "terminal.display.retry": "Retry",
+  "terminal.keywords.menu": "Highlight keywords…",
+  "terminal.keywords.title": "Keyword highlighting",
+  "terminal.keywords.add": "Add a keyword",
+  "terminal.keywords.remove": "Remove rule {index}",
+  "terminal.keywords.text": "Keyword {index}",
+  "terminal.keywords.color": "Color for rule {index}",
+  "terminal.keywords.error": "Error (red)",
+  "terminal.keywords.warning": "Warning (amber)",
+  "terminal.keywords.success": "Success (green)",
+  "terminal.keywords.clear": "Clear rules",
+  "terminal.keywords.help": "Up to {count} plain-text rules. Matching ignores case and preserves server-applied colors.",
+  "terminal.keywords.duplicate": "Each keyword must be unique.",
+  "terminal.keywords.invalid": "Enter a keyword of 1 to {length} characters, without surrounding spaces or control characters."
 }
