@@ -2,18 +2,20 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import * as monaco from "monaco-editor";
+import "./monacoWorkers";
 import { useI18n } from "../../shared/i18n";
 import { remoteFileLanguageForPath } from "./remoteFileLanguages";
 
 export interface RemoteFileCompareRequest {
   path: string;
   connectionName: string;
-  draft: string;
-  readRemote: () => Promise<string>;
+  originalLabel: string;
+  modifiedLabel: string;
+  load: () => Promise<{ original: string; modified: string }>;
 }
 
 type ReadState = { kind: "loading" } | { kind: "error"; message: string } |
-  { kind: "ready"; remote: string };
+  { kind: "ready"; original: string; modified: string };
 
 export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontFamily, fontSize }: {
   request: RemoteFileCompareRequest;
@@ -28,8 +30,8 @@ export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontF
 
   useEffect(() => {
     let current = true;
-    void request.readRemote().then(
-      (remote) => { if (current) setState({ kind: "ready", remote }); },
+    void request.load().then(
+      (pair) => { if (current) setState({ kind: "ready", ...pair }); },
       (error: unknown) => {
         if (current) setState({ kind: "error", message: error instanceof Error ? error.message : String(error) });
       },
@@ -41,8 +43,8 @@ export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontF
     if (!host.current || state.kind !== "ready") return;
     const language = remoteFileLanguageForPath(request.path);
     // Independent scratch models: no URI or callbacks shared with the writable editor.
-    const original = monaco.editor.createModel(state.remote, language);
-    const modified = monaco.editor.createModel(request.draft, language);
+    const original = monaco.editor.createModel(state.original, language);
+    const modified = monaco.editor.createModel(state.modified, language);
     const diff = monaco.editor.createDiffEditor(host.current, {
       automaticLayout: true,
       contextmenu: false,
@@ -50,8 +52,8 @@ export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontF
       fontSize,
       minimap: { enabled: false },
       originalEditable: false,
-      originalAriaLabel: t("files.editor.compareRemote"),
-      modifiedAriaLabel: t("files.editor.compareDraft"),
+      originalAriaLabel: request.originalLabel,
+      modifiedAriaLabel: request.modifiedLabel,
       readOnly: true,
       renderSideBySide: true,
       scrollBeyondLastLine: false,
@@ -62,7 +64,7 @@ export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontF
       original.dispose();
       modified.dispose();
     };
-  }, [fontFamily, fontSize, request, state, t]);
+  }, [fontFamily, fontSize, request, state]);
 
   return (
     <Dialog.Root open onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -74,7 +76,7 @@ export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontF
         }}>
           <header className="dialog-head">
             <div className="dialog-title-group">
-              <Dialog.Title asChild><strong>{t("files.editor.compare")}</strong></Dialog.Title>
+              <Dialog.Title asChild><strong>{t("files.editor.compareTitle")}</strong></Dialog.Title>
               <Dialog.Description className="dialog-subtitle">{request.connectionName} · {request.path}</Dialog.Description>
             </div>
             <Dialog.Close asChild>
@@ -90,8 +92,8 @@ export function RemoteFileCompareDialog({ request, onClose, onReturnFocus, fontF
           ) : (
             <>
               <div className="remote-file-compare-labels">
-                <span>{t("files.editor.compareRemote")}</span>
-                <span>{t("files.editor.compareDraft")}</span>
+                <span>{request.originalLabel}</span>
+                <span>{request.modifiedLabel}</span>
               </div>
               <div className="remote-file-compare-host" ref={host} />
             </>

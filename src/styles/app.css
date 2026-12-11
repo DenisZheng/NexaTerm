@@ -19070,3 +19070,64 @@ body[data-platform="macos"][data-theme-mode="dark"] .ui-tooltip-arrow {
 .remote-file-compare-message[role="alert"] {
   color: var(--mx-danger);
 }
+
+.files-compare-chooser {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 23;
+  transform: translate(-50%, -50%);
+  width: min(500px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  border: 1px solid var(--mx-line);
+  border-radius: 8px;
+  color: var(--mx-text);
+  background: var(--mx-panel);
+  box-shadow: var(--mx-glass-shadow);
+}
+
+.files-compare-chooser .dialog-subtitle {
+  color: var(--mx-muted);
+  overflow-wrap: anywhere;
+}
+
+.files-compare-fields,
+.files-compare-fields fieldset,
+.files-compare-input {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.files-compare-fields {
+  padding: 12px 16px;
+}
+
+.files-compare-fields fieldset {
+  margin: 0;
+  border: 1px solid var(--mx-line);
+  border-radius: 6px;
+}
+
+.files-compare-fields fieldset label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.files-compare-input input:not([type="file"]) {
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--mx-line);
+  color: var(--mx-text);
+  background: var(--mx-panel-soft);
+}
+
+.remote-file-compare-labels > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

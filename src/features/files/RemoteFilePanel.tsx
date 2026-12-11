@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileDiff,
   FilePlus,
   FileText,
   Folder,
@@ -71,6 +72,8 @@ import {
   getWorkspaceRemoteFileNavigation,
   publishWorkspaceRemoteFileNavigation,
 } from "../workspace/restore/remoteFileSnapshotBridge";
+
+import { useFilesComparison } from "./useFilesComparison";
 
 export type RemoteFileTool = "files" | "monitor" | "commands" | "tools" | "ai" | "tunnels";
 
@@ -315,6 +318,11 @@ function RemoteFilePanelComponent({
   const mountedRef = useRef(true);
   const visibleTools = availableTools?.length ? availableTools : defaultRemoteFileTools;
   const effectiveActiveTool = visibleTools.includes(activeTool) ? activeTool : visibleTools[0] || "commands";
+  const compareScope = active && connectionId && stateKey && effectiveActiveTool === "files"
+    ? JSON.stringify([connectionId, stateKey]) : null;
+  const { dialog: comparisonDialog, offer: offerComparison } = useFilesComparison(
+    compareScope, connection, (path) => remoteFileRowRefs.current.get(path)?.focus(), formatError,
+  );
   const filePanelRenderKey = `${stateKey || connectionId || "preview"}:${effectiveActiveTool}:${currentPath}`;
   const [readyFilePanelRenderKey, setReadyFilePanelRenderKey] = useState("");
   const fileTreeReady = active && readyFilePanelRenderKey === filePanelRenderKey;
@@ -629,6 +637,7 @@ function RemoteFilePanelComponent({
             )}
             {transferPanel ? <div className="file-transfer-dock-wrap">{transferPanel}</div> : null}
           </FilePanelShell>
+          {comparisonDialog}
           <RemoteFileInfoTooltip
             anchorRef={remoteFileInfoAnchorRef}
             entry={remoteFileInfoTarget?.entry || null}
@@ -1204,6 +1213,13 @@ function RemoteFilePanelComponent({
           <FileText className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.open")}
         </ContextMenu.Item>
+        {compareScope && hasTauriRuntime() ? (
+          <ContextMenu.Item className="context-menu-item"
+            onSelect={() => offerComparison(entry.path)}>
+            <FileDiff className="ui-icon" aria-hidden="true" />
+            {t("files.compare.choose")}
+          </ContextMenu.Item>
+        ) : null}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onDownloadEntry?.(entry)}>
           <Download className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.download")}

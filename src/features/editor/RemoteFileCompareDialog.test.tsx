@@ -11,14 +11,15 @@ const { model, setModel, disposeDiff, createDiff } = vi.hoisted(() => {
     createDiff: vi.fn(() => ({ setModel, dispose: disposeDiff })),
   };
 });
+vi.mock("./monacoWorkers", () => ({}));
 vi.mock("monaco-editor", () => ({ editor: { createModel: model, createDiffEditor: createDiff } }));
 
 beforeEach(() => vi.clearAllMocks());
 afterEach(cleanup);
-const fixture = { path: "/fixture/config.json", connectionName: "Fixture connection", draft: '{"draft":true}' };
+const fixture = { path: "/fixture/config.json", connectionName: "Fixture connection", draft: '{"draft":true}', originalLabel: "Remote fixture", modifiedLabel: "Draft fixture" };
 
 function mount(readRemote: () => Promise<string>) {
-  return render(<RemoteFileCompareDialog request={{ ...fixture, readRemote }} onClose={vi.fn()}
+  return render(<RemoteFileCompareDialog request={{ ...fixture, load: async () => ({ original: await readRemote(), modified: fixture.draft }) }} onClose={vi.fn()}
     onReturnFocus={vi.fn()} fontFamily="monospace" fontSize={14} />);
 }
 
@@ -56,7 +57,7 @@ it("restores focus through the close callback", async () => {
   const returnFocus = vi.fn();
   function Harness() {
     const [open, setOpen] = useState(true);
-    return open ? <RemoteFileCompareDialog request={{ ...fixture, readRemote: async () => "remote" }}
+    return open ? <RemoteFileCompareDialog request={{ ...fixture, load: async () => ({ original: "remote", modified: fixture.draft }) }}
       onClose={() => setOpen(false)} onReturnFocus={returnFocus} fontFamily="monospace" fontSize={14} /> : null;
   }
   render(<Harness />);

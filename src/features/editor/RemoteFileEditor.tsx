@@ -2,11 +2,7 @@ import { AlertTriangle, Copy, Ellipsis, FileDiff, FolderOpen, Loader2, RefreshCw
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as monaco from "monaco-editor";
-import CssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
-import EditorWorker from "monaco-editor/esm/vs/editor/editor.worker?worker";
-import HtmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
-import JsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
-import TsWorker from "monaco-editor/esm/vs/language/typescript/ts.worker?worker";
+import "./monacoWorkers";
 
 import type { ThemeMode } from "../settings/settingsTypes";
 import type { DesktopPlatform } from "../../shared/tauri/platformCapabilities";
@@ -19,28 +15,6 @@ import {
 import { RemoteFileCompareDialog, type RemoteFileCompareRequest } from "./RemoteFileCompareDialog";
 import type { RemoteFileEditorTab } from "./remoteFileEditorTypes";
 import { canSaveAsRemoteFileEditor, canSaveRemoteFileEditor, remoteFileEditorIsReadOnly } from "./remoteFileEditorState";
-
-const monacoGlobal = self as unknown as {
-  MonacoEnvironment?: monaco.Environment;
-};
-
-monacoGlobal.MonacoEnvironment = {
-  getWorker(_workerId: string, label: string) {
-    if (label === "json") {
-      return new JsonWorker();
-    }
-    if (label === "css" || label === "scss" || label === "less") {
-      return new CssWorker();
-    }
-    if (label === "html" || label === "handlebars" || label === "razor") {
-      return new HtmlWorker();
-    }
-    if (label === "typescript" || label === "javascript") {
-      return new TsWorker();
-    }
-    return new EditorWorker();
-  },
-};
 
 registerRemoteFileEditorLanguages(monaco);
 
@@ -363,8 +337,9 @@ export function RemoteFileEditor({
                 setComparison({
                   path: tab.path,
                   connectionName: tab.connectionName,
-                  draft,
-                  readRemote: () => onReadRemoteForComparison(tab.id),
+                  originalLabel: t("files.editor.compareRemote"),
+                  modifiedLabel: t("files.editor.compareDraft"),
+                  load: async () => ({ original: await onReadRemoteForComparison(tab.id), modified: draft }),
                 });
               }}
             ><FileDiff className="ui-icon" aria-hidden="true" /></button>
