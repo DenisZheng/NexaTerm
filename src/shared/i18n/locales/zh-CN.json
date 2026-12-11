@@ -2810,5 +2810,18 @@
   "macros.record.reason.sensitive": "疑似敏感或认证命令未发送，录制已停止。",
   "macros.invalid.sensitive": "请移除可能含敏感值或要求身份验证的命令。",
   "macros.reviewMenu": "预览并回放 SSH 宏…",
-  "macros.record.menu": "录制命令发送器宏…"
+  "macros.record.menu": "录制命令发送器宏…",
+  "terminal.display.menu": "当前窗格字体和显示…",
+  "terminal.display.title": "当前 SSH 窗格显示",
+  "terminal.display.scope": "仅影响 {title} 的当前 SSH 会话。全局设置保持不变。",
+  "terminal.display.inherit": "跟随全局设置",
+  "terminal.display.reset": "恢复全部默认",
+  "terminal.display.apply": "应用到此窗格",
+  "terminal.display.colorScheme": "终端配色",
+  "terminal.display.on": "开启",
+  "terminal.display.off": "关闭",
+  "terminal.display.loading": "正在加载显示设置…",
+  "terminal.display.catalogLoading": "正在加载终端配色…",
+  "terminal.display.catalogFailed": "无法加载配色，其他设置仍可使用。",
+  "terminal.display.retry": "重试"
 }

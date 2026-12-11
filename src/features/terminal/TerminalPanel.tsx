@@ -18,6 +18,7 @@ import {
   FileText,
   RefreshCw,
   ScanText,
+  Settings2,
   Search,
   X,
 } from "lucide-react";
@@ -65,6 +66,9 @@ import {
 import { Tooltip } from "../../shared/ui/Tooltip";
 import type { TerminalCursorStyle } from "../settings/settingsTypes";
 
+import { resolveTerminalPresentation, type SessionDisplayOverrides } from "./terminalDisplayOverrides";
+
+const TerminalDisplayDialog = lazy(async () => ({ default: (await import("./TerminalDisplayDialog")).TerminalDisplayDialog }));
 const TerminalLogControls = lazy(() => import("./TerminalLogControls").then((module) => ({ default: module.TerminalLogControls })));
 
 const TERMINAL_SCROLLBAR_WIDTH = 6;
@@ -211,13 +215,25 @@ export function TerminalPanel({
   const lastClearRequestIdRef = useRef(0);
   const previousSearchOpenRef = useRef(searchOpen);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [displaySession, setDisplaySession] = useState<string | null>(null);
+  const [displayOverrides, setDisplayOverrides] = useState<SessionDisplayOverrides | null>(null);
+  const display = resolveTerminalPresentation({ fontFamily, fontSize, cursorStyle, cursorBlink, theme }, sessionId, displayOverrides);
+  // The viewport, canvas gutters and host share the same scoped background token.
+  const displayStyle = displayOverrides?.sessionId === sessionId && displayOverrides.options.scheme
+    ? { ...style, "--mx-terminal": displayOverrides.options.scheme.theme.background } as CSSProperties
+    : style;
+  useEffect(() => {
+    if (!visible || displaySession !== sessionId) setDisplaySession(null);
+    if (sessionId) setDisplayOverrides((current) => current?.sessionId === sessionId ? current : null);
+  }, [displaySession, sessionId, visible]);
+
   const [listenersReady, setListenersReady] = useState(!hasTauriRuntime());
   const [contextMenuSelection, setContextMenuSelection] = useState("");
   const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
   const [savingScrollback, setSavingScrollback] = useState(false);
   const saveScrollbackInFlight = useRef(false);
-  const macroMenuSession = useRef<string | null>(null);
-  const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | "macro" | null>(null);
+  const contextMenuSession = useRef<string | null>(null);
+  const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | "macro" | "display" | null>(null);
   const lifecycleScope = connection && (connection.protocol ?? "ssh") === "ssh"
     ? `${tabId}\0${connection.id}`
     : null;
@@ -353,15 +369,15 @@ export function TerminalPanel({
 
     const terminal = new Terminal({
       allowProposedApi: true,
-      cursorBlink,
-      cursorStyle,
-      fontFamily,
-      fontSize,
+      cursorBlink: display.cursorBlink,
+      cursorStyle: display.cursorStyle,
+      fontFamily: display.fontFamily,
+      fontSize: display.fontSize,
       overviewRuler: {
         width: TERMINAL_SCROLLBAR_WIDTH,
       },
       scrollback: 8000,
-      theme: withTerminalChromeTheme(theme),
+      theme: withTerminalChromeTheme(display.theme),
       windowsPty: resolveWindowsPtyOption(initialWindowsPtyRef.current),
     });
     const fitAddon = new FitAddon();
@@ -440,7 +456,7 @@ export function TerminalPanel({
       return false;
     });
     const semanticHighlighter = createTerminalSemanticHighlighter(terminal, {
-      palette: getTerminalSemanticHighlightPalette(theme),
+      palette: getTerminalSemanticHighlightPalette(display.theme),
     });
     semanticHighlighterRef.current = semanticHighlighter;
     fitAndSyncTerminalSize(terminal, fitAddon, sessionIdRef.current, lastSyncedSizeRef);
@@ -797,47 +813,22 @@ export function TerminalPanel({
       return;
     }
 
-    terminal.options.theme = withTerminalChromeTheme(theme);
-    semanticHighlighterRef.current?.setPalette(getTerminalSemanticHighlightPalette(theme));
-  }, [theme]);
+    terminal.options.theme = withTerminalChromeTheme(display.theme);
+    semanticHighlighterRef.current?.setPalette(getTerminalSemanticHighlightPalette(display.theme));
+  }, [display.theme]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
-    if (!terminal || terminal.options.fontFamily === fontFamily) {
-      return;
+    if (!terminal) return;
+    const geometryChanged = terminal.options.fontFamily !== display.fontFamily || terminal.options.fontSize !== display.fontSize;
+    if (geometryChanged) {
+      terminal.options.fontFamily = display.fontFamily;
+      terminal.options.fontSize = display.fontSize;
+      fitAndSyncTerminalSize(terminal, fitAddonRef.current, sessionIdRef.current, lastSyncedSizeRef);
     }
-
-    terminal.options.fontFamily = fontFamily;
-    fitAndSyncTerminalSize(terminal, fitAddonRef.current, sessionIdRef.current, lastSyncedSizeRef);
-  }, [fontFamily]);
-
-  useEffect(() => {
-    const terminal = terminalRef.current;
-    if (!terminal || terminal.options.fontSize === fontSize) {
-      return;
-    }
-
-    terminal.options.fontSize = fontSize;
-    fitAndSyncTerminalSize(terminal, fitAddonRef.current, sessionIdRef.current, lastSyncedSizeRef);
-  }, [fontSize]);
-
-  useEffect(() => {
-    const terminal = terminalRef.current;
-    if (!terminal || terminal.options.cursorStyle === cursorStyle) {
-      return;
-    }
-
-    terminal.options.cursorStyle = cursorStyle;
-  }, [cursorStyle]);
-
-  useEffect(() => {
-    const terminal = terminalRef.current;
-    if (!terminal || terminal.options.cursorBlink === cursorBlink) {
-      return;
-    }
-
-    terminal.options.cursorBlink = cursorBlink;
-  }, [cursorBlink]);
+    terminal.options.cursorStyle = display.cursorStyle;
+    terminal.options.cursorBlink = display.cursorBlink;
+  }, [display.fontFamily, display.fontSize, display.cursorStyle, display.cursorBlink]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
@@ -1082,7 +1073,7 @@ export function TerminalPanel({
   }
 
   function openMacroFromMenu(mode: "record" | "review") {
-    const pinned = macroMenuSession.current;
+    const pinned = contextMenuSession.current;
     if (!onMacro || !pinned || pinned !== sessionIdRef.current) return;
     menuFocusDestination.current = "macro";
     onMacro(tabId, pinned, mode, () => {
@@ -1097,7 +1088,7 @@ export function TerminalPanel({
       }`}
       aria-label={t("terminal.aria", { title })}
       aria-hidden={!visible}
-      style={style}
+      style={displayStyle}
       onPointerDown={onPaneFocus}
     >
       {searchOpen ? (
@@ -1201,7 +1192,7 @@ export function TerminalPanel({
         onOpenChange={(open) => {
           if (open) {
             setContextMenuSelection(terminalRef.current?.getSelection() || "");
-            macroMenuSession.current = sessionIdRef.current;
+            contextMenuSession.current = sessionIdRef.current;
           }
         }}
       >
@@ -1291,6 +1282,15 @@ export function TerminalPanel({
                       <ClipboardList className="ui-icon" aria-hidden="true" />
                       <span>{t("terminal.menu.eventLog")}</span>
                     </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId}
+                      onSelect={() => {
+                        const pinned = contextMenuSession.current;
+                        if (!pinned || pinned !== sessionIdRef.current) return;
+                        menuFocusDestination.current = "display";
+                        setDisplaySession(pinned);
+                      }}>
+                      <Settings2 className="ui-icon" aria-hidden="true" />{t("terminal.display.menu")}
+                    </ContextMenu.Item>
                     {onMacro ? <>
                       <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
                         onSelect={() => openMacroFromMenu("record")}>
@@ -1326,6 +1326,22 @@ export function TerminalPanel({
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>
+      {visible && lifecycleScope && displaySession && sessionId === displaySession ? (
+        <Suspense fallback={<p className="terminal-menu-feedback" role="status">{t("terminal.display.loading")}</p>}>
+          <TerminalDisplayDialog key={displaySession} title={title}
+            value={displayOverrides?.sessionId === displaySession ? displayOverrides.options : {}}
+            onApply={(options) => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) {
+                setDisplayOverrides({ sessionId: displaySession, options });
+              }
+              setDisplaySession(null);
+            }}
+            onClose={() => setDisplaySession(null)}
+            onReturnFocus={() => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
+            }} />
+        </Suspense>
+      ) : null}
       {visible && lifecycleScope && openEventLogScope === lifecycleScope ? (
         <TerminalEventLogDialog
           entries={lifecycle?.scope === lifecycleScope ? lifecycle.entries : []}

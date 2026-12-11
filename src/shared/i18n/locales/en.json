@@ -2810,5 +2810,18 @@
   "macros.record.reason.sensitive": "Possible credential or authentication command was not sent. Recording stopped.",
   "macros.invalid.sensitive": "Remove commands that may contain sensitive values or request authentication.",
   "macros.reviewMenu": "Review and replay SSH macro…",
-  "macros.record.menu": "Record Command Sender macro…"
+  "macros.record.menu": "Record Command Sender macro…",
+  "terminal.display.menu": "Font and display for this pane…",
+  "terminal.display.title": "Current SSH pane display",
+  "terminal.display.scope": "Only affects {title} until this SSH session ends. Global settings are unchanged.",
+  "terminal.display.inherit": "Follow global settings",
+  "terminal.display.reset": "Reset all fields",
+  "terminal.display.apply": "Apply to this pane",
+  "terminal.display.colorScheme": "Terminal color scheme",
+  "terminal.display.on": "On",
+  "terminal.display.off": "Off",
+  "terminal.display.loading": "Loading display settings…",
+  "terminal.display.catalogLoading": "Loading color schemes…",
+  "terminal.display.catalogFailed": "Could not load color schemes. Other settings are still available.",
+  "terminal.display.retry": "Retry"
 }

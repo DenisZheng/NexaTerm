@@ -127,4 +127,10 @@ assertIncludes(
   "TerminalPanel must be lazy-loaded from WorkspaceShell.",
 );
 
+const terminalPanelSource = readFileSync("src/features/terminal/TerminalPanel.tsx", "utf8");
+const displayDialogSource = readFileSync("src/features/terminal/TerminalDisplayDialog.tsx", "utf8");
+assertNoRuntimeStaticImport(terminalPanelSource, "./TerminalDisplayDialog", "TerminalDisplayDialog");
+assertIncludes(terminalPanelSource, 'import("./TerminalDisplayDialog")', "Pane display settings must load on demand.");
+assertNoRuntimeStaticImport(displayDialogSource, "../settings/terminalColorSchemesData", "terminal color scheme catalog");
+
 console.log("startup module boundary source check passed");
