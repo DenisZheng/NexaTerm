@@ -59,6 +59,7 @@ import {
   sortRemoteFileEntries,
 } from "./remoteFilePaths";
 import type { RemoteFileEntry, RemoteFileEntryMetadata } from "./remoteFileTypes";
+import type { RemoteLocalTextCopyResult } from "./remoteFileLocalTextCopy";
 import {
   canApplyRemoteFileDirectoryResponse,
   currentRemoteFileFollowPolicy,
@@ -103,6 +104,7 @@ interface RemoteFilePanelProps {
   onDownloadEntries?: (entries: RemoteFileEntry[]) => void;
   onDownloadEntry?: (entry: RemoteFileEntry) => void;
   onOpenFile?: (entry: RemoteFileEntry) => void;
+  onOpenLocalTextCopy?: (entry: RemoteFileEntry) => Promise<RemoteLocalTextCopyResult>;
   onRenameEntry?: (entry: RemoteFileEntry) => void;
   onShowProperties?: (entry: RemoteFileEntry) => void;
   onToolChange?: (tool: RemoteFileTool) => void;
@@ -231,6 +233,7 @@ function RemoteFilePanelComponent({
   onDownloadEntries,
   onDownloadEntry,
   onOpenFile,
+  onOpenLocalTextCopy,
   onRenameEntry,
   onShowProperties,
   onToolChange,
@@ -290,6 +293,8 @@ function RemoteFilePanelComponent({
   const [visibleLoadingPath, setVisibleLoadingPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pathInsertionError, setPathInsertionError] = useState<string | null>(null);
+  const [localTextCopyPending, setLocalTextCopyPending] = useState(false);
+  const [localTextCopyNotice, setLocalTextCopyNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [pathInsertion, setPathInsertion] = useState<{ path: string; invoke: InsertTerminalPath } | null>(null);
   const [pendingRevealScrollPath, setPendingRevealScrollPath] = useState<string | null>(null);
   const [selectedEntriesByPath, setSelectedEntriesByPath] = useState<Record<string, RemoteFileEntry>>({});
@@ -586,6 +591,8 @@ function RemoteFilePanelComponent({
               <>
                 {error ? <p className="file-panel-error">{error}</p> : null}
                 {pathInsertionError ? <p className="file-panel-error" role="alert">{pathInsertionError}</p> : null}
+                {localTextCopyPending ? <p className="remote-file-empty-row" role="status">{t("files.panel.localTextCopy.pending")}</p> : null}
+                {localTextCopyNotice ? <p className={localTextCopyNotice.error ? "file-panel-error" : "remote-file-empty-row"} role={localTextCopyNotice.error ? "alert" : "status"}>{localTextCopyNotice.text}</p> : null}
                 {!fileTreeReady ? (
                   <div
                     className={`file-list ${effectiveDropTargetPath === activeDirectoryPath ? "is-drop-target" : ""}`}
@@ -1191,6 +1198,25 @@ function RemoteFilePanelComponent({
     );
   }
 
+  async function openLocalTextCopy(entry: RemoteFileEntry) {
+    if (!onOpenLocalTextCopy || localTextCopyPending || entry.type !== "file") return;
+    setLocalTextCopyPending(true);
+    setLocalTextCopyNotice(null);
+    try {
+      const result = await onOpenLocalTextCopy(entry);
+      if (result.status === "cancelled") return;
+      const hasLocalPath = "local_path" in result;
+      setLocalTextCopyNotice({
+        text: t(`files.panel.localTextCopy.${result.status}`, hasLocalPath ? { path: result.local_path } : undefined),
+        error: result.status !== "opened",
+      });
+    } catch (error) {
+      setLocalTextCopyNotice({ text: formatError(error), error: true });
+    } finally {
+      setLocalTextCopyPending(false);
+    }
+  }
+
   function renderFileMenu(entry: RemoteFileEntry) {
     const parentPath = remotePathParent(entry.path);
     const menuEntries = selectionMenuEntries(entry);
@@ -1204,6 +1230,12 @@ function RemoteFilePanelComponent({
           <FileText className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.open")}
         </ContextMenu.Item>
+        {onOpenLocalTextCopy && entry.type === "file" ? (
+          <ContextMenu.Item className="context-menu-item" disabled={localTextCopyPending} onSelect={() => void openLocalTextCopy(entry)}>
+            <FileText className="ui-icon" aria-hidden="true" />
+            {t("files.panel.action.openLocalTextCopy")}
+          </ContextMenu.Item>
+        ) : null}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onDownloadEntry?.(entry)}>
           <Download className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.download")}

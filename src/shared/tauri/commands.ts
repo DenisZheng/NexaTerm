@@ -1172,6 +1172,14 @@ export function remoteFileRead(connectionId: string, path: string) {
   });
 }
 
+export type LocalTextCopyResult =
+  | { status: "cancelled" }
+  | { status: "opened" | "saved_not_opened"; local_path: string };
+
+export function remoteFileOpenLocalTextCopy(text: string, dialogTitle: string, filterLabel: string) {
+  return invoke<LocalTextCopyResult>("remote_file_open_local_text_copy", { text, dialogTitle, filterLabel });
+}
+
 export function remoteFileWrite({
   connectionId,
   content,
