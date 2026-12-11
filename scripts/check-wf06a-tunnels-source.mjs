@@ -9,6 +9,7 @@ const types = readFileSync(new URL("../src/features/tunnels/tunnelTypes.ts", imp
 const registry = readFileSync(new URL("../src/features/shortcuts/actionRegistry.ts", import.meta.url), "utf8");
 const presentation = readFileSync(new URL("../src/features/shortcuts/actionPresentation.ts", import.meta.url), "utf8");
 const shell = readFileSync(new URL("../src/features/layout/WorkspaceShell.tsx", import.meta.url), "utf8");
+const toolbox = readFileSync(new URL("../src/features/tools/DockerToolPanel.tsx", import.meta.url), "utf8");
 const backend = readFileSync(new URL("../src-tauri/src/tunnels.rs", import.meta.url), "utf8");
 const fixtureTest = readFileSync(new URL("../src-tauri/src/tunnels/fixture_tests.rs", import.meta.url), "utf8");
 const fixtureOrchestrator = readFileSync(new URL("../tests/fixtures/fixtures.mjs", import.meta.url), "utf8");
@@ -32,6 +33,9 @@ if (!presentation.includes('"tools.tunnels": { group: "tools"') ||
 }
 if (/\{ id: "tools\.tunnels", priority:/.test(presentation)) {
   throw new Error("WF-06A must not add a third Tunnels entry in the global toolbar.");
+}
+if (/\bTunnelPanel\b|docker\.toolbox\.tunnels/.test(toolbox)) {
+  throw new Error("WF-06A must not expose a duplicate Tunnels panel inside the toolbox.");
 }
 for (const needle of [
   '"local"',

@@ -17,7 +17,7 @@
   "actionBar.action.tools": "显示或隐藏工具面板",
   "actionBar.action.newTerminal": "新建终端标签",
   "actionBar.action.closeInstance": "关闭当前实例",
-  "actionBar.action.closePane": "关闭当前 pane",
+  "actionBar.action.closePane": "关闭当前分屏",
   "actionBar.action.closeGroup": "关闭整个分屏组",
   "actionBar.action.splitRight": "向右分屏",
   "actionBar.action.splitDown": "向下分屏",

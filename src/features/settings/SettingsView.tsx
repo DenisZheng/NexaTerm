@@ -274,7 +274,7 @@ export function SettingsView({
         <div className="settings-sidebar-foot">{t("settings.autoSave")}</div>
       </aside>
 
-      <div className="settings-content">
+      <main className="settings-content">
         {activeSection === "basic" ? (
           <BasicSettingsSection
             appUpdate={appUpdate}
@@ -343,7 +343,7 @@ export function SettingsView({
             onUpdate={onUpdateTerminalTheme}
           />
         ) : null}
-      </div>
+      </main>
     </section>
   );
 }
@@ -1599,6 +1599,18 @@ function McpSettingsSection({ connections }: { connections: ConnectionProfile[] 
                 role="tab"
                 aria-controls={`mcp-config-panel-${tab.id}`}
                 aria-selected={tab.id === activeConfigTab}
+                tabIndex={tab.id === activeConfigTab ? 0 : -1}
+                onKeyDown={(event) => {
+                  const current = configTabs.findIndex((entry) => entry.id === tab.id);
+                  const direction = getComputedStyle(event.currentTarget).direction === "rtl" ? -1 : 1;
+                  const offset = event.key === "ArrowRight" ? direction : event.key === "ArrowLeft" ? -direction : 0;
+                  const next = event.key === "Home" ? configTabs[0] : event.key === "End" ? configTabs[configTabs.length - 1] :
+                    offset ? configTabs[(current + offset + configTabs.length) % configTabs.length] : undefined;
+                  if (!next) return;
+                  event.preventDefault();
+                  setActiveConfigTab(next.id);
+                  event.currentTarget.parentElement?.querySelector<HTMLElement>(`#mcp-config-tab-${next.id}`)?.focus();
+                }}
                 onClick={() => setActiveConfigTab(tab.id)}
               >
                 <span>{tab.label}</span>
@@ -1618,13 +1630,18 @@ function McpSettingsSection({ connections }: { connections: ConnectionProfile[] 
             <Check className="ui-icon" aria-hidden="true" />
             <span>{activeConfig.copied ? t("settings.mcp.copied") : t("settings.mcp.config.copy")}</span>
           </button>
-          <pre
-            id={`mcp-config-panel-${activeConfig.id}`}
-            role="tabpanel"
-            aria-labelledby={`mcp-config-tab-${activeConfig.id}`}
-          >
-            {activeConfig.snippet}
-          </pre>
+          {configTabs.map((tab) => (
+            <pre
+              key={tab.id}
+              id={`mcp-config-panel-${tab.id}`}
+              role="tabpanel"
+              aria-labelledby={`mcp-config-tab-${tab.id}`}
+              hidden={tab.id !== activeConfigTab}
+              tabIndex={0}
+            >
+              {tab.id === activeConfigTab ? activeConfig.snippet : null}
+            </pre>
+          ))}
         </div>
 
         {!desktopRuntime ? (
