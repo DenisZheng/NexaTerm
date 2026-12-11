@@ -11192,6 +11192,23 @@ button {
   color: #d1d5db;
 }
 
+/* Export feedback stays outside the xterm buffer and does not reflow the PTY. */
+.terminal-menu-feedback {
+  position: absolute;
+  z-index: 3;
+  inset-inline-end: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--mx-line);
+  border-radius: 6px;
+  background: var(--mx-panel);
+  color: var(--mx-text);
+  font-size: 12px;
+  pointer-events: none;
+}
+
 .terminal-panel.is-hidden {
   visibility: hidden;
   pointer-events: none;
@@ -19007,4 +19024,49 @@ body[data-platform="macos"][data-theme-mode="dark"] .ui-tooltip-arrow {
 .batch-connect-status-actions .ui-icon {
   width: 13px;
   height: 13px;
+}
+
+.remote-file-compare-dialog {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  z-index: 23;
+  transform: translate(-50%, -50%);
+  width: min(1100px, calc(100vw - 48px));
+  height: min(680px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--mx-line);
+  border-radius: 8px;
+  background: var(--mx-panel);
+  color: var(--mx-text);
+  box-shadow: var(--mx-glass-shadow);
+}
+
+.remote-file-compare-dialog .dialog-subtitle {
+  overflow-wrap: anywhere;
+  color: var(--mx-muted);
+}
+
+.remote-file-compare-labels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  padding: 6px 12px;
+  color: var(--mx-muted);
+  border-block: 1px solid var(--mx-line);
+}
+
+.remote-file-compare-host {
+  min-height: 0;
+  flex: 1;
+}
+
+.remote-file-compare-message {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--mx-muted);
+}
+
+.remote-file-compare-message[role="alert"] {
+  color: var(--mx-danger);
 }

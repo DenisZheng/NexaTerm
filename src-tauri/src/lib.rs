@@ -169,6 +169,7 @@ pub fn run() {
             temporary_connections::temporary_connection_terminal_connect,
             temporary_connections::temporary_connection_release,
             commands::terminal_write,
+            terminal::scrollback::terminal_scrollback_save,
             commands::terminal_resize,
             commands::terminal_close,
             commands::get_supported_window_materials,

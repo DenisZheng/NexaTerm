@@ -1,3 +1,4 @@
+import { terminalPathInsertion } from "../terminal/terminalPathInsertion";
 import { useConnectionGroups } from "../connections/useConnectionGroups";
 import {
   lazy,
@@ -2940,6 +2941,14 @@ export function WorkspaceShell() {
     setLeftPaneCollapsed(false);
     setWorkspaceSidebarView("files");
     triggerRemoteFileLocate(tab.connectionId, remotePathParent(tab.path));
+  }
+
+  async function readRemoteFileComparison(tabId: string) {
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
+    const connection = tab ? connectionById.get(tab.connectionId) : null;
+    if (!tab || !connection) throw new Error(tr("workspace.transfer.connectionMissing"));
+    if (!hasTauriRuntime()) return previewRemoteFileRead(connection, tab.path).content;
+    return (await remoteFileRead(connection.id, tab.path)).content;
   }
 
   async function loadRemoteFileTab(connection: ConnectionProfile, path: string, tabId: string) {
@@ -8390,6 +8399,7 @@ export function WorkspaceShell() {
                 transferOwnerInstanceId={`ssh:${workspaceSidebarFileContext.tabId}`}
                 transferPanel={<RemoteFileTransferPanel queuePaused={queuePaused} onPauseQueue={pauseQueue} onResumeQueue={resumeQueue} onCancel={requestCancelTransfer} onCopyPath={copyRemotePath} onRemove={removeRemoteFileTransfer} onRetry={retryRemoteFileTransfer} onOpenLocalPath={openLocalTransferPath} onRevealLocalPath={revealLocalTransferPath} />}
                 onCopyPath={copyRemotePath} onCreateDirectory={requestCreateRemoteDirectory} onCreateFile={requestCreateRemoteFile}
+                capturePathInsertion={() => terminalPathInsertion.capture(workspaceSidebarFileContext.tabId)}
                 onDeleteEntries={requestDeleteRemoteEntries} onDeleteEntry={requestDeleteRemoteEntry} onDownloadEntries={downloadRemoteFiles} onDownloadEntry={downloadRemoteFile}
                 onOpenFile={openRemoteFile} onRenameEntry={requestRenameRemoteEntry} onShowProperties={showRemoteFileProperties}
                 onUploadDirectory={uploadRemoteDirectory} onUploadFile={uploadRemoteFile} onUploadItems={uploadRemoteItems}
@@ -8505,6 +8515,7 @@ export function WorkspaceShell() {
                           onDiscard={discardRemoteFileChanges}
                           onLocateFolder={locateRemoteFileFolder}
                           onReload={reloadRemoteFile}
+                          onReadRemoteForComparison={readRemoteFileComparison}
                           onSave={saveRemoteFile}
                           onSaveAs={remoteFileSaveAsController.request}
                         />
@@ -8738,6 +8749,7 @@ export function WorkspaceShell() {
                           onDiscard={discardRemoteFileChanges}
                           onLocateFolder={locateRemoteFileFolder}
                           onReload={reloadRemoteFile}
+                          onReadRemoteForComparison={readRemoteFileComparison}
                           onSave={saveRemoteFile}
                           onSaveAs={remoteFileSaveAsController.request}
                         />
@@ -8816,6 +8828,7 @@ export function WorkspaceShell() {
                           onPromptDirectorySnapshotChange={updateTerminalPromptDirectorySnapshotReader}
                           onRecentOutput={appendTerminalRecentOutput}
                           onSearchClose={closeTerminalSearch}
+                          onSearchOpen={toggleTerminalSearch}
                           onSearchCaseSensitiveToggle={toggleTerminalSearchCaseSensitive}
                           onSearchQueryChange={updateTerminalSearchQuery}
                           onSendSelectionToAi={sendTerminalSelectionToAi}

@@ -810,6 +810,10 @@ export function terminalWrite(sessionId: string, data: string) {
   });
 }
 
+export function terminalScrollbackSave(text: string, dialogTitle: string, filterLabel: string) {
+  return invoke<boolean>("terminal_scrollback_save", { text, dialogTitle, filterLabel });
+}
+
 export function terminalResize(sessionId: string, cols: number, rows: number) {
   return invoke<void>("terminal_resize", {
     request: {

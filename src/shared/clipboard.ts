@@ -27,13 +27,13 @@ async function readTextViaTauri(): Promise<string | null> {
 
 export async function copyTextToClipboard(text: string) {
   if (await writeTextViaTauri(text)) {
-    return;
+    return true;
   }
 
   if (navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
-      return;
+      return true;
     } catch {
       // Fall back to execCommand below when the browser denies async clipboard writes.
     }
@@ -46,8 +46,11 @@ export async function copyTextToClipboard(text: string) {
   document.body.appendChild(textArea);
   textArea.focus();
   textArea.select();
-  document.execCommand("copy");
-  document.body.removeChild(textArea);
+  try {
+    return document.execCommand("copy");
+  } finally {
+    textArea.remove();
+  }
 }
 
 /**
