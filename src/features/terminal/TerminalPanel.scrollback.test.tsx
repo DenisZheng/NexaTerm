@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   write: vi.fn(),
   searchOpen: vi.fn(),
   macroOpen: vi.fn(),
+  connect: vi.fn(),
+  paneOptions: new Map<string, Record<string, unknown>>(),
   selectAll: vi.fn(),
   closeListeners: new Set<(event: TerminalStateChangedEvent) => void>(),
 }));
@@ -24,12 +26,12 @@ vi.mock("@xterm/xterm", () => ({
       length: 1,
       getLine: () => ({ isWrapped: false, translateToString: () => this.text }),
     } };
-    readonly options = {};
+    constructor(readonly options: Record<string, unknown>) {}
     readonly unicode = {};
     readonly cols = 80;
     readonly rows = 24;
     readonly element = null;
-    open(host: HTMLElement) { host.setAttribute("data-testid", this.text); }
+    open(host: HTMLElement) { host.setAttribute("data-testid", this.text); mocks.paneOptions.set(this.text, this.options); }
     getSelection() { return "tiny"; }
     selectAll = mocks.selectAll;
     loadAddon() {}
@@ -63,8 +65,8 @@ vi.mock("../../shared/clipboard", () => ({
 }));
 vi.mock("../../shared/tauri/runtime", () => ({ hasTauriRuntime: () => true }));
 vi.mock("../../shared/tauri/commands", () => ({
-  terminalScrollbackSave: mocks.save, terminalWrite: mocks.write, terminalClose: vi.fn(),
-  terminalConnect: vi.fn(), terminalResize: async () => {},
+  terminalScrollbackSave: mocks.save, terminalWrite: mocks.write, terminalClose: vi.fn(async () => {}),
+  terminalConnect: mocks.connect, terminalResize: async () => {},
 }));
 vi.mock("../../shared/tauri/events", () => ({
   listenTerminalConnectProgress: async () => () => {},
@@ -99,12 +101,53 @@ function openMenuFor(pane: "pane-A 中文" | "pane-B separate") {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.nextPane = 0;
+  mocks.paneOptions.clear();
   mocks.closeListeners.clear();
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("SSH terminal scrollback context actions", () => {
+  it("applies display changes only to B, discards cancellation, and restores defaults on reconnect", async () => {
+    mocks.connect.mockResolvedValue("B-replacement");
+    twoPanes();
+    const showB = async () => {
+      fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.display.menu"));
+      return within(await screen.findByRole("dialog", { name: "terminal.display.title" }));
+    };
+    let dialog = await showB();
+    fireEvent.click(dialog.getByRole("button", { name: "settings.appearance.terminalFontSize.title" }));
+    fireEvent.click(await screen.findByRole("option", { name: "24" }));
+    expect(mocks.paneOptions.get("pane-B separate")?.fontSize).toBe(14);
+    fireEvent.click(dialog.getByRole("button", { name: "common.cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    dialog = await showB();
+    fireEvent.click(dialog.getByRole("button", { name: "settings.appearance.terminalFontSize.title" }));
+    fireEvent.click(await screen.findByRole("option", { name: "24" }));
+    fireEvent.click(dialog.getByRole("button", { name: "settings.localTerminal.blink.title" }));
+    fireEvent.click(await screen.findByRole("option", { name: "terminal.display.off" }));
+    const color = dialog.getByRole<HTMLButtonElement>("button", { name: "terminal.display.colorScheme" });
+    await waitFor(() => expect(color.disabled).toBe(false));
+    fireEvent.click(color);
+    fireEvent.change(await screen.findByRole("searchbox"), { target: { value: "iTerm2 Solarized Light" } });
+    fireEvent.click(await screen.findByRole("option", { name: "iTerm2 Solarized Light" }));
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.display.apply" }));
+    const background = (pane: string) => screen.getByTestId(pane).closest<HTMLElement>(".terminal-panel")
+      ?.style.getPropertyValue("--mx-terminal");
+    expect(background("pane-B separate")).toBe("#FDF6E3");
+    expect(background("pane-A 中文")).toBe("");
+    expect(mocks.paneOptions.get("pane-B separate")).toMatchObject({ fontSize: 24, cursorBlink: false });
+    expect(mocks.paneOptions.get("pane-A 中文")).toMatchObject({ fontSize: 14, cursorBlink: true });
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.menu.reconnect"));
+    await waitFor(() => expect(mocks.connect).toHaveBeenCalledOnce());
+    expect(mocks.paneOptions.get("pane-B separate")).toMatchObject({ fontSize: 14, cursorBlink: true });
+    await waitFor(() => expect(background("pane-B separate")).toBe(""));
+    expect(mocks.paneOptions.get("pane-A 中文")).toMatchObject({ fontSize: 14, cursorBlink: true });
+  });
+
   it("opens the macro confirmation for the originating pane without a PTY write", () => {
     twoPanes();
     fireEvent.click(openMenuFor("pane-B separate").getByText("macros.record.menu"));
