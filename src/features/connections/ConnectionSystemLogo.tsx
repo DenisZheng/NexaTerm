@@ -111,6 +111,7 @@ export function ConnectionSystemLogo({
     <span
       className={compact ? `os-logo ${resolvedKind} compact` : `os-logo ${resolvedKind}`}
       style={style}
+      role={decorative ? undefined : "img"}
       aria-hidden={decorative || undefined}
       aria-label={decorative ? undefined : label}
       data-system-kind={resolvedKind}

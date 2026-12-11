@@ -1436,37 +1436,37 @@ function FilePanelTabs({
   return (
     <nav className="tool-tabs" aria-label={t("rightPanel.tabsAria")}>
       {availableTools.includes("files") ? (
-        <button className={activeTool === "files" ? "active" : ""} type="button" onClick={() => onToolChange?.("files")}>
+        <button className={activeTool === "files" ? "active" : ""} type="button" aria-pressed={activeTool === "files"} onClick={() => onToolChange?.("files")}>
           <Folder className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.files")}
         </button>
       ) : null}
       {availableTools.includes("monitor") ? (
-        <button className={activeTool === "monitor" ? "active" : ""} type="button" onClick={() => onToolChange?.("monitor")}>
+        <button className={activeTool === "monitor" ? "active" : ""} type="button" aria-pressed={activeTool === "monitor"} onClick={() => onToolChange?.("monitor")}>
           <Activity className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.monitor")}
         </button>
       ) : null}
       {availableTools.includes("commands") ? (
-        <button className={activeTool === "commands" ? "active" : ""} type="button" onClick={() => onToolChange?.("commands")}>
+        <button className={activeTool === "commands" ? "active" : ""} type="button" aria-pressed={activeTool === "commands"} onClick={() => onToolChange?.("commands")}>
           <ListTree className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.commands")}
         </button>
       ) : null}
       {availableTools.includes("tools") ? (
-        <button className={activeTool === "tools" ? "active" : ""} type="button" onClick={() => onToolChange?.("tools")}>
+        <button className={activeTool === "tools" ? "active" : ""} type="button" aria-pressed={activeTool === "tools"} onClick={() => onToolChange?.("tools")}>
           <Wrench className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.tools")}
         </button>
       ) : null}
       {availableTools.includes("tunnels") ? (
-        <button className={activeTool === "tunnels" ? "active" : ""} type="button" onClick={() => onToolChange?.("tunnels")}>
+        <button className={activeTool === "tunnels" ? "active" : ""} type="button" aria-pressed={activeTool === "tunnels"} onClick={() => onToolChange?.("tunnels")}>
           <Network className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.tunnels")}
         </button>
       ) : null}
       {availableTools.includes("ai") ? (
-        <button className={activeTool === "ai" ? "active" : ""} type="button" onClick={() => onToolChange?.("ai")}>
+        <button className={activeTool === "ai" ? "active" : ""} type="button" aria-pressed={activeTool === "ai"} onClick={() => onToolChange?.("ai")}>
           <Bot className="ui-icon" aria-hidden="true" />
           AI
         </button>

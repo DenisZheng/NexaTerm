@@ -5255,9 +5255,26 @@ button {
   border: 1px solid var(--mx-line);
   border-radius: 8px;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   background: var(--mx-panel);
+}
+
+.connection-table {
+  display: grid;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.connection-table > thead {
+  position: sticky;
+  z-index: 4;
+  top: 0;
+}
+
+.connection-table th {
+  font: inherit;
+  text-align: left;
 }
 
 .connection-board-body {
@@ -6420,7 +6437,7 @@ button {
   max-width: min(30vw, 220px);
   border-radius: 7px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 20px;
+  grid-template-columns: minmax(0, 1fr) 24px;
   align-items: center;
   color: var(--mx-muted);
   transition:
@@ -6466,8 +6483,8 @@ button {
   align-self: center;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -6483,6 +6500,7 @@ button {
 }
 
 .tab-shell:hover .tab-close,
+.tab-close:focus-visible,
 .tab-shell.active .tab-close {
   opacity: 1;
   pointer-events: auto;
@@ -6568,7 +6586,7 @@ button {
   height: 24px;
   border-radius: 6px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 20px;
+  grid-template-columns: minmax(0, 1fr) 24px;
   align-items: center;
   color: var(--mx-muted);
   transition:
@@ -6608,8 +6626,8 @@ button {
   align-self: center;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -6625,6 +6643,7 @@ button {
 }
 
 .subtab-shell:hover .subtab-close,
+.subtab-close:focus-visible,
 .subtab-shell.active .subtab-close {
   opacity: 1;
   pointer-events: auto;
@@ -11192,7 +11211,7 @@ button {
 .terminal-split-pane-frame.is-focused .terminal-split-pane-header {
   color: var(--mx-text);
   background: var(--mx-chrome-active);
-  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--mx-primary) 62%, var(--mx-line));
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--mx-primary) 78%, var(--mx-line));
 }
 
 .terminal-split-pane-order {
@@ -15391,6 +15410,10 @@ body[data-platform="macos"] .dialog-backdrop {
 .connection-dialog {
   width: min(620px, calc(100vw - 40px));
   max-height: min(760px, calc(100vh - 40px));
+}
+
+.connection-dialog-form {
+  max-height: inherit;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
 }
@@ -15458,7 +15481,7 @@ body[data-platform="macos"] .dialog-backdrop {
 
 .dialog-subtitle {
   margin: 0;
-  color: var(--mx-subtle);
+  color: var(--mx-muted);
   font-size: 12px;
   line-height: 1.5;
 }

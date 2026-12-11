@@ -769,11 +769,20 @@ export function ConnectionDialog({
         <Dialog.Portal>
           <Dialog.Overlay className="dialog-backdrop" />
           <Dialog.Content
-            asChild
+            className="connection-dialog"
+            onOpenAutoFocus={(event) => {
+              if (connection || duplicate) return;
+              const content = event.currentTarget as HTMLElement;
+              const firstRequired = content.querySelector<HTMLInputElement>("input[required]:not(:disabled)");
+              if (firstRequired) {
+                event.preventDefault();
+                firstRequired.focus();
+              }
+            }}
             onInteractOutside={(event) => event.preventDefault()}
             onPointerDownOutside={(event) => event.preventDefault()}
           >
-            <form className="connection-dialog" onSubmit={submit}>
+            <form className="connection-dialog-form" onSubmit={submit}>
               <header className="dialog-head">
                 <div className="dialog-title-group">
                   <Dialog.Title asChild>
