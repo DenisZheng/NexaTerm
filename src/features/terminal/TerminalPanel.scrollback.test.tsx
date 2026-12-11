@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   connect: vi.fn(),
   paneOptions: new Map<string, Record<string, unknown>>(),
   selectAll: vi.fn(),
+  liveInput: vi.fn(),
   closeListeners: new Set<(event: TerminalStateChangedEvent) => void>(),
 }));
 
@@ -88,7 +89,7 @@ function twoPanes() {
         <TerminalPanel
           key={name} active={name === "A"} visible autoConnect={false}
           tabId={name} initialSessionId={name} connection={connection}
-          fontFamily="Mono" fontSize={14} theme={{}} title={name}
+          fontFamily="Mono" fontSize={14} theme={{}} title={name} onUserInput={mocks.liveInput}
           onStatusChange={() => {}} onSearchOpen={mocks.searchOpen} onMacro={mocks.macroOpen}
         />
       ))}
@@ -165,6 +166,47 @@ describe("SSH terminal scrollback context actions", () => {
       session_id: "B", request_id: "B", state: "closed", exit_status: 0,
     })));
     expect(mocks.keywordUpdate).toHaveBeenLastCalledWith("pane-B separate", []);
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("sends an explicit special key exactly once to the originating pane, bypassing Live input", async () => {
+    mocks.write.mockResolvedValue(undefined);
+    twoPanes();
+    const showB = async () => {
+      await waitFor(() => expect(mocks.closeListeners.size).toBe(2));
+      fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.specialKeys.menu"));
+      return within(await screen.findByRole("dialog", { name: "terminal.specialKeys.title" }));
+    };
+    let dialog = await showB();
+    expect(dialog.getByRole<HTMLButtonElement>("button", { name: "terminal.specialKeys.send" }).disabled).toBe(true);
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.specialKeys.action" }));
+    fireEvent.click(await screen.findByRole("option", { name: "terminal.specialKeys.eof" }));
+    expect(dialog.getByRole("status").textContent).toBe("terminal.specialKeys.eofDetail");
+    expect(mocks.write).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole("button", { name: "common.cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    dialog = await showB();
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.specialKeys.action" }));
+    fireEvent.click(await screen.findByRole("option", { name: "terminal.specialKeys.interrupt" }));
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.specialKeys.send" }));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledExactlyOnceWith("B", "\x03"));
+    expect(mocks.liveInput).not.toHaveBeenCalled();
+  });
+
+  it("invalidates a selected special key when the originating session ends", async () => {
+    twoPanes();
+    await waitFor(() => expect(mocks.closeListeners.size).toBe(2));
+    fireEvent.click(openMenuFor("pane-B separate").getByText("terminal.specialKeys.menu"));
+    const dialog = within(await screen.findByRole("dialog", { name: "terminal.specialKeys.title" }));
+    fireEvent.click(dialog.getByRole("button", { name: "terminal.specialKeys.action" }));
+    fireEvent.click(await screen.findByRole("option", { name: "terminal.specialKeys.suspend" }));
+    await waitFor(() => expect(mocks.closeListeners.size).toBe(2));
+    act(() => mocks.closeListeners.forEach((listener) => listener({
+      session_id: "B", request_id: "B", state: "closed", exit_status: 0,
+    })));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(mocks.write).not.toHaveBeenCalled();
   });
 
