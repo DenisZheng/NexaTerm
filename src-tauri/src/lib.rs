@@ -18,6 +18,7 @@ mod events;
 mod known_hosts;
 mod legacy_webview_settings;
 mod local_files;
+mod local_text_copy;
 mod mobaxterm_import;
 pub mod mcp;
 mod network_tools;
@@ -63,6 +64,7 @@ pub fn run() {
         .manage(performance_probe::PerformanceProbeState::default())
         .manage(remote_files::RemoteFileManager::default())
         .manage(terminal::manager::TerminalManager::default())
+        .manage(terminal::session_log_runtime::SessionLogs::default())
         .manage(temporary_connections::TemporaryConnectionManager::default())
         .manage(rdp::RdpSessionManager::default())
         .manage(vnc::VncSessionManager::default())
@@ -170,13 +172,19 @@ pub fn run() {
             temporary_connections::temporary_connection_terminal_connect,
             temporary_connections::temporary_connection_release,
             commands::terminal_write,
+            terminal::scrollback::terminal_scrollback_save,
             commands::terminal_resize,
             commands::terminal_close,
+            terminal::session_log_runtime::terminal_log_start,
+            terminal::session_log_runtime::terminal_log_stop,
+            terminal::session_log_runtime::terminal_log_status,
             commands::get_supported_window_materials,
             commands::set_window_material,
             commands::remote_file_list,
             commands::remote_file_read,
+            local_text_copy::remote_file_open_local_text_copy,
             commands::remote_file_write,
+            commands::remote_file_save_as::remote_file_save_as,
             commands::remote_file_create_file,
             commands::remote_file_create_directory,
             commands::remote_file_rename,

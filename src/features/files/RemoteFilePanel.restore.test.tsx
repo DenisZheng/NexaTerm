@@ -139,3 +139,46 @@ describe("WF-07 Files 目录恢复", () => {
     expect(list?.contains(hint)).toBe(false);
   });
 });
+
+it("captures the single-terminal endpoint at context-menu open and surfaces stale failure", async () => {
+  mocks.list.mockResolvedValue([{ name: "fixture.txt", path: "/fixture.txt", type: "file" }]);
+  const captured = vi.fn(async (_path: string) => "stale" as const);
+  const replacement = vi.fn(async (_path: string) => "inserted" as const);
+  const capturePathInsertion = vi.fn().mockReturnValueOnce(captured).mockReturnValue(replacement);
+  render(<RemoteFilesView active connection={connection} stateKey="ssh-file-panel:path-insertion" capturePathInsertion={capturePathInsertion} />);
+  const row = await screen.findByRole("button", { name: "fixture.txt" });
+  fireEvent.contextMenu(row);
+  const insert = await screen.findByRole("menuitem", { name: "插入路径到终端（POSIX Shell）" });
+  fireEvent.click(insert);
+  expect(capturePathInsertion).toHaveBeenCalledOnce();
+  expect(captured).toHaveBeenCalledExactlyOnceWith("/fixture.txt");
+  expect(replacement).not.toHaveBeenCalled();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toMatch(/原 SSH 终端已不可用/);
+});
+
+it("offers a local-only text copy for single regular files and reports open failure after saving", async () => {
+  mocks.list.mockResolvedValue([
+    { name: "fixture.conf", path: "/fixture.conf", type: "file" },
+    { name: "linked.conf", path: "/linked.conf", type: "symlink" },
+  ]);
+  const open = vi.fn().mockResolvedValue({ status: "saved_not_opened", local_path: "C:\\temp\\copy.txt" });
+  render(<RemoteFilesView active connection={connection} stateKey="ssh-file-panel:local-text-copy" onOpenLocalTextCopy={open} />);
+  fireEvent.contextMenu(await screen.findByRole("button", { name: "linked.conf" }));
+  await screen.findByRole("menu");
+  expect(screen.queryByRole("menuitem", { name: /打开本地文本副本/ })).toBeNull();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+  fireEvent.contextMenu(await screen.findByRole("button", { name: "fixture.conf" }));
+  expect(await screen.findByRole("menuitem", { name: "打开" })).toBeDefined();
+  expect(screen.getByRole("menuitem", { name: "下载" })).toBeDefined();
+  expect(screen.getByRole("menuitem", { name: "与其他文件比较…" })).toBeDefined();
+  const submenu = await screen.findByRole("menuitem", { name: /打开本地文本副本/ });
+  expect(open).not.toHaveBeenCalled();
+  fireEvent.keyDown(submenu, { key: "ArrowRight" });
+  expect(await screen.findByRole("menuitem", { name: "记事本…" })).toBeDefined();
+  expect(await screen.findByRole("menuitem", { name: "Windows 默认文本程序…" })).toBeDefined();
+  fireEvent.click(await screen.findByRole("menuitem", { name: "选择 Windows 程序…" }));
+  expect(open).toHaveBeenCalledExactlyOnceWith({ name: "fixture.conf", path: "/fixture.conf", type: "file" }, "choose");
+  expect((await screen.findByRole("alert")).textContent).toContain("打开已取消或未能确认");
+});

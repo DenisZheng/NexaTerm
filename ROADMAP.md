@@ -48,6 +48,10 @@ PR #59 `feat(WF-09-02): add safe Save As and protect editor I/O` 是当前下一
 3. CI 通过后，使用新 HEAD 构建桌面应用，按 A/B 集中验收清单完成真实 GUI/SFTP 测试。
 4. 验收通过后更新证据、将 Draft 转 Ready for review，再合并；不自动发布。
 
+## 3.1 1.0 SSH 日常操作
+
+[Files、终端右键、内置编辑器实施与验收计划](docs/V1_SSH_CONTEXT_WORKFLOWS.md)。保留 Tauri + Monaco，分别验收各分片；#59 的保存/另存为、Windows 实机及 A15 仍按各自门槛。
+
 ## 4. 其他仍在进行的分支工作
 
 这些是独立开发栈，不是当前 Files 工作的直接替代，也不能把 stacked PR 当作可直接合入 main：

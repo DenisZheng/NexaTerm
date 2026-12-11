@@ -7,7 +7,9 @@ import type {
   Terminal,
 } from "@xterm/xterm";
 
-export type TerminalSemanticTokenKind = "url" | "ip" | "version" | "date" | "number";
+import { compileKeywordMatcher, type KeywordKind, type TerminalKeywordRule } from "./terminalKeywordRules";
+
+export type TerminalSemanticTokenKind = KeywordKind | "url" | "ip" | "version" | "date" | "number";
 
 export interface TerminalSemanticToken {
   end: number;
@@ -30,6 +32,7 @@ interface TokenMatcher {
 
 interface TerminalLineCell {
   defaultForeground: boolean;
+  defaultBackground: boolean;
   end: number;
   start: number;
   width: number;
@@ -88,6 +91,7 @@ const tokenMatchers: TokenMatcher[] = [
 ];
 
 const darkSemanticPalette: TerminalSemanticHighlightPalette = {
+  error: "#FCA5A5", warning: "#FCD34D", success: "#86EFAC",
   date: "#22C55E",
   ip: "#C084FC",
   number: "#38BDF8",
@@ -96,6 +100,7 @@ const darkSemanticPalette: TerminalSemanticHighlightPalette = {
 };
 
 const lightSemanticPalette: TerminalSemanticHighlightPalette = {
+  error: "#B91C1C", warning: "#854D0E", success: "#166534",
   date: "#15803D",
   ip: "#7C3AED",
   number: "#0284C7",
@@ -105,6 +110,7 @@ const lightSemanticPalette: TerminalSemanticHighlightPalette = {
 
 export interface TerminalSemanticHighlighter extends IDisposable {
   refresh: () => void;
+  setKeywordRules: (rules: readonly TerminalKeywordRule[]) => void;
   setPalette: (palette: TerminalSemanticHighlightPalette) => void;
 }
 
@@ -114,6 +120,7 @@ export function createTerminalSemanticHighlighter(
 ): TerminalSemanticHighlighter {
   const lineDecorations = new Map<number, DecoratedLine>();
   let activePalette = palette;
+  let matchKeywords: ReturnType<typeof compileKeywordMatcher>;
   let disposed = false;
   let refreshTimer: number | null = null;
 
@@ -159,7 +166,7 @@ export function createTerminalSemanticHighlighter(
     }
 
     const snapshot = readTerminalLineSnapshot(line, terminal.cols);
-    const ranges = findTerminalSemanticTokens(snapshot.text)
+    const ranges = findTerminalSemanticTokens(snapshot.text, matchKeywords)
       .map((token) => tokenToCellRange(token, snapshot))
       .filter((range): range is SemanticCellRange => Boolean(range));
     const signature = ranges
@@ -288,6 +295,11 @@ export function createTerminalSemanticHighlighter(
       clearDecorations();
     },
     refresh,
+    setKeywordRules: (rules) => {
+      matchKeywords = compileKeywordMatcher(rules);
+      clearDecorations();
+      refresh();
+    },
     setPalette: (palette) => {
       activePalette = palette;
       clearDecorations();
@@ -296,8 +308,10 @@ export function createTerminalSemanticHighlighter(
   };
 }
 
-export function findTerminalSemanticTokens(text: string): TerminalSemanticToken[] {
-  const matches: Array<TerminalSemanticToken & { priority: number }> = [];
+export function findTerminalSemanticTokens(
+  text: string, matchKeywords?: ReturnType<typeof compileKeywordMatcher>,
+): TerminalSemanticToken[] {
+  const matches: Array<TerminalSemanticToken & { priority: number }> = matchKeywords?.(text) ?? [];
 
   tokenMatchers.forEach((matcher) => {
     matcher.pattern.lastIndex = 0;
@@ -347,9 +361,15 @@ export function findTerminalSemanticTokens(text: string): TerminalSemanticToken[
 }
 
 export function getTerminalSemanticHighlightPalette(theme: ITheme): TerminalSemanticHighlightPalette {
-  return getColorLuminance(theme.background) >= 0.52
-    ? lightSemanticPalette
-    : darkSemanticPalette;
+  const background = getColorLuminance(theme.background);
+  const palette = background >= 0.52 ? lightSemanticPalette : darkSemanticPalette;
+  const severity = background >= 0.179 ? lightSemanticPalette : darkSemanticPalette;
+  const keywordColor = (kind: KeywordKind) => {
+    const luma = getColorLuminance(severity[kind]);
+    if ((Math.max(luma, background) + 0.05) / (Math.min(luma, background) + 0.05) >= 4.5) return severity[kind];
+    return background >= 0.179 ? "#000000" : "#FFFFFF";
+  };
+  return { ...palette, error: keywordColor("error"), warning: keywordColor("warning"), success: keywordColor("success") };
 }
 
 export function trimTerminalSemanticTokenText(text: string) {
@@ -386,6 +406,7 @@ function readTerminalLineSnapshot(line: IBufferLine, cols: number): TerminalLine
     text += chars;
     cells.push({
       defaultForeground: cell.isFgDefault() && !cell.isInverse() && !cell.isInvisible(),
+      defaultBackground: cell.isBgDefault(),
       end: text.length,
       start,
       width: Math.max(1, cell.getWidth()),
@@ -404,10 +425,15 @@ function tokenToCellRange(
   token: TerminalSemanticToken,
   snapshot: TerminalLineSnapshot,
 ): SemanticCellRange | null {
-  const firstCellIndex = snapshot.cells.findIndex((cell) => cell.end > token.start);
-  if (firstCellIndex < 0) {
-    return null;
+  let left = 0;
+  let right = snapshot.cells.length;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (snapshot.cells[mid].end <= token.start) left = mid + 1;
+    else right = mid;
   }
+  const firstCellIndex = left;
+  if (firstCellIndex === snapshot.cells.length) return null;
 
   let lastCellIndex = firstCellIndex;
   for (let index = firstCellIndex; index < snapshot.cells.length; index += 1) {
@@ -418,13 +444,14 @@ function tokenToCellRange(
     lastCellIndex = index;
   }
 
-  const cells = snapshot.cells.slice(firstCellIndex, lastCellIndex + 1);
-  if (cells.length === 0 || cells.some((cell) => !cell.defaultForeground)) {
-    return null;
+  const isKeyword = token.kind === "error" || token.kind === "warning" || token.kind === "success";
+  for (let index = firstCellIndex; index <= lastCellIndex; index++) {
+    const cell = snapshot.cells[index];
+    if (!cell.defaultForeground || (isKeyword && !cell.defaultBackground)) return null;
   }
-
-  const firstCell = cells[0];
-  const lastCell = cells[cells.length - 1];
+  const firstCell = snapshot.cells[firstCellIndex];
+  const lastCell = snapshot.cells[lastCellIndex];
+  if (isKeyword && (firstCell.start !== token.start || lastCell.end !== token.end)) return null;
   return {
     kind: token.kind,
     width: Math.max(1, (lastCell.x + lastCell.width) - firstCell.x),

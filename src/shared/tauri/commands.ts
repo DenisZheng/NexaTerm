@@ -88,6 +88,7 @@ import type {
   RemoteFileDownloadTargetCheckResult,
   RemoteFileEntry,
   RemoteFileEntryMetadata,
+  RemoteFileSaveAsInput,
   RemoteFileArchiveUploadInput,
   RemoteFileArchiveUploadLocalInput,
   RemoteFileArchiveUploadResult,
@@ -809,6 +810,10 @@ export function terminalWrite(sessionId: string, data: string) {
   });
 }
 
+export function terminalScrollbackSave(text: string, dialogTitle: string, filterLabel: string) {
+  return invoke<boolean>("terminal_scrollback_save", { text, dialogTitle, filterLabel });
+}
+
 export function terminalResize(sessionId: string, cols: number, rows: number) {
   return invoke<void>("terminal_resize", {
     request: {
@@ -817,6 +822,22 @@ export function terminalResize(sessionId: string, cols: number, rows: number) {
       session_id: sessionId,
     },
   });
+}
+
+export interface TerminalLogStatus {
+  capture_id: string;
+  state: "starting" | "recording" | "stopping" | "stopped" | "limit_reached" | "overflow" | "failed" | "invalid_encoding";
+  bytes_written: number;
+}
+
+export function terminalLogStart(sessionId: string, path: string) {
+  return invoke<TerminalLogStatus>("terminal_log_start", { sessionId, path, acknowledged: true });
+}
+export function terminalLogStatus(sessionId: string) {
+  return invoke<TerminalLogStatus | null>("terminal_log_status", { sessionId });
+}
+export function terminalLogStop(sessionId: string, captureId: string) {
+  return invoke<TerminalLogStatus | null>("terminal_log_stop", { sessionId, captureId });
 }
 
 export function terminalClose(sessionId: string) {
@@ -1167,6 +1188,16 @@ export function remoteFileRead(connectionId: string, path: string) {
   });
 }
 
+export type LocalTextCopyResult =
+  | { status: "cancelled" }
+  | { status: "opened" | "saved_not_opened"; local_path: string };
+
+export type LocalTextCopyApp = "notepad" | "associated" | "choose";
+
+export function remoteFileOpenLocalTextCopy(text: string, dialogTitle: string, filterLabel: string, app: LocalTextCopyApp) {
+  return invoke<LocalTextCopyResult>("remote_file_open_local_text_copy", { text, dialogTitle, filterLabel, app });
+}
+
 export function remoteFileWrite({
   connectionId,
   content,
@@ -1184,6 +1215,12 @@ export function remoteFileWrite({
       overwrite,
       path,
     },
+  });
+}
+
+export function remoteFileSaveAs({ connectionId, content, path }: RemoteFileSaveAsInput) {
+  return invoke<RemoteFileWriteResult>("remote_file_save_as", {
+    request: { connection_id: connectionId, content, path },
   });
 }
 

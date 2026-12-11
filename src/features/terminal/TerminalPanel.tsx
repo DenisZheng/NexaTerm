@@ -7,16 +7,24 @@ import * as ContextMenu from "@radix-ui/react-context-menu";
 import {
   Bot,
   CaseSensitive,
+  Circle,
+  ListVideo,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
   Copy,
+  ClipboardList,
+  Download,
+  FileText,
   RefreshCw,
   ScanText,
+  Settings2,
+  Highlighter,
+  Keyboard,
   Search,
   X,
 } from "lucide-react";
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, type CSSProperties, useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
 
 import { useI18n, t as currentT } from "../../shared/i18n";
@@ -25,6 +33,7 @@ import {
   terminalClose,
   terminalConnect,
   terminalResize,
+  terminalScrollbackSave,
   terminalWrite,
 } from "../../shared/tauri/commands";
 import { copyTextToClipboard, readTextFromClipboard } from "../../shared/clipboard";
@@ -42,6 +51,10 @@ import {
 } from "./terminalInputDirectory";
 import { promptSnapshotLinesToDirectory } from "./terminalPromptDirectory";
 import { matchesTerminalEvent } from "./terminalEventScope";
+import { TerminalEventLogDialog } from "./TerminalEventLogDialog";
+import { appendTerminalLifecycleEvent, type TerminalLifecycleEvent, type TerminalLifecycleEventKind } from "./terminalEventLog";
+import { terminalPathInsertion } from "./terminalPathInsertion";
+import { snapshotTerminalScrollback } from "./terminalScrollback";
 import {
   createTerminalSemanticHighlighter,
   getTerminalSemanticHighlightPalette,
@@ -54,6 +67,17 @@ import {
 } from "./terminalOutputFlow";
 import { Tooltip } from "../../shared/ui/Tooltip";
 import type { TerminalCursorStyle } from "../settings/settingsTypes";
+
+import { resolveTerminalPresentation, type SessionDisplayOverrides } from "./terminalDisplayOverrides";
+
+import { sshSpecialKeys, type SshSpecialKey } from "./terminalSpecialKeys";
+import type { TerminalKeywordRule } from "./terminalKeywordRules";
+
+const TerminalSpecialKeysDialog = lazy(() => import("./TerminalSpecialKeysDialog").then((m) => ({ default: m.TerminalSpecialKeysDialog })));
+const TerminalKeywordDialog = lazy(() => import("./TerminalKeywordDialog").then((m) => ({ default: m.TerminalKeywordDialog })));
+const noKeywordRules: readonly TerminalKeywordRule[] = [];
+const TerminalDisplayDialog = lazy(async () => ({ default: (await import("./TerminalDisplayDialog")).TerminalDisplayDialog }));
+const TerminalLogControls = lazy(() => import("./TerminalLogControls").then((module) => ({ default: module.TerminalLogControls })));
 
 const TERMINAL_SCROLLBAR_WIDTH = 6;
 const STARTUP_OUTPUT_BUFFER_MS = 250;
@@ -90,6 +114,7 @@ interface TerminalPanelProps {
   initialSessionId: string;
   layoutRevision?: number;
   onPaneFocus?: () => void;
+  onMacro?: (tabId: string, sessionId: string, mode: "record" | "review", returnFocus: () => void) => void;
   searchCaseSensitive?: boolean;
   searchNavigationRequest?: TerminalSearchNavigationRequest | null;
   searchOpen?: boolean;
@@ -108,6 +133,7 @@ interface TerminalPanelProps {
   ) => void;
   onSearchCaseSensitiveToggle?: (tabId: string) => void;
   onSearchClose?: (tabId: string) => void;
+  onSearchOpen?: (tabId: string) => void;
   onSearchQueryChange?: (tabId: string, query: string) => void;
   onRecentOutput?: (tabId: string, output: string) => void;
   onSendSelectionToAi?: (tabId: string, selectedText: string) => void;
@@ -135,8 +161,10 @@ export function TerminalPanel({
   onCurrentDirectoryChange,
   onPromptDirectorySnapshotChange,
   onPaneFocus,
+  onMacro,
   onRecentOutput,
   onSearchClose,
+  onSearchOpen,
   onSearchCaseSensitiveToggle,
   onSearchQueryChange,
   onSendSelectionToAi,
@@ -195,8 +223,74 @@ export function TerminalPanel({
   const lastClearRequestIdRef = useRef(0);
   const previousSearchOpenRef = useRef(searchOpen);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [displaySession, setDisplaySession] = useState<string | null>(null);
+  const [displayMode, setDisplayMode] = useState<"display" | "keywords" | "specialKeys">("display");
+  const [keywords, setKeywords] = useState<{ sessionId: string; rules: readonly TerminalKeywordRule[] } | null>(null);
+  const activeKeywordRules = sessionId && keywords?.sessionId === sessionId ? keywords.rules : noKeywordRules;
+  useEffect(() => {
+    if (keywords && keywords.sessionId !== sessionId) setKeywords(null);
+  }, [keywords, sessionId]);
+  const [displayOverrides, setDisplayOverrides] = useState<SessionDisplayOverrides | null>(null);
+  const display = resolveTerminalPresentation({ fontFamily, fontSize, cursorStyle, cursorBlink, theme }, sessionId, displayOverrides);
+  // The viewport, canvas gutters and host share the same scoped background token.
+  const displayStyle = displayOverrides?.sessionId === sessionId && displayOverrides.options.scheme
+    ? { ...style, "--mx-terminal": displayOverrides.options.scheme.theme.background } as CSSProperties
+    : style;
+  useEffect(() => {
+    if (!visible || displaySession !== sessionId) setDisplaySession(null);
+    if (sessionId) setDisplayOverrides((current) => current?.sessionId === sessionId ? current : null);
+  }, [displaySession, sessionId, visible]);
+
   const [listenersReady, setListenersReady] = useState(!hasTauriRuntime());
   const [contextMenuSelection, setContextMenuSelection] = useState("");
+  const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
+  const [savingScrollback, setSavingScrollback] = useState(false);
+  const specialKeyInFlight = useRef(false);
+  const [sendingSpecialKey, setSendingSpecialKey] = useState(false);
+  const saveScrollbackInFlight = useRef(false);
+  const contextMenuSession = useRef<string | null>(null);
+  const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | "macro" | "display" | null>(null);
+  const lifecycleScope = connection && (connection.protocol ?? "ssh") === "ssh"
+    ? `${tabId}\0${connection.id}`
+    : null;
+  const [liveLogUsed, setLiveLogUsed] = useState(false);
+  const [liveLogScope, setLiveLogScope] = useState<string | null>(null);
+  const liveLogOpen = Boolean(visible && lifecycleScope && liveLogScope === lifecycleScope);
+  useEffect(() => {
+    if (!visible || (liveLogScope && liveLogScope !== lifecycleScope)) setLiveLogScope(null);
+  }, [visible, lifecycleScope, liveLogScope]);
+  const hasSshScrollbackActions = Boolean(lifecycleScope);
+  const lifecycleScopeRef = useRef(lifecycleScope);
+  lifecycleScopeRef.current = lifecycleScope;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const [openEventLogScope, setOpenEventLogScope] = useState<string | null>(null);
+  const [lifecycle, setLifecycle] = useState<{
+    scope: string;
+    entries: readonly TerminalLifecycleEvent[];
+  } | null>(null);
+
+  function recordLifecycle(kind: TerminalLifecycleEventKind, exitCode?: number | null) {
+    if (!lifecycleScope || lifecycleScopeRef.current !== lifecycleScope) return;
+    const at = Date.now();
+    setLifecycle((previous) => {
+      const existing = previous?.scope === lifecycleScope ? previous.entries : [];
+      const entries = appendTerminalLifecycleEvent(existing, kind, at, exitCode);
+      return previous?.entries === entries ? previous : { scope: lifecycleScope, entries };
+    });
+  }
+
+  useEffect(() => {
+    if (openEventLogScope && (!visible || openEventLogScope !== lifecycleScope)) {
+      setOpenEventLogScope(null);
+    }
+  }, [visible, lifecycleScope, openEventLogScope]);
+
+  useEffect(() => {
+    if (!menuFeedback) return;
+    const timeout = window.setTimeout(() => setMenuFeedback(null), 7000);
+    return () => window.clearTimeout(timeout);
+  }, [menuFeedback]);
   const [reconnecting, setReconnecting] = useState(false);
   const [searchResultLabel, setSearchResultLabel] = useState("");
   const [status, setStatus] = useState(connection ? "待连接" : "空闲");
@@ -243,6 +337,31 @@ export function TerminalPanel({
   }, [connection?.id, connection?.username]);
 
   useEffect(() => {
+    if (!hasTauriRuntime() || !connection || (connection.protocol ?? "ssh") !== "ssh") return;
+    return terminalPathInsertion.register(tabId, {
+      current: () => {
+        const terminal = terminalRef.current;
+        const sessionId = sessionIdRef.current;
+        if (!terminal || !sessionId || !listenersReadyRef.current || reconnectingRef.current || !activeRef.current) {
+          return null;
+        }
+        return {
+          sessionId,
+          bracketedPasteReady: terminal.buffer.active.type === "normal" && terminal.modes.bracketedPasteMode,
+          focus: () => terminal.focus(),
+        };
+      },
+      write: (sessionId, data) => {
+        // This scoped write bypasses onData. The next Enter must not log or
+        // infer a directory from an input buffer now missing the inserted path.
+        inputHistoryStateRef.current = { ...inputHistoryStateRef.current, dirty: true };
+        inputDirectoryStateRef.current = { ...inputDirectoryStateRef.current, dirty: true };
+        return terminalWrite(sessionId, data);
+      },
+    });
+  }, [connection?.id, connection?.protocol, tabId]);
+
+  useEffect(() => {
     if (!onPromptDirectorySnapshotChange) {
       return;
     }
@@ -266,15 +385,15 @@ export function TerminalPanel({
 
     const terminal = new Terminal({
       allowProposedApi: true,
-      cursorBlink,
-      cursorStyle,
-      fontFamily,
-      fontSize,
+      cursorBlink: display.cursorBlink,
+      cursorStyle: display.cursorStyle,
+      fontFamily: display.fontFamily,
+      fontSize: display.fontSize,
       overviewRuler: {
         width: TERMINAL_SCROLLBAR_WIDTH,
       },
       scrollback: 8000,
-      theme: withTerminalChromeTheme(theme),
+      theme: withTerminalChromeTheme(display.theme),
       windowsPty: resolveWindowsPtyOption(initialWindowsPtyRef.current),
     });
     const fitAddon = new FitAddon();
@@ -353,7 +472,7 @@ export function TerminalPanel({
       return false;
     });
     const semanticHighlighter = createTerminalSemanticHighlighter(terminal, {
-      palette: getTerminalSemanticHighlightPalette(theme),
+      palette: getTerminalSemanticHighlightPalette(display.theme),
     });
     semanticHighlighterRef.current = semanticHighlighter;
     fitAndSyncTerminalSize(terminal, fitAddon, sessionIdRef.current, lastSyncedSizeRef);
@@ -416,7 +535,9 @@ export function TerminalPanel({
     if (initialSessionId) {
       sessionIdRef.current = initialSessionId;
       setSessionId(initialSessionId);
-      setStatus(hasTauriRuntime() ? "已连接" : "预览");
+      const nativeRuntime = hasTauriRuntime();
+      setStatus(nativeRuntime ? "已连接" : "预览");
+      recordLifecycle(nativeRuntime ? "attached" : "preview");
       if (initialOutput.length > 0) {
         writeDecodedOutput(decoderRef.current.decode(Uint8Array.from(initialOutput), { stream: true }));
         initialOutputWrittenLengthRef.current = initialOutput.length;
@@ -514,9 +635,15 @@ export function TerminalPanel({
       });
 
       const stateListener = listenTerminalStateChanged((event) => {
-        if (!matchesTerminalEvent(event, sessionIdRef.current, activeRequestIdRef.current)) {
+        const boundSession = sessionIdRef.current;
+        // Once a session is bound, a stale close carrying only the same request ID
+        // must not close the current pane or enter its event log.
+        if (disposed || (boundSession
+          ? event.session_id !== boundSession
+          : !matchesTerminalEvent(event, null, activeRequestIdRef.current))) {
           return;
         }
+        if (boundSession) recordLifecycle("disconnected", event.exit_status);
         sessionIdRef.current = null;
         setSessionId(null);
         const suffix =
@@ -555,6 +682,7 @@ export function TerminalPanel({
         if (disposed) {
           return;
         }
+        recordLifecycle("listenerFailed");
         setStatus("事件监听失败");
         terminal.writeln(`\r\n${currentT("terminal.output.listenerFailed", { message: formatError(error) })}`);
       });
@@ -701,47 +829,26 @@ export function TerminalPanel({
       return;
     }
 
-    terminal.options.theme = withTerminalChromeTheme(theme);
-    semanticHighlighterRef.current?.setPalette(getTerminalSemanticHighlightPalette(theme));
-  }, [theme]);
+    terminal.options.theme = withTerminalChromeTheme(display.theme);
+    semanticHighlighterRef.current?.setPalette(getTerminalSemanticHighlightPalette(display.theme));
+  }, [display.theme]);
+
+  useEffect(() => {
+    semanticHighlighterRef.current?.setKeywordRules(activeKeywordRules);
+  }, [activeKeywordRules]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
-    if (!terminal || terminal.options.fontFamily === fontFamily) {
-      return;
+    if (!terminal) return;
+    const geometryChanged = terminal.options.fontFamily !== display.fontFamily || terminal.options.fontSize !== display.fontSize;
+    if (geometryChanged) {
+      terminal.options.fontFamily = display.fontFamily;
+      terminal.options.fontSize = display.fontSize;
+      fitAndSyncTerminalSize(terminal, fitAddonRef.current, sessionIdRef.current, lastSyncedSizeRef);
     }
-
-    terminal.options.fontFamily = fontFamily;
-    fitAndSyncTerminalSize(terminal, fitAddonRef.current, sessionIdRef.current, lastSyncedSizeRef);
-  }, [fontFamily]);
-
-  useEffect(() => {
-    const terminal = terminalRef.current;
-    if (!terminal || terminal.options.fontSize === fontSize) {
-      return;
-    }
-
-    terminal.options.fontSize = fontSize;
-    fitAndSyncTerminalSize(terminal, fitAddonRef.current, sessionIdRef.current, lastSyncedSizeRef);
-  }, [fontSize]);
-
-  useEffect(() => {
-    const terminal = terminalRef.current;
-    if (!terminal || terminal.options.cursorStyle === cursorStyle) {
-      return;
-    }
-
-    terminal.options.cursorStyle = cursorStyle;
-  }, [cursorStyle]);
-
-  useEffect(() => {
-    const terminal = terminalRef.current;
-    if (!terminal || terminal.options.cursorBlink === cursorBlink) {
-      return;
-    }
-
-    terminal.options.cursorBlink = cursorBlink;
-  }, [cursorBlink]);
+    terminal.options.cursorStyle = display.cursorStyle;
+    terminal.options.cursorBlink = display.cursorBlink;
+  }, [display.fontFamily, display.fontSize, display.cursorStyle, display.cursorBlink]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
@@ -760,6 +867,7 @@ export function TerminalPanel({
 
     startedRef.current = true;
     if (!hasTauriRuntime()) {
+      recordLifecycle("preview");
       setStatus("预览");
       terminal.writeln(`\r\n${currentT("terminal.output.preview")}`);
       return;
@@ -770,6 +878,7 @@ export function TerminalPanel({
     fitAndSyncTerminalSize(terminal, fitAddon, sessionIdRef.current, lastSyncedSizeRef);
     terminal.clear();
     terminal.writeln(currentT("terminal.output.connecting", { user: connection.username, host: connection.host, port: connection.port }));
+    recordLifecycle("connecting");
     setStatus("连接中");
 
     void terminalConnect({
@@ -788,10 +897,16 @@ export function TerminalPanel({
         sessionIdRef.current = nextSessionId;
         setSessionId(nextSessionId);
         onSessionIdChangeRef.current?.(tabId, nextSessionId, connectRequestId);
+        if (terminalRef.current === terminal && activeRequestIdRef.current === connectRequestId) {
+          recordLifecycle("connected");
+        }
         setStatus("已连接");
         terminal.focus();
       })
       .catch((error) => {
+        if (terminalRef.current === terminal && activeRequestIdRef.current === connectRequestId) {
+          recordLifecycle("connectFailed");
+        }
         setSessionId(null);
         setStatus("连接失败");
         terminal.writeln(`\r\n${currentT("terminal.output.connectFailed", { message: formatError(error) })}`);
@@ -822,6 +937,40 @@ export function TerminalPanel({
   }, [layoutRevision, visible]);
 
   const hasContextMenuSelection = contextMenuSelection.trim().length > 0;
+
+  async function exportScrollback(action: "copy" | "save") {
+    if (action === "save" && saveScrollbackInFlight.current) return;
+    const snapshot = snapshotTerminalScrollback(terminalRef.current?.buffer.active);
+    if (snapshot.kind !== "text") {
+      setMenuFeedback({ text: t(snapshot.kind === "empty" ? "terminal.menu.noScrollback" : "terminal.menu.scrollbackTooLarge") });
+      return;
+    }
+
+    try {
+      if (action === "copy") {
+        const copied = await copyTextToClipboard(snapshot.text);
+        setMenuFeedback({ text: t(copied ? "terminal.menu.scrollbackCopied" : "terminal.menu.scrollbackCopyFailed") });
+        return;
+      }
+
+      saveScrollbackInFlight.current = true;
+      setSavingScrollback(true);
+      setMenuFeedback(null);
+      const saved = await terminalScrollbackSave(snapshot.text, t("terminal.menu.saveScrollback"), t("dialog.logFile"));
+      if (saved) setMenuFeedback({ text: t("terminal.menu.scrollbackSaved") });
+    } catch (error) {
+      setMenuFeedback({
+        text: action === "copy"
+          ? t("terminal.menu.scrollbackCopyFailed")
+          : t("terminal.menu.scrollbackSaveFailed", { message: formatError(error) }),
+      });
+    } finally {
+      if (action === "save") {
+        saveScrollbackInFlight.current = false;
+        setSavingScrollback(false);
+      }
+    }
+  }
   const canPasteFromMenu = Boolean(sessionId);
   const canReconnectFromMenu = Boolean(connection) && hasTauriRuntime() && listenersReady && !reconnecting;
 
@@ -865,6 +1014,7 @@ export function TerminalPanel({
 
     reconnectingRef.current = true;
     setReconnecting(true);
+    recordLifecycle("reconnecting");
 
     const previousSessionId = sessionIdRef.current;
     const previousRequestId = activeRequestIdRef.current;
@@ -915,6 +1065,7 @@ export function TerminalPanel({
       sessionIdRef.current = nextSessionId;
       setSessionId(nextSessionId);
       onSessionIdChangeRef.current?.(tabId, nextSessionId, reconnectRequestId);
+      recordLifecycle("reconnected");
       setStatus("已连接");
       fitAndSyncTerminalSize(terminal, fitAddon, nextSessionId, lastSyncedSizeRef);
       terminal.focus();
@@ -930,6 +1081,7 @@ export function TerminalPanel({
       activeRequestIdRef.current = previousRequestId;
       sessionIdRef.current = previousSessionId;
       setSessionId(previousSessionId);
+      recordLifecycle("reconnectFailed");
       setStatus("重新连接失败");
       terminal.writeln(`\r\n${currentT("terminal.output.reconnectFailed", { message: formatError(error) })}`);
     } finally {
@@ -940,6 +1092,45 @@ export function TerminalPanel({
     }
   }
 
+  function openDisplayMenu(mode: "display" | "keywords" | "specialKeys") {
+    const pinned = contextMenuSession.current;
+    if (!pinned || pinned !== sessionIdRef.current) return;
+    menuFocusDestination.current = "display";
+    setDisplayMode(mode);
+    setDisplaySession(pinned);
+  }
+
+  async function sendSpecialKey(pinned: string, key: SshSpecialKey) {
+    if (specialKeyInFlight.current || !visibleRef.current || !lifecycleScope ||
+        !hasTauriRuntime() || !listenersReadyRef.current || reconnectingRef.current || sessionIdRef.current !== pinned) return;
+    specialKeyInFlight.current = true;
+    setSendingSpecialKey(true);
+    setDisplaySession(null);
+    setMenuFeedback(null);
+    try {
+      // Explicit one-pane input: do not call onData or MultiExec, and do not infer a command from the next Enter.
+      inputHistoryStateRef.current = { ...inputHistoryStateRef.current, dirty: true };
+      inputDirectoryStateRef.current = { ...inputDirectoryStateRef.current, dirty: true };
+      await terminalWrite(pinned, sshSpecialKeys[key]);
+    } catch {
+      if (visibleRef.current && sessionIdRef.current === pinned) {
+        setMenuFeedback({ text: t("terminal.specialKeys.failed") });
+      }
+    } finally {
+      specialKeyInFlight.current = false;
+      setSendingSpecialKey(false);
+    }
+  }
+
+  function openMacroFromMenu(mode: "record" | "review") {
+    const pinned = contextMenuSession.current;
+    if (!onMacro || !pinned || pinned !== sessionIdRef.current) return;
+    menuFocusDestination.current = "macro";
+    onMacro(tabId, pinned, mode, () => {
+      if (visibleRef.current && sessionIdRef.current === pinned) terminalRef.current?.focus();
+    });
+  }
+
   return (
     <section
       className={`terminal-panel ${visible ? "" : "is-hidden"} ${searchOpen ? "terminal-search-open" : ""} ${
@@ -947,7 +1138,7 @@ export function TerminalPanel({
       }`}
       aria-label={t("terminal.aria", { title })}
       aria-hidden={!visible}
-      style={style}
+      style={displayStyle}
       onPointerDown={onPaneFocus}
     >
       {searchOpen ? (
@@ -1051,6 +1242,7 @@ export function TerminalPanel({
         onOpenChange={(open) => {
           if (open) {
             setContextMenuSelection(terminalRef.current?.getSelection() || "");
+            contextMenuSession.current = sessionIdRef.current;
           }
         }}
       >
@@ -1058,7 +1250,18 @@ export function TerminalPanel({
           <div className="terminal-host" ref={hostRef} />
         </ContextMenu.Trigger>
         <ContextMenu.Portal>
-          <ContextMenu.Content className="context-menu-content">
+          <ContextMenu.Content
+            className="context-menu-content"
+            onCloseAutoFocus={(event) => {
+              const destination = menuFocusDestination.current;
+              menuFocusDestination.current = null;
+              if (!destination) return;
+              event.preventDefault();
+              if (destination === "search") {
+                window.requestAnimationFrame(() => searchInputRef.current?.focus());
+              }
+            }}
+          >
             <ContextMenu.Item
               className="context-menu-item"
               disabled={!hasContextMenuSelection}
@@ -1085,6 +1288,75 @@ export function TerminalPanel({
             {connection ? (
               <>
                 <ContextMenu.Separator className="context-menu-separator" />
+                {hasSshScrollbackActions ? (
+                  <>
+                    <ContextMenu.Item className="context-menu-item" onSelect={() => void exportScrollback("copy")}>
+                      <Copy className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.copyScrollback")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item
+                      className="context-menu-item"
+                      disabled={!onSearchOpen}
+                      onSelect={() => {
+                        menuFocusDestination.current = "search";
+                        if (!searchOpen) onSearchOpen?.(tabId);
+                      }}
+                    >
+                      <Search className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.find")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item
+                      className="context-menu-item"
+                      disabled={savingScrollback || !hasTauriRuntime()}
+                      onSelect={() => void exportScrollback("save")}
+                    >
+                      <Download className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.saveScrollback")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
+                      onSelect={() => {
+                        menuFocusDestination.current = "liveLog";
+                        setLiveLogUsed(true);
+                        setLiveLogScope(lifecycleScope);
+                      }}>
+                      <FileText className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.log.menu")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item
+                      className="context-menu-item"
+                      onSelect={() => {
+                        menuFocusDestination.current = "eventLog";
+                        setOpenEventLogScope(lifecycleScope);
+                      }}
+                    >
+                      <ClipboardList className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.menu.eventLog")}</span>
+                    </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId}
+                      onSelect={() => openDisplayMenu("display")}>
+                      <Settings2 className="ui-icon" aria-hidden="true" />{t("terminal.display.menu")}
+                    </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId}
+                      onSelect={() => openDisplayMenu("keywords")}>
+                      <Highlighter className="ui-icon" aria-hidden="true" />{t("terminal.keywords.menu")}
+                    </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !listenersReady || !hasTauriRuntime() || reconnecting || sendingSpecialKey}
+                      onSelect={() => openDisplayMenu("specialKeys")}>
+                      <Keyboard className="ui-icon" aria-hidden="true" />{t("terminal.specialKeys.menu")}
+                    </ContextMenu.Item>
+                    {onMacro ? <>
+                      <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
+                        onSelect={() => openMacroFromMenu("record")}>
+                        <Circle className="ui-icon" aria-hidden="true" />{t("macros.record.menu")}
+                      </ContextMenu.Item>
+                      <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
+                        onSelect={() => openMacroFromMenu("review")}>
+                        <ListVideo className="ui-icon" aria-hidden="true" />{t("macros.reviewMenu")}
+                      </ContextMenu.Item>
+                    </> : null}
+                    <ContextMenu.Separator className="context-menu-separator" />
+                  </>
+                ) : null}
                 <ContextMenu.Item
                   className="context-menu-item"
                   disabled={!canReconnectFromMenu}
@@ -1107,6 +1379,53 @@ export function TerminalPanel({
           </ContextMenu.Content>
         </ContextMenu.Portal>
       </ContextMenu.Root>
+      {visible && lifecycleScope && displaySession && sessionId === displaySession ? (
+        <Suspense fallback={<p className="terminal-menu-feedback" role="status">{t("terminal.display.loading")}</p>}>
+          {displayMode === "specialKeys" ? <TerminalSpecialKeysDialog key={displaySession} title={title}
+            onSend={(key) => void sendSpecialKey(displaySession, key)}
+            onClose={() => setDisplaySession(null)}
+            onReturnFocus={() => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
+            }} /> : displayMode === "keywords" ? <TerminalKeywordDialog key={displaySession} title={title} rules={activeKeywordRules}
+            onApply={(rules) => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) setKeywords({ sessionId: displaySession, rules });
+              setDisplaySession(null);
+            }}
+            onClose={() => setDisplaySession(null)}
+            onReturnFocus={() => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
+            }} /> : <TerminalDisplayDialog key={displaySession} title={title}
+            value={displayOverrides?.sessionId === displaySession ? displayOverrides.options : {}}
+            onApply={(options) => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) {
+                setDisplayOverrides({ sessionId: displaySession, options });
+              }
+              setDisplaySession(null);
+            }}
+            onClose={() => setDisplaySession(null)}
+            onReturnFocus={() => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
+            }} />}
+        </Suspense>
+      ) : null}
+      {visible && lifecycleScope && openEventLogScope === lifecycleScope ? (
+        <TerminalEventLogDialog
+          entries={lifecycle?.scope === lifecycleScope ? lifecycle.entries : []}
+          onClose={() => setOpenEventLogScope(null)}
+          onReturnFocus={() => {
+            if (visibleRef.current && lifecycleScopeRef.current === lifecycleScope) terminalRef.current?.focus();
+          }}
+        />
+      ) : null}
+      {liveLogUsed && hasSshScrollbackActions ? (
+        <Suspense fallback={null}>
+          <TerminalLogControls sessionId={sessionId} surface={{
+            open: liveLogOpen, visible, onOpenChange: (open) => setLiveLogScope(open ? lifecycleScope : null),
+            onReturnFocus: () => { if (visibleRef.current && lifecycleScopeRef.current === lifecycleScope) terminalRef.current?.focus(); },
+          }} />
+        </Suspense>
+      ) : null}
+      {menuFeedback ? <p className="terminal-menu-feedback" role="status">{menuFeedback.text}</p> : null}
     </section>
   );
 }

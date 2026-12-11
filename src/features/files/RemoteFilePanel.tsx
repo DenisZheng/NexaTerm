@@ -10,6 +10,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileDiff,
   FilePlus,
   FileText,
   Folder,
@@ -21,6 +22,7 @@ import {
   Pencil,
   RefreshCw,
   Trash2,
+  Terminal,
   Upload,
   Wrench,
   X,
@@ -41,7 +43,8 @@ import {
 } from "react";
 
 import type { ConnectionProfile } from "../connections/connectionTypes";
-import { remoteFileList, remoteFileMetadata } from "../../shared/tauri/commands";
+import type { InsertTerminalPath } from "../terminal/terminalPathInsertion";
+import { remoteFileList, remoteFileMetadata, type LocalTextCopyApp } from "../../shared/tauri/commands";
 import { hasTauriRuntime } from "../../shared/tauri/runtime";
 import { Tooltip } from "../../shared/ui/Tooltip";
 import { useI18n, type Translate } from "../../shared/i18n";
@@ -56,6 +59,8 @@ import {
   sortRemoteFileEntries,
 } from "./remoteFilePaths";
 import type { RemoteFileEntry, RemoteFileEntryMetadata } from "./remoteFileTypes";
+import { RemoteLocalTextCopyMenu } from "./RemoteLocalTextCopyMenu";
+import type { RemoteLocalTextCopyResult } from "./remoteFileLocalTextCopy";
 import {
   canApplyRemoteFileDirectoryResponse,
   currentRemoteFileFollowPolicy,
@@ -68,6 +73,8 @@ import {
   getWorkspaceRemoteFileNavigation,
   publishWorkspaceRemoteFileNavigation,
 } from "../workspace/restore/remoteFileSnapshotBridge";
+
+import { useFilesComparison } from "./useFilesComparison";
 
 export type RemoteFileTool = "files" | "monitor" | "commands" | "tools" | "ai" | "tunnels";
 
@@ -92,6 +99,7 @@ interface RemoteFilePanelProps {
   commandPanel?: ReactNode;
   tunnelPanel?: ReactNode;
   onCopyPath?: (path: string) => void;
+  capturePathInsertion?: () => InsertTerminalPath | null;
   onCreateDirectory?: (parentPath: string) => void;
   onCreateFile?: (parentPath: string) => void;
   onDeleteEntries?: (entries: RemoteFileEntry[]) => void;
@@ -99,6 +107,7 @@ interface RemoteFilePanelProps {
   onDownloadEntries?: (entries: RemoteFileEntry[]) => void;
   onDownloadEntry?: (entry: RemoteFileEntry) => void;
   onOpenFile?: (entry: RemoteFileEntry) => void;
+  onOpenLocalTextCopy?: (entry: RemoteFileEntry, app: LocalTextCopyApp) => Promise<RemoteLocalTextCopyResult>;
   onRenameEntry?: (entry: RemoteFileEntry) => void;
   onShowProperties?: (entry: RemoteFileEntry) => void;
   onToolChange?: (tool: RemoteFileTool) => void;
@@ -217,6 +226,7 @@ function RemoteFilePanelComponent({
   commandPanel,
   tunnelPanel,
   onCopyPath,
+  capturePathInsertion,
   onCreateDirectory,
   onCreateFile,
   onDeleteEntries,
@@ -224,6 +234,7 @@ function RemoteFilePanelComponent({
   onDownloadEntries,
   onDownloadEntry,
   onOpenFile,
+  onOpenLocalTextCopy,
   onRenameEntry,
   onShowProperties,
   onToolChange,
@@ -280,6 +291,10 @@ function RemoteFilePanelComponent({
   const [loadingPath, setLoadingPath] = useState<string | null>(null);
   const [visibleLoadingPath, setVisibleLoadingPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pathInsertionError, setPathInsertionError] = useState<string | null>(null);
+  const [localTextCopyPending, setLocalTextCopyPending] = useState(false);
+  const [localTextCopyNotice, setLocalTextCopyNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [pathInsertion, setPathInsertion] = useState<{ path: string; invoke: InsertTerminalPath } | null>(null);
   const [pendingRevealScrollPath, setPendingRevealScrollPath] = useState<string | null>(null);
   const [selectedEntriesByPath, setSelectedEntriesByPath] = useState<Record<string, RemoteFileEntry>>({});
   const [selectionAnchorPath, setSelectionAnchorPath] = useState<string | null>(null);
@@ -304,6 +319,11 @@ function RemoteFilePanelComponent({
   const mountedRef = useRef(true);
   const visibleTools = availableTools?.length ? availableTools : defaultRemoteFileTools;
   const effectiveActiveTool = visibleTools.includes(activeTool) ? activeTool : visibleTools[0] || "commands";
+  const compareScope = active && connectionId && stateKey && effectiveActiveTool === "files"
+    ? JSON.stringify([connectionId, stateKey]) : null;
+  const { dialog: comparisonDialog, offer: offerComparison } = useFilesComparison(
+    compareScope, connection, (path) => remoteFileRowRefs.current.get(path)?.focus(), formatError,
+  );
   const filePanelRenderKey = `${stateKey || connectionId || "preview"}:${effectiveActiveTool}:${currentPath}`;
   const [readyFilePanelRenderKey, setReadyFilePanelRenderKey] = useState("");
   const fileTreeReady = active && readyFilePanelRenderKey === filePanelRenderKey;
@@ -574,6 +594,9 @@ function RemoteFilePanelComponent({
             ) : (
               <>
                 {error ? <p className="file-panel-error">{error}</p> : null}
+                {pathInsertionError ? <p className="file-panel-error" role="alert">{pathInsertionError}</p> : null}
+                {localTextCopyPending ? <p className="remote-file-empty-row" role="status">{t("files.panel.localTextCopy.pending")}</p> : null}
+                {localTextCopyNotice ? <p className={localTextCopyNotice.error ? "file-panel-error" : "remote-file-empty-row"} role={localTextCopyNotice.error ? "alert" : "status"}>{localTextCopyNotice.text}</p> : null}
                 <div className="file-list-viewport">
                   {!fileTreeReady ? (
                     <div
@@ -625,6 +648,7 @@ function RemoteFilePanelComponent({
             )}
             {transferPanel ? <div className="file-transfer-dock-wrap">{transferPanel}</div> : null}
           </FilePanelShell>
+          {comparisonDialog}
           <RemoteFileInfoTooltip
             anchorRef={remoteFileInfoAnchorRef}
             entry={remoteFileInfoTarget?.entry || null}
@@ -1046,7 +1070,7 @@ function RemoteFilePanelComponent({
       const isLocatedDirectory = entry.path === locatedDirectoryPath;
       const isSelected = isEntrySelected(entry);
       const row = (
-        <ContextMenu.Root key={entry.path}>
+        <ContextMenu.Root key={entry.path} onOpenChange={(open) => captureEntryPathInsertion(open, entry.path)}>
           <ContextMenu.Trigger asChild>
             <button
               className={`remote-file-row ${isSelected ? "is-selected" : ""} ${
@@ -1166,6 +1190,46 @@ function RemoteFilePanelComponent({
     });
   }
 
+  function captureEntryPathInsertion(open: boolean, path: string) {
+    const invoke = open ? capturePathInsertion?.() : null;
+    setPathInsertion(invoke ? { path, invoke } : null);
+  }
+
+  function renderPathInsertionMenuItem(path: string) {
+    if (!capturePathInsertion) return null;
+    const invoke = pathInsertion?.path === path ? pathInsertion.invoke : null;
+    return (
+      <ContextMenu.Item className="context-menu-item" disabled={!invoke} onSelect={() => {
+        if (!invoke) return;
+        void invoke(path).then((result) => {
+          setPathInsertionError(result === "inserted" ? null : t(`files.panel.pathInsertion.${result}`));
+        });
+      }}>
+        <Terminal className="ui-icon" aria-hidden="true" />
+        {t("files.panel.action.insertPathIntoTerminal")}
+      </ContextMenu.Item>
+    );
+  }
+
+  async function openLocalTextCopy(entry: RemoteFileEntry, app: LocalTextCopyApp) {
+    if (!onOpenLocalTextCopy || localTextCopyPending || entry.type !== "file") return;
+    setLocalTextCopyPending(true);
+    setLocalTextCopyNotice(null);
+    try {
+      const result = await onOpenLocalTextCopy(entry, app);
+      if (result.status === "cancelled") return;
+      const hasLocalPath = "local_path" in result;
+      setLocalTextCopyNotice({
+        text: t(`files.panel.localTextCopy.${result.status}`, hasLocalPath ? { path: result.local_path } : undefined),
+        error: result.status !== "opened",
+      });
+    } catch (error) {
+      setLocalTextCopyNotice({ text: formatError(error), error: true });
+    } finally {
+      setLocalTextCopyPending(false);
+    }
+  }
+
   function renderFileMenu(entry: RemoteFileEntry) {
     const parentPath = remotePathParent(entry.path);
     const menuEntries = selectionMenuEntries(entry);
@@ -1179,6 +1243,16 @@ function RemoteFilePanelComponent({
           <FileText className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.open")}
         </ContextMenu.Item>
+        {compareScope && hasTauriRuntime() ? (
+          <ContextMenu.Item className="context-menu-item"
+            onSelect={() => offerComparison(entry.path)}>
+            <FileDiff className="ui-icon" aria-hidden="true" />
+            {t("files.compare.choose")}
+          </ContextMenu.Item>
+        ) : null}
+        {onOpenLocalTextCopy && entry.type === "file" ? (
+          <RemoteLocalTextCopyMenu busy={localTextCopyPending} onSelect={(app) => void openLocalTextCopy(entry, app)} />
+        ) : null}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onDownloadEntry?.(entry)}>
           <Download className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.download")}
@@ -1196,6 +1270,7 @@ function RemoteFilePanelComponent({
           <Clipboard className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.copyAbsolutePath")}
         </ContextMenu.Item>
+        {renderPathInsertionMenuItem(entry.path)}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onShowProperties?.(entry)}>
           <Info className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.properties")}
@@ -1256,6 +1331,7 @@ function RemoteFilePanelComponent({
           <Clipboard className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.copyAbsolutePath")}
         </ContextMenu.Item>
+        {renderPathInsertionMenuItem(entry.path)}
         <ContextMenu.Item className="context-menu-item" onSelect={() => onShowProperties?.(entry)}>
           <Info className="ui-icon" aria-hidden="true" />
           {t("files.panel.action.properties")}

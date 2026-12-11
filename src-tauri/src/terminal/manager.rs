@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use russh::{ChannelMsg, ChannelReadHalf};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 
 use crate::app_error::AppError;
@@ -334,10 +334,34 @@ impl TerminalManager {
         }
     }
 
-    pub async fn close(&self, session_id: String) -> Result<(), AppError> {
+    pub async fn start_log(
+        &self,
+        logs: &super::session_log_runtime::SessionLogs,
+        session_id: &str,
+        path: std::path::PathBuf,
+    ) -> Result<super::session_log_runtime::CaptureStatus, AppError> {
+        validate_session_id(session_id)?;
+        let unavailable = || AppError::new(
+            "terminal_log_session_unavailable", "日志目标 SSH 会话不可用。", "session unavailable", false,
+        );
+        let entry = self.sessions.lock().await.get(session_id).cloned().ok_or_else(unavailable)?;
+        let lifecycle = entry.lifecycle.lock().await;
+        if lifecycle.cleanup_started || !matches!(&entry.session, ManagedTerminalSession::Ssh(_)) {
+            return Err(unavailable());
+        }
+        let sessions = self.sessions.lock().await;
+        if !sessions.get(session_id).is_some_and(|current| Arc::ptr_eq(&current.lifecycle, &entry.lifecycle)) {
+            return Err(unavailable());
+        }
+        logs.start(session_id, path)
+    }
+
+    pub async fn close(&self, app: &AppHandle, session_id: String) -> Result<(), AppError> {
         validate_session_id(&session_id)?;
-        close_session_entry(&self.sessions, &session_id, |session| async move {
-            session.close().await
+        let logs = app.state::<super::session_log_runtime::SessionLogs>();
+        close_session_entry(&self.sessions, &session_id, |session| {
+            logs.close(&session_id);
+            async move { session.close().await }
         })
         .await
     }
@@ -436,8 +460,10 @@ fn spawn_reader(
             Ok(decoder) => decoder,
             Err(error) => {
                 emit_terminal_error(&app, &session_id, &request_id, &error);
-                finish_session_reader(&sessions, &session_id, |session| async move {
-                    session.close_after_reader_exit().await
+                let logs = app.state::<super::session_log_runtime::SessionLogs>();
+                finish_session_reader(&sessions, &session_id, |session| {
+                    logs.close(&session_id);
+                    async move { session.close_after_reader_exit().await }
                 })
                 .await;
                 let _ = app.emit(
@@ -452,6 +478,7 @@ fn spawn_reader(
                 return;
             }
         };
+        let logs = app.state::<super::session_log_runtime::SessionLogs>();
         let mut decode_error = None;
         let mut output_batcher = TerminalOutputBatcher::new();
 
@@ -476,7 +503,7 @@ fn spawn_reader(
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     match decoder.decode(&data, false) {
                         Ok(decoded) => {
-                            for batch in output_batcher.push(&decoded) {
+                            for batch in capture_and_batch_ssh_output(&logs, &session_id, &mut output_batcher, &decoded) {
                                 emit_terminal_output(&app, &session_id, &request_id, batch);
                             }
                         }
@@ -504,7 +531,7 @@ fn spawn_reader(
             }
             None => match decoder.decode(&[], true) {
                 Ok(tail) => {
-                    for batch in output_batcher.push(&tail) {
+                    for batch in capture_and_batch_ssh_output(&logs, &session_id, &mut output_batcher, &tail) {
                         emit_terminal_output(&app, &session_id, &request_id, batch);
                     }
                     if let Some(batch) = output_batcher.flush() {
@@ -520,8 +547,9 @@ fn spawn_reader(
             },
         }
 
-        finish_session_reader(&sessions, &session_id, |session| async move {
-            session.close_after_reader_exit().await
+        finish_session_reader(&sessions, &session_id, |session| {
+            logs.close(&session_id);
+            async move { session.close_after_reader_exit().await }
         })
         .await;
         let _ = app.emit(
@@ -668,6 +696,17 @@ fn spawn_serial_reader(
     });
 }
 
+pub(super) fn capture_and_batch_ssh_output(
+    logs: &super::session_log_runtime::SessionLogs,
+    session_id: &str,
+    output_batcher: &mut TerminalOutputBatcher,
+    decoded: &[u8],
+) -> Vec<Vec<u8>> {
+    // Start/Stop synchronize with the capture enqueue, independent of display batching.
+    logs.output(session_id, decoded);
+    output_batcher.push(decoded)
+}
+
 fn emit_terminal_output(
     app: &AppHandle,
     session_id: &str,
@@ -701,6 +740,16 @@ fn emit_terminal_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn log_start_rejects_missing_live_instance() {
+        let manager = TerminalManager::default();
+        let logs = super::super::session_log_runtime::SessionLogs::default();
+        let result = manager.start_log(&logs, "missing", std::env::temp_dir().join("unused-session-log")).await;
+        assert!(result.is_err());
+        assert!(logs.status("missing").is_none());
+    }
+
 
     fn valid_request() -> TerminalConnectRequest {
         TerminalConnectRequest {

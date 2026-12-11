@@ -11121,6 +11121,23 @@ button {
   color: #d1d5db;
 }
 
+/* Export feedback stays outside the xterm buffer and does not reflow the PTY. */
+.terminal-menu-feedback {
+  position: absolute;
+  z-index: 3;
+  inset-inline-end: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--mx-line);
+  border-radius: 6px;
+  background: var(--mx-panel);
+  color: var(--mx-text);
+  font-size: 12px;
+  pointer-events: none;
+}
+
 .terminal-panel.is-hidden {
   visibility: hidden;
   pointer-events: none;
@@ -15372,6 +15389,7 @@ body[data-platform="macos"] .dialog-backdrop {
 .group-dialog,
 .remote-file-text-dialog,
 .remote-file-properties-dialog,
+.terminal-event-log-dialog,
 .confirm-dialog {
   position: fixed;
   top: 50%;
@@ -15410,11 +15428,49 @@ body[data-platform="macos"] .dialog-backdrop {
   grid-template-rows: auto auto auto;
 }
 
+.terminal-event-log-dialog,
 .remote-file-properties-dialog {
   z-index: 21;
   width: min(520px, calc(100vw - 40px));
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+/* The event timeline shares the modal chrome; only its rows scroll. */
+.terminal-event-log-dialog .dialog-subtitle,
+.terminal-event-log-list time,
+.terminal-event-log-empty {
+  color: var(--mx-muted);
+}
+
+.terminal-event-log-list {
+  min-height: 0;
+  margin: 0;
+  padding: 8px 16px 12px;
+  list-style: none;
+  overflow: auto;
+}
+
+.terminal-event-log-list:focus-visible {
+  outline: 2px solid var(--mx-primary);
+  outline-offset: -2px;
+}
+
+.terminal-event-log-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--mx-line);
+}
+
+.terminal-event-log-list time {
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-event-log-empty {
+  margin: 0;
+  padding: 12px 16px 16px;
 }
 
 .confirm-dialog {
@@ -16303,6 +16359,7 @@ body[data-platform="macos"] .dialog-backdrop {
 .group-dialog,
 .remote-file-text-dialog,
 .remote-file-properties-dialog,
+.terminal-event-log-dialog,
 .confirm-dialog {
   background: var(--mx-material-panel, var(--mx-panel));
   border-color: var(--mx-line);
@@ -16484,6 +16541,7 @@ body[data-platform="macos"] .dialog-backdrop {
   .group-dialog,
   .remote-file-text-dialog,
   .remote-file-properties-dialog,
+  .terminal-event-log-dialog,
   .confirm-dialog
 ) {
   color: var(--mx-text);
@@ -16585,6 +16643,7 @@ body[data-platform="macos"] .dialog-backdrop {
     .group-dialog,
     .remote-file-text-dialog,
     .remote-file-properties-dialog,
+    .terminal-event-log-dialog,
     .confirm-dialog
   ) {
     color: var(--mx-text);
@@ -17358,6 +17417,7 @@ body {
 .group-dialog,
 .remote-file-text-dialog,
 .remote-file-properties-dialog,
+.terminal-event-log-dialog,
 .confirm-dialog {
   background: var(--mx-panel);
 }
@@ -18981,4 +19041,142 @@ body[data-platform="macos"][data-theme-mode="dark"] .ui-tooltip-arrow {
 .batch-connect-status-actions .ui-icon {
   width: 13px;
   height: 13px;
+}
+
+.remote-file-compare-dialog {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  z-index: 23;
+  transform: translate(-50%, -50%);
+  width: min(1100px, calc(100vw - 48px));
+  height: min(680px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--mx-line);
+  border-radius: 8px;
+  background: var(--mx-panel);
+  color: var(--mx-text);
+  box-shadow: var(--mx-glass-shadow);
+}
+
+.remote-file-compare-dialog .dialog-subtitle {
+  overflow-wrap: anywhere;
+  color: var(--mx-muted);
+}
+
+.remote-file-compare-labels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  padding: 6px 12px;
+  color: var(--mx-muted);
+  border-block: 1px solid var(--mx-line);
+}
+
+.remote-file-compare-host {
+  min-height: 0;
+  flex: 1;
+}
+
+.remote-file-compare-message {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--mx-muted);
+}
+
+.remote-file-compare-message[role="alert"] {
+  color: var(--mx-danger);
+}
+
+.terminal-log-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  color: var(--mx-text);
+}
+.terminal-log-controls > button,
+.terminal-live-log-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.terminal-panel .terminal-live-log-indicator {
+  position: absolute;
+  z-index: 5;
+  inset-inline-start: 8px;
+  bottom: 8px;
+  min-height: 24px;
+  padding: 2px 6px;
+  color: var(--mx-text);
+  background: var(--mx-panel);
+  border: 1px solid var(--mx-line);
+  border-radius: 5px;
+}
+/* Shared multi-step workflow surface; inherits explicit and system theme tokens. */
+.workflow-dialog { width: min(680px, calc(100vw - 48px)); max-height: 86vh; grid-template-rows: auto minmax(0, 1fr) auto; }
+.workflow-dialog .dialog-body { overflow-y: auto; min-height: 0; }
+.workflow-step { display: grid; gap: 8px; margin: 12px 0; padding: 12px; border: 1px solid var(--mx-line); border-radius: 8px; }
+.workflow-dialog textarea { width: 100%; resize: vertical; min-height: 72px; border: 1px solid var(--mx-line); border-radius: 6px; padding: 8px; color: var(--mx-text); background: var(--mx-panel); }
+.workflow-command { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; border: 1px solid var(--mx-line); border-radius: 6px; }
+.files-compare-chooser {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 23;
+  transform: translate(-50%, -50%);
+  width: min(500px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  border: 1px solid var(--mx-line);
+  border-radius: 8px;
+  color: var(--mx-text);
+  background: var(--mx-panel);
+  box-shadow: var(--mx-glass-shadow);
+}
+
+.files-compare-chooser .dialog-subtitle {
+  color: var(--mx-muted);
+  overflow-wrap: anywhere;
+}
+
+.files-compare-fields,
+.files-compare-fields fieldset,
+.files-compare-input {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.files-compare-fields {
+  padding: 12px 16px;
+}
+
+.files-compare-fields fieldset {
+  margin: 0;
+  border: 1px solid var(--mx-line);
+  border-radius: 6px;
+}
+
+.files-compare-fields fieldset label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.files-compare-input input:not([type="file"]) {
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--mx-line);
+  color: var(--mx-text);
+  background: var(--mx-panel-soft);
+}
+
+.remote-file-compare-labels > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
