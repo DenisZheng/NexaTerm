@@ -2836,5 +2836,18 @@
   "terminal.keywords.clear": "Clear rules",
   "terminal.keywords.help": "Up to {count} plain-text rules. Matching ignores case and preserves server-applied colors.",
   "terminal.keywords.duplicate": "Each keyword must be unique.",
-  "terminal.keywords.invalid": "Enter a keyword of 1 to {length} characters, without surrounding spaces or control characters."
+  "terminal.keywords.invalid": "Enter a keyword of 1 to {length} characters, without surrounding spaces or control characters.",
+  "terminal.specialKeys.menu": "Special keys…",
+  "terminal.specialKeys.title": "Send a special key",
+  "terminal.specialKeys.scope": "Only sends to this SSH pane: {title}. MultiExec is not used.",
+  "terminal.specialKeys.action": "Special key",
+  "terminal.specialKeys.choose": "Choose a key",
+  "terminal.specialKeys.interrupt": "Ctrl+C · Interrupt",
+  "terminal.specialKeys.suspend": "Ctrl+Z · Suspend",
+  "terminal.specialKeys.eof": "Ctrl+D · End of input",
+  "terminal.specialKeys.interruptDetail": "The remote program can handle this as an interrupt.",
+  "terminal.specialKeys.suspendDetail": "The remote program can handle this as a suspend request.",
+  "terminal.specialKeys.eofDetail": "An idle shell may exit. A running program can interpret the key differently.",
+  "terminal.specialKeys.send": "Send to this pane",
+  "terminal.specialKeys.failed": "Could not confirm delivery of the key. It was not retried."
 }

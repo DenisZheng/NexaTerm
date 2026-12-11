@@ -2836,5 +2836,18 @@
   "terminal.keywords.clear": "清空规则",
   "terminal.keywords.help": "最多 {count} 条纯文本规则，不区分大小写，并保留服务器设置的颜色。",
   "terminal.keywords.duplicate": "关键词不能重复。",
-  "terminal.keywords.invalid": "请输入 1 到 {length} 个字符，不含首尾空格或控制字符。"
+  "terminal.keywords.invalid": "请输入 1 到 {length} 个字符，不含首尾空格或控制字符。",
+  "terminal.specialKeys.menu": "特殊按键…",
+  "terminal.specialKeys.title": "发送特殊按键",
+  "terminal.specialKeys.scope": "只发送到当前 SSH 窗格：{title}。不会通过 MultiExec 广播。",
+  "terminal.specialKeys.action": "特殊按键",
+  "terminal.specialKeys.choose": "选择按键",
+  "terminal.specialKeys.interrupt": "Ctrl+C · 中断",
+  "terminal.specialKeys.suspend": "Ctrl+Z · 挂起",
+  "terminal.specialKeys.eof": "Ctrl+D · 结束输入",
+  "terminal.specialKeys.interruptDetail": "远端程序可将此按键处理为中断。",
+  "terminal.specialKeys.suspendDetail": "远端程序可将此按键处理为挂起。",
+  "terminal.specialKeys.eofDetail": "空闲 Shell 可能退出，运行中的程序也可能另作处理。",
+  "terminal.specialKeys.send": "发送到此窗格",
+  "terminal.specialKeys.failed": "无法确认按键是否送达。未重试。"
 }

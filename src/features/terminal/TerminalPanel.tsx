@@ -20,6 +20,7 @@ import {
   ScanText,
   Settings2,
   Highlighter,
+  Keyboard,
   Search,
   X,
 } from "lucide-react";
@@ -69,8 +70,10 @@ import type { TerminalCursorStyle } from "../settings/settingsTypes";
 
 import { resolveTerminalPresentation, type SessionDisplayOverrides } from "./terminalDisplayOverrides";
 
+import { sshSpecialKeys, type SshSpecialKey } from "./terminalSpecialKeys";
 import type { TerminalKeywordRule } from "./terminalKeywordRules";
 
+const TerminalSpecialKeysDialog = lazy(() => import("./TerminalSpecialKeysDialog").then((m) => ({ default: m.TerminalSpecialKeysDialog })));
 const TerminalKeywordDialog = lazy(() => import("./TerminalKeywordDialog").then((m) => ({ default: m.TerminalKeywordDialog })));
 const noKeywordRules: readonly TerminalKeywordRule[] = [];
 const TerminalDisplayDialog = lazy(async () => ({ default: (await import("./TerminalDisplayDialog")).TerminalDisplayDialog }));
@@ -221,7 +224,7 @@ export function TerminalPanel({
   const previousSearchOpenRef = useRef(searchOpen);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [displaySession, setDisplaySession] = useState<string | null>(null);
-  const [displayMode, setDisplayMode] = useState<"display" | "keywords">("display");
+  const [displayMode, setDisplayMode] = useState<"display" | "keywords" | "specialKeys">("display");
   const [keywords, setKeywords] = useState<{ sessionId: string; rules: readonly TerminalKeywordRule[] } | null>(null);
   const activeKeywordRules = sessionId && keywords?.sessionId === sessionId ? keywords.rules : noKeywordRules;
   useEffect(() => {
@@ -242,6 +245,8 @@ export function TerminalPanel({
   const [contextMenuSelection, setContextMenuSelection] = useState("");
   const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
   const [savingScrollback, setSavingScrollback] = useState(false);
+  const specialKeyInFlight = useRef(false);
+  const [sendingSpecialKey, setSendingSpecialKey] = useState(false);
   const saveScrollbackInFlight = useRef(false);
   const contextMenuSession = useRef<string | null>(null);
   const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | "macro" | "display" | null>(null);
@@ -1087,12 +1092,34 @@ export function TerminalPanel({
     }
   }
 
-  function openDisplayMenu(mode: "display" | "keywords") {
+  function openDisplayMenu(mode: "display" | "keywords" | "specialKeys") {
     const pinned = contextMenuSession.current;
     if (!pinned || pinned !== sessionIdRef.current) return;
     menuFocusDestination.current = "display";
     setDisplayMode(mode);
     setDisplaySession(pinned);
+  }
+
+  async function sendSpecialKey(pinned: string, key: SshSpecialKey) {
+    if (specialKeyInFlight.current || !visibleRef.current || !lifecycleScope ||
+        !hasTauriRuntime() || !listenersReadyRef.current || reconnectingRef.current || sessionIdRef.current !== pinned) return;
+    specialKeyInFlight.current = true;
+    setSendingSpecialKey(true);
+    setDisplaySession(null);
+    setMenuFeedback(null);
+    try {
+      // Explicit one-pane input: do not call onData or MultiExec, and do not infer a command from the next Enter.
+      inputHistoryStateRef.current = { ...inputHistoryStateRef.current, dirty: true };
+      inputDirectoryStateRef.current = { ...inputDirectoryStateRef.current, dirty: true };
+      await terminalWrite(pinned, sshSpecialKeys[key]);
+    } catch {
+      if (visibleRef.current && sessionIdRef.current === pinned) {
+        setMenuFeedback({ text: t("terminal.specialKeys.failed") });
+      }
+    } finally {
+      specialKeyInFlight.current = false;
+      setSendingSpecialKey(false);
+    }
   }
 
   function openMacroFromMenu(mode: "record" | "review") {
@@ -1313,6 +1340,10 @@ export function TerminalPanel({
                       onSelect={() => openDisplayMenu("keywords")}>
                       <Highlighter className="ui-icon" aria-hidden="true" />{t("terminal.keywords.menu")}
                     </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !listenersReady || !hasTauriRuntime() || reconnecting || sendingSpecialKey}
+                      onSelect={() => openDisplayMenu("specialKeys")}>
+                      <Keyboard className="ui-icon" aria-hidden="true" />{t("terminal.specialKeys.menu")}
+                    </ContextMenu.Item>
                     {onMacro ? <>
                       <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
                         onSelect={() => openMacroFromMenu("record")}>
@@ -1350,7 +1381,12 @@ export function TerminalPanel({
       </ContextMenu.Root>
       {visible && lifecycleScope && displaySession && sessionId === displaySession ? (
         <Suspense fallback={<p className="terminal-menu-feedback" role="status">{t("terminal.display.loading")}</p>}>
-          {displayMode === "keywords" ? <TerminalKeywordDialog key={displaySession} title={title} rules={activeKeywordRules}
+          {displayMode === "specialKeys" ? <TerminalSpecialKeysDialog key={displaySession} title={title}
+            onSend={(key) => void sendSpecialKey(displaySession, key)}
+            onClose={() => setDisplaySession(null)}
+            onReturnFocus={() => {
+              if (visibleRef.current && sessionIdRef.current === displaySession) terminalRef.current?.focus();
+            }} /> : displayMode === "keywords" ? <TerminalKeywordDialog key={displaySession} title={title} rules={activeKeywordRules}
             onApply={(rules) => {
               if (visibleRef.current && sessionIdRef.current === displaySession) setKeywords({ sessionId: displaySession, rules });
               setDisplaySession(null);
