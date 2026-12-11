@@ -13,12 +13,13 @@ import {
   Copy,
   ClipboardList,
   Download,
+  FileText,
   RefreshCw,
   ScanText,
   Search,
   X,
 } from "lucide-react";
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, type CSSProperties, useEffect, useRef, useState } from "react";
 import "@xterm/xterm/css/xterm.css";
 
 import { useI18n, t as currentT } from "../../shared/i18n";
@@ -61,6 +62,8 @@ import {
 } from "./terminalOutputFlow";
 import { Tooltip } from "../../shared/ui/Tooltip";
 import type { TerminalCursorStyle } from "../settings/settingsTypes";
+
+const TerminalLogControls = lazy(() => import("./TerminalLogControls").then((module) => ({ default: module.TerminalLogControls })));
 
 const TERMINAL_SCROLLBAR_WIDTH = 6;
 const STARTUP_OUTPUT_BUFFER_MS = 250;
@@ -209,10 +212,16 @@ export function TerminalPanel({
   const [menuFeedback, setMenuFeedback] = useState<{ text: string } | null>(null);
   const [savingScrollback, setSavingScrollback] = useState(false);
   const saveScrollbackInFlight = useRef(false);
-  const menuFocusDestination = useRef<"search" | "eventLog" | null>(null);
+  const menuFocusDestination = useRef<"search" | "eventLog" | "liveLog" | null>(null);
   const lifecycleScope = connection && (connection.protocol ?? "ssh") === "ssh"
     ? `${tabId}\0${connection.id}`
     : null;
+  const [liveLogUsed, setLiveLogUsed] = useState(false);
+  const [liveLogScope, setLiveLogScope] = useState<string | null>(null);
+  const liveLogOpen = Boolean(visible && lifecycleScope && liveLogScope === lifecycleScope);
+  useEffect(() => {
+    if (!visible || (liveLogScope && liveLogScope !== lifecycleScope)) setLiveLogScope(null);
+  }, [visible, lifecycleScope, liveLogScope]);
   const hasSshScrollbackActions = Boolean(lifecycleScope);
   const lifecycleScopeRef = useRef(lifecycleScope);
   lifecycleScopeRef.current = lifecycleScope;
@@ -1248,6 +1257,15 @@ export function TerminalPanel({
                       <Download className="ui-icon" aria-hidden="true" />
                       <span>{t("terminal.menu.saveScrollback")}</span>
                     </ContextMenu.Item>
+                    <ContextMenu.Item className="context-menu-item" disabled={!sessionId || !hasTauriRuntime()}
+                      onSelect={() => {
+                        menuFocusDestination.current = "liveLog";
+                        setLiveLogUsed(true);
+                        setLiveLogScope(lifecycleScope);
+                      }}>
+                      <FileText className="ui-icon" aria-hidden="true" />
+                      <span>{t("terminal.log.menu")}</span>
+                    </ContextMenu.Item>
                     <ContextMenu.Item
                       className="context-menu-item"
                       onSelect={() => {
@@ -1291,6 +1309,14 @@ export function TerminalPanel({
             if (visibleRef.current && lifecycleScopeRef.current === lifecycleScope) terminalRef.current?.focus();
           }}
         />
+      ) : null}
+      {liveLogUsed && hasSshScrollbackActions ? (
+        <Suspense fallback={null}>
+          <TerminalLogControls sessionId={sessionId} surface={{
+            open: liveLogOpen, visible, onOpenChange: (open) => setLiveLogScope(open ? lifecycleScope : null),
+            onReturnFocus: () => { if (visibleRef.current && lifecycleScopeRef.current === lifecycleScope) terminalRef.current?.focus(); },
+          }} />
+        </Suspense>
       ) : null}
       {menuFeedback ? <p className="terminal-menu-feedback" role="status">{menuFeedback.text}</p> : null}
     </section>

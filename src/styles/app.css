@@ -19113,3 +19113,30 @@ body[data-platform="macos"][data-theme-mode="dark"] .ui-tooltip-arrow {
 .remote-file-compare-message[role="alert"] {
   color: var(--mx-danger);
 }
+
+.terminal-log-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  color: var(--mx-text);
+}
+.terminal-log-controls > button,
+.terminal-live-log-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.terminal-panel .terminal-live-log-indicator {
+  position: absolute;
+  z-index: 5;
+  inset-inline-start: 8px;
+  bottom: 8px;
+  min-height: 24px;
+  padding: 2px 6px;
+  color: var(--mx-text);
+  background: var(--mx-panel);
+  border: 1px solid var(--mx-line);
+  border-radius: 5px;
+}
