@@ -46,21 +46,39 @@ jobs:
           "Built main EXE (nexaterm.exe) SHA-256: $builtHash" | Add-Content -Encoding utf8 $details
           $zip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
           $extract = Join-Path $env:RUNNER_TEMP 'nexaterm-rc-nsis-check'
-          if (Test-Path -LiteralPath $zip) {
-            & $zip e $installer.FullName "-o$extract" -y -r nexaterm.exe | Out-Null
-            $extractExit = $LASTEXITCODE
-            $global:LASTEXITCODE = 0
-            $packedExe = Join-Path $extract 'nexaterm.exe'
-            if ($extractExit -eq 0 -and (Test-Path -LiteralPath $packedExe -PathType Leaf)) {
-              $packedHash = (Get-FileHash -LiteralPath $packedExe -Algorithm SHA256).Hash.ToLowerInvariant()
-              if ($packedHash -ne $builtHash) { throw "Packaged main EXE differs from the build output." }
-              "Main EXE SHA-256 verified against setup extraction: $packedHash" | Add-Content -Encoding utf8 $details
-            } else {
-              'Installer extraction unavailable; the main EXE digest above is for the build output only.' | Add-Content -Encoding utf8 $details
-            }
-          } else {
-            '7-Zip unavailable; the main EXE digest above is for the build output only.' | Add-Content -Encoding utf8 $details
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) { throw "7-Zip is required to verify the NSIS payload." }
+          $listing = @(& $zip l -slt $installer.FullName)
+          if ($LASTEXITCODE -ne 0) { throw "Could not list the NSIS payload." }
+          $members = @($listing | ForEach-Object {
+            if ($_ -match '^Path = (.+)$') { $Matches[1] }
+          } | Where-Object { ($_ -split '[\\/]')[-1] -ieq 'nexaterm.exe' })
+          if ($members.Count -ne 1) { throw "Expected exactly one main EXE entry, got $($members.Count)." }
+          & $zip e $installer.FullName "-o$extract" -y -spd -- ($members[0]) | Out-Null
+          $packedExe = Join-Path $extract 'nexaterm.exe'
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $packedExe -PathType Leaf)) { throw "Could not extract the main EXE entry." }
+          # Tauri CLI 2.11.4 stamps the first bundle marker before NSIS, then restores the build output.
+          # Compare the candidate against that exact transform; do not ignore any additional byte changes.
+          $verify = @'
+          const fs = require("node:fs");
+          const raw = fs.readFileSync(process.argv[2]);
+          const packed = fs.readFileSync(process.argv[3]);
+          const from = Buffer.from("__TAURI_BUNDLE_TYPE_VAR_UNK", "ascii");
+          const to = Buffer.from("__TAURI_BUNDLE_TYPE_VAR_NSS", "ascii");
+          const offset = raw.indexOf(from);
+          if (offset < 0 || raw.length !== packed.length) {
+            throw new Error("Unexpected Tauri marker or payload size: offset=" + offset + ", raw=" + raw.length + ", packed=" + packed.length);
           }
+          to.copy(raw, offset);
+          if (!raw.equals(packed)) {
+            const other = raw.findIndex((value, index) => value !== packed[index]);
+            throw new Error("NSIS payload differs beyond the expected bundle marker: first mismatch at " + other);
+          }
+          console.log("Verified exact NSIS payload transformation at byte " + offset);
+          '@
+          $verify | node - $builtExe.FullName $packedExe
+          if ($LASTEXITCODE -ne 0) { throw "Main EXE verification failed." }
+          $packedHash = (Get-FileHash -LiteralPath $packedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "Packaged main EXE (nexaterm.exe), verified against the expected Tauri NSIS bytes, SHA-256: $packedHash" | Add-Content -Encoding utf8 $details
           "SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
