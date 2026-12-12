@@ -1,3 +1,7 @@
+import { useTerminalMacros } from "../macros/useTerminalMacros";
+import { openRemoteLocalTextCopy } from "../files/remoteFileLocalTextCopy";
+import { terminalPathInsertion } from "../terminal/terminalPathInsertion";
+import { HomeConnectionTable, type LatencyProbeState } from "./HomeConnectionTable";
 import { useConnectionGroups } from "../connections/useConnectionGroups";
 import {
   lazy,
@@ -241,6 +245,7 @@ const WORKSPACE_IDLE_PREWARM_BATCHES: Array<{
   },
 ];
 import type { RemoteFileEditorTab } from "../editor/remoteFileEditorTypes";
+import { canSaveRemoteFileEditor, changeRemoteFileEditorContent, completeRemoteFileEditorRead, completeRemoteFileEditorSave, previewRemoteFileEditorSave, remoteFileTabId } from "../editor/remoteFileEditorState";
 import { RemoteFileIcon } from "../files/RemoteFileIcon";
 import type { RemoteFileTool, RemoteFileUploadItem } from "../files/RemoteFilePanel";
 import { RemoteFileTransferPanel } from "../files/RemoteFileTransferPanel";
@@ -270,6 +275,7 @@ import {
 } from "../files/remoteFileMetadataPresentation";
 import type { AiContextBlock } from "../ai/aiTypes";
 import {
+  joinRemotePath,
   isRemotePathStrictDescendant,
   normalizeRemotePath,
   remotePathParent,
@@ -371,6 +377,7 @@ import {
   remoteFileDeleteUploadTemp,
   remoteFilePrepareUploadTemp,
   remoteFileRead,
+  remoteFileOpenLocalTextCopy, type LocalTextCopyApp,
   remoteFileRename,
   remoteFileUploadLocalArchive,
   remoteFileUploadLocalFile,
@@ -463,6 +470,7 @@ import {
 import { splitGroupInsertionIndex } from "../workspace/split/anchor";
 import {
   buildMultiExecTargets,
+  resolvePinnedMultiExecTarget,
   type MultiExecTarget,
 } from "../workspace/multiExec/targets";
 import { writeMultiExecLiveInput } from "../workspace/multiExec/live";
@@ -504,6 +512,9 @@ import type {
   WorkbenchTabKind,
   WorkspaceMode,
 } from "../workspace/sessionTabs/types";
+import { TextInputDialog } from "../../shared/ui/TextInputDialog";
+import { useRemoteFileSaveAs } from "../editor/useRemoteFileSaveAs";
+import { isValidRemoteBaseName, type RemoteFileTextAction } from "../files/remoteFileTextActions";
 import { useSessionTabsController } from "../workspace/sessionTabs/useSessionTabsController";
 import type { CloseSnapshot, SessionRef } from "../workspace/sessionTabs/closeDecision";
 import { applyWorkspaceRestorePlanToHydration, buildWorkspaceShellHydration } from "../workspace/restore/shellHydration";
@@ -630,19 +641,11 @@ interface RemoteFileLocateRequest {
   id: number;
   path: string;
 }
-type RemoteFileTextAction =
-  | { action: "create-directory"; connectionId: string; parentPath: string }
-  | { action: "create-file"; connectionId: string; parentPath: string }
-  | { action: "rename"; connectionId: string; entry: RemoteFileEntry };
 interface RemoteFileDeleteTarget {
   connectionId: string;
   entries: RemoteFileEntry[];
 }
 type ConnectionFilter = "recent" | "all" | "favorites";
-type LatencyProbeState =
-  | { status: "checking" }
-  | { latencyMs: number; status: "ok" }
-  | { status: "failed" };
 type ResizablePaneSide = "left" | "right";
 type ResizingPane = ResizablePaneSide | "editor-terminal";
 interface RemoteFilePropertiesState {
@@ -681,6 +684,7 @@ const defaultLeftPaneWidth = 336;
 const minLeftPaneWidth = 248;
 const maxLeftPaneWidth = 520;
 const defaultRightPaneWidth = 360;
+const compactToolsMediaQuery = "(max-width: 1199px)";
 const minRightPaneWidth = 300;
 const maxRightPaneWidth = 560;
 const minCenterPaneWidth = 520;
@@ -876,6 +880,8 @@ export function WorkspaceShell() {
     order: workspaceItemOrder,
     rdpSessions,
     remoteFileTabs,
+    remoteFileTabsRef,
+    remoteFileEditorOperations,
     setActiveRemoteFileTabId,
     setLocalTerminalTabs,
     setRdpSessions,
@@ -935,6 +941,11 @@ export function WorkspaceShell() {
   const [LoadedConnectionDialog, setLoadedConnectionDialog] =
     useState<LoadedConnectionDialogComponent | null>(null);
   const [connectionSearchOpen, setConnectionSearchOpen] = useState(false);
+  const connectionSearchReturnFocusRef = useRef<HTMLElement | null>(null);
+  const connectionSearchOpenRef = useRef(false);
+  const connectionSearchAcceptedRef = useRef(false);
+  const workspaceFocusRef = useRef<HTMLElement | null>(null);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
   const [connectionSearchQuery, setConnectionSearchQuery] = useState("");
   const [temporaryConnections, setTemporaryConnections] = useState<ConnectionProfile[]>([]);
   const [editingConnection, setEditingConnection] = useState<ConnectionProfile | null>(null);
@@ -1041,7 +1052,6 @@ export function WorkspaceShell() {
   const [terminalClearRequest, setTerminalClearRequest] = useState<TerminalClearRequest | null>(null);
   const terminalClearRequestRef = useRef(0);
   const [terminalDirectories, setTerminalDirectories] = useState<Record<string, string>>({});
-  const terminalDirectoriesRef = useRef<Record<string, string>>({});
   const terminalPromptDirectorySnapshotReadersRef = useRef(
     new Map<string, TerminalPromptDirectorySnapshotReader>(),
   );
@@ -1058,7 +1068,7 @@ export function WorkspaceShell() {
   const closeRequestController = useCloseRequest({
     execute: executeClosePlan,
     plan: (request) =>
-      planClose(request, buildCloseContext(localTerminalTabsRef.current, rdpSessionsRef.current, remoteFileTabs, terminalSplitPanes, terminalTabsRef.current, vncSessionsRef.current, getRemoteFileTransfers())),
+      planClose(request, buildCloseContext(localTerminalTabsRef.current, rdpSessionsRef.current, remoteFileTabsRef.current, terminalSplitPanes, terminalTabsRef.current, vncSessionsRef.current, getRemoteFileTransfers())),
   });
   const [pendingRemoteFileConflictId, setPendingRemoteFileConflictId] = useState<string | null>(null);
   const [remoteFileDeleteTarget, setRemoteFileDeleteTarget] =
@@ -1066,6 +1076,12 @@ export function WorkspaceShell() {
   const [remoteFileTextAction, setRemoteFileTextAction] = useState<RemoteFileTextAction | null>(null);
   const [remoteFileTextValue, setRemoteFileTextValue] = useState("");
   const [remoteFileTextError, setRemoteFileTextError] = useState<string | null>(null);
+  const remoteFileSaveAsController = useRemoteFileSaveAs({
+    action: remoteFileTextAction, tabs: remoteFileTabs, tabsRef: remoteFileTabsRef, operations: remoteFileEditorOperations,
+    setTabs: setRemoteFileTabs, setAction: setRemoteFileTextAction, setValue: setRemoteFileTextValue, setError: setRemoteFileTextError,
+    formatError, refresh: triggerRemoteFileRefresh,
+    onRetarget: (connectionId, oldId, newId) => dispatchTabs({ type: "tabs/retargetFile", connectionId, oldId, newId }),
+  });
   const [rightTool, setRightTool] = useState<RemoteFileTool>("commands");
   const [aiAssistantPanelLoaded, setAiAssistantPanelLoaded] = useState(false);
   const [settingsViewLoaded, setSettingsViewLoaded] = useState(false);
@@ -1094,7 +1110,23 @@ export function WorkspaceShell() {
   const [leftPaneCollapsed, setLeftPaneCollapsed] = useState(false);
   const [workspaceSidebarView, setWorkspaceSidebarView] =
     useState<WorkspaceSidebarView>(readStoredWorkspaceSidebarView);
-  const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
+  const [compactTools, setCompactTools] = useState(() =>
+    typeof window.matchMedia === "function" && window.matchMedia(compactToolsMediaQuery).matches,
+  );
+  const [rightPanePreference, setRightPaneCollapsed] = useState<boolean | null>(null);
+  const rightPaneCollapsed = rightPanePreference ?? compactTools;
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(compactToolsMediaQuery);
+    const update = () => setCompactTools(media.matches);
+    media.addEventListener("change", update);
+    update();
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  function toggleRightPane() {
+    setRightPaneCollapsed((preference) => !(preference ?? compactTools));
+  }
   const [leftPaneWidth, setLeftPaneWidth] = useState(defaultLeftPaneWidth);
   const [rightPaneWidth, setRightPaneWidth] = useState(defaultRightPaneWidth);
   const [editorTerminalSplitPercent, setEditorTerminalSplitPercent] = useState(
@@ -1158,9 +1190,6 @@ export function WorkspaceShell() {
     terminalTabsRef.current = terminalTabs;
   }, [terminalTabs]);
 
-  useEffect(() => {
-    terminalDirectoriesRef.current = terminalDirectories;
-  }, [terminalDirectories]);
 
   useEffect(() => {
     rdpSessionsRef.current = rdpSessions;
@@ -1506,7 +1535,12 @@ export function WorkspaceShell() {
       }),
     [localTerminalTabs, terminalTabs],
   );
-  const commandSenderTargets = useMemo(
+  const macros = useTerminalMacros(resolveCurrentMultiExecTarget, multiExecRuntimeTargets, (target) => {
+    const tab = terminalTabsRef.current.find((item) => item.id === target.tabId);
+    if (tab) activateTerminalTab(tab);
+    openCommandSenderAndPrepareTargets();
+  });
+  const availableCommandSenderTargets = useMemo(
     () =>
       buildCommandSenderTargets({
         connectionById,
@@ -1523,7 +1557,10 @@ export function WorkspaceShell() {
       multiExecRuntimeTargets,
     ],
   );
-  const selectedCommandTargetKeySet = multiExecTargets;
+  const commandSenderTargets = macros.senderScope
+    ? availableCommandSenderTargets.filter(({ key, sessionId }) => key === macros.senderScope?.key && sessionId === macros.senderScope.sessionId)
+    : availableCommandSenderTargets;
+  const selectedCommandTargetKeySet = macros.senderScope ? new Set([macros.senderScope.key]) : multiExecTargets;
   const selectedCommandTargets = commandSenderTargets.filter((target) =>
     selectedCommandTargetKeySet.has(target.key),
   );
@@ -1534,20 +1571,20 @@ export function WorkspaceShell() {
   const commandSenderPartiallySelected =
     commandSenderSelectedCount > 0 && !commandSenderAllSelected;
   const commandSenderCanSend =
-    commandSenderInput.trim().length > 0 && selectedCommandTargets.length > 0;
+    commandSenderInput.trim().length > 0 && selectedCommandTargets.length > 0 && (!macros.senderScope || macros.recording && !macros.busy);
   const commandSenderRisky = useMemo(
     () => isCommandSenderRisky(commandSenderInput),
     [commandSenderInput],
   );
   useEffect(() => {
-    const availableKeys = new Set(commandSenderTargets.map((target) => target.key));
+    const availableKeys = new Set(availableCommandSenderTargets.map((target) => target.key));
     setCommandSenderDeliveryByKey((deliveryByKey) => {
       const entries = Object.entries(deliveryByKey).filter(([key]) => availableKeys.has(key));
       return entries.length === Object.keys(deliveryByKey).length
         ? deliveryByKey
         : Object.fromEntries(entries);
     });
-  }, [commandSenderTargets]);
+  }, [availableCommandSenderTargets]);
 
   useEffect(() => {
     if (
@@ -1697,6 +1734,7 @@ export function WorkspaceShell() {
     commandSenderOpen && (terminalSplitActive || showTerminalScopedActions);
   useEffect(() => {
     if (isUnifiedFileTabActive && commandSenderOpen) {
+      macros.closeSender();
       setCommandSenderOpen(false);
       if (multiExecMode === "send") {
         setMultiExecMode("off");
@@ -1777,10 +1815,10 @@ export function WorkspaceShell() {
     canOpenTunnels:
       activeView !== "settings" && activeWorkspaceMode === "ssh" && isSshConnection(activeConnection),
   }, settings.shortcuts.bindings, {
-    quickOpen: () => setConnectionSearchOpen(true),
+    quickOpen: () => openConnectionSearch(),
     openSettings: () => openSettingsSection(),
     toggleSidebar: () => setLeftPaneCollapsed((collapsed) => !collapsed),
-    toggleTools: () => setRightPaneCollapsed((collapsed) => !collapsed),
+    toggleTools: toggleRightPane,
     toggleCommandSender: openCommandSender,
     toggleMultiExec: toggleMultiExecBar,
     openTunnels: () => {
@@ -1824,7 +1862,6 @@ export function WorkspaceShell() {
     wslProviderStatus,
     onCreateConnection: (protocol?: ConnectionProtocol) => createConnection(undefined, protocol),
     onOpenLocalProfile: (profile: LocalTerminalProfile) => void openLocalTerminalByProfile(profile),
-    onQuickOpen: () => setConnectionSearchOpen(true),
   };
   const navigationItems = useMemo(
     () => selectWorkspaceItems({ localTerminalTabs, rdpSessions, terminalTabs, vncSessions }, workspaceItemOrder, null),
@@ -2514,12 +2551,9 @@ export function WorkspaceShell() {
   const updateTerminalDirectory = useCallback((tabId: string, path: string) => {
     setTerminalDirectories((directories) => {
       if (directories[tabId] === path) {
-        terminalDirectoriesRef.current = directories;
         return directories;
       }
-      const nextDirectories = { ...directories, [tabId]: path };
-      terminalDirectoriesRef.current = nextDirectories;
-      return nextDirectories;
+      return { ...directories, [tabId]: path };
     });
   }, []);
 
@@ -2535,13 +2569,13 @@ export function WorkspaceShell() {
   }, []);
 
   const resolveTerminalLocatePath = useCallback((tabId: string) => {
-    const snapshotPath = terminalPromptDirectorySnapshotReadersRef.current.get(tabId)?.() || null;
+    const snapshotPath = terminalPromptDirectorySnapshotReadersRef.current.get(tabId)?.() ?? null;
     if (snapshotPath) {
       const normalizedPath = normalizeRemotePath(snapshotPath);
       updateTerminalDirectory(tabId, normalizedPath);
       return normalizedPath;
     }
-    return terminalDirectoriesRef.current[tabId] || null;
+    return null;
   }, [updateTerminalDirectory]);
 
   const appendTerminalRecentOutput = useCallback((tabId: string, output: string) => {
@@ -2553,10 +2587,6 @@ export function WorkspaceShell() {
       return nextOutput === items[tabId] ? items : { ...items, [tabId]: nextOutput };
     });
   }, []);
-
-  function remoteFileTabId(connectionId: string, path: string) {
-    return `file:${connectionId}:${normalizeRemotePath(path)}`;
-  }
 
   function updateRemoteFileTab(
     tabId: string,
@@ -2892,13 +2922,14 @@ export function WorkspaceShell() {
   }
 
   function openRemoteFile(entry: RemoteFileEntry) {
-    if (!activeConnection || entry.type === "directory") {
+    const connection = captureTransferOptions().connection;
+    if (!connection || entry.type === "directory") {
       return;
     }
 
     const path = normalizeRemotePath(entry.path);
-    const existingTab = remoteFileTabs.find(
-      (tab) => tab.connectionId === activeConnection.id && tab.path === path,
+    const existingTab = remoteFileTabsRef.current.find(
+      (tab) => tab.connectionId === connection.id && tab.path === path,
     );
     if (existingTab) {
       activateRemoteFileTab(existingTab);
@@ -2906,12 +2937,12 @@ export function WorkspaceShell() {
     }
 
     const tab: RemoteFileEditorTab = {
-      connectionId: activeConnection.id,
-      connectionName: activeConnection.name,
+      connectionId: connection.id,
+      connectionName: connection.name,
       content: "",
       dirty: false,
       error: null,
-      id: remoteFileTabId(activeConnection.id, path),
+      id: remoteFileTabId(connection.id, path),
       metadata: null,
       name: entry.name,
       path,
@@ -2923,11 +2954,11 @@ export function WorkspaceShell() {
     setRemoteFileTabs((tabs) => [...tabs, tab]);
     activateRemoteFileTab(tab);
 
-    void loadRemoteFileTab(activeConnection, path, tab.id);
+    void loadRemoteFileTab(connection, path, tab.id);
   }
 
   function locateRemoteFileFolder(tabId: string) {
-    const tab = remoteFileTabs.find((item) => item.id === tabId);
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
     if (!tab) {
       return;
     }
@@ -2938,50 +2969,53 @@ export function WorkspaceShell() {
     triggerRemoteFileLocate(tab.connectionId, remotePathParent(tab.path));
   }
 
+  async function readRemoteFileComparison(tabId: string) {
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
+    const connection = tab ? connectionById.get(tab.connectionId) : null;
+    if (!tab || !connection) throw new Error(tr("workspace.transfer.connectionMissing"));
+    if (!hasTauriRuntime()) return previewRemoteFileRead(connection, tab.path).content;
+    return (await remoteFileRead(connection.id, tab.path)).content;
+  }
+
   async function loadRemoteFileTab(connection: ConnectionProfile, path: string, tabId: string) {
+    const operation = remoteFileEditorOperations.begin(tabId, "read");
+    if (!operation) return;
+    const initialContent = remoteFileTabsRef.current.find((tab) => tab.id === tabId)?.content ?? "";
     try {
       const result = hasTauriRuntime()
         ? await remoteFileRead(connection.id, path)
         : previewRemoteFileRead(connection, path);
-      updateRemoteFileTab(tabId, (tab) => ({
-        ...tab,
-        content: result.content,
-        dirty: false,
-        error: null,
-        metadata: result.metadata,
-        name: result.name,
-        path: result.path,
-        savedContent: result.content,
-        saveState: "ready",
-        statusMessage: tr("workspace.editor.ready"),
-      }));
+      if (!remoteFileEditorOperations.isCurrent(operation)) return;
+      updateRemoteFileTab(tabId, (tab) => completeRemoteFileEditorRead(tab, initialContent, result, tr("workspace.editor.ready"), tr("workspace.editor.modified")));
     } catch (error) {
+      if (!remoteFileEditorOperations.isCurrent(operation)) return;
       updateRemoteFileTab(tabId, (tab) => ({
         ...tab,
-        content: "",
-        dirty: false,
+        metadata: null,
         error: formatError(error),
         saveState: "error",
         statusMessage: formatError(error),
       }));
+    } finally {
+      remoteFileEditorOperations.finish(operation);
     }
   }
 
   function handleRemoteFileChange(tabId: string, content: string) {
-    updateRemoteFileTab(tabId, (tab) => ({
-      ...tab,
-      content,
-      dirty: content !== tab.savedContent,
-      saveState: content === tab.savedContent ? "ready" : "dirty",
-      statusMessage: content === tab.savedContent ? tr("workspace.editor.ready") : tr("workspace.editor.modified"),
-    }));
+    updateRemoteFileTab(tabId, (tab) => changeRemoteFileEditorContent(tab, content, tr("workspace.editor.ready"), tr("workspace.editor.modified")));
   }
 
   function saveRemoteFile(tabId: string, overwrite = false) {
-    const tab = remoteFileTabs.find((item) => item.id === tabId);
-    if (!tab || !tab.metadata || tab.saveState === "saving") {
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
+    if (!canSaveRemoteFileEditor(tab, overwrite)) return;
+
+    if (tab.saveState === "conflict" && !overwrite) {
+      setPendingRemoteFileConflictId(tabId);
       return;
     }
+    const operation = remoteFileEditorOperations.begin(tabId, "save");
+    if (!operation) return;
+    const submittedContent = tab.content;
 
     updateRemoteFileTab(tabId, (item) => ({
       ...item,
@@ -2990,36 +3024,26 @@ export function WorkspaceShell() {
       statusMessage: tr("workspace.editor.saving"),
     }));
 
-    void (hasTauriRuntime()
+    void Promise.resolve().then(() => {
+      if (!remoteFileEditorOperations.isCurrent(operation)) return null;
+      return hasTauriRuntime()
       ? remoteFileWrite({
           connectionId: tab.connectionId,
-          content: tab.content,
+          content: submittedContent,
           expectedMtime: tab.metadata.mtime,
           expectedSize: tab.metadata.size,
           overwrite,
           path: tab.path,
         })
-      : Promise.resolve({
-          conflict: false,
-          metadata: {
-            ...tab.metadata,
-            mtime: Date.now(),
-            size: new TextEncoder().encode(tab.content).length,
-          },
-        }))
+      : previewRemoteFileEditorSave(tab.metadata, submittedContent);
+    })
       .then((result) => {
-        updateRemoteFileTab(tabId, (item) => ({
-          ...item,
-          dirty: false,
-          error: null,
-          metadata: result.metadata,
-          savedContent: item.content,
-          saveState: "saved",
-          statusMessage: tr("workspace.editor.saved"),
-        }));
+        if (!result || !remoteFileEditorOperations.isCurrent(operation)) return;
+        updateRemoteFileTab(tabId, (item) => completeRemoteFileEditorSave(item, submittedContent, result.metadata, tr("workspace.editor.saved"), tr("workspace.editor.modified")));
         triggerRemoteFileRefresh(tab.connectionId, remotePathParent(tab.path));
       })
       .catch((error: unknown) => {
+        if (!remoteFileEditorOperations.isCurrent(operation)) return;
         if (isRemoteFileConflict(error)) {
           updateRemoteFileTab(tabId, (item) => ({
             ...item,
@@ -3037,11 +3061,13 @@ export function WorkspaceShell() {
           saveState: "error",
           statusMessage: formatError(error),
         }));
-      });
+      })
+      .finally(() => remoteFileEditorOperations.finish(operation));
   }
 
   function reloadRemoteFile(tabId: string) {
-    const tab = remoteFileTabs.find((item) => item.id === tabId);
+    if (remoteFileEditorOperations.has(tabId, "save")) return;
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
     const connection = tab ? connectionById.get(tab.connectionId) : null;
     if (!tab || !connection) {
       return;
@@ -3057,6 +3083,7 @@ export function WorkspaceShell() {
   }
 
   function discardRemoteFileChanges(tabId: string) {
+    if (remoteFileEditorOperations.has(tabId)) return;
     updateRemoteFileTab(tabId, (tab) => ({
       ...tab,
       content: tab.savedContent,
@@ -3068,11 +3095,11 @@ export function WorkspaceShell() {
   }
 
   function clearRemoteFileSessionStateForConnections(closingConnectionIds: Set<string>) {
-    const nextRemoteFileTabs = remoteFileTabs.filter(
+    const nextRemoteFileTabs = remoteFileTabsRef.current.filter(
       (tab) => !closingConnectionIds.has(tab.connectionId),
     );
 
-    if (nextRemoteFileTabs.length !== remoteFileTabs.length) {
+    if (nextRemoteFileTabs.length !== remoteFileTabsRef.current.length) {
       setRemoteFileTabs(nextRemoteFileTabs);
     }
     if (
@@ -3110,7 +3137,7 @@ export function WorkspaceShell() {
   }
 
   function closeRemoteFileTab(tabId: string) {
-    const tab = remoteFileTabs.find((item) => item.id === tabId);
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
     if (tab?.dirty) {
       setPendingRemoteFileCloseId(tabId);
       return;
@@ -3120,8 +3147,8 @@ export function WorkspaceShell() {
 
   function closeRemoteFileTabs(tabIds: string[]) {
     const closingIds = new Set(tabIds);
-    const dirtyTab = remoteFileTabs.find((tab) => closingIds.has(tab.id) && tab.dirty);
-    const cleanTabIds = remoteFileTabs
+    const dirtyTab = remoteFileTabsRef.current.find((tab) => closingIds.has(tab.id) && tab.dirty);
+    const cleanTabIds = remoteFileTabsRef.current
       .filter((tab) => closingIds.has(tab.id) && !tab.dirty)
       .map((tab) => tab.id);
 
@@ -3140,9 +3167,9 @@ export function WorkspaceShell() {
   function closeRemoteFileTabsNow(tabIds: string[]) {
     const closingIds = new Set(tabIds);
     const closingActiveTab = activeRemoteFileTabId
-      ? remoteFileTabs.find((tab) => tab.id === activeRemoteFileTabId && closingIds.has(tab.id)) || null
+      ? remoteFileTabsRef.current.find((tab) => tab.id === activeRemoteFileTabId && closingIds.has(tab.id)) || null
       : null;
-    const nextTabs = remoteFileTabs.filter((tab) => !closingIds.has(tab.id));
+    const nextTabs = remoteFileTabsRef.current.filter((tab) => !closingIds.has(tab.id));
 
     setRemoteFileTabs(nextTabs);
     if (closingActiveTab) {
@@ -3151,23 +3178,23 @@ export function WorkspaceShell() {
   }
 
   function closeOtherRemoteFileTabs(tabId: string) {
-    const tab = remoteFileTabs.find((item) => item.id === tabId);
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
     if (!tab) {
       return;
     }
     closeRemoteFileTabs(
-      remoteFileTabs
+      remoteFileTabsRef.current
         .filter((item) => item.connectionId === tab.connectionId && item.id !== tabId)
         .map((item) => item.id),
     );
   }
 
   function closeRemoteFileTabsToRight(tabId: string) {
-    const tab = remoteFileTabs.find((item) => item.id === tabId);
+    const tab = remoteFileTabsRef.current.find((item) => item.id === tabId);
     if (!tab) {
       return;
     }
-    const sameConnectionTabs = remoteFileTabs.filter((item) => item.connectionId === tab.connectionId);
+    const sameConnectionTabs = remoteFileTabsRef.current.filter((item) => item.connectionId === tab.connectionId);
     const index = sameConnectionTabs.findIndex((item) => item.id === tabId);
     if (index < 0) {
       return;
@@ -3177,7 +3204,7 @@ export function WorkspaceShell() {
 
   function closeAllRemoteFileTabsForConnection(connectionId: string) {
     closeRemoteFileTabs(
-      remoteFileTabs
+      remoteFileTabsRef.current
         .filter((tab) => tab.connectionId === connectionId)
         .map((tab) => tab.id),
     );
@@ -3185,7 +3212,7 @@ export function WorkspaceShell() {
 
   function closeSavedRemoteFileTabsForConnection(connectionId: string) {
     closeRemoteFileTabsNow(
-      remoteFileTabs
+      remoteFileTabsRef.current
         .filter((tab) => tab.connectionId === connectionId && isClosableSavedRemoteFileTab(tab))
         .map((tab) => tab.id),
     );
@@ -3251,6 +3278,11 @@ export function WorkspaceShell() {
     const value = remoteFileTextValue.trim();
     if (!isValidRemoteBaseName(value)) {
       setRemoteFileTextError(remoteFileNameValidationMessage(value));
+      return;
+    }
+
+    if (action.action === "save-as") {
+      await remoteFileSaveAsController.submit(action, value);
       return;
     }
 
@@ -3957,6 +3989,16 @@ export function WorkspaceShell() {
     triggerRemoteFileRefresh(connectionId, remotePathParent(result.path));
   }
 
+  async function openRemoteFileInLocalApp(entry: RemoteFileEntry, app: LocalTextCopyApp, { tabId, connectionId }: { tabId: string; connectionId: string }) {
+    const currentSession = () => terminalTabsRef.current.find((tab) => tab.id === tabId && tab.connectionId === connectionId)?.sessionId || null;
+    const sessionId = currentSession();
+    if (!sessionId) return { status: "stale_source" as const };
+    return openRemoteLocalTextCopy({ connectionId, path: entry.path, sessionId }, {
+      currentSession, readText: remoteFileRead,
+      saveAndOpen: (text) => remoteFileOpenLocalTextCopy(text, tr("dialog.saveLocalTextCopy"), tr("dialog.localTextCopyFile"), app),
+    });
+  }
+
   function downloadRemoteFile(entry: RemoteFileEntry) {
     downloadRemoteFiles([entry]);
   }
@@ -4369,14 +4411,14 @@ export function WorkspaceShell() {
   }
 
   /**
-   * WF-00B：关闭/删除决策的集合快照。默认从四个 *Ref 与渲染态 remoteFileTabs 组装；
+   * WF-00B：关闭/删除决策的集合快照。默认从五个当前集合 ref 组装；
    * 调用方把本次已算出的"移除后"列表通过 overrides 传入。
    */
   function snapshotFromRefs(overrides: Partial<CloseSnapshot> = {}): CloseSnapshot {
     return {
       localTerminalTabs: localTerminalTabsRef.current.map((tab) => ({ id: tab.id })),
       rdpSessions: rdpSessionsRef.current.map(sessionRef),
-      remoteFileTabs: remoteFileTabs.map(sessionRef),
+      remoteFileTabs: remoteFileTabsRef.current.map(sessionRef),
       terminalTabs: terminalTabsRef.current.map(sessionRef),
       vncSessions: vncSessionsRef.current.map(sessionRef),
       ...overrides,
@@ -5738,7 +5780,7 @@ export function WorkspaceShell() {
   }
 
   async function recordTerminalInputHistoryCommand(tabId: string, command: string) {
-    if (!settings.command.recordTerminalInputHistory || !hasTauriRuntime()) {
+    if (macros.suppressHistory(terminalPaneBindingKey({ kind: "ssh", tabId })) || !settings.command.recordTerminalInputHistory || !hasTauriRuntime()) {
       return;
     }
 
@@ -6047,6 +6089,7 @@ export function WorkspaceShell() {
   }
 
   function closeCommandSender() {
+    macros.closeSender();
     setCommandSenderOpen(false);
     if (multiExecMode === "send") {
       setMultiExecMode("off");
@@ -6109,7 +6152,7 @@ export function WorkspaceShell() {
     appendEnter: boolean,
     snippetId: string | null,
     targetsOverride?: CommandSenderTarget[],
-    options: { clearInput?: boolean; setSendMode?: boolean } = {},
+    options: { clearInput?: boolean; setSendMode?: boolean; macroCapture?: boolean } = {},
   ) {
     const historyCommand = command.trim();
     const targets = targetsOverride ?? selectedCommandTargets;
@@ -6133,7 +6176,10 @@ export function WorkspaceShell() {
 
     const deliveries = await writeMultiExecCommand({
       data: payload,
-      resolveTarget: resolveCurrentMultiExecTarget,
+      resolveTarget: (key) => {
+        const expected = targetByKey.get(key);
+        return expected ? resolvePinnedMultiExecTarget(expected, resolveCurrentMultiExecTarget) : null;
+      },
       targetKeys: targets.map((target) => target.key),
       write: async (sessionId, data) => {
         if (!hasTauriRuntime()) {
@@ -6170,7 +6216,7 @@ export function WorkspaceShell() {
     );
     const disconnectedCount = disconnectedKeys.size;
 
-    if (disconnectedCount > 0) {
+    if (!options.macroCapture && disconnectedCount > 0) {
       setMultiExecTargets(
         (current) => new Set(Array.from(current).filter((key) => !disconnectedKeys.has(key))),
       );
@@ -6185,7 +6231,7 @@ export function WorkspaceShell() {
       clearCommandSenderInput();
     }
 
-    if (successCount > 0 && historyCommand && hasTauriRuntime()) {
+    if (!options.macroCapture && successCount > 0 && historyCommand && hasTauriRuntime()) {
       try {
         const historyEntry = await commandHistoryRecord({
           append_enter: appendEnter,
@@ -6215,6 +6261,7 @@ export function WorkspaceShell() {
         }
       }
     }
+    return successCount > 0;
   }
 
   async function sendCommandToTargets(appendEnter: boolean) {
@@ -6222,6 +6269,12 @@ export function WorkspaceShell() {
       return;
     }
 
+    if (macros.senderScope) {
+      const target = selectedCommandTargets[0];
+      if (appendEnter && target) await macros.record(commandSenderInput, async (pinned) =>
+        target.sessionId === pinned.sessionId && Boolean(await sendCommandTextToTargets(commandSenderInput, true, null, [target], { macroCapture: true })));
+      return;
+    }
     await sendCommandTextToTargets(commandSenderInput, appendEnter, selectedCommandSnippetId);
   }
 
@@ -6545,6 +6598,46 @@ export function WorkspaceShell() {
 
   function selectConnection(connection: ConnectionProfile) {
     setSelectedConnectionId(connection.id);
+  }
+
+  function openConnectionSearch(opener?: HTMLElement) {
+    if (connectionSearchOpenRef.current) return;
+    const focused = document.activeElement;
+    connectionSearchReturnFocusRef.current = opener ??
+      (focused instanceof HTMLElement && focused !== document.body && !focused.closest("[role=menu]")
+        ? focused
+        : appShellRef.current?.querySelector<HTMLElement>('[data-app-menu="session"]') ?? null);
+    connectionSearchAcceptedRef.current = false;
+    connectionSearchOpenRef.current = true;
+    setConnectionSearchOpen(true);
+  }
+
+  function closeConnectionSearch(open: boolean) {
+    connectionSearchOpenRef.current = open;
+    setConnectionSearchOpen(open);
+    if (!open) setConnectionSearchQuery("");
+  }
+
+  function restoreConnectionSearchFocus() {
+    // A lazy loading fallback can unmount when the real dialog takes over.
+    if (connectionSearchOpenRef.current) return;
+    const opener = connectionSearchReturnFocusRef.current;
+    connectionSearchReturnFocusRef.current = null;
+    // An accepted result may already have focused another dialog or xterm.
+    if (connectionSearchAcceptedRef.current && document.activeElement !== document.body) return;
+    if (opener?.isConnected && !opener.closest("[hidden], [inert]")) {
+      opener.focus({ preventScroll: true });
+      if (document.activeElement === opener) return;
+    }
+    const workspace = workspaceFocusRef.current;
+    (workspace?.getClientRects().length
+      ? workspace
+      : appShellRef.current?.querySelector<HTMLElement>('[data-app-menu="session"]'))?.focus({ preventScroll: true });
+  }
+
+  function acceptConnectionSearch() {
+    connectionSearchAcceptedRef.current = true;
+    connectionSearchReturnFocusRef.current = null;
   }
 
   function openConnectionSession(connection: ConnectionProfile) {
@@ -7249,7 +7342,7 @@ export function WorkspaceShell() {
     setTemporaryConnections((items) => items.filter((item) => !finalClosedConnectionIds.has(item.id)));
     terminalTabsRef.current = nextTabs;
     setTerminalTabs(nextTabs);
-    // 文件列表按原实现取渲染态 remoteFileTabs（closeConnectionSessions / deleteConnection 用清理后的列表）。
+    // 文件列表取 controller 当前 ref，包含同事件内的编辑/关闭更新。
     dispatchTabs({
       type: "tabs/closeTerminals",
       closingTabs: closingTabs.map(sessionRef),
@@ -8173,6 +8266,7 @@ export function WorkspaceShell() {
                     <input
                       type="checkbox"
                       checked={commandSenderAllSelected}
+                      disabled={Boolean(macros.senderScope)}
                       onChange={toggleCommandSenderAllTargets}
                     />
                     <span>{commandSenderAllSelected ? tr("workspace.command.clearSelection") : tr("workspace.command.selectAll")}</span>
@@ -8204,6 +8298,7 @@ export function WorkspaceShell() {
                             className="command-target-checkbox"
                             type="checkbox"
                             checked={selected}
+                            disabled={Boolean(macros.senderScope)}
                             onChange={() => toggleCommandSenderTarget(target)}
                           />
                           <span className="command-target-copy">
@@ -8257,6 +8352,10 @@ export function WorkspaceShell() {
                   {commandLibraryUnavailableReason}
                 </div>
               ) : null}
+              {macros.hint ? <div className="command-library-notice" role="status">{macros.hint}
+                <button type="button" className="text-tool-button" disabled={!macros.canReview}
+                  onClick={(event) => { const button = event.currentTarget; macros.reviewCapture(() => button.focus()); }}>
+                  {tr("macros.record.review")}</button></div> : null}
               {commandSenderRisky ? (
                 <div className="command-risk-warning command-sender-risk-warning show" role="status">
                   {tr("workspace.command.risk")}
@@ -8283,7 +8382,7 @@ export function WorkspaceShell() {
                   <button
                     className="secondary-button command-sender-secondary"
                     type="button"
-                    disabled={!commandSenderCanSend}
+                    disabled={!commandSenderCanSend || Boolean(macros.senderScope)}
                     onClick={() => void sendCommandToTargets(false)}
                   >
                     {tr("workspace.command.sendNoEnter")}
@@ -8309,6 +8408,7 @@ export function WorkspaceShell() {
   return (
     <div
       className="app-shell"
+      ref={appShellRef}
       data-home-active={showingHome}
       data-local-terminal-active={showingLocalTerminal}
       data-density={settings.appearance.density}
@@ -8320,6 +8420,7 @@ export function WorkspaceShell() {
       data-window-material={effectiveWindowMaterial}
       style={appShellStyle}
     >
+      {macros.dialog}
       {secretVault.requiresUnlock ? (
         <SecretVaultGate
           error={secretVault.error}
@@ -8361,9 +8462,7 @@ export function WorkspaceShell() {
         onToggleLeftPane={() => setLeftPaneCollapsed((collapsed) => !collapsed)}
       />
       <AppActionBar executor={actionExecutor} newSession={newSessionEntry} activeActions={{
-        split: terminalSplitActive,
         "terminal.multiExec": showMultiExecBar,
-        "tools.tunnels": showWorkspaceToolPane && !rightPaneCollapsed && rightTool === "tunnels",
         "settings.open": activeView === "settings",
       }} />
 
@@ -8381,8 +8480,12 @@ export function WorkspaceShell() {
               <RemoteFilesView key={workspaceSidebarFileContext.tabId} active={!leftPaneCollapsed && workspaceSidebarView === "files"} connection={connectionById.get(workspaceSidebarFileContext.connectionId) || null}
                 locateRequest={remoteFileLocateRequest} refreshRequest={remoteFileRefreshRequest} nativeDropTargetPath={nativeFileDropTargetPath}
                 stateKey={`ssh-file-panel:${workspaceSidebarFileContext.tabId}`} terminalPath={workspaceSidebarFileContext.path}
+                autoLocateOnLogin={terminalTabs.some((tab) => tab.id === workspaceSidebarFileContext.tabId && tab.type === "terminal" && Boolean(tab.sessionId))}
                 transferPanel={<RemoteFileTransferPanel queuePaused={queuePaused} onPauseQueue={pauseQueue} onResumeQueue={resumeQueue} onCancel={requestCancelTransfer} onCopyPath={copyRemotePath} onRemove={removeRemoteFileTransfer} onRetry={retryRemoteFileTransfer} onOpenLocalPath={openLocalTransferPath} onRevealLocalPath={revealLocalTransferPath} />}
                 onCopyPath={copyRemotePath} onCreateDirectory={requestCreateRemoteDirectory} onCreateFile={requestCreateRemoteFile}
+                capturePathInsertion={() => terminalPathInsertion.capture(workspaceSidebarFileContext.tabId)}
+                onOpenLocalTextCopy={desktopPlatform === "windows" && hasTauriRuntime()
+                  ? (entry, app) => openRemoteFileInLocalApp(entry, app, workspaceSidebarFileContext) : undefined}
                 onDeleteEntries={requestDeleteRemoteEntries} onDeleteEntry={requestDeleteRemoteEntry} onDownloadEntries={downloadRemoteFiles} onDownloadEntry={downloadRemoteFile}
                 onOpenFile={openRemoteFile} onRenameEntry={requestRenameRemoteEntry} onShowProperties={showRemoteFileProperties}
                 onUploadDirectory={uploadRemoteDirectory} onUploadFile={uploadRemoteFile} onUploadItems={uploadRemoteItems}
@@ -8413,8 +8516,7 @@ export function WorkspaceShell() {
               renderOpenSessions={(connection) => <ConnectionOpenSessions connectionName={connection.name}
                 entries={openSessionEntries.filter((entry) => entry.connectionId === connection.id)}
                 onSelect={selectWorkspaceItem} />}
-              onOpenSearch={() => setConnectionSearchOpen(true)}
-              onOpenSettings={() => openSettingsSection()}
+              onOpenSearch={openConnectionSearch}
               onPreloadCreate={preloadCreateConnectionDialog}
               onRefresh={reload}
               onSelect={selectConnection}
@@ -8441,7 +8543,7 @@ export function WorkspaceShell() {
           />
         ) : null}
 
-        <section className={`main-workbench ${showMultiExecBar ? "multi-exec-open" : ""}`} aria-label={tr("workspace.aria")}>
+        <main ref={workspaceFocusRef} tabIndex={-1} className={`main-workbench ${showMultiExecBar ? "multi-exec-open" : ""}`} aria-label={tr("workspace.aria")}>
           <ConnectionHome
             connections={connections}
             error={error}
@@ -8454,7 +8556,7 @@ export function WorkspaceShell() {
             onImportConnections={() => setConnectionTransferMode("import")}
             onRefresh={reload}
             hidden={!showingHome}
-            start={<HomeSessionStart newSession={newSessionEntry} onQuickConnect={openQuickConnect} />}
+            start={<HomeSessionStart onQuickConnect={openQuickConnect} />}
           />
 
           {hasSessionWorkspace ? (
@@ -8497,7 +8599,9 @@ export function WorkspaceShell() {
                           onDiscard={discardRemoteFileChanges}
                           onLocateFolder={locateRemoteFileFolder}
                           onReload={reloadRemoteFile}
+                          onReadRemoteForComparison={readRemoteFileComparison}
                           onSave={saveRemoteFile}
+                          onSaveAs={remoteFileSaveAsController.request}
                         />
                       ))}
                     </Suspense>
@@ -8676,7 +8780,7 @@ export function WorkspaceShell() {
                         type="button"
                         aria-label={rightPaneCollapsed ? tr("workspace.right.expand") : tr("workspace.right.collapse")}
                         aria-expanded={!rightPaneCollapsed}
-                        onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+                        onClick={toggleRightPane}
                       >
                         {rightPaneCollapsed ? (
                           <PanelRightOpen className="ui-icon" aria-hidden="true" />
@@ -8729,7 +8833,9 @@ export function WorkspaceShell() {
                           onDiscard={discardRemoteFileChanges}
                           onLocateFolder={locateRemoteFileFolder}
                           onReload={reloadRemoteFile}
+                          onReadRemoteForComparison={readRemoteFileComparison}
                           onSave={saveRemoteFile}
+                          onSaveAs={remoteFileSaveAsController.request}
                         />
                       ))}
                     </Suspense>
@@ -8806,8 +8912,11 @@ export function WorkspaceShell() {
                           onPromptDirectorySnapshotChange={updateTerminalPromptDirectorySnapshotReader}
                           onRecentOutput={appendTerminalRecentOutput}
                           onSearchClose={closeTerminalSearch}
+                          onSearchOpen={toggleTerminalSearch}
                           onSearchCaseSensitiveToggle={toggleTerminalSearchCaseSensitive}
                           onSearchQueryChange={updateTerminalSearchQuery}
+                          onMacro={(tabId, sessionId, mode, focus) =>
+                            macros.open(terminalPaneBindingKey({ kind: "ssh", tabId }), sessionId, mode, focus)}
                           onSendSelectionToAi={sendTerminalSelectionToAi}
                           onSessionIdChange={updateTerminalRuntimeSession}
                           onStatusChange={updateTabStatus}
@@ -9036,7 +9145,7 @@ export function WorkspaceShell() {
                         type="button"
                         aria-label={rightPaneCollapsed ? tr("workspace.right.expand") : tr("workspace.right.collapse")}
                         aria-expanded={!rightPaneCollapsed}
-                        onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+                        onClick={toggleRightPane}
                       >
                         {rightPaneCollapsed ? (
                           <PanelRightOpen className="ui-icon" aria-hidden="true" />
@@ -9137,7 +9246,7 @@ export function WorkspaceShell() {
                         type="button"
                         aria-label={rightPaneCollapsed ? tr("workspace.right.expand") : tr("workspace.right.collapse")}
                         aria-expanded={!rightPaneCollapsed}
-                        onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+                        onClick={toggleRightPane}
                       >
                         {rightPaneCollapsed ? (
                           <PanelRightOpen className="ui-icon" aria-hidden="true" />
@@ -9197,7 +9306,7 @@ export function WorkspaceShell() {
                 openCommandSenderAndPrepareTargets();
               }} />
           ) : null}
-        </section>
+        </main>
 
         {showWorkspaceToolPane && !rightPaneCollapsed ? (
           <div
@@ -9300,9 +9409,7 @@ export function WorkspaceShell() {
                             <Suspense fallback={<p className="file-panel-empty">{tr("workspace.loading.docker")}</p>}>
                               <DockerToolPanel
                                 active={panel.active && rightTool === "tools"}
-                                activeConnectionId={panel.connectionId}
                                 connection={panelConnection}
-                                connections={connections}
                                 onCopyText={copyText}
                                 onOpenContainerTerminal={openDockerContainerTerminal}
                               />
@@ -9397,13 +9504,15 @@ export function WorkspaceShell() {
       ) : null}
 
       {connectionSearchOpen ? (
-        <Suspense fallback={<ConnectionSearchDialogFallback />}>
+        <Suspense fallback={<ConnectionSearchDialogFallback onOpenChange={closeConnectionSearch} onRestoreFocus={restoreConnectionSearchFocus} />}>
           <ConnectionSearchDialog
             activeConnectionId={activeConnectionId}
             connections={connections}
             open={connectionSearchOpen}
             query={connectionSearchQuery}
-            onOpenChange={setConnectionSearchOpen}
+            onOpenChange={closeConnectionSearch}
+            onRestoreFocus={restoreConnectionSearchFocus}
+            onAccept={acceptConnectionSearch}
             onQueryChange={setConnectionSearchQuery}
             onQuickConnect={(target) => void openQuickConnect(target)}
             onSelectConnection={openConnectionSession}
@@ -9821,66 +9930,19 @@ export function WorkspaceShell() {
         </Dialog.Portal>
       </Dialog.Root>
 
-      <Dialog.Root
+      <TextInputDialog
         open={Boolean(remoteFileTextAction)}
-        onOpenChange={(open) => {
-          if (!open) {
-            setRemoteFileTextAction(null);
-            setRemoteFileTextValue("");
-            setRemoteFileTextError(null);
-          }
-        }}
-      >
-        <Dialog.Portal>
-          <Dialog.Overlay className="dialog-backdrop" />
-          <Dialog.Content
-            asChild
-            onInteractOutside={(event) => event.preventDefault()}
-            onPointerDownOutside={(event) => event.preventDefault()}
-          >
-            <form className="remote-file-text-dialog" onSubmit={submitRemoteFileTextAction}>
-              <header className="dialog-head">
-                <div className="dialog-title-group">
-                  <Dialog.Title asChild>
-                    <strong>{remoteFileTextAction ? remoteFileActionTitle(remoteFileTextAction) : tr("workspace.file.dialogFallback")}</strong>
-                  </Dialog.Title>
-                  <Dialog.Description className="dialog-subtitle">
-                    {remoteFileTextAction ? remoteFileActionDescription(remoteFileTextAction) : ""}
-                  </Dialog.Description>
-                </div>
-                <Dialog.Close asChild>
-                  <button className="icon-button dialog-close-button" type="button" aria-label={tr("workspace.file.close")}>
-                    <X className="ui-icon" aria-hidden="true" />
-                  </button>
-                </Dialog.Close>
-              </header>
-              <div className="dialog-body">
-                <label className="remote-file-name-field">
-                  <span>{tr("workspace.file.name")}</span>
-                  <input
-                    autoFocus
-                    spellCheck={false}
-                    value={remoteFileTextValue}
-                    onChange={(event) => setRemoteFileTextValue(event.target.value)}
-                  />
-                </label>
-                {remoteFileTextError ? (
-                  <p className="remote-file-dialog-error">{remoteFileTextError}</p>
-                ) : null}
-              </div>
-              <footer className="dialog-actions remote-file-text-actions">
-                <span />
-                <Dialog.Close asChild>
-                  <button type="button">{tr("workspace.file.cancel")}</button>
-                </Dialog.Close>
-                <button className="primary-button" type="submit">
-                  {tr("workspace.file.confirm")}
-                </button>
-              </footer>
-            </form>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
+        title={remoteFileTextAction ? remoteFileActionTitle(remoteFileTextAction) : tr("workspace.file.dialogFallback")}
+        description={remoteFileTextAction ? remoteFileActionDescription(remoteFileTextAction) : ""}
+        label={tr("workspace.file.name")}
+        value={remoteFileTextValue}
+        error={remoteFileTextError}
+        busy={remoteFileSaveAsController.busy}
+        busyLabel={tr("workspace.editor.saving")}
+        onCancel={remoteFileSaveAsController.cancel}
+        onChange={setRemoteFileTextValue}
+        onSubmit={submitRemoteFileTextAction}
+      />
 
       <Dialog.Root
         open={Boolean(remoteFileProperties)}
@@ -10033,11 +10095,19 @@ export function WorkspaceShell() {
   }
 }
 
-function ConnectionSearchDialogFallback() {
+function ConnectionSearchDialogFallback({ onOpenChange, onRestoreFocus }: {
+  onOpenChange: (open: boolean) => void;
+  onRestoreFocus: () => void;
+}) {
   return (
-    <Dialog.Root open>
+    <Dialog.Root open onOpenChange={onOpenChange}>
       <Dialog.Overlay className="dialog-backdrop connection-search-backdrop" />
-      <Dialog.Content className="connection-search-dialog" aria-label={tr("workspace.loading.connectionSearch")}>
+      <Dialog.Content className="connection-search-dialog" aria-label={tr("workspace.loading.connectionSearch")}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          onRestoreFocus();
+        }}
+      >
         <header className="connection-search-head">
           <div>
             <Dialog.Title className="connection-search-title">{tr("workspace.loading.connectionSearchTitle")}</Dialog.Title>
@@ -11543,94 +11613,15 @@ function ConnectionHome({
       </header>
 
       <div className="connection-home-body">
-        <section className="connection-board" aria-label={t("connectionHome.tableAria")}>
-          <div className="connection-head" role="row">
-            <span>{t("connectionHome.column.system")}</span>
-            <span>{t("connectionHome.column.last")}</span>
-            <span>{t("connectionHome.column.latency")}</span>
-            <span>{t("connectionHome.column.name")}</span>
-            <span>{t("connectionHome.column.notes")}</span>
-            <span className="action-head">{t("connectionHome.column.actions")}</span>
-          </div>
-          <div className="connection-board-body">
-            {loading ? <p className="connection-board-note">{t("connectionHome.loading")}</p> : null}
-            {error ? <p className="connection-board-error">{error}</p> : null}
-            {!loading && rows.length === 0 ? (
-              <p className="connection-board-note">{t("connectionHome.empty")}</p>
-            ) : null}
-
-            {rows.map((connection) => {
-              const latencyState = latencyByConnectionId[connection.id];
-              const lastConnectedAt = connection.last_connected_at;
-              const hasLastConnectedAt = Boolean(lastConnectedAt);
-
-              return (
-                <div className="connection-row" role="row" key={connection.id}>
-                  <span className="system-cell">
-                    <ConnectionSystemLogo connection={connection} />
-                  </span>
-                  <span className="last-cell">
-                    <strong>{hasLastConnectedAt ? formatRelativeTime(lastConnectedAt, t) : t("connectionHome.neverConnected")}</strong>
-                    <span>
-                      {lastConnectedAt === "demo"
-                        ? t("connectionHome.recentUse")
-                        : hasLastConnectedAt
-                          ? t("connectionHome.recentConnection")
-                          : t("connectionHome.awaitingFirst")}
-                    </span>
-                  </span>
-                  <span className="latency-cell">
-                    <LatencyIndicator state={latencyState} />
-                  </span>
-                  <span className="name-cell">
-                    <button
-                      className="connection-name-link"
-                      type="button"
-                      aria-label={t("connectionHome.open", { name: connection.name })}
-                      title={t("connectionHome.open", { name: connection.name })}
-                      onClick={() => onConnect(connection)}
-                    >
-                      <span className="connection-name">{connection.name}</span>
-                      <span className="connection-user">{connection.username}@{connection.host}:{connection.port.toString()}</span>
-                    </button>
-                  </span>
-                  <span className="remark-cell">
-                    <span className="remark-main">{primaryNote(connection)}</span>
-                  </span>
-                  <span className="action-cell">
-                    <button
-                      className="connection-action-icon connect"
-                      type="button"
-                      aria-label={t("connectionHome.connect", { name: connection.name })}
-                      title={t("connectionHome.connectTitle")}
-                      onClick={() => onConnect(connection)}
-                    >
-                      <Play className="ui-icon" aria-hidden="true" />
-                    </button>
-                    <button
-                      className="connection-action-icon"
-                      type="button"
-                      aria-label={t("connectionHome.edit", { name: connection.name })}
-                      title={t("connectionHome.editTitle")}
-                      onClick={() => onEdit(connection)}
-                    >
-                      <Pencil className="ui-icon" aria-hidden="true" />
-                    </button>
-                    <button
-                      className="connection-action-icon"
-                      type="button"
-                      aria-label={t("connectionHome.delete", { name: connection.name })}
-                      title={t("connectionHome.deleteTitle")}
-                      onClick={() => setDeleteTarget(connection)}
-                    >
-                      <Trash2 className="ui-icon" aria-hidden="true" />
-                    </button>
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        <HomeConnectionTable
+          rows={rows}
+          latencyByConnectionId={latencyByConnectionId}
+          loading={loading}
+          error={error}
+          onConnect={onConnect}
+          onEdit={onEdit}
+          onDelete={setDeleteTarget}
+        />
 
         <aside className="side-summary" aria-label={t("connectionHome.summaryAria")}>
           <section className="summary-block">
@@ -11728,42 +11719,6 @@ function ConnectionHome({
   }
 }
 
-function LatencyIndicator({ state }: { state?: LatencyProbeState }) {
-  if (!state) {
-    return (
-      <>
-        <span className="latency-dot idle" />
-        <span>{tr("workspace.probe.notTested")}</span>
-      </>
-    );
-  }
-
-  if (state.status === "checking") {
-    return (
-      <>
-        <Loader2 className="ui-icon latency-spinner spin" aria-hidden="true" />
-        <span>{tr("workspace.probe.running")}</span>
-      </>
-    );
-  }
-
-  if (state.status === "failed") {
-    return (
-      <>
-        <span className="latency-dot fail" />
-        <span>{tr("workspace.probe.timeout")}</span>
-      </>
-    );
-  }
-
-  return (
-    <>
-      <span className={`latency-dot ${state.latencyMs > 60 ? "warn" : ""}`} />
-      <span>{state.latencyMs.toString()} ms</span>
-    </>
-  );
-}
-
 async function measureConnectionLatency(connection: ConnectionProfile): Promise<LatencyProbeState> {
   if (!hasTauriRuntime() || connection.created_at === "demo" || connection.created_at === "preview") {
     await wait(120 + (latencySeed(connection) % 180));
@@ -11780,15 +11735,6 @@ async function measureConnectionLatency(connection: ConnectionProfile): Promise<
   }
 
   return { status: "failed" };
-}
-
-function primaryNote(connection: ConnectionProfile) {
-  const note = connection.notes?.trim();
-  if (!note) {
-    return "";
-  }
-
-  return note.split(/[;；,，]/)[0]?.trim() || note;
 }
 
 function estimateLatency(connection: ConnectionProfile) {
@@ -13294,17 +13240,6 @@ function remoteFileDeleteDescription(entries: RemoteFileEntry[], affectedTabs: n
   return base;
 }
 
-function joinRemotePath(parentPath: string, name: string) {
-  const normalizedParent = normalizeRemotePath(parentPath);
-  const cleanName = name.trim().replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!cleanName) {
-    return normalizedParent;
-  }
-  return normalizeRemotePath(
-    normalizedParent === "/" ? `/${cleanName}` : `${normalizedParent}/${cleanName}`,
-  );
-}
-
 function remoteFileName(path: string) {
   const normalizedPath = normalizeRemotePath(path);
   if (normalizedPath === "/") {
@@ -13377,12 +13312,14 @@ function previewRemoteFileContent(path: string, connectionName = "preview") {
 }
 
 function remoteFileActionTitle(action: RemoteFileTextAction) {
+  if (action.action === "save-as") return tr("files.editor.saveAs");
   if (action.action === "create-file") return tr("workspace.file.action.createFile");
   if (action.action === "create-directory") return tr("workspace.file.action.createDirectory");
   return tr("workspace.file.action.rename");
 }
 
 function remoteFileActionDescription(action: RemoteFileTextAction) {
+  if (action.action === "save-as") return tr("files.editor.saveAs.description", { path: action.parentPath });
   if (action.action === "rename") {
     return tr("workspace.file.parent", { path: remotePathParent(action.entry.path) });
   }
@@ -13401,11 +13338,6 @@ function isClosableSavedRemoteFileTab(tab: RemoteFileEditorTab) {
 
 async function copyText(text: string) {
   await copyTextToClipboard(text);
-}
-
-function isValidRemoteBaseName(name: string) {
-  const trimmed = name.trim();
-  return Boolean(trimmed) && trimmed !== "." && trimmed !== ".." && !/[\\/]/.test(trimmed);
 }
 
 function remoteFileNameValidationMessage(name: string) {

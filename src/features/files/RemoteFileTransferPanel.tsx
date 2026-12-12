@@ -62,10 +62,14 @@ export function RemoteFileTransferPanel(props: RemoteFileTransferPanelProps) {
     transfers.find((item) => item.status === "error") ||
     transfers[0] ||
     null;
-  const summaryProgress = summaryTransfer ? clampTransferProgress(summaryTransfer.progress) : 0;
-  const summaryProgressText = summaryTransfer
-    ? `${Math.round(summaryProgress).toString()}%`
-    : t("files.transfer.idle");
+  const summaryProgress = summaryTransfer && !summaryTransfer.progressIndeterminate
+    ? clampTransferProgress(summaryTransfer.progress)
+    : 0;
+  const summaryProgressText = !summaryTransfer
+    ? t("files.transfer.idle")
+    : summaryTransfer.progressIndeterminate
+      ? t("files.transfer.progressUnknown")
+      : `${Math.round(summaryProgress).toString()}%`;
   const summaryProgressScale = summaryProgress / 100;
 
   return (
@@ -143,7 +147,9 @@ const RemoteFileTransferRow = memo(function RemoteFileTransferRow({
 }: RemoteFileTransferPanelProps & { item: RemoteFileTransferItem }) {
   const { t } = useI18n();
   const progressValue = clampTransferProgress(item.progress);
-  const progressLabel = `${Math.round(progressValue).toString()}%`;
+  const progressLabel = item.progressIndeterminate
+    ? t("files.transfer.progressUnknown")
+    : `${Math.round(progressValue).toString()}%`;
   const progressScale = progressValue / 100;
   const canRemove = item.status !== "queued" && item.status !== "running";
   const typeLabel = transferFileTypeLabel(item);
@@ -266,7 +272,7 @@ const RemoteFileTransferRow = memo(function RemoteFileTransferRow({
           aria-label={`${item.name} ${transferStageLabel(item.stage)}`}
           aria-valuemax={100}
           aria-valuemin={0}
-          aria-valuenow={Math.round(progressValue)}
+          aria-valuenow={item.progressIndeterminate ? undefined : Math.round(progressValue)}
         >
           <span style={{ transform: `scaleX(${progressScale.toString()})` }} />
         </div>

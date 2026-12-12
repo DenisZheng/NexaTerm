@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="-2.5 -0.25 30 30" role="img" aria-labelledby="title">
+  <title id="title">NexaTerm terminal with a right-aligned bright blue N</title>
+  <defs>
+    <path id="capital-n" d="M15 35V9h4.8L28 25.2V9h5v26h-4.8L20 18.8V35z"/>
+    <linearGradient id="original-frame-blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#88E6FB"/>
+      <stop offset="0.55" stop-color="#79DFF9"/>
+      <stop offset="1" stop-color="#1689F8"/>
+    </linearGradient>
+    <mask id="terminal-cutout" maskUnits="userSpaceOnUse" x="-2" y="-1" width="29" height="31">
+      <rect x="-2" y="-1" width="29" height="31" fill="white"/>
+      <use xlink:href="#capital-n" transform="translate(7.5 5.944444) scale(.5)" fill="black" stroke="black" stroke-width="1.8" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g mask="url(#terminal-cutout)">
+    <rect x="1" y="2" width="23" height="20" rx="3.25" fill="#3A648B"/>
+    <path d="m5.3 7.05 4.4 4.6-4.4 4.6m7.2 0h3.5" fill="none" stroke="#F6FAFF" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <use xlink:href="#capital-n" transform="translate(7.5 5.944444) scale(.5)" fill="url(#original-frame-blue)"/>
+</svg>

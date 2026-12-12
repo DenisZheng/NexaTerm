@@ -4246,8 +4246,6 @@ button {
 }
 .home-start-hint, .home-quick-connect .pane-error { margin: 6px 0 0; font-size: 11px; line-height: 1.5; }
 .home-start-hint { color: var(--mx-muted); }
-.home-start-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.home-start-actions .text-tool-button { display: inline-flex; align-items: center; gap: 6px; }
 .home-session-start button:focus-visible { outline: 2px solid var(--mx-primary); outline-offset: 2px; }
 
 .session-workbench {
@@ -5257,9 +5255,26 @@ button {
   border: 1px solid var(--mx-line);
   border-radius: 8px;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   background: var(--mx-panel);
+}
+
+.connection-table {
+  display: grid;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.connection-table > thead {
+  position: sticky;
+  z-index: 4;
+  top: 0;
+}
+
+.connection-table th {
+  font: inherit;
+  text-align: left;
 }
 
 .connection-board-body {
@@ -6422,7 +6437,7 @@ button {
   max-width: min(30vw, 220px);
   border-radius: 7px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 20px;
+  grid-template-columns: minmax(0, 1fr) 24px;
   align-items: center;
   color: var(--mx-muted);
   transition:
@@ -6468,8 +6483,8 @@ button {
   align-self: center;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -6485,6 +6500,7 @@ button {
 }
 
 .tab-shell:hover .tab-close,
+.tab-close:focus-visible,
 .tab-shell.active .tab-close {
   opacity: 1;
   pointer-events: auto;
@@ -6570,7 +6586,7 @@ button {
   height: 24px;
   border-radius: 6px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 20px;
+  grid-template-columns: minmax(0, 1fr) 24px;
   align-items: center;
   color: var(--mx-muted);
   transition:
@@ -6610,8 +6626,8 @@ button {
   align-self: center;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
@@ -6627,6 +6643,7 @@ button {
 }
 
 .subtab-shell:hover .subtab-close,
+.subtab-close:focus-visible,
 .subtab-shell.active .subtab-close {
   opacity: 1;
   pointer-events: auto;
@@ -11121,6 +11138,23 @@ button {
   color: #d1d5db;
 }
 
+/* Export feedback stays outside the xterm buffer and does not reflow the PTY. */
+.terminal-menu-feedback {
+  position: absolute;
+  z-index: 3;
+  inset-inline-end: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--mx-line);
+  border-radius: 6px;
+  background: var(--mx-panel);
+  color: var(--mx-text);
+  font-size: 12px;
+  pointer-events: none;
+}
+
 .terminal-panel.is-hidden {
   visibility: hidden;
   pointer-events: none;
@@ -11194,7 +11228,7 @@ button {
 .terminal-split-pane-frame.is-focused .terminal-split-pane-header {
   color: var(--mx-text);
   background: var(--mx-chrome-active);
-  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--mx-primary) 62%, var(--mx-line));
+  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--mx-primary) 78%, var(--mx-line));
 }
 
 .terminal-split-pane-order {
@@ -15372,6 +15406,7 @@ body[data-platform="macos"] .dialog-backdrop {
 .group-dialog,
 .remote-file-text-dialog,
 .remote-file-properties-dialog,
+.terminal-event-log-dialog,
 .confirm-dialog {
   position: fixed;
   top: 50%;
@@ -15393,6 +15428,10 @@ body[data-platform="macos"] .dialog-backdrop {
 .connection-dialog {
   width: min(620px, calc(100vw - 40px));
   max-height: min(760px, calc(100vh - 40px));
+}
+
+.connection-dialog-form {
+  max-height: inherit;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
 }
@@ -15410,11 +15449,49 @@ body[data-platform="macos"] .dialog-backdrop {
   grid-template-rows: auto auto auto;
 }
 
+.terminal-event-log-dialog,
 .remote-file-properties-dialog {
   z-index: 21;
   width: min(520px, calc(100vw - 40px));
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+/* The event timeline shares the modal chrome; only its rows scroll. */
+.terminal-event-log-dialog .dialog-subtitle,
+.terminal-event-log-list time,
+.terminal-event-log-empty {
+  color: var(--mx-muted);
+}
+
+.terminal-event-log-list {
+  min-height: 0;
+  margin: 0;
+  padding: 8px 16px 12px;
+  list-style: none;
+  overflow: auto;
+}
+
+.terminal-event-log-list:focus-visible {
+  outline: 2px solid var(--mx-primary);
+  outline-offset: -2px;
+}
+
+.terminal-event-log-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--mx-line);
+}
+
+.terminal-event-log-list time {
+  font-variant-numeric: tabular-nums;
+}
+
+.terminal-event-log-empty {
+  margin: 0;
+  padding: 12px 16px 16px;
 }
 
 .confirm-dialog {
@@ -15460,7 +15537,7 @@ body[data-platform="macos"] .dialog-backdrop {
 
 .dialog-subtitle {
   margin: 0;
-  color: var(--mx-subtle);
+  color: var(--mx-muted);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -16303,6 +16380,7 @@ body[data-platform="macos"] .dialog-backdrop {
 .group-dialog,
 .remote-file-text-dialog,
 .remote-file-properties-dialog,
+.terminal-event-log-dialog,
 .confirm-dialog {
   background: var(--mx-material-panel, var(--mx-panel));
   border-color: var(--mx-line);
@@ -16484,6 +16562,7 @@ body[data-platform="macos"] .dialog-backdrop {
   .group-dialog,
   .remote-file-text-dialog,
   .remote-file-properties-dialog,
+  .terminal-event-log-dialog,
   .confirm-dialog
 ) {
   color: var(--mx-text);
@@ -16585,6 +16664,7 @@ body[data-platform="macos"] .dialog-backdrop {
     .group-dialog,
     .remote-file-text-dialog,
     .remote-file-properties-dialog,
+    .terminal-event-log-dialog,
     .confirm-dialog
   ) {
     color: var(--mx-text);
@@ -17358,6 +17438,7 @@ body {
 .group-dialog,
 .remote-file-text-dialog,
 .remote-file-properties-dialog,
+.terminal-event-log-dialog,
 .confirm-dialog {
   background: var(--mx-panel);
 }
@@ -18981,4 +19062,142 @@ body[data-platform="macos"][data-theme-mode="dark"] .ui-tooltip-arrow {
 .batch-connect-status-actions .ui-icon {
   width: 13px;
   height: 13px;
+}
+
+.remote-file-compare-dialog {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  z-index: 23;
+  transform: translate(-50%, -50%);
+  width: min(1100px, calc(100vw - 48px));
+  height: min(680px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--mx-line);
+  border-radius: 8px;
+  background: var(--mx-panel);
+  color: var(--mx-text);
+  box-shadow: var(--mx-glass-shadow);
+}
+
+.remote-file-compare-dialog .dialog-subtitle {
+  overflow-wrap: anywhere;
+  color: var(--mx-muted);
+}
+
+.remote-file-compare-labels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  padding: 6px 12px;
+  color: var(--mx-muted);
+  border-block: 1px solid var(--mx-line);
+}
+
+.remote-file-compare-host {
+  min-height: 0;
+  flex: 1;
+}
+
+.remote-file-compare-message {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--mx-muted);
+}
+
+.remote-file-compare-message[role="alert"] {
+  color: var(--mx-danger);
+}
+
+.terminal-log-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  color: var(--mx-text);
+}
+.terminal-log-controls > button,
+.terminal-live-log-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.terminal-panel .terminal-live-log-indicator {
+  position: absolute;
+  z-index: 5;
+  inset-inline-start: 8px;
+  bottom: 8px;
+  min-height: 24px;
+  padding: 2px 6px;
+  color: var(--mx-text);
+  background: var(--mx-panel);
+  border: 1px solid var(--mx-line);
+  border-radius: 5px;
+}
+/* Shared multi-step workflow surface; inherits explicit and system theme tokens. */
+.workflow-dialog { width: min(680px, calc(100vw - 48px)); max-height: 86vh; grid-template-rows: auto minmax(0, 1fr) auto; }
+.workflow-dialog .dialog-body { overflow-y: auto; min-height: 0; }
+.workflow-step { display: grid; gap: 8px; margin: 12px 0; padding: 12px; border: 1px solid var(--mx-line); border-radius: 8px; }
+.workflow-dialog textarea { width: 100%; resize: vertical; min-height: 72px; border: 1px solid var(--mx-line); border-radius: 6px; padding: 8px; color: var(--mx-text); background: var(--mx-panel); }
+.workflow-command { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; border: 1px solid var(--mx-line); border-radius: 6px; }
+.files-compare-chooser {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 23;
+  transform: translate(-50%, -50%);
+  width: min(500px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  border: 1px solid var(--mx-line);
+  border-radius: 8px;
+  color: var(--mx-text);
+  background: var(--mx-panel);
+  box-shadow: var(--mx-glass-shadow);
+}
+
+.files-compare-chooser .dialog-subtitle {
+  color: var(--mx-muted);
+  overflow-wrap: anywhere;
+}
+
+.files-compare-fields,
+.files-compare-fields fieldset,
+.files-compare-input {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.files-compare-fields {
+  padding: 12px 16px;
+}
+
+.files-compare-fields fieldset {
+  margin: 0;
+  border: 1px solid var(--mx-line);
+  border-radius: 6px;
+}
+
+.files-compare-fields fieldset label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.files-compare-input input:not([type="file"]) {
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--mx-line);
+  color: var(--mx-text);
+  background: var(--mx-panel-soft);
+}
+
+.remote-file-compare-labels > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

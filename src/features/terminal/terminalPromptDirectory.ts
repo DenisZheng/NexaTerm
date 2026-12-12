@@ -1,5 +1,12 @@
 import { resolveTerminalInputDirectoryLine } from "./terminalInputDirectory";
 
+export function resolveTerminalLocateDirectory(
+  reportedDirectory: string | null,
+  readPrompt: () => string | null,
+) {
+  return reportedDirectory ?? readPrompt();
+}
+
 export function promptLineToDirectory(line: string, homeDirectory: string | null) {
   const cleanLine = promptLineKey(line);
   const prompt = parsePromptLine(cleanLine);

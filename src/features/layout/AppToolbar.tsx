@@ -1,15 +1,14 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { ChevronRight, Columns2, MoreHorizontal } from "lucide-react";
+import { MoreHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import { ActionIcon, ActionMenuItem } from "../../shared/ui/ActionMenuItem";
 import { RovingToolbar } from "../../shared/ui/RovingToolbar";
 import { Tooltip } from "../../shared/ui/Tooltip";
-import { actionPresentation, actionReasonKeys, partitionToolbar, splitActionIds } from "../shortcuts/actionPresentation";
+import { actionPresentation, actionReasonKeys, partitionToolbar } from "../shortcuts/actionPresentation";
 import type { ActionEntryProps } from "./actionEntryProps";
-import { NewSessionMenu, NewSessionSubMenu } from "./NewSessionMenu";
 
-export function AppToolbar({ newSession, resolveAction, onRunAction, activeActions = {} }: ActionEntryProps & {
+export function AppToolbar({ resolveAction, onRunAction, activeActions = {} }: Omit<ActionEntryProps, "newSession"> & {
   activeActions?: Readonly<Record<string, boolean>>;
 }) {
   const { t } = useI18n();
@@ -38,37 +37,7 @@ export function AppToolbar({ newSession, resolveAction, onRunAction, activeActio
     return <ActionMenuItem key={actionId} presentation={actionPresentation[actionId]}
       state={resolveAction(request)} onSelect={() => onRunAction(request)} />;
   }
-  function splitItems() { return splitActionIds.map(actionItem); }
-  function overflowItem(id: string) {
-    if (id === "new-session") return <NewSessionSubMenu key={id} {...newSession} />;
-    if (id !== "split") return actionItem(id);
-    return (
-      <DropdownMenu.Sub key={id}>
-        <DropdownMenu.SubTrigger className="dropdown-menu-item" textValue={t("actionBar.split")}>
-          <Columns2 className="ui-icon" aria-hidden="true" />{t("actionBar.split")}
-          <ChevronRight className="ui-icon" aria-hidden="true" />
-        </DropdownMenu.SubTrigger>
-        <DropdownMenu.Portal><DropdownMenu.SubContent className="dropdown-menu-content app-entry-menu" sideOffset={4}>
-          {splitItems()}
-        </DropdownMenu.SubContent></DropdownMenu.Portal>
-      </DropdownMenu.Sub>
-    );
-  }
   function visibleItem(id: string) {
-    if (id === "new-session") return <NewSessionMenu key={id} {...newSession} toolbar showLabel={showLabel} />;
-    if (id === "split") return (
-      <DropdownMenu.Root key={id} modal={false}>
-        <Tooltip label={t("actionBar.split")}><DropdownMenu.Trigger asChild>
-          <button type="button" data-toolbar-control className="app-toolbar-button" aria-label={t("actionBar.split")}
-            aria-pressed={Boolean(activeActions.split)}>
-            <Columns2 className="ui-icon" aria-hidden="true" />{showLabel ? <span>{t("actionBar.split")}</span> : null}
-          </button>
-        </DropdownMenu.Trigger></Tooltip>
-        <DropdownMenu.Portal><DropdownMenu.Content align="end" sideOffset={4} className="dropdown-menu-content app-entry-menu">
-          {splitItems()}
-        </DropdownMenu.Content></DropdownMenu.Portal>
-      </DropdownMenu.Root>
-    );
     const request = { actionId: id, source: "toolbar" as const };
     const state = resolveAction(request);
     const entry = actionPresentation[id];
@@ -97,7 +66,7 @@ export function AppToolbar({ newSession, resolveAction, onRunAction, activeActio
               </button>
             </DropdownMenu.Trigger></Tooltip>
             <DropdownMenu.Portal><DropdownMenu.Content align="end" sideOffset={4} className="dropdown-menu-content app-entry-menu">
-              {layout.overflow.map(({ id }) => overflowItem(id))}
+              {layout.overflow.map(({ id }) => actionItem(id))}
             </DropdownMenu.Content></DropdownMenu.Portal>
           </DropdownMenu.Root>
         ) : null}

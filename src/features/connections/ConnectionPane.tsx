@@ -33,7 +33,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Settings,
   Star,
   Trash2,
   X,
@@ -66,8 +65,7 @@ interface ConnectionPaneProps {
   onMoveConnectionToGroup: (connection: ConnectionProfile, groupId: string | null) => Promise<unknown>;
   onOpen: (connection: ConnectionProfile) => void;
   renderOpenSessions?: (connection: ConnectionProfile) => ReactNode;
-  onOpenSearch: () => void;
-  onOpenSettings: () => void;
+  onOpenSearch: (opener: HTMLButtonElement) => void;
   onPreloadCreate?: () => void;
   onRefresh: () => void;
   onSelect: (connection: ConnectionProfile) => void;
@@ -134,7 +132,6 @@ export function ConnectionPane({
   onOpen,
   renderOpenSessions,
   onOpenSearch,
-  onOpenSettings,
   onPreloadCreate,
   onRefresh,
   onSelect,
@@ -260,7 +257,7 @@ export function ConnectionPane({
           {migration && onResolveMigration ? <Suspense fallback={null}><LegacyGroupMigrationNotice report={migration} groups={customGroups} onResolve={onResolveMigration} /></Suspense> : null}
           {error || groupError ? <p className="pane-error" role="alert">{groupError || error}</p> : null}
 
-          <div className="tree-block" aria-label={t("connectionPane.systemGroups")}>
+          <div className="tree-block" role="group" aria-label={t("connectionPane.systemGroups")}>
             {systemFolders.map((folder) => (
               <TreeFolder
                 color={folder.color}
@@ -292,7 +289,7 @@ export function ConnectionPane({
             <span>{t("connectionPane.connections")}</span>
             <div className="toolbar-actions">
               <Tooltip label={t("connectionPane.search")}>
-                <button className="mini-action" type="button" aria-label={t("connectionPane.search")} onClick={onOpenSearch}>
+                <button className="mini-action" type="button" aria-label={t("connectionPane.search")} onClick={(event) => onOpenSearch(event.currentTarget)}>
                   <Search className="ui-icon" aria-hidden="true" />
                 </button>
               </Tooltip>
@@ -327,7 +324,7 @@ export function ConnectionPane({
             </div>
           </div>
 
-          <div className="tree-block" aria-label={t("connectionPane.customGroups")}>
+          <div className="tree-block" role="group" aria-label={t("connectionPane.customGroups")}>
             {topLevelCustomGroups.map((group) => renderCustomGroup(group))}
           </div>
 
@@ -369,20 +366,6 @@ export function ConnectionPane({
           controller={batchConnect}
           groups={customGroups}
         />
-
-        <footer className="settings-foot">
-          <Tooltip label={t("connectionPane.settings")}>
-            <button
-              className="icon-button settings-entry-button"
-              type="button"
-              aria-label={t("connectionPane.settings")}
-              onClick={onOpenSettings}
-            >
-              <Settings className="ui-icon" aria-hidden="true" />
-              <span>{t("connectionPane.settings")}</span>
-            </button>
-          </Tooltip>
-        </footer>
 
         {draggedConnection && mouseDrag ? (
           <div
@@ -473,7 +456,7 @@ export function ConnectionPane({
                 {groupError ? <p className="pane-error" role="alert">{groupError}</p> : null}
                 <div className="group-dialog-colors">
                   <span>{t("connectionPane.group.color")}</span>
-                  <div className="group-color-row" aria-label={t("connectionPane.group.colorAria")}>
+                  <div className="group-color-row" role="group" aria-label={t("connectionPane.group.colorAria")}>
                     {groupPalette.map((color) => (
                       <button
                         className={`color-swatch ${groupColorDraft === color ? "active" : ""}`}

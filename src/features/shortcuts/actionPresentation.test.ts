@@ -23,9 +23,7 @@ describe("WF-01 4C: entry presentation", () => {
       expect(visible.some((entry) => entry.id === "tools.x11")).toBe(false);
       expect(overflow.some((entry) => entry.id === "tools.x11")).toBe(true);
     }
-    expect(partitionToolbar(200, false).visible.map((entry) => entry.id)).toContain("tools.tunnels");
-    expect(toolbarEntries.some((entry) => entry.id === "connection.quickOpen")).toBe(true);
-    expect(toolbarEntries.some((entry) => entry.id === "commandSender.toggle")).toBe(false);
+    expect(toolbarEntries.map(({ id }) => id)).toEqual(["terminal.multiExec", "tools.x11", "settings.open"]);
   });
   it("keeps the six confirmed groups in order", () => {
     expect(menuGroups.map(({ id }) => id)).toStrictEqual(["session", "view", "terminal", "tools", "settings", "help"]);
@@ -74,9 +72,9 @@ describe("WF-01 4C: entry presentation", () => {
     }
   });
   it("retains the highest priority controls before lower priority tools", () => {
-    const layout = partitionToolbar(150);
-    expect(layout.visible.map(({ id }) => id)).toStrictEqual(["new-session", "split", "terminal.multiExec"]);
-    expect(layout.overflow.some(({ id }) => id === "tools.tunnels")).toBe(true);
+    const layout = partitionToolbar(70);
+    expect(layout.visible.map(({ id }) => id)).toStrictEqual(["terminal.multiExec"]);
+    expect(layout.overflow.some(({ id }) => id === "settings.open")).toBe(true);
   });
   it("puts everything in overflow when only a single control can fit", () => {
     expect(partitionToolbar(40).visible.length).toBe(0);
@@ -85,7 +83,7 @@ describe("WF-01 4C: entry presentation", () => {
   it("selects text, icons and reduced layouts without losing entries", () => {
     expect(partitionToolbar(1000).mode).toBe("labels");
     expect(partitionToolbar(600).mode).toBe("icons");
-    expect(partitionToolbar(150).mode).toBe("reduced");
+    expect(partitionToolbar(70).mode).toBe("reduced");
     expect(partitionToolbar(40).mode).toBe("overflow");
   });
   it("fails compactly for invalid measurements and never mutates the metadata", () => {

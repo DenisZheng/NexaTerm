@@ -4,7 +4,6 @@ import * as Menubar from "@radix-ui/react-menubar";
 import {
   Cable,
   ChevronRight,
-  FolderOpen,
   MonitorPlay,
   PanelsTopLeft,
   Plus,
@@ -34,7 +33,6 @@ export interface NewSessionMenuProps {
   wslProviderStatus?: WslProviderStatus | null;
   onCreateConnection: (protocol?: ConnectionProtocol) => void;
   onOpenLocalProfile: (profile: LocalTerminalProfile) => void;
-  onQuickOpen: () => void;
 }
 interface NewSessionItemsProps extends NewSessionMenuProps { variant?: "menubar" | "dropdown" }
 
@@ -95,7 +93,7 @@ export function LocalSessionMenuItems({ variant = "dropdown", ...props }: NewSes
   );
 }
 
-/** The titlebar, toolbar and Session submenu share these exact choices and callbacks. */
+/** The titlebar and Session submenu share the protocol and profile choices. */
 export function NewSessionMenuItems({ variant = "dropdown", ...props }: NewSessionItemsProps) {
   const { t } = useI18n();
   const Menu = variant === "menubar" ? Menubar : DropdownMenu;
@@ -144,13 +142,14 @@ export function NewSessionMenuItems({ variant = "dropdown", ...props }: NewSessi
           </Menu.Item>
         );
       })}
-      <Menu.Separator className="context-menu-separator" />
-      <Menu.Item className="dropdown-menu-item" onSelect={() => props.onCreateConnection()}>
-        <SquarePlus className="ui-icon" aria-hidden="true" />{t("newSession.createConnection")}
-      </Menu.Item>
-      <Menu.Item className="dropdown-menu-item" onSelect={props.onQuickOpen}>
-        <FolderOpen className="ui-icon" aria-hidden="true" />{t("newSession.quickOpen")}
-      </Menu.Item>
+      {variant === "dropdown" ? (
+        <>
+          <Menu.Separator className="context-menu-separator" />
+          <Menu.Item className="dropdown-menu-item" onSelect={() => props.onCreateConnection()}>
+            <SquarePlus className="ui-icon" aria-hidden="true" />{t("newSession.createConnection")}
+          </Menu.Item>
+        </>
+      ) : null}
     </>
   );
 }
@@ -171,19 +170,15 @@ export function NewSessionSubMenu({ variant = "dropdown", ...props }: NewSession
   );
 }
 
-export function NewSessionMenu({ toolbar = false, showLabel = false, ...props }: NewSessionMenuProps & {
-  toolbar?: boolean; showLabel?: boolean;
-}) {
+export function NewSessionMenu(props: NewSessionMenuProps) {
   const { t } = useI18n();
   return (
     <DropdownMenu.Root modal={false}>
       <Tooltip label={t("newSession.title")}>
         <DropdownMenu.Trigger asChild>
           <button type="button" aria-label={t("newSession.title")}
-            data-toolbar-control={toolbar ? "true" : undefined}
-            className={toolbar ? "app-toolbar-button" : "title-tool-button title-new-session"}>
-            <Plus className={toolbar ? "ui-icon" : "title-tool-icon"} aria-hidden="true" />
-            {showLabel ? <span>{t("newSession.title")}</span> : null}
+            className="title-tool-button title-new-session">
+            <Plus className="title-tool-icon" aria-hidden="true" />
           </button>
         </DropdownMenu.Trigger>
       </Tooltip>

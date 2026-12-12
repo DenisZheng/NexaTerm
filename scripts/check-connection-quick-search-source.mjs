@@ -23,5 +23,5 @@ assert.match(styleSource, /var\(--mx-/);
 const homeSource = readFileSync("src/features/layout/HomeSessionStart.tsx", "utf8");
 assert.match(homeSource, /parseQuickConnectAddress/);
 assert.match(homeSource, /onQuickConnect\(parsed.target\)/);
-assert.match(workspaceShellSource, /<HomeSessionStart newSession=\{newSessionEntry\} onQuickConnect=\{openQuickConnect\}/);
+assert.match(workspaceShellSource, /<HomeSessionStart onQuickConnect=\{openQuickConnect\}/);
 console.log("Connection quick search source gate passed; runtime cases live in connectionSearch.test.ts.");

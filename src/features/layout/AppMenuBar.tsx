@@ -11,7 +11,7 @@ export function AppMenuBar({ newSession, resolveAction, onRunAction }: ActionEnt
     <Menubar.Root loop className="app-menubar" aria-label={t("actionBar.menubar")}>
       {menuGroups.map((group) => (
         <Menubar.Menu key={group.id}>
-          <Menubar.Trigger className="app-menubar-trigger">{t(group.labelKey)}</Menubar.Trigger>
+          <Menubar.Trigger className="app-menubar-trigger" data-app-menu={group.id}>{t(group.labelKey)}</Menubar.Trigger>
           <Menubar.Portal><Menubar.Content align="start" sideOffset={4}
             className="dropdown-menu-content app-entry-menu">
             {group.id === "session" ? <NewSessionSubMenu {...newSession} variant="menubar" /> : null}

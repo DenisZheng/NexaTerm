@@ -12,7 +12,7 @@ use std::future::Future;
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ use crate::x11_forward::{prepare_x11_forwarding, X11ForwardState};
 pub use super::forwarding::{RemoteForwardEvent, RemoteForwardEventHandler};
 use super::forwarding::RemoteForwardState;
 mod jump_chain;
+mod remote_home;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod fixture_support;
 #[cfg(all(test, target_os = "linux"))]
@@ -249,6 +250,7 @@ pub struct TerminalSession {
     x11_forward: X11ForwardState,
     writer: Mutex<ChannelWriter>,
     close_state: Mutex<TerminalCloseState>,
+    home_directory: OnceCell<Option<String>>,
 }
 
 struct TerminalCloseState {
@@ -487,6 +489,7 @@ impl TerminalSession {
                 jump_clients,
                 x11_forward,
                 writer: Mutex::new(writer),
+                home_directory: OnceCell::new(),
                 close_state: Mutex::new(TerminalCloseState {
                     client_disconnected: false,
                     jump_clients_disconnected: vec![false; jump_client_count],
@@ -498,6 +501,43 @@ impl TerminalSession {
 
     pub(crate) fn terminal_encoding(&self) -> &str {
         &self.terminal_encoding
+    }
+
+    pub async fn home_directory(&self) -> Option<String> {
+        self.home_directory
+            .get_or_init(|| async {
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                let mut channel = tokio::time::timeout_at(deadline, self.client.channel_open_session())
+                    .await
+                    .ok()?
+                    .ok()?;
+                let lookup = async {
+                    channel.exec(true, remote_home::COMMAND).await.ok()?;
+                    let mut stdout = Vec::new();
+                    let mut exit_status = None;
+                    while let Some(message) = channel.wait().await {
+                        match message {
+                            ChannelMsg::Data { data } => {
+                                if stdout.len() + data.len() > remote_home::MAX_OUTPUT_BYTES {
+                                    return None;
+                                }
+                                stdout.extend_from_slice(&data);
+                            }
+                            ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                            ChannelMsg::Failure => return None,
+                            ChannelMsg::Close => break,
+                            _ => {}
+                        }
+                    }
+                    (exit_status == Some(0)).then(|| remote_home::parse(&stdout)).flatten()
+                };
+                let home = tokio::time::timeout_at(deadline, lookup).await.ok().flatten();
+                // A slow or rejected exec must not close the authenticated connection or its PTY.
+                let _ = tokio::time::timeout(Duration::from_millis(100), channel.close()).await;
+                home
+            })
+            .await
+            .clone()
     }
 
     pub async fn write(&self, data: String) -> Result<(), AppError> {
