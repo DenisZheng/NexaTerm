@@ -1,0 +1,48 @@
+name: Windows RC acceptance
+on:
+  push:
+    branches: [build/v1-rc-windows-5adaadc]
+permissions:
+  contents: read
+env:
+  NODE_OPTIONS: --max-old-space-size=4096
+jobs:
+  package-windows:
+    name: Build Windows x64 RC acceptance installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '5adaadc732fba80828bf400c0f296f3d73946599'
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run package:win
+      - name: Stage acceptance package and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (git rev-parse HEAD)
+          if ($source -ne '5adaadc732fba80828bf400c0f296f3d73946599') { throw "Unexpected source commit: $source" }
+          $items = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -File -Filter '*.exe')
+          if ($items.Count -ne 1) { throw "Expected exactly one NSIS installer, got $($items.Count)" }
+          $out = New-Item -ItemType Directory -Path rc-package
+          $name = 'NexaTerm-Windows-x64-RC-5adaadc-setup.exe'
+          $installer = Copy-Item -LiteralPath $items[0].FullName -Destination (Join-Path $out.FullName $name) -PassThru
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -Encoding utf8 (Join-Path $out.FullName 'SHA256SUMS.txt')
+          @("NexaTerm Windows x64 acceptance build", "Source: $source", "Run: $env:GITHUB_RUN_ID", "Unsigned NSIS installer; not for auto-update. The application metadata still uses the shared RC3 version/identifier. Use a clean Windows test profile or VM.") | Set-Content -Encoding utf8 (Join-Path $out.FullName 'BUILD.txt')
+          "SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexaterm-windows-x64-rc-5adaadc
+          path: rc-package/*
+          if-no-files-found: error
