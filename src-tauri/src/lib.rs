@@ -178,6 +178,7 @@ pub fn run() {
             terminal::session_log_runtime::terminal_log_start,
             terminal::session_log_runtime::terminal_log_stop,
             terminal::session_log_runtime::terminal_log_status,
+            commands::terminal_home_directory,
             commands::get_supported_window_materials,
             commands::set_window_material,
             commands::remote_file_list,

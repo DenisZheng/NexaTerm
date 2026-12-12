@@ -1,6 +1,7 @@
 import { useTerminalMacros } from "../macros/useTerminalMacros";
 import { openRemoteLocalTextCopy } from "../files/remoteFileLocalTextCopy";
 import { terminalPathInsertion } from "../terminal/terminalPathInsertion";
+import { HomeConnectionTable, type LatencyProbeState } from "./HomeConnectionTable";
 import { useConnectionGroups } from "../connections/useConnectionGroups";
 import {
   lazy,
@@ -645,10 +646,6 @@ interface RemoteFileDeleteTarget {
   entries: RemoteFileEntry[];
 }
 type ConnectionFilter = "recent" | "all" | "favorites";
-type LatencyProbeState =
-  | { status: "checking" }
-  | { latencyMs: number; status: "ok" }
-  | { status: "failed" };
 type ResizablePaneSide = "left" | "right";
 type ResizingPane = ResizablePaneSide | "editor-terminal";
 interface RemoteFilePropertiesState {
@@ -687,6 +684,7 @@ const defaultLeftPaneWidth = 336;
 const minLeftPaneWidth = 248;
 const maxLeftPaneWidth = 520;
 const defaultRightPaneWidth = 360;
+const compactToolsMediaQuery = "(max-width: 1199px)";
 const minRightPaneWidth = 300;
 const maxRightPaneWidth = 560;
 const minCenterPaneWidth = 520;
@@ -943,6 +941,11 @@ export function WorkspaceShell() {
   const [LoadedConnectionDialog, setLoadedConnectionDialog] =
     useState<LoadedConnectionDialogComponent | null>(null);
   const [connectionSearchOpen, setConnectionSearchOpen] = useState(false);
+  const connectionSearchReturnFocusRef = useRef<HTMLElement | null>(null);
+  const connectionSearchOpenRef = useRef(false);
+  const connectionSearchAcceptedRef = useRef(false);
+  const workspaceFocusRef = useRef<HTMLElement | null>(null);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
   const [connectionSearchQuery, setConnectionSearchQuery] = useState("");
   const [temporaryConnections, setTemporaryConnections] = useState<ConnectionProfile[]>([]);
   const [editingConnection, setEditingConnection] = useState<ConnectionProfile | null>(null);
@@ -1049,7 +1052,6 @@ export function WorkspaceShell() {
   const [terminalClearRequest, setTerminalClearRequest] = useState<TerminalClearRequest | null>(null);
   const terminalClearRequestRef = useRef(0);
   const [terminalDirectories, setTerminalDirectories] = useState<Record<string, string>>({});
-  const terminalDirectoriesRef = useRef<Record<string, string>>({});
   const terminalPromptDirectorySnapshotReadersRef = useRef(
     new Map<string, TerminalPromptDirectorySnapshotReader>(),
   );
@@ -1108,7 +1110,23 @@ export function WorkspaceShell() {
   const [leftPaneCollapsed, setLeftPaneCollapsed] = useState(false);
   const [workspaceSidebarView, setWorkspaceSidebarView] =
     useState<WorkspaceSidebarView>(readStoredWorkspaceSidebarView);
-  const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
+  const [compactTools, setCompactTools] = useState(() =>
+    typeof window.matchMedia === "function" && window.matchMedia(compactToolsMediaQuery).matches,
+  );
+  const [rightPanePreference, setRightPaneCollapsed] = useState<boolean | null>(null);
+  const rightPaneCollapsed = rightPanePreference ?? compactTools;
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(compactToolsMediaQuery);
+    const update = () => setCompactTools(media.matches);
+    media.addEventListener("change", update);
+    update();
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  function toggleRightPane() {
+    setRightPaneCollapsed((preference) => !(preference ?? compactTools));
+  }
   const [leftPaneWidth, setLeftPaneWidth] = useState(defaultLeftPaneWidth);
   const [rightPaneWidth, setRightPaneWidth] = useState(defaultRightPaneWidth);
   const [editorTerminalSplitPercent, setEditorTerminalSplitPercent] = useState(
@@ -1172,9 +1190,6 @@ export function WorkspaceShell() {
     terminalTabsRef.current = terminalTabs;
   }, [terminalTabs]);
 
-  useEffect(() => {
-    terminalDirectoriesRef.current = terminalDirectories;
-  }, [terminalDirectories]);
 
   useEffect(() => {
     rdpSessionsRef.current = rdpSessions;
@@ -1800,10 +1815,10 @@ export function WorkspaceShell() {
     canOpenTunnels:
       activeView !== "settings" && activeWorkspaceMode === "ssh" && isSshConnection(activeConnection),
   }, settings.shortcuts.bindings, {
-    quickOpen: () => setConnectionSearchOpen(true),
+    quickOpen: () => openConnectionSearch(),
     openSettings: () => openSettingsSection(),
     toggleSidebar: () => setLeftPaneCollapsed((collapsed) => !collapsed),
-    toggleTools: () => setRightPaneCollapsed((collapsed) => !collapsed),
+    toggleTools: toggleRightPane,
     toggleCommandSender: openCommandSender,
     toggleMultiExec: toggleMultiExecBar,
     openTunnels: () => {
@@ -1847,7 +1862,6 @@ export function WorkspaceShell() {
     wslProviderStatus,
     onCreateConnection: (protocol?: ConnectionProtocol) => createConnection(undefined, protocol),
     onOpenLocalProfile: (profile: LocalTerminalProfile) => void openLocalTerminalByProfile(profile),
-    onQuickOpen: () => setConnectionSearchOpen(true),
   };
   const navigationItems = useMemo(
     () => selectWorkspaceItems({ localTerminalTabs, rdpSessions, terminalTabs, vncSessions }, workspaceItemOrder, null),
@@ -2537,12 +2551,9 @@ export function WorkspaceShell() {
   const updateTerminalDirectory = useCallback((tabId: string, path: string) => {
     setTerminalDirectories((directories) => {
       if (directories[tabId] === path) {
-        terminalDirectoriesRef.current = directories;
         return directories;
       }
-      const nextDirectories = { ...directories, [tabId]: path };
-      terminalDirectoriesRef.current = nextDirectories;
-      return nextDirectories;
+      return { ...directories, [tabId]: path };
     });
   }, []);
 
@@ -2558,13 +2569,13 @@ export function WorkspaceShell() {
   }, []);
 
   const resolveTerminalLocatePath = useCallback((tabId: string) => {
-    const snapshotPath = terminalPromptDirectorySnapshotReadersRef.current.get(tabId)?.() || null;
+    const snapshotPath = terminalPromptDirectorySnapshotReadersRef.current.get(tabId)?.() ?? null;
     if (snapshotPath) {
       const normalizedPath = normalizeRemotePath(snapshotPath);
       updateTerminalDirectory(tabId, normalizedPath);
       return normalizedPath;
     }
-    return terminalDirectoriesRef.current[tabId] || null;
+    return null;
   }, [updateTerminalDirectory]);
 
   const appendTerminalRecentOutput = useCallback((tabId: string, output: string) => {
@@ -6589,6 +6600,46 @@ export function WorkspaceShell() {
     setSelectedConnectionId(connection.id);
   }
 
+  function openConnectionSearch(opener?: HTMLElement) {
+    if (connectionSearchOpenRef.current) return;
+    const focused = document.activeElement;
+    connectionSearchReturnFocusRef.current = opener ??
+      (focused instanceof HTMLElement && focused !== document.body && !focused.closest("[role=menu]")
+        ? focused
+        : appShellRef.current?.querySelector<HTMLElement>('[data-app-menu="session"]') ?? null);
+    connectionSearchAcceptedRef.current = false;
+    connectionSearchOpenRef.current = true;
+    setConnectionSearchOpen(true);
+  }
+
+  function closeConnectionSearch(open: boolean) {
+    connectionSearchOpenRef.current = open;
+    setConnectionSearchOpen(open);
+    if (!open) setConnectionSearchQuery("");
+  }
+
+  function restoreConnectionSearchFocus() {
+    // A lazy loading fallback can unmount when the real dialog takes over.
+    if (connectionSearchOpenRef.current) return;
+    const opener = connectionSearchReturnFocusRef.current;
+    connectionSearchReturnFocusRef.current = null;
+    // An accepted result may already have focused another dialog or xterm.
+    if (connectionSearchAcceptedRef.current && document.activeElement !== document.body) return;
+    if (opener?.isConnected && !opener.closest("[hidden], [inert]")) {
+      opener.focus({ preventScroll: true });
+      if (document.activeElement === opener) return;
+    }
+    const workspace = workspaceFocusRef.current;
+    (workspace?.getClientRects().length
+      ? workspace
+      : appShellRef.current?.querySelector<HTMLElement>('[data-app-menu="session"]'))?.focus({ preventScroll: true });
+  }
+
+  function acceptConnectionSearch() {
+    connectionSearchAcceptedRef.current = true;
+    connectionSearchReturnFocusRef.current = null;
+  }
+
   function openConnectionSession(connection: ConnectionProfile) {
     if (isRdpConnection(connection)) {
       openRdpConnectionSession(connection);
@@ -8357,6 +8408,7 @@ export function WorkspaceShell() {
   return (
     <div
       className="app-shell"
+      ref={appShellRef}
       data-home-active={showingHome}
       data-local-terminal-active={showingLocalTerminal}
       data-density={settings.appearance.density}
@@ -8410,9 +8462,7 @@ export function WorkspaceShell() {
         onToggleLeftPane={() => setLeftPaneCollapsed((collapsed) => !collapsed)}
       />
       <AppActionBar executor={actionExecutor} newSession={newSessionEntry} activeActions={{
-        split: terminalSplitActive,
         "terminal.multiExec": showMultiExecBar,
-        "tools.tunnels": showWorkspaceToolPane && !rightPaneCollapsed && rightTool === "tunnels",
         "settings.open": activeView === "settings",
       }} />
 
@@ -8430,6 +8480,7 @@ export function WorkspaceShell() {
               <RemoteFilesView key={workspaceSidebarFileContext.tabId} active={!leftPaneCollapsed && workspaceSidebarView === "files"} connection={connectionById.get(workspaceSidebarFileContext.connectionId) || null}
                 locateRequest={remoteFileLocateRequest} refreshRequest={remoteFileRefreshRequest} nativeDropTargetPath={nativeFileDropTargetPath}
                 stateKey={`ssh-file-panel:${workspaceSidebarFileContext.tabId}`} terminalPath={workspaceSidebarFileContext.path}
+                autoLocateOnLogin={terminalTabs.some((tab) => tab.id === workspaceSidebarFileContext.tabId && tab.type === "terminal" && Boolean(tab.sessionId))}
                 transferPanel={<RemoteFileTransferPanel queuePaused={queuePaused} onPauseQueue={pauseQueue} onResumeQueue={resumeQueue} onCancel={requestCancelTransfer} onCopyPath={copyRemotePath} onRemove={removeRemoteFileTransfer} onRetry={retryRemoteFileTransfer} onOpenLocalPath={openLocalTransferPath} onRevealLocalPath={revealLocalTransferPath} />}
                 onCopyPath={copyRemotePath} onCreateDirectory={requestCreateRemoteDirectory} onCreateFile={requestCreateRemoteFile}
                 capturePathInsertion={() => terminalPathInsertion.capture(workspaceSidebarFileContext.tabId)}
@@ -8465,8 +8516,7 @@ export function WorkspaceShell() {
               renderOpenSessions={(connection) => <ConnectionOpenSessions connectionName={connection.name}
                 entries={openSessionEntries.filter((entry) => entry.connectionId === connection.id)}
                 onSelect={selectWorkspaceItem} />}
-              onOpenSearch={() => setConnectionSearchOpen(true)}
-              onOpenSettings={() => openSettingsSection()}
+              onOpenSearch={openConnectionSearch}
               onPreloadCreate={preloadCreateConnectionDialog}
               onRefresh={reload}
               onSelect={selectConnection}
@@ -8493,7 +8543,7 @@ export function WorkspaceShell() {
           />
         ) : null}
 
-        <section className={`main-workbench ${showMultiExecBar ? "multi-exec-open" : ""}`} aria-label={tr("workspace.aria")}>
+        <main ref={workspaceFocusRef} tabIndex={-1} className={`main-workbench ${showMultiExecBar ? "multi-exec-open" : ""}`} aria-label={tr("workspace.aria")}>
           <ConnectionHome
             connections={connections}
             error={error}
@@ -8506,7 +8556,7 @@ export function WorkspaceShell() {
             onImportConnections={() => setConnectionTransferMode("import")}
             onRefresh={reload}
             hidden={!showingHome}
-            start={<HomeSessionStart newSession={newSessionEntry} onQuickConnect={openQuickConnect} />}
+            start={<HomeSessionStart onQuickConnect={openQuickConnect} />}
           />
 
           {hasSessionWorkspace ? (
@@ -8730,7 +8780,7 @@ export function WorkspaceShell() {
                         type="button"
                         aria-label={rightPaneCollapsed ? tr("workspace.right.expand") : tr("workspace.right.collapse")}
                         aria-expanded={!rightPaneCollapsed}
-                        onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+                        onClick={toggleRightPane}
                       >
                         {rightPaneCollapsed ? (
                           <PanelRightOpen className="ui-icon" aria-hidden="true" />
@@ -9095,7 +9145,7 @@ export function WorkspaceShell() {
                         type="button"
                         aria-label={rightPaneCollapsed ? tr("workspace.right.expand") : tr("workspace.right.collapse")}
                         aria-expanded={!rightPaneCollapsed}
-                        onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+                        onClick={toggleRightPane}
                       >
                         {rightPaneCollapsed ? (
                           <PanelRightOpen className="ui-icon" aria-hidden="true" />
@@ -9196,7 +9246,7 @@ export function WorkspaceShell() {
                         type="button"
                         aria-label={rightPaneCollapsed ? tr("workspace.right.expand") : tr("workspace.right.collapse")}
                         aria-expanded={!rightPaneCollapsed}
-                        onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+                        onClick={toggleRightPane}
                       >
                         {rightPaneCollapsed ? (
                           <PanelRightOpen className="ui-icon" aria-hidden="true" />
@@ -9256,7 +9306,7 @@ export function WorkspaceShell() {
                 openCommandSenderAndPrepareTargets();
               }} />
           ) : null}
-        </section>
+        </main>
 
         {showWorkspaceToolPane && !rightPaneCollapsed ? (
           <div
@@ -9359,9 +9409,7 @@ export function WorkspaceShell() {
                             <Suspense fallback={<p className="file-panel-empty">{tr("workspace.loading.docker")}</p>}>
                               <DockerToolPanel
                                 active={panel.active && rightTool === "tools"}
-                                activeConnectionId={panel.connectionId}
                                 connection={panelConnection}
-                                connections={connections}
                                 onCopyText={copyText}
                                 onOpenContainerTerminal={openDockerContainerTerminal}
                               />
@@ -9456,13 +9504,15 @@ export function WorkspaceShell() {
       ) : null}
 
       {connectionSearchOpen ? (
-        <Suspense fallback={<ConnectionSearchDialogFallback />}>
+        <Suspense fallback={<ConnectionSearchDialogFallback onOpenChange={closeConnectionSearch} onRestoreFocus={restoreConnectionSearchFocus} />}>
           <ConnectionSearchDialog
             activeConnectionId={activeConnectionId}
             connections={connections}
             open={connectionSearchOpen}
             query={connectionSearchQuery}
-            onOpenChange={setConnectionSearchOpen}
+            onOpenChange={closeConnectionSearch}
+            onRestoreFocus={restoreConnectionSearchFocus}
+            onAccept={acceptConnectionSearch}
             onQueryChange={setConnectionSearchQuery}
             onQuickConnect={(target) => void openQuickConnect(target)}
             onSelectConnection={openConnectionSession}
@@ -10045,11 +10095,19 @@ export function WorkspaceShell() {
   }
 }
 
-function ConnectionSearchDialogFallback() {
+function ConnectionSearchDialogFallback({ onOpenChange, onRestoreFocus }: {
+  onOpenChange: (open: boolean) => void;
+  onRestoreFocus: () => void;
+}) {
   return (
-    <Dialog.Root open>
+    <Dialog.Root open onOpenChange={onOpenChange}>
       <Dialog.Overlay className="dialog-backdrop connection-search-backdrop" />
-      <Dialog.Content className="connection-search-dialog" aria-label={tr("workspace.loading.connectionSearch")}>
+      <Dialog.Content className="connection-search-dialog" aria-label={tr("workspace.loading.connectionSearch")}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          onRestoreFocus();
+        }}
+      >
         <header className="connection-search-head">
           <div>
             <Dialog.Title className="connection-search-title">{tr("workspace.loading.connectionSearchTitle")}</Dialog.Title>
@@ -11555,94 +11613,15 @@ function ConnectionHome({
       </header>
 
       <div className="connection-home-body">
-        <section className="connection-board" aria-label={t("connectionHome.tableAria")}>
-          <div className="connection-head" role="row">
-            <span>{t("connectionHome.column.system")}</span>
-            <span>{t("connectionHome.column.last")}</span>
-            <span>{t("connectionHome.column.latency")}</span>
-            <span>{t("connectionHome.column.name")}</span>
-            <span>{t("connectionHome.column.notes")}</span>
-            <span className="action-head">{t("connectionHome.column.actions")}</span>
-          </div>
-          <div className="connection-board-body">
-            {loading ? <p className="connection-board-note">{t("connectionHome.loading")}</p> : null}
-            {error ? <p className="connection-board-error">{error}</p> : null}
-            {!loading && rows.length === 0 ? (
-              <p className="connection-board-note">{t("connectionHome.empty")}</p>
-            ) : null}
-
-            {rows.map((connection) => {
-              const latencyState = latencyByConnectionId[connection.id];
-              const lastConnectedAt = connection.last_connected_at;
-              const hasLastConnectedAt = Boolean(lastConnectedAt);
-
-              return (
-                <div className="connection-row" role="row" key={connection.id}>
-                  <span className="system-cell">
-                    <ConnectionSystemLogo connection={connection} />
-                  </span>
-                  <span className="last-cell">
-                    <strong>{hasLastConnectedAt ? formatRelativeTime(lastConnectedAt, t) : t("connectionHome.neverConnected")}</strong>
-                    <span>
-                      {lastConnectedAt === "demo"
-                        ? t("connectionHome.recentUse")
-                        : hasLastConnectedAt
-                          ? t("connectionHome.recentConnection")
-                          : t("connectionHome.awaitingFirst")}
-                    </span>
-                  </span>
-                  <span className="latency-cell">
-                    <LatencyIndicator state={latencyState} />
-                  </span>
-                  <span className="name-cell">
-                    <button
-                      className="connection-name-link"
-                      type="button"
-                      aria-label={t("connectionHome.open", { name: connection.name })}
-                      title={t("connectionHome.open", { name: connection.name })}
-                      onClick={() => onConnect(connection)}
-                    >
-                      <span className="connection-name">{connection.name}</span>
-                      <span className="connection-user">{connection.username}@{connection.host}:{connection.port.toString()}</span>
-                    </button>
-                  </span>
-                  <span className="remark-cell">
-                    <span className="remark-main">{primaryNote(connection)}</span>
-                  </span>
-                  <span className="action-cell">
-                    <button
-                      className="connection-action-icon connect"
-                      type="button"
-                      aria-label={t("connectionHome.connect", { name: connection.name })}
-                      title={t("connectionHome.connectTitle")}
-                      onClick={() => onConnect(connection)}
-                    >
-                      <Play className="ui-icon" aria-hidden="true" />
-                    </button>
-                    <button
-                      className="connection-action-icon"
-                      type="button"
-                      aria-label={t("connectionHome.edit", { name: connection.name })}
-                      title={t("connectionHome.editTitle")}
-                      onClick={() => onEdit(connection)}
-                    >
-                      <Pencil className="ui-icon" aria-hidden="true" />
-                    </button>
-                    <button
-                      className="connection-action-icon"
-                      type="button"
-                      aria-label={t("connectionHome.delete", { name: connection.name })}
-                      title={t("connectionHome.deleteTitle")}
-                      onClick={() => setDeleteTarget(connection)}
-                    >
-                      <Trash2 className="ui-icon" aria-hidden="true" />
-                    </button>
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        <HomeConnectionTable
+          rows={rows}
+          latencyByConnectionId={latencyByConnectionId}
+          loading={loading}
+          error={error}
+          onConnect={onConnect}
+          onEdit={onEdit}
+          onDelete={setDeleteTarget}
+        />
 
         <aside className="side-summary" aria-label={t("connectionHome.summaryAria")}>
           <section className="summary-block">
@@ -11740,42 +11719,6 @@ function ConnectionHome({
   }
 }
 
-function LatencyIndicator({ state }: { state?: LatencyProbeState }) {
-  if (!state) {
-    return (
-      <>
-        <span className="latency-dot idle" />
-        <span>{tr("workspace.probe.notTested")}</span>
-      </>
-    );
-  }
-
-  if (state.status === "checking") {
-    return (
-      <>
-        <Loader2 className="ui-icon latency-spinner spin" aria-hidden="true" />
-        <span>{tr("workspace.probe.running")}</span>
-      </>
-    );
-  }
-
-  if (state.status === "failed") {
-    return (
-      <>
-        <span className="latency-dot fail" />
-        <span>{tr("workspace.probe.timeout")}</span>
-      </>
-    );
-  }
-
-  return (
-    <>
-      <span className={`latency-dot ${state.latencyMs > 60 ? "warn" : ""}`} />
-      <span>{state.latencyMs.toString()} ms</span>
-    </>
-  );
-}
-
 async function measureConnectionLatency(connection: ConnectionProfile): Promise<LatencyProbeState> {
   if (!hasTauriRuntime() || connection.created_at === "demo" || connection.created_at === "preview") {
     await wait(120 + (latencySeed(connection) % 180));
@@ -11792,15 +11735,6 @@ async function measureConnectionLatency(connection: ConnectionProfile): Promise<
   }
 
   return { status: "failed" };
-}
-
-function primaryNote(connection: ConnectionProfile) {
-  const note = connection.notes?.trim();
-  if (!note) {
-    return "";
-  }
-
-  return note.split(/[;；,，]/)[0]?.trim() || note;
 }
 
 function estimateLatency(connection: ConnectionProfile) {

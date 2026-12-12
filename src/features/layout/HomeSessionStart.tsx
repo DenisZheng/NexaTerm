@@ -1,16 +1,13 @@
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { ArrowRight, ChevronDown, Plus, TerminalSquare } from "lucide-react";
+import { ArrowRight, TerminalSquare } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import { useI18n } from "../../shared/i18n";
 import { parseQuickConnectAddress, type QuickConnectTarget } from "../connections/quickConnect";
-import { LocalSessionMenuItems, type NewSessionMenuProps } from "./NewSessionMenu";
 
 interface HomeSessionStartProps {
-  newSession: NewSessionMenuProps;
   onQuickConnect: (target: QuickConnectTarget) => void | Promise<void>;
 }
 
-export function HomeSessionStart({ newSession, onQuickConnect }: HomeSessionStartProps) {
+export function HomeSessionStart({ onQuickConnect }: HomeSessionStartProps) {
   const { t } = useI18n();
   const id = useId();
   const [address, setAddress] = useState("");
@@ -52,25 +49,6 @@ export function HomeSessionStart({ newSession, onQuickConnect }: HomeSessionStar
           {error || t("homeStart.temporaryHint")}
         </p>
       </form>
-      <div className="home-start-actions">
-        <button className="text-tool-button" type="button" onClick={() => newSession.onCreateConnection()}>
-          <Plus className="ui-icon" aria-hidden="true" /><span>{t("homeStart.saved")}</span>
-        </button>
-        <DropdownMenu.Root modal={false}>
-          <DropdownMenu.Trigger asChild>
-            <button className="text-tool-button" type="button">
-              <TerminalSquare className="ui-icon" aria-hidden="true" />
-              <span>{t(newSession.desktopPlatform === "windows" ? "homeStart.localWsl" : "homeStart.local")}</span>
-              <ChevronDown className="ui-icon" aria-hidden="true" />
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content className="dropdown-menu-content app-entry-menu" align="start" sideOffset={4}>
-              <LocalSessionMenuItems {...newSession} />
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-      </div>
     </section>
   );
 }

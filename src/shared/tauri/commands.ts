@@ -840,6 +840,10 @@ export function terminalLogStop(sessionId: string, captureId: string) {
   return invoke<TerminalLogStatus | null>("terminal_log_stop", { sessionId, captureId });
 }
 
+export function terminalHomeDirectory(sessionId: string) {
+  return invoke<string | null>("terminal_home_directory", { sessionId });
+}
+
 export function terminalClose(sessionId: string) {
   return invoke<void>("terminal_close", { sessionId });
 }

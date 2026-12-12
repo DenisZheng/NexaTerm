@@ -4,6 +4,7 @@ const workspace = readFileSync(new URL("../src/features/layout/WorkspaceShell.ts
 const connectionPane = readFileSync(new URL("../src/features/connections/ConnectionPane.tsx", import.meta.url), "utf8");
 const settingsView = readFileSync(new URL("../src/features/settings/SettingsView.tsx", import.meta.url), "utf8");
 const terminalSchemes = readFileSync(new URL("../src/features/settings/terminalColorSchemes.ts", import.meta.url), "utf8");
+const terminalSchemeData = readFileSync(new URL("../src/features/settings/terminalColorSchemesData.ts", import.meta.url), "utf8");
 const settingsTypes = readFileSync(new URL("../src/features/settings/settingsTypes.ts", import.meta.url), "utf8");
 const terminalPanel = readFileSync(new URL("../src/features/terminal/TerminalPanel.tsx", import.meta.url), "utf8");
 const styles = readFileSync(new URL("../src/styles/app.css", import.meta.url), "utf8");
@@ -20,8 +21,8 @@ if (!workspace.includes("hidden={activeView === \"settings\"}")) {
   throw new Error("WorkspaceShell should hide the live workspace without unmounting it");
 }
 
-if (!connectionPane.includes("onOpenSettings")) {
-  throw new Error("ConnectionPane should expose the left-bottom settings action");
+if (connectionPane.includes("onOpenSettings")) {
+  throw new Error("ConnectionPane must not duplicate global settings");
 }
 
 for (const section of ["basic", "appearance", "terminalTheme"]) {
@@ -39,7 +40,7 @@ if (!settingsTypes.includes("recentConnectionLimit: 5")) {
 }
 
 if (
-  !settingsView.includes("左侧最近连接") ||
+  !settingsView.includes("settings.recent.title") ||
   !settingsView.includes("recentConnectionLimit")
 ) {
   throw new Error("SettingsView should expose the left sidebar recent connection limit");
@@ -53,7 +54,7 @@ if (!connectionPane.includes("recentConnectionLimit") || !connectionPane.include
   throw new Error("ConnectionPane should cap the recent system folder by recentConnectionLimit");
 }
 
-const iTermSchemeCount = [...terminalSchemes.matchAll(/source: "iTerm2-Color-Schemes"/g)].length;
+const iTermSchemeCount = [...terminalSchemeData.matchAll(/source: "iTerm2-Color-Schemes"/g)].length;
 if (iTermSchemeCount < 100) {
   throw new Error(`terminalColorSchemes should include the upstream iTerm2 schemes, found ${iTermSchemeCount}`);
 }
@@ -95,7 +96,7 @@ for (const scheme of [
   "One Half Light",
   "TokyoNight",
 ]) {
-  if (!terminalSchemes.includes(scheme)) {
+  if (!terminalSchemeData.includes(scheme)) {
     throw new Error(`terminalColorSchemes should include ${scheme}`);
   }
 }

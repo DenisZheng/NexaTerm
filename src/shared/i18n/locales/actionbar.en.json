@@ -29,7 +29,7 @@
   "actionBar.action.commandSender": "Command Sender",
   "actionBar.action.tunnels": "Tunnels",
   "actionBar.action.x11": "X11",
-  "actionBar.action.settings": "Preferences…",
+  "actionBar.action.settings": "Settings…",
   "actionBar.action.shortcuts": "Keyboard shortcuts",
   "actionBar.action.about": "About NexaTerm",
   "actionBar.reason.workspaceInactive": "Select a workspace first.",

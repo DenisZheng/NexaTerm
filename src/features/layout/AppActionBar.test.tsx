@@ -48,7 +48,7 @@ function setup(overrides: Record<string, WorkspaceActionHandler> = {}, bindings:
   const executor = createWorkspaceActionExecutor(() => ({ context, bindings, handlers }));
   const newSession = {
     localProfiles: [profile], localProfilesLoading: false,
-    onOpenLocalProfile: vi.fn(), onCreateConnection: vi.fn(), onQuickOpen: vi.fn(),
+    onOpenLocalProfile: vi.fn(), onCreateConnection: vi.fn(),
   };
   const view = render(<AppActionBar executor={executor} newSession={newSession} />);
   return { ...view, handlers, newSession, updateContext(next: WorkspaceActionContext) { context = next; }, getContext: () => context };
@@ -119,11 +119,26 @@ describe("WF-01 4C: real Radix entry interactions", () => {
     await waitFor(() => expect(handlers["commandSender.toggle"]).toHaveBeenCalledTimes(1));
     expect(handlers["terminal.multiExec"]).not.toHaveBeenCalled();
   });
-  it("reuses local-profile choices in the toolbar new-session menu", async () => {
-    const { newSession } = setup(); resize(1000); await open(t("newSession.title"), "button");
-    fireEvent.click(screen.getByRole("menuitem", { name: /Fixture shell/ }));
-    expect(newSession.onOpenLocalProfile).toHaveBeenCalledTimes(1);
-    expect(newSession.onOpenLocalProfile).toHaveBeenCalledWith(profile);
+  it("keeps new session in the Session menu and not in the global toolbar", async () => {
+    setup(); resize(1000);
+    const toolbar = within(screen.getByRole("toolbar"));
+    expect(toolbar.queryByRole("button", { name: t("newSession.title") })).toBeNull();
+    await open("Session");
+    expect(screen.getByRole("menuitem", { name: t("newSession.title") })).toBeDefined();
+    expect(screen.getByRole("menuitem", { name: t("actionBar.action.quickOpen") })).toBeDefined();
+  });
+  it("uses one settings toolbar location at wide and narrow sizes", async () => {
+    const { handlers } = setup();
+    resize(1000);
+    const toolbar = within(screen.getByRole("toolbar"));
+    expect(toolbar.getAllByRole("button", { name: t("actionBar.action.settings") })).toHaveLength(1);
+    resize(40);
+    expect(toolbar.queryByRole("button", { name: t("actionBar.action.settings") })).toBeNull();
+    await open("More tools", "button");
+    const settings = screen.getAllByRole("menuitem", { name: t("actionBar.action.settings") });
+    expect(settings).toHaveLength(1);
+    fireEvent.click(settings[0]);
+    await waitFor(() => expect(handlers["settings.open"]).toHaveBeenCalledTimes(1));
   });
   it("supports toolbar Home/End and keeps one tab stop", () => {
     setup(); resize(1000);

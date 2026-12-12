@@ -33,6 +33,7 @@ import {
   memo,
   startTransition,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -60,6 +61,7 @@ import {
   sortRemoteFileEntries,
 } from "./remoteFilePaths";
 import type { RemoteFileEntry, RemoteFileEntryMetadata } from "./remoteFileTypes";
+import { extractUploadItems, hasLocalFileDrop, type RemoteFileUploadItem } from "./remoteFileDropItems";
 import { useMiddlePathInsertion } from "./useMiddlePathInsertion";
 import { RemoteLocalTextCopyMenu } from "./RemoteLocalTextCopyMenu";
 import type { RemoteLocalTextCopyResult } from "./remoteFileLocalTextCopy";
@@ -80,14 +82,12 @@ import { useFilesComparison } from "./useFilesComparison";
 
 export type RemoteFileTool = "files" | "monitor" | "commands" | "tools" | "ai" | "tunnels";
 
-export interface RemoteFileUploadItem {
-  file: File;
-  relativePath: string;
-}
+export type { RemoteFileUploadItem } from "./remoteFileDropItems";
 
 interface RemoteFilePanelProps {
   active: boolean;
   hideToolTabs?: boolean;
+  autoLocateOnLogin?: boolean;
   activeTool: RemoteFileTool;
   availableTools?: RemoteFileTool[];
   connection: ConnectionProfile | null;
@@ -134,31 +134,6 @@ interface RemoteFileLocateRequest {
   path: string;
 }
 
-interface FileSystemEntryLike {
-  isDirectory: boolean;
-  isFile: boolean;
-  name: string;
-}
-
-interface FileSystemFileEntryLike extends FileSystemEntryLike {
-  file: (success: (file: File) => void, error?: (error: DOMException) => void) => void;
-}
-
-interface FileSystemDirectoryReaderLike {
-  readEntries: (
-    success: (entries: FileSystemEntryLike[]) => void,
-    error?: (error: DOMException) => void,
-  ) => void;
-}
-
-interface FileSystemDirectoryEntryLike extends FileSystemEntryLike {
-  createReader: () => FileSystemDirectoryReaderLike;
-}
-
-interface DataTransferItemWithEntry {
-  webkitGetAsEntry?: () => FileSystemEntryLike | null;
-}
-
 interface RemoteFileVisibleRow {
   depth: number;
   entry: RemoteFileEntry;
@@ -195,12 +170,15 @@ const previewDirectoryEntries: Record<string, RemoteFileEntry[]> = {
 };
 
 const defaultRemotePath = "/";
+const initialLocateRetryMs = 200;
+const initialLocateMaxAttempts = 17;
 const loadingIndicatorDelayMs = 180;
 const remoteFileInfoDelayMs = 2000;
 const remoteFileInfoTooltipId = "remote-file-info-tooltip";
 const defaultRemoteFileTools: RemoteFileTool[] = ["files", "monitor", "commands", "tools", "tunnels", "ai"];
 
 interface RemoteFilePanelStateSnapshot {
+  awaitingInitialLocate: boolean;
   activeDirectoryPath: string;
   currentPath: string;
   directoryEntries: Record<string, RemoteFileEntry[]>;
@@ -214,6 +192,7 @@ const remoteFilePanelStateCache = new Map<string, RemoteFilePanelStateSnapshot>(
 
 function RemoteFilePanelComponent({
   active = true,
+  autoLocateOnLogin = false,
   hideToolTabs = false,
   activeTool,
   availableTools,
@@ -260,6 +239,7 @@ function RemoteFilePanelComponent({
           (restoredNavigation
             ? {
                 activeDirectoryPath: restoredNavigation.path,
+                awaitingInitialLocate: false,
                 currentPath: defaultRemotePath,
                 directoryEntries: {},
                 expandedDirectories: {},
@@ -271,6 +251,7 @@ function RemoteFilePanelComponent({
       : null,
   );
   const initialState = initialStateRef.current;
+  const awaitingInitialLocateRef = useRef(initialState?.awaitingInitialLocate ?? true);
   const [currentPath, setCurrentPath] = useState(initialState?.currentPath || defaultRemotePath);
   const [activeDirectoryPath, setActiveDirectoryPath] = useState(
     initialState?.activeDirectoryPath || defaultRemotePath,
@@ -374,6 +355,7 @@ function RemoteFilePanelComponent({
       return;
     }
 
+    awaitingInitialLocateRef.current = true;
     directoryEntriesRef.current = {};
     setDirectoryEntries({});
     setExpandedDirectories({});
@@ -393,6 +375,7 @@ function RemoteFilePanelComponent({
     }
     remoteFilePanelStateCache.set(stateKey, {
       activeDirectoryPath,
+      awaitingInitialLocate: awaitingInitialLocateRef.current,
       currentPath,
       directoryEntries,
       expandedDirectories,
@@ -494,6 +477,35 @@ function RemoteFilePanelComponent({
     navigateToPath(path);
   }, [active, connectionId, effectiveActiveTool, locateRequest?.connectionId, locateRequest?.id, locateRequest?.path]);
 
+  useLayoutEffect(() => {
+    if (active && nativeDropTargetPath) finishInitialLocate();
+  }, [active, nativeDropTargetPath]);
+
+  const tryInitialLocate = useEffectEvent((lastAttempt: boolean) => {
+    if (!awaitingInitialLocateRef.current) return true;
+
+    const path = resolvedTerminalDirectory();
+    if (!path && !lastAttempt) return false;
+
+    finishInitialLocate();
+    if (path) revealDirectoryPath(path, true);
+    return true;
+  });
+
+  useEffect(() => {
+    if (!active || effectiveActiveTool !== "files" || !connectionId || !autoLocateOnLogin) return;
+
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function locate() {
+      if (!tryInitialLocate(++attempts >= initialLocateMaxAttempts)) {
+        timer = setTimeout(locate, initialLocateRetryMs);
+      }
+    }
+    locate();
+    return () => clearTimeout(timer);
+  }, [active, autoLocateOnLogin, connectionId, effectiveActiveTool, ownerKey]);
+
   useEffect(() => {
     if (
       !active ||
@@ -505,6 +517,7 @@ function RemoteFilePanelComponent({
     ) {
       return;
     }
+    finishInitialLocate();
     revealDirectoryPath(terminalDirectory, true);
   }, [
     active,
@@ -580,12 +593,16 @@ function RemoteFilePanelComponent({
             canLocateTerminalDirectory={Boolean(terminalDirectory || resolveTerminalPath)}
             uploadMenuOpen={uploadMenuOpen}
             onLocateTerminalDirectory={revealTerminalDirectory}
+            onPathEdit={finishInitialLocate}
             onPathSubmit={navigateToPath}
             onRefresh={() => void loadDirectory(activeDirectoryPath, true)}
             onCollapseExpandedDirectories={collapseExpandedDirectories}
             onToggleHidden={() => setShowHidden((value) => !value)}
             onToggleFollowTerminalDirectory={() => setFollowTerminalDirectory((value) => !value)}
-            onToggleUploadMenu={() => setUploadMenuOpen((open) => !open)}
+            onToggleUploadMenu={() => {
+              finishInitialLocate();
+              setUploadMenuOpen((open) => !open);
+            }}
             onCreateDirectory={connection ? onCreateDirectory : undefined}
             onCreateFile={connection ? onCreateFile : undefined}
             onCopyCurrentPath={connection ? () => onCopyPath?.(activeDirectoryPath) : undefined}
@@ -802,7 +819,16 @@ function RemoteFilePanelComponent({
     }
   }
 
+  function finishInitialLocate() {
+    if (!awaitingInitialLocateRef.current) return;
+    awaitingInitialLocateRef.current = false;
+    // 即使目录仍为 /，切换标签再回来也不应重试已结束的首次定位。
+    const snapshot = stateKey ? remoteFilePanelStateCache.get(stateKey) : undefined;
+    if (snapshot) snapshot.awaitingInitialLocate = false;
+  }
+
   function navigateToPath(path: string) {
+    finishInitialLocate();
     const normalizedPath = normalizeRemotePath(path);
     setFollowTerminalDirectory((enabled) =>
       followStateAfterManualBrowse(enabled, currentRemoteFileFollowPolicy),
@@ -810,13 +836,18 @@ function RemoteFilePanelComponent({
     revealDirectoryPath(normalizedPath, false);
   }
 
+  function resolvedTerminalDirectory() {
+    return resolveTerminalPath ? resolveTerminalPath() : terminalDirectory;
+  }
+
   function revealTerminalDirectory() {
-    const resolvedTerminalDirectory = resolveTerminalPath?.() || terminalDirectory;
-    if (!resolvedTerminalDirectory) {
+    const path = resolvedTerminalDirectory();
+    if (!path) {
       return;
     }
 
-    revealDirectoryPath(resolvedTerminalDirectory, true);
+    finishInitialLocate();
+    revealDirectoryPath(path, true);
   }
 
   function revealDirectoryPath(path: string, markLocated: boolean) {
@@ -1027,6 +1058,7 @@ function RemoteFilePanelComponent({
     entry: RemoteFileEntry,
     isDirectory: boolean,
   ) {
+    finishInitialLocate();
     if (event.shiftKey) {
       event.preventDefault();
       selectEntryRange(entry, event.ctrlKey || event.metaKey);
@@ -1048,6 +1080,7 @@ function RemoteFilePanelComponent({
   }
 
   function handleEntryContextMenu(entry: RemoteFileEntry) {
+    finishInitialLocate();
     const path = normalizeRemotePath(entry.path);
     if (!selectedEntriesByPath[path]) {
       selectSingleEntry(entry);
@@ -1420,6 +1453,7 @@ function RemoteFilePanelComponent({
     if (!hasLocalFileDrop(event.dataTransfer)) {
       return;
     }
+    finishInitialLocate();
     event.preventDefault();
     event.stopPropagation();
     setDropTargetPath(path);
@@ -1444,6 +1478,7 @@ function RemoteFilePanelComponent({
     if (!hasLocalFileDrop(event.dataTransfer)) {
       return;
     }
+    finishInitialLocate();
     event.preventDefault();
     event.stopPropagation();
     event.dataTransfer.dropEffect = "copy";
@@ -1461,6 +1496,7 @@ function RemoteFilePanelComponent({
     if (!hasLocalFileDrop(event.dataTransfer)) {
       return;
     }
+    finishInitialLocate();
     event.preventDefault();
     event.stopPropagation();
     setDropTargetPath(null);
@@ -1525,37 +1561,37 @@ function FilePanelTabs({
   return (
     <nav className="tool-tabs" aria-label={t("rightPanel.tabsAria")}>
       {availableTools.includes("files") ? (
-        <button className={activeTool === "files" ? "active" : ""} type="button" onClick={() => onToolChange?.("files")}>
+        <button className={activeTool === "files" ? "active" : ""} type="button" aria-pressed={activeTool === "files"} onClick={() => onToolChange?.("files")}>
           <Folder className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.files")}
         </button>
       ) : null}
       {availableTools.includes("monitor") ? (
-        <button className={activeTool === "monitor" ? "active" : ""} type="button" onClick={() => onToolChange?.("monitor")}>
+        <button className={activeTool === "monitor" ? "active" : ""} type="button" aria-pressed={activeTool === "monitor"} onClick={() => onToolChange?.("monitor")}>
           <Activity className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.monitor")}
         </button>
       ) : null}
       {availableTools.includes("commands") ? (
-        <button className={activeTool === "commands" ? "active" : ""} type="button" onClick={() => onToolChange?.("commands")}>
+        <button className={activeTool === "commands" ? "active" : ""} type="button" aria-pressed={activeTool === "commands"} onClick={() => onToolChange?.("commands")}>
           <ListTree className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.commands")}
         </button>
       ) : null}
       {availableTools.includes("tools") ? (
-        <button className={activeTool === "tools" ? "active" : ""} type="button" onClick={() => onToolChange?.("tools")}>
+        <button className={activeTool === "tools" ? "active" : ""} type="button" aria-pressed={activeTool === "tools"} onClick={() => onToolChange?.("tools")}>
           <Wrench className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.tools")}
         </button>
       ) : null}
       {availableTools.includes("tunnels") ? (
-        <button className={activeTool === "tunnels" ? "active" : ""} type="button" onClick={() => onToolChange?.("tunnels")}>
+        <button className={activeTool === "tunnels" ? "active" : ""} type="button" aria-pressed={activeTool === "tunnels"} onClick={() => onToolChange?.("tunnels")}>
           <Network className="ui-icon" aria-hidden="true" />
           {t("rightPanel.tab.tunnels")}
         </button>
       ) : null}
       {availableTools.includes("ai") ? (
-        <button className={activeTool === "ai" ? "active" : ""} type="button" onClick={() => onToolChange?.("ai")}>
+        <button className={activeTool === "ai" ? "active" : ""} type="button" aria-pressed={activeTool === "ai"} onClick={() => onToolChange?.("ai")}>
           <Bot className="ui-icon" aria-hidden="true" />
           AI
         </button>
@@ -1590,6 +1626,7 @@ function FilePanelShell({
   canLocateTerminalDirectory,
   uploadMenuOpen,
   onLocateTerminalDirectory,
+  onPathEdit,
   onPathSubmit,
   onRefresh,
   onCollapseExpandedDirectories,
@@ -1617,6 +1654,7 @@ function FilePanelShell({
   canLocateTerminalDirectory: boolean;
   uploadMenuOpen: boolean;
   onLocateTerminalDirectory: () => void;
+  onPathEdit: () => void;
   onPathSubmit: (path: string) => void;
   onRefresh: () => void;
   onCollapseExpandedDirectories: () => void;
@@ -1667,7 +1705,10 @@ function FilePanelShell({
               title={path}
               value={pathInput}
               aria-label={t("files.panel.toolbar.pathAria")}
-              onChange={(event) => setPathInput(event.target.value)}
+              onChange={(event) => {
+                onPathEdit();
+                setPathInput(event.target.value);
+              }}
             />
           </form>
         </div>
@@ -1821,92 +1862,6 @@ function locateTooltipLabel(
     return t("files.panel.locate.readPrompt");
   }
   return t("files.panel.locate.unknown");
-}
-
-async function extractUploadItems(dataTransfer: DataTransfer): Promise<RemoteFileUploadItem[]> {
-  const items = Array.from(dataTransfer.items || []);
-  if (items.length > 0) {
-    const collected = await Promise.all(
-      items
-        .filter((item) => item.kind === "file")
-        .map(async (item) => {
-          const entry = (item as unknown as DataTransferItemWithEntry).webkitGetAsEntry?.();
-          if (entry) {
-            return collectEntryUploadItems(entry, "");
-          }
-          const file = item.getAsFile();
-          return file ? [{ file, relativePath: file.name }] : [];
-        }),
-    );
-    return collected.flat();
-  }
-
-  return Array.from(dataTransfer.files || []).map((file) => ({
-    file,
-    relativePath: relativePathForFile(file),
-  }));
-}
-
-async function collectEntryUploadItems(
-  entry: FileSystemEntryLike,
-  prefix: string,
-): Promise<RemoteFileUploadItem[]> {
-  if (entry.isFile) {
-    const file = await readFileEntry(entry as FileSystemFileEntryLike);
-    return [{ file, relativePath: `${prefix}${file.name}` }];
-  }
-
-  if (!entry.isDirectory) {
-    return [];
-  }
-
-  const directory = entry as FileSystemDirectoryEntryLike;
-  const entries = await readAllDirectoryEntries(directory);
-  const nextPrefix = `${prefix}${directory.name}/`;
-  const nested = await Promise.all(entries.map((item) => collectEntryUploadItems(item, nextPrefix)));
-  return nested.flat();
-}
-
-function readFileEntry(entry: FileSystemFileEntryLike) {
-  return new Promise<File>((resolve, reject) => {
-    entry.file(resolve, reject);
-  });
-}
-
-function readAllDirectoryEntries(entry: FileSystemDirectoryEntryLike) {
-  const reader = entry.createReader();
-  const entries: FileSystemEntryLike[] = [];
-
-  return new Promise<FileSystemEntryLike[]>((resolve, reject) => {
-    function readNextBatch() {
-      reader.readEntries((batch) => {
-        if (batch.length === 0) {
-          resolve(entries);
-          return;
-        }
-        entries.push(...batch);
-        readNextBatch();
-      }, reject);
-    }
-
-    readNextBatch();
-  });
-}
-
-function relativePathForFile(file: File) {
-  const withRelativePath = file as File & { webkitRelativePath?: string };
-  return withRelativePath.webkitRelativePath || file.name;
-}
-
-function hasLocalFileDrop(dataTransfer: DataTransfer) {
-  const types = Array.from(dataTransfer.types || []).map((type) => type.toLowerCase());
-  if (types.includes("files")) {
-    return true;
-  }
-  if (Array.from(dataTransfer.items || []).some((item) => item.kind === "file")) {
-    return true;
-  }
-  return (dataTransfer.files?.length || 0) > 0;
 }
 
 function formatError(error: unknown) {

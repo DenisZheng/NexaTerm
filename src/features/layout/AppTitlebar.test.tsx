@@ -24,7 +24,6 @@ function renderTitlebar(overrides: Partial<Parameters<typeof AppTitlebar>[0]> = 
       localProfilesLoading: false,
       onCreateConnection: vi.fn(),
       onOpenLocalProfile: vi.fn(),
-      onQuickOpen: vi.fn(),
     },
     onCloseAll: vi.fn(),
     onCloseItem: vi.fn(),

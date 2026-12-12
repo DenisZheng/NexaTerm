@@ -70,7 +70,7 @@ vi.mock("../../shared/clipboard", () => ({
 vi.mock("../../shared/tauri/runtime", () => ({ hasTauriRuntime: () => true }));
 vi.mock("../../shared/tauri/commands", () => ({
   terminalScrollbackSave: mocks.save, terminalWrite: mocks.write, terminalClose: vi.fn(async () => {}),
-  terminalConnect: mocks.connect, terminalResize: async () => {},
+  terminalConnect: mocks.connect, terminalResize: async () => {}, terminalHomeDirectory: async () => null,
 }));
 vi.mock("../../shared/tauri/events", () => ({
   listenTerminalConnectProgress: async () => () => {},

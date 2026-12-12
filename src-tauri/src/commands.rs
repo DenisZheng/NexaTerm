@@ -578,6 +578,14 @@ pub async fn terminal_resize(
 }
 
 #[tauri::command]
+pub async fn terminal_home_directory(
+    manager: State<'_, TerminalManager>,
+    session_id: String,
+) -> Result<Option<String>, AppError> {
+    manager.home_directory(&session_id).await
+}
+
+#[tauri::command]
 pub async fn terminal_close(
     app: AppHandle,
     manager: State<'_, TerminalManager>,

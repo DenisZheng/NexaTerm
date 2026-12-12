@@ -26,6 +26,8 @@ interface ConnectionSearchDialogProps {
   query: string;
   onOpenChange: (open: boolean) => void;
   onQueryChange: (value: string) => void;
+  onRestoreFocus?: () => void;
+  onAccept?: () => void;
   onQuickConnect: (target: QuickConnectTarget) => void;
   onSelectConnection: (connection: ConnectionProfile) => void;
 }
@@ -37,6 +39,8 @@ export function ConnectionSearchDialog({
   query,
   onOpenChange,
   onQueryChange,
+  onRestoreFocus,
+  onAccept,
   onQuickConnect,
   onSelectConnection,
 }: ConnectionSearchDialogProps) {
@@ -65,20 +69,6 @@ export function ConnectionSearchDialog({
       : null;
 
   useEffect(() => {
-    if (!open) {
-      setActiveIndex(0);
-      return;
-    }
-
-    const frameId = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    });
-
-    return () => window.cancelAnimationFrame(frameId);
-  }, [open]);
-
-  useEffect(() => {
     setActiveIndex(0);
   }, [open, query]);
 
@@ -90,11 +80,13 @@ export function ConnectionSearchDialog({
   }
 
   function handleSelect(entry: ConnectionSearchEntry) {
+    onAccept?.();
     handleOpenChange(false);
     onSelectConnection(entry.connection);
   }
 
   function handleQuickConnect(target: QuickConnectTarget) {
+    onAccept?.();
     handleOpenChange(false);
     onQuickConnect(target);
   }
@@ -138,7 +130,16 @@ export function ConnectionSearchDialog({
       <Dialog.Overlay className="dialog-backdrop connection-search-backdrop" />
       <Dialog.Content
         className="connection-search-dialog"
-        onOpenAutoFocus={(event) => event.preventDefault()}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          inputRef.current?.focus();
+          inputRef.current?.select();
+        }}
+        onCloseAutoFocus={(event) => {
+          if (!onRestoreFocus) return;
+          event.preventDefault();
+          onRestoreFocus();
+        }}
       >
         <header className="connection-search-head">
           <div>
@@ -158,7 +159,6 @@ export function ConnectionSearchDialog({
           <Search className="ui-icon" aria-hidden="true" />
           <input
             ref={inputRef}
-            autoFocus
             spellCheck={false}
             value={query}
             onChange={(event) => onQueryChange(event.currentTarget.value)}
@@ -216,7 +216,7 @@ export function ConnectionSearchDialog({
                 <span className="connection-search-result-side">
                   {current ? <span className="connection-search-badge">{t("connectionSearch.current")}</span> : null}
                   {connection.is_favorite ? (
-                    <span className="connection-search-badge icon" aria-label={t("connectionSearch.favorite")}>
+                    <span className="connection-search-badge icon" role="img" aria-label={t("connectionSearch.favorite")}>
                       <Star className="ui-icon" aria-hidden="true" />
                     </span>
                   ) : null}

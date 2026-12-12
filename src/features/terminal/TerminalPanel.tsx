@@ -32,6 +32,7 @@ import type { ConnectionProfile } from "../connections/connectionTypes";
 import {
   terminalClose,
   terminalConnect,
+  terminalHomeDirectory,
   terminalResize,
   terminalScrollbackSave,
   terminalWrite,
@@ -47,9 +48,8 @@ import { extractOsc7Directories } from "./osc7";
 import {
   applyTerminalInputDirectoryData,
   createTerminalInputDirectoryState,
-  inferRemoteHomeDirectory,
 } from "./terminalInputDirectory";
-import { promptSnapshotLinesToDirectory } from "./terminalPromptDirectory";
+import { promptSnapshotLinesToDirectory, resolveTerminalLocateDirectory } from "./terminalPromptDirectory";
 import { matchesTerminalEvent } from "./terminalEventScope";
 import { TerminalEventLogDialog } from "./TerminalEventLogDialog";
 import { appendTerminalLifecycleEvent, type TerminalLifecycleEvent, type TerminalLifecycleEventKind } from "./terminalEventLog";
@@ -197,6 +197,7 @@ export function TerminalPanel({
   const inputDirectoryStateRef = useRef(createTerminalInputDirectoryState());
   const inputHistoryStateRef = useRef(createTerminalInputHistoryState());
   const homeDirectoryRef = useRef<string | null>(null);
+  const reportedDirectoryRef = useRef<string | null>(null);
   const initialOutputWrittenLengthRef = useRef(0);
   const startedRef = useRef(false);
   const decoderRef = useRef(new TextDecoder());
@@ -328,13 +329,18 @@ export function TerminalPanel({
   }, [onStatusChange, status, tabId]);
 
   useEffect(() => {
-    const homeDirectory = inferRemoteHomeDirectory(connection?.username);
-    homeDirectoryRef.current = homeDirectory;
-    inputDirectoryStateRef.current = createTerminalInputDirectoryState({
-      currentDirectory: null,
-      homeDirectory,
-    });
-  }, [connection?.id, connection?.username]);
+    homeDirectoryRef.current = null;
+    inputDirectoryStateRef.current.homeDirectory = null;
+    if (!sessionId || !connection?.id || !hasTauriRuntime()) return;
+
+    let current = true;
+    void terminalHomeDirectory(sessionId).then((path) => {
+      if (!current || sessionIdRef.current !== sessionId) return;
+      homeDirectoryRef.current = path;
+      inputDirectoryStateRef.current.homeDirectory = path;
+    }).catch(() => { /* Restricted SSH sessions may not support an exec channel. */ });
+    return () => { current = false; };
+  }, [connection?.id, sessionId]);
 
   useEffect(() => {
     if (!hasTauriRuntime() || !connection || (connection.protocol ?? "ssh") !== "ssh") return;
@@ -367,11 +373,11 @@ export function TerminalPanel({
     }
 
     onPromptDirectorySnapshotChange(tabId, () =>
-      readPromptDirectorySnapshot(
-        terminalRef.current,
-        homeDirectoryRef.current,
-        inputDirectoryStateRef.current.directory,
-      ),
+      sessionIdRef.current
+        ? resolveTerminalLocateDirectory(reportedDirectoryRef.current, () =>
+            readPromptDirectorySnapshot(terminalRef.current, homeDirectoryRef.current, null),
+          )
+        : null,
     );
     return () => onPromptDirectorySnapshotChange(tabId, null);
   }, [onPromptDirectorySnapshotChange, tabId]);
@@ -508,6 +514,7 @@ export function TerminalPanel({
       const currentDirectory = extractOsc7Directories(`${osc7BufferRef.current}${decoded}`);
       osc7BufferRef.current = currentDirectory.buffer;
       currentDirectory.paths.forEach((path) => {
+        reportedDirectoryRef.current = path;
         inputDirectoryStateRef.current = {
           ...inputDirectoryStateRef.current,
           directory: path,
@@ -558,6 +565,8 @@ export function TerminalPanel({
         }
         return;
       }
+      // After another command is submitted, the previous OSC 7 belongs to the old prompt.
+      if (/[\r\n]/.test(data)) reportedDirectoryRef.current = null;
       const inputDirectory = applyTerminalInputDirectoryData(
         inputDirectoryStateRef.current,
         data,
@@ -1019,7 +1028,7 @@ export function TerminalPanel({
     const previousSessionId = sessionIdRef.current;
     const previousRequestId = activeRequestIdRef.current;
     const reconnectRequestId = `${tabId}-reconnect-${Date.now().toString()}`;
-    const homeDirectory = inferRemoteHomeDirectory(connection.username);
+    const previousReportedDirectory = reportedDirectoryRef.current;
 
     reconnectingPreviousSessionIdRef.current = previousSessionId;
     activeRequestIdRef.current = reconnectRequestId;
@@ -1031,12 +1040,10 @@ export function TerminalPanel({
     startupOutputBufferRef.current = "";
     startupOutputBufferingRef.current = false;
     osc7BufferRef.current = "";
-    inputDirectoryStateRef.current = createTerminalInputDirectoryState({
-      currentDirectory: null,
-      homeDirectory,
-    });
+    reportedDirectoryRef.current = null;
+    inputDirectoryStateRef.current = createTerminalInputDirectoryState();
     inputHistoryStateRef.current = createTerminalInputHistoryState();
-    homeDirectoryRef.current = homeDirectory;
+    homeDirectoryRef.current = null;
     lastSyncedSizeRef.current = null;
 
     fitAndSyncTerminalSize(terminal, fitAddon, null, lastSyncedSizeRef);
@@ -1079,6 +1086,7 @@ export function TerminalPanel({
       }
       reconnectingPreviousSessionIdRef.current = null;
       activeRequestIdRef.current = previousRequestId;
+      reportedDirectoryRef.current = previousReportedDirectory;
       sessionIdRef.current = previousSessionId;
       setSessionId(previousSessionId);
       recordLifecycle("reconnectFailed");
