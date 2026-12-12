@@ -1,0 +1,69 @@
+name: Windows v1 integrated RC acceptance
+on:
+  push:
+    branches: [build/v1-integrated-windows-8ecbe78]
+permissions:
+  contents: read
+env:
+  NODE_OPTIONS: --max-old-space-size=4096
+jobs:
+  package-windows:
+    name: Build Windows x64 RC acceptance installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '8ecbe78c2d3e20764297e640ac44876f6d46ce75'
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run package:win
+      - name: Stage acceptance package and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = (git rev-parse HEAD)
+          if ($source -ne '8ecbe78c2d3e20764297e640ac44876f6d46ce75') { throw "Unexpected source commit: $source" }
+          $items = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis' -File -Filter '*.exe')
+          if ($items.Count -ne 1) { throw "Expected exactly one NSIS installer, got $($items.Count)" }
+          $out = New-Item -ItemType Directory -Path rc-package
+          $name = 'NexaTerm-Windows-x64-RC-8ecbe78-setup.exe'
+          $installer = Copy-Item -LiteralPath $items[0].FullName -Destination (Join-Path $out.FullName $name) -PassThru
+          $hash = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -Encoding utf8 (Join-Path $out.FullName 'SHA256SUMS.txt')
+          @("NexaTerm Windows x64 acceptance build", "Source: $source", "Run: $env:GITHUB_RUN_ID", "Unsigned NSIS installer; not for auto-update. The application metadata still uses the shared RC3 version/identifier. Use a clean Windows test profile or VM.") | Set-Content -Encoding utf8 (Join-Path $out.FullName 'BUILD.txt')
+          $builtExe = Get-Item 'src-tauri/target/release/nexaterm.exe'
+          $builtHash = (Get-FileHash -LiteralPath $builtExe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $details = Join-Path $out.FullName 'BUILD.txt'
+          "Built main EXE (nexaterm.exe) SHA-256: $builtHash" | Add-Content -Encoding utf8 $details
+          $zip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          $extract = Join-Path $env:RUNNER_TEMP 'nexaterm-rc-nsis-check'
+          if (Test-Path -LiteralPath $zip) {
+            & $zip e $installer.FullName "-o$extract" -y -r nexaterm.exe | Out-Null
+            $extractExit = $LASTEXITCODE
+            $global:LASTEXITCODE = 0
+            $packedExe = Join-Path $extract 'nexaterm.exe'
+            if ($extractExit -eq 0 -and (Test-Path -LiteralPath $packedExe -PathType Leaf)) {
+              $packedHash = (Get-FileHash -LiteralPath $packedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($packedHash -ne $builtHash) { throw "Packaged main EXE differs from the build output." }
+              "Main EXE SHA-256 verified against setup extraction: $packedHash" | Add-Content -Encoding utf8 $details
+            } else {
+              'Installer extraction unavailable; the main EXE digest above is for the build output only.' | Add-Content -Encoding utf8 $details
+            }
+          } else {
+            '7-Zip unavailable; the main EXE digest above is for the build output only.' | Add-Content -Encoding utf8 $details
+          }
+          "SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexaterm-windows-x64-rc-8ecbe78
+          path: rc-package/*
+          if-no-files-found: error
