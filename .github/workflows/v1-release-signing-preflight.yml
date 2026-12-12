@@ -1,0 +1,31 @@
+name: NexaTerm stable signing preflight
+on:
+  push:
+    branches: [build/v1-release-signing-preflight]
+permissions: {}
+jobs:
+  signing-presence:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check required secret names without accessing their values
+        shell: bash
+        env:
+          HAS_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
+          HAS_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          HAS_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD != '' }}
+          HAS_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in TAURI_SIGNING_PRIVATE_KEY WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            flag="HAS_$name"
+            if [[ "${!flag}" != "true" ]]; then
+              echo "::error::Missing required Actions secret name: $name"
+              missing=1
+            fi
+          done
+          exit "$missing"
