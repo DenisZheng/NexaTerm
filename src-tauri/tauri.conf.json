@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NexaTerm",
-  "version": "1.0.0",
+  "version": "1.0.0-rc.1",
   "identifier": "com.nexaterm.app",
   "build": {
     "beforeDevCommand": "pnpm build:mcp-sidecar && pnpm dev",
