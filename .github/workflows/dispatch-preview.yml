@@ -1,0 +1,29 @@
+name: Dispatch NexaTerm 1.0.0-rc.1 release
+on:
+  push:
+    branches: [build/dispatch-v1.0.0-rc.1]
+    paths: [.github/workflows/dispatch-preview.yml]
+permissions:
+  contents: write
+  actions: write
+concurrency: nexaterm-v1-rc1-dispatch
+jobs:
+  dispatch:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Tag only the approved preview source and dispatch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_SHA: 087c16c0055a872cd047a45ad9329a317964dc26
+          PREVIEW_TAG: v1.0.0-rc.1
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = DenisZheng/NexaTerm
+          expected="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$PREVIEW_TAG" --jq '.object.sha')"
+          test "$expected" = "$PREVIEW_SHA"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$PREVIEW_TAG" -f "sha=$PREVIEW_SHA" \
+            | jq -e --arg sha "$PREVIEW_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREVIEW_TAG"
+          echo "Dispatched $PREVIEW_TAG at $PREVIEW_SHA"
