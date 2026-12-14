@@ -1,33 +1,41 @@
-# NexaTerm Native · P0 离线回放
+# NexaTerm Native · P0
 
-Windows x64 测试包：解压到单独目录，直接运行 `nexaterm-native.exe`。这是未签名的只读验证程序，不安装、不接入自动更新，不访问 NexaTerm 的会话、凭据或配置。
+未签名 Windows x64 开发包。解压到单独目录即可运行，不安装、不更新、不读取现有 NexaTerm 的连接、凭据或配置。
 
-## 实机验收
+## 实机验收：单窗格 SSH
 
-1. 窗口标题为「NexaTerm Native · P0 只读回放」。确认中文无方框，第四行显示绿色 `OK`，后面的 `ANSI  UTF-8  中文  é` 恢复浅色。被擦除的 `pending` 不应残留。
-2. 第五行的 `$ ` 后显示块光标。样例固定为 48 列 × 6 行，分别在 100% 和 150% 缩放下核对，无重叠、漏行或截断。
-3. 关闭窗口，确认任务管理器中进程退出。若失败，请记录系统版本、缩放比例和截图。
+准备测试账号和专用无口令 Ed25519 私钥（验收后撤销测试公钥）。通过服务器控制台或管理员已核验的渠道取得**主机**公钥指纹，例如服务器控制台执行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`；本程序只接受已核对的 `SHA256:…`，不自动接受陌生主机。不要以本次未验证握手或同一网络上的 `ssh-keyscan` 作为唯一信任来源。若目标会协商其他主机密钥类型，须独立核对该算法对应的公钥指纹。
 
-## 从源码构建
+在解压目录中的 PowerShell 启动（一行；替换四个参数，IPv6 用 `[::1]:22`）：
 
-在仓库的 `native` 目录下执行。使用 Rust 1.100.1、Visual Studio 2022 C++ 桌面工具和附带 `fxc.exe` 的 Windows SDK，目标为 `x86_64-pc-windows-msvc`。无需 Node、WebView2 或 Zig。
+```powershell
+.\nexaterm-native.exe --ssh "test.example.com:22" "testuser" "C:\Keys\nexa-p0-test" "SHA256:替换成主机指纹"
+```
+
+1. 用错误指纹启动一次，应显示“主机指纹不匹配”，无 shell；用正确指纹启动，看到「SSH：已连接」和服务器提示符。
+2. 在英文键盘模式输入 `printf 'NEXA-P0-OK\n'` 并回车，确认结果。用方向键与退格编辑，Ctrl+C 能结束测试命令。专用临时私钥仅由客户端本地使用，不记录输入或输出。
+3. 分别在放大窗口前后运行 `stty size`，远端输出的行、列应变化；可各测 Windows 100% / 150% 缩放。关窗应退出进程；另一次输入 `printf 'NEXA-P0-FINAL\n'; exit 0`，应保留最后一行 `NEXA-P0-FINAL`，并显示退出码 0。
+4. 双击不带参数时仍进入离线回放：第四行绿色 `OK` 和中文正确，第五行块光标在 `$ ` 后，窗口可关闭。
+
+中文输出可验证；中文输入法、AltGr、剪贴板、鼠标、滚动回看和分屏未接入。固定单元尺寸与简化字形布局暂不承诺所有全屏 TUI 正常。
+
+## 构建与测试
+
+在 `native/` 目录执行。使用 Rust 1.100.1、Visual Studio 2022 C++ 桌面工具及 Windows SDK（需要 `fxc.exe`），目标 `x86_64-pc-windows-msvc`。无需 Node、WebView2 或 Zig。
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --locked -p terminal-runtime --all-targets -- -D warnings
-cargo test --locked -p terminal-runtime
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 cargo build --locked --release --target x86_64-pc-windows-msvc -p nexaterm-native
-.\target\x86_64-pc-windows-msvc\release\nexaterm-native.exe
 ```
 
-`terminal-runtime` 可单独在 Linux 运行测试。Windows PR 工作流另以 `--self-test` 启动成品，检查加载、颜色和光标后退出，不创建窗口；图形渲染、中文字体与退出行为仍需实机验证。
+`cargo test --locked -p terminal-runtime -p session-core` 可在 Linux 运行。SSH 测试只监听回环地址，生成一次性密钥并用协议夹具核对认证、PTY、尺寸、方向键模式、VT 自动回复、输出与断开，不执行系统命令。Windows 工作流另运行成品 `--self-test`，该检查不创建窗口、不连接服务器；真实 shell 和原生 GUI 另验。
 
-## 本阶段边界
-
-- `terminal-runtime` 使用上游 `alacritty_terminal 0.26.0` 逐块解析内置字节流，把网格转换为独立的行快照，保留宽字符列数、组合字符、真彩色前景及光标位置。
-- `desktop` 使用 `gpui-kit 0.13.0`（`gpui-pre 0.3.16`、组件与资源）渲染相邻同样式的文本段。固定列宽仅用于此样例，尚未实现通用字形布局、交互输入、IME、滚动、PTY、SSH 或分屏。
-- 依赖锁定在本目录的 `Cargo.lock`，现有 Tauri 工程和发布流程保持独立。本阶段只提供 PR 验证包，不发布 Release。
+- `terminal-runtime` 使用上游 `alacritty_terminal 0.26.0`，顺序解析原始字节，导出完整且独立的屏幕快照。剪贴板操作不开放。
+- `session-core` 沿用现有 NexaTerm 的 `russh 0.61.1` 协议依赖；只接受显式主机指纹和临时密钥，当前不迁移 Tauri 的凭据服务。为保持椭圆曲线依赖兼容，锁文件中的 `primefield 0.14.0-rc.9` 与 Tauri 当前锁定版本一致。
+- `desktop` 使用 GPUI Kit 0.13.0 的默认 GPUI 后端。不修改现有 Tauri 项目、数据或发布流程。
 
 ## 许可范围
 
-项目许可见仓库根目录或测试包内的 `LICENSE`。GPUI Kit、GPUI 和 Alacritty 使用 Apache-2.0，`licenses/` 收录上游发行包的 Apache 许可与版权声明，以及内嵌 Lucide 资源的许可。此包仅供开发验证；对外分发前仍需按锁文件核对完整传递依赖许可与通知。
+项目许可见 `LICENSE`。`licenses/` 收录原生开发包相关许可。对外分发前仍需按锁文件核对完整传递依赖许可及通知。

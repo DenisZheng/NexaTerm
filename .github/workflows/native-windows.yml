@@ -2,7 +2,7 @@ name: Native Windows P0
 
 on:
   pull_request:
-    branches: [feat/native-gpui]
+    branches: [feat/native-gpui, feat/native-gpui-p0-replay]
     paths:
       - 'native/**'
       - '.github/workflows/native-windows.yml'
@@ -32,8 +32,8 @@ jobs:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked -p terminal-runtime --all-targets -- -D warnings
-      - run: cargo test --locked -p terminal-runtime
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - run: cargo build --locked --release --target x86_64-pc-windows-msvc -p nexaterm-native
       - name: Smoke test the packaged executable without opening a window
         run: |
@@ -49,7 +49,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Native self-test failed: $($process.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
-          name: NexaTerm-native-P0-windows-x64-unsigned
+          name: NexaTerm-native-P0-SSH-windows-x64-unsigned
           path: native/out/
           if-no-files-found: error
           retention-days: 14

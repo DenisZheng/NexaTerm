@@ -1,0 +1,125 @@
+//! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
+mod transport;
+
+use std::{path::PathBuf, sync::Arc};
+use terminal_runtime::{Frame, Viewport};
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub use russh::keys::ssh_key::Fingerprint;
+
+#[derive(Clone)]
+pub struct Target {
+    pub address: String,
+    pub user: String,
+    pub identity: PathBuf,
+    pub host_key: Fingerprint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Connected,
+    Closed(Option<u32>),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    Bytes(Vec<u8>),
+    Cursor(u8),
+}
+
+impl Input {
+    fn encode(self, application_cursor: bool) -> Vec<u8> {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Cursor(key) => vec![0x1b, if application_cursor { b'O' } else { b'[' }, key],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendError {
+    Full,
+    Closed,
+}
+
+pub struct Connection {
+    input: mpsc::Sender<Input>,
+    sizes: watch::Sender<Viewport>,
+    frames: watch::Receiver<Option<Arc<Frame>>>,
+    status: watch::Receiver<Status>,
+    // 视图销毁也会撤销连接；无需等 SSH 网络读取返回。
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Connection {
+    pub fn start(target: Target, viewport: Viewport) -> std::io::Result<Self> {
+        let (input, keys) = mpsc::channel(64);
+        let (sizes, size) = watch::channel(viewport);
+        let (frames_tx, frames) = watch::channel(None);
+        let (status_tx, status) = watch::channel(Status::Connecting);
+        let (cancel, cancelled) = oneshot::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .name("nexaterm-ssh".into())
+            .spawn(move || {
+                let status = runtime.block_on(transport::run(
+                    target, keys, size, frames_tx, &status_tx, cancelled,
+                ));
+                status_tx.send_replace(status);
+            })?;
+        Ok(Self {
+            input,
+            sizes,
+            frames,
+            status,
+            _cancel: cancel,
+        })
+    }
+
+    pub fn resize(&self, viewport: Viewport) {
+        self.sizes.send_if_modified(|current| {
+            if *current == viewport {
+                false
+            } else {
+                *current = viewport;
+                true
+            }
+        });
+    }
+
+    pub fn input(&self, input: Input) -> Result<(), SendError> {
+        self.input.try_send(input).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => SendError::Full,
+            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+        })
+    }
+
+    // 只覆盖完整画面。已解析的 SSH 字节始终保留在终端模型中。
+    fn take_frame(&mut self) -> Option<Arc<Frame>> {
+        if self.frames.has_changed().unwrap_or(true) {
+            self.frames.borrow_and_update().clone()
+        } else {
+            None
+        }
+    }
+
+    pub fn take_update(&mut self) -> (Option<Status>, Option<Arc<Frame>>) {
+        // 传输先公布最终画面，再公布断开状态。若已观察到断开，
+        // 此时再读取画面，才不会在视图释放连接时漏掉最后一行。
+        let status = self.take_status();
+        let frame = self.take_frame();
+        (status, frame)
+    }
+
+    pub fn take_status(&mut self) -> Option<Status> {
+        if self.status.has_changed().unwrap_or(true) {
+            Some(self.status.borrow_and_update().clone())
+        } else {
+            None
+        }
+    }
+}
