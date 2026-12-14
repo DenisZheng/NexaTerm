@@ -1,0 +1,9 @@
+[package]
+name = "nexaterm-native"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+terminal-runtime = { path = "../terminal-runtime" }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

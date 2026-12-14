@@ -1,0 +1,3 @@
+{"file":"docs/WORKFLOW_SPEC.md","reason":"实例边界与现有工作流"}
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"终端配色和显示边界"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Rust 验证与安全要求"}
