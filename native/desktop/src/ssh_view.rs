@@ -113,8 +113,7 @@ impl SshView {
         let Some(connection) = self.connection.as_mut() else {
             return false;
         };
-        let frame = connection.take_frame();
-        let status = connection.take_status();
+        let (status, frame) = connection.take_update();
         if let Some(status) = status {
             self.status = status;
             cx.notify();
@@ -220,7 +219,12 @@ fn encode(key: &Keystroke) -> Option<Input> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::ffi::OsString;
+
+    use gpui_kit::Keystroke;
+    use session_core::Input;
+
+    use super::{Launch, encode};
 
     #[test]
     fn each_key_maps_to_one_expected_input() {

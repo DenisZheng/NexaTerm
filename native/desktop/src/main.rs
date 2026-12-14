@@ -26,11 +26,12 @@ fn render_run(run: &Run) -> Div {
             .bg(rgb(foreground))
             .text_color(rgb(run.background.map(color).unwrap_or(SURFACE)))
     } else {
-        element
-            .text_color(rgb(foreground))
-            .when_some(run.background, |element, background| {
-                element.bg(rgb(color(background)))
-            })
+        let element = element.text_color(rgb(foreground));
+        if let Some(background) = run.background {
+            element.bg(rgb(color(background)))
+        } else {
+            element
+        }
     }
 }
 

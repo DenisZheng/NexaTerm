@@ -99,12 +99,20 @@ impl Connection {
     }
 
     // 只覆盖完整画面。已解析的 SSH 字节始终保留在终端模型中。
-    pub fn take_frame(&mut self) -> Option<Arc<Frame>> {
+    fn take_frame(&mut self) -> Option<Arc<Frame>> {
         if self.frames.has_changed().unwrap_or(true) {
             self.frames.borrow_and_update().clone()
         } else {
             None
         }
+    }
+
+    pub fn take_update(&mut self) -> (Option<Status>, Option<Arc<Frame>>) {
+        // 传输先公布最终画面，再公布断开状态。若已观察到断开，
+        // 此时再读取画面，才不会在视图释放连接时漏掉最后一行。
+        let status = self.take_status();
+        let frame = self.take_frame();
+        (status, frame)
     }
 
     pub fn take_status(&mut self) -> Option<Status> {

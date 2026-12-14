@@ -223,21 +223,27 @@ async fn pty_keys_query_resize_exit_and_final_output() {
     assert_eq!(fixture.event().await, Seen::Resize(91, 31));
     conn.input(Input::Bytes(b"exit\r".to_vec())).unwrap();
     assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
-    assert_eq!(
-        wait_status(&mut conn, |s| matches!(
-            s,
-            Status::Closed(_) | Status::Failed(_)
-        ))
-        .await,
-        Status::Closed(Some(0))
-    );
-    let frame = conn.take_frame().unwrap();
+    // 窗口轮询可能与工作线程给出最终画面和关闭状态交错。
+    fixture.done().await;
+    let frame = timeout(Duration::from_secs(5), async {
+        let mut latest = None;
+        loop {
+            let (status, frame) = conn.take_update();
+            latest = frame.or(latest);
+            match status {
+                Some(Status::Closed(Some(0))) => break latest.expect("断开前必须取得最终画面"),
+                Some(Status::Failed(error)) => panic!("SSH 未正常退出：{error}"),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(frame.rows.len(), 31);
     assert_eq!(frame.rows[0].iter().map(|r| r.columns).sum::<usize>(), 91);
     for marker in ["fixture", "resized", "bye"] {
         assert!(frame.rows.iter().flatten().any(|r| r.text.contains(marker)));
     }
-    fixture.done().await;
 }
 
 #[tokio::test]
