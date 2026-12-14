@@ -18,7 +18,8 @@ echo "Extracting DEB payload"
 dpkg-deb -x "${debs[0]}" "$tmp/deb"
 echo "Extracting RPM payload"
 mkdir "$tmp/rpm"
-(cd "$tmp/rpm"; rpm2cpio "${rpms[0]}" | cpio -idm --quiet)
+# Read the RPM payload directly via libarchive; do not run RPM scriptlets.
+bsdtar -xf "${rpms[0]}" -C "$tmp/rpm"
 
 # A type-2 x86-64 AppImage appends SquashFS immediately after the ELF
 # section header table. Read its offset without launching any bundled code.

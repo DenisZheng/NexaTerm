@@ -58,8 +58,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential curl file libayatana-appindicator3-dev libudev-dev \
-            librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf pkg-config rpm rpm2cpio \
-            wget cpio desktop-file-utils squashfs-tools
+            librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf pkg-config rpm libarchive-tools \
+            wget desktop-file-utils squashfs-tools
       - run: pnpm install --frozen-lockfile
       - name: Confirm generated artwork matches the tracked bundle inputs
         if: runner.os == 'Linux'
