@@ -127,6 +127,17 @@ describe("WF-01 4C: real Radix entry interactions", () => {
     expect(screen.getByRole("menuitem", { name: t("newSession.title") })).toBeDefined();
     expect(screen.getByRole("menuitem", { name: t("actionBar.action.quickOpen") })).toBeDefined();
   });
+  it("opens SSH connection setup exactly once from the New session submenu", async () => {
+    const { newSession } = setup();
+    await open("Session");
+    const submenu = screen.getByRole("menuitem", { name: t("newSession.title") });
+    act(() => submenu.focus());
+    fireEvent.keyDown(submenu, { key: "ArrowRight" });
+    const ssh = await screen.findByRole("menuitem", { name: "SSH…" });
+    expect(screen.queryByRole("menuitem", { name: t("newSession.createConnection") })).toBeNull();
+    fireEvent.click(ssh);
+    expect(newSession.onCreateConnection).toHaveBeenCalledExactlyOnceWith("ssh");
+  });
   it("uses one settings toolbar location at wide and narrow sizes", async () => {
     const { handlers } = setup();
     resize(1000);

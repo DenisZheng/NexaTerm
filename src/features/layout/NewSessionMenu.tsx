@@ -104,6 +104,11 @@ export function NewSessionMenuItems({ variant = "dropdown", ...props }: NewSessi
       <LocalSessionMenuItems {...props} variant={variant} />
       <Menu.Separator className="context-menu-separator" />
       <Menu.Label className="title-new-session-menu-heading">{t("newSession.characterTerminals")}</Menu.Label>
+      {variant === "menubar" ? (
+        <Menu.Item className="dropdown-menu-item" onSelect={() => props.onCreateConnection("ssh")}>
+          <TerminalSquare className="ui-icon" aria-hidden="true" />{t("newSession.ssh")}
+        </Menu.Item>
+      ) : null}
       {newSessionCharacterEntries.map((entry) => (
         <Menu.Item
           key={entry.protocol}

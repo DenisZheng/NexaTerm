@@ -121,6 +121,7 @@
   "newSession.wslProbeFailed": "WSL 发行版探测失败",
   "newSession.wslAvailableHidden": "检测到 WSL 发行版，但已从此菜单隐藏",
   "newSession.characterTerminals": "字符终端",
+  "newSession.ssh": "SSH…",
   "newSession.telnet": "Telnet…",
   "newSession.serial": "串口…",
   "newSession.remoteDesktops": "远程桌面",

@@ -121,6 +121,7 @@
   "newSession.wslProbeFailed": "WSL distribution detection failed",
   "newSession.wslAvailableHidden": "WSL distributions are available but hidden from this menu",
   "newSession.characterTerminals": "Character terminals",
+  "newSession.ssh": "SSH…",
   "newSession.telnet": "Telnet…",
   "newSession.serial": "Serial…",
   "newSession.remoteDesktops": "Remote desktops",
