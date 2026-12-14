@@ -1,0 +1,4 @@
+{"file":"docs/NATIVE_RUST_BRANCH_PLAN.md","reason":"P0 单窗格 SSH 的范围与里程碑"}
+{"file":"docs/WORKFLOW_SPEC.md","reason":"WS-C04 至 WS-C06 的临时会话和凭据约束"}
+{"file":".trellis/spec/backend/security-evidence.md","reason":"源码、日志与测试工件的凭据边界"}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"SSH 字节、终端状态、画面与键盘事件的层间契约"}

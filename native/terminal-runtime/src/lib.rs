@@ -1,12 +1,13 @@
-//! 离线回放：每个流独占解析器和网格，只导出有所有权的画面。
-//! 固定样例只使用默认色、真彩色前景和块光标；不处理 PTY 或剪贴板事件。
+//! 每个流独占解析器和网格，只导出有所有权的画面。
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::{Config, cell::Flags};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor};
+use alacritty_terminal::term::{Config, TermMode, cell::Flags};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub const FIXTURE: &str = concat!(
     "NexaTerm  /  GPUI + Alacritty\r\n",
@@ -15,17 +16,37 @@ pub const FIXTURE: &str = concat!(
     "$ ",
 );
 
-struct Viewport;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    columns: u16,
+    rows: u16,
+}
+
+impl Viewport {
+    pub fn new(columns: u16, rows: u16) -> Self {
+        Self {
+            columns: columns.clamp(2, 300),
+            rows: rows.clamp(2, 150),
+        }
+    }
+
+    pub fn columns(self) -> u16 {
+        self.columns
+    }
+    pub fn rows(self) -> u16 {
+        self.rows
+    }
+}
 
 impl Dimensions for Viewport {
     fn total_lines(&self) -> usize {
         self.screen_lines()
     }
     fn screen_lines(&self) -> usize {
-        6
+        self.rows.into()
     }
     fn columns(&self) -> usize {
-        48
+        self.columns.into()
     }
 }
 
@@ -34,6 +55,7 @@ pub struct Run {
     pub text: String,
     pub columns: usize,
     pub foreground: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
     pub cursor: bool,
 }
 
@@ -42,12 +64,146 @@ pub struct Frame {
     pub rows: Vec<Vec<Run>>,
 }
 
-pub fn replay<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Frame {
-    let mut terminal = Term::new(Config::default(), &Viewport, VoidListener);
-    let mut parser: Processor = Processor::new();
-    for bytes in chunks {
-        parser.advance(&mut terminal, bytes);
+#[derive(Clone, Default)]
+struct TerminalEvents(Arc<Mutex<Vec<Event>>>);
+
+impl EventListener for TerminalEvents {
+    fn send_event(&self, event: Event) {
+        // 远端控制序列不访问本地剪贴板或操作 UI。
+        if matches!(
+            event,
+            Event::PtyWrite(_) | Event::TextAreaSizeRequest(_) | Event::ColorRequest(..)
+        ) {
+            self.0.lock().unwrap().push(event);
+        }
     }
+}
+
+pub struct Terminal {
+    parser: Processor,
+    term: Term<TerminalEvents>,
+    viewport: Viewport,
+    events: TerminalEvents,
+}
+
+impl Terminal {
+    pub fn new(viewport: Viewport) -> Self {
+        let events = TerminalEvents::default();
+        Self {
+            parser: Processor::new(),
+            term: Term::new(Config::default(), &viewport, events.clone()),
+            viewport,
+            events,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.parser.advance(&mut self.term, bytes);
+        self.replies()
+    }
+
+    pub fn synchronizing(&self) -> bool {
+        self.parser.sync_timeout().sync_timeout().is_some()
+    }
+
+    pub fn finish_expired_sync(&mut self, now: Instant) -> Vec<String> {
+        if self
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .is_some_and(|end| now >= end)
+        {
+            self.parser.stop_sync(&mut self.term);
+        }
+        self.replies()
+    }
+
+    fn replies(&mut self) -> Vec<String> {
+        let events = std::mem::take(&mut *self.events.0.lock().unwrap());
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::PtyWrite(text) => Some(text),
+                Event::TextAreaSizeRequest(encode) => Some(encode(WindowSize {
+                    num_lines: self.viewport.rows,
+                    num_cols: self.viewport.columns,
+                    cell_width: 9,
+                    cell_height: 24,
+                })),
+                Event::ColorRequest(index, encode) => {
+                    let rgb = self.term.colors()[index].unwrap_or_else(|| palette(index));
+                    Some(encode(rgb))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn resize(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+        self.term.resize(viewport);
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn frame(&self) -> Frame {
+        frame(&self.term)
+    }
+}
+
+pub fn replay<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Frame {
+    let mut terminal = Terminal::new(Viewport::new(48, 6));
+    for bytes in chunks {
+        terminal.feed(bytes);
+    }
+    terminal.frame()
+}
+
+const PALETTE: [u32; 16] = [
+    0x111827, 0xf87171, 0x57d8ae, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe5e7eb, 0x6b7280,
+    0xfca5a5, 0x86efac, 0xfde68a, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
+];
+
+fn palette(index: usize) -> Rgb {
+    let [_, r, g, b] = match index {
+        0..=15 => PALETTE[index].to_be_bytes(),
+        16..=231 => {
+            let i = index - 16;
+            let level = |n| if n == 0 { 0 } else { (55 + 40 * n) as u8 };
+            [0, level(i / 36), level(i / 6 % 6), level(i % 6)]
+        }
+        232..=255 => {
+            let level = (8 + (index - 232) * 10) as u8;
+            [0, level, level, level]
+        }
+        257 => 0x111827_u32.to_be_bytes(),
+        259..=266 => PALETTE[index - 259].to_be_bytes(),
+        _ => 0xf8fafc_u32.to_be_bytes(),
+    };
+    Rgb { r, g, b }
+}
+
+fn resolve_color(
+    terminal: &Term<TerminalEvents>,
+    color: Color,
+    default: NamedColor,
+) -> Option<[u8; 3]> {
+    let index = match color {
+        Color::Spec(rgb) => return Some([rgb.r, rgb.g, rgb.b]),
+        Color::Named(name) => name as usize,
+        Color::Indexed(index) => index.into(),
+    };
+    let rgb = match terminal.colors()[index] {
+        Some(rgb) => rgb,
+        None if index == default as usize => return None,
+        None => palette(index),
+    };
+    Some([rgb.r, rgb.g, rgb.b])
+}
+
+fn frame(terminal: &Term<TerminalEvents>) -> Frame {
     let grid = terminal.grid();
     let cursor = terminal.renderable_content().cursor;
     let mut rows = Vec::with_capacity(grid.screen_lines());
@@ -59,18 +215,28 @@ pub fn replay<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Frame {
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
             }
-            let foreground = match cell.fg {
-                Color::Spec(rgb) => Some([rgb.r, rgb.g, rgb.b]),
-                _ => None,
+            let (fg, bg) = if cell.flags.contains(Flags::INVERSE) {
+                (cell.bg, cell.fg)
+            } else {
+                (cell.fg, cell.bg)
             };
+            let foreground = resolve_color(terminal, fg, NamedColor::Foreground);
+            let background = resolve_color(terminal, bg, NamedColor::Background);
             let at_cursor = cursor.shape != CursorShape::Hidden && cursor.point == point;
             let run = match row.last_mut() {
-                Some(run) if run.foreground == foreground && run.cursor == at_cursor => run,
+                Some(run)
+                    if run.foreground == foreground
+                        && run.background == background
+                        && run.cursor == at_cursor =>
+                {
+                    run
+                }
                 _ => {
                     row.push(Run {
                         text: String::new(),
                         columns: 0,
                         foreground,
+                        background,
                         cursor: at_cursor,
                     });
                     row.last_mut().unwrap()
@@ -94,6 +260,30 @@ pub fn replay<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oscillating_frames_keep_disjoint_rows_and_never_respond_to_clipboard() {
+        let mut terminal = Terminal::new(Viewport::new(20, 4));
+        assert!(terminal.feed(b"one\r\nold").is_empty());
+        assert!(terminal.feed(b"\x1b[1;1Hnew\x1b[2;1Htwo").is_empty());
+        assert!(terminal.feed(b"\x1b]52;c;?\x07").is_empty());
+        let frame = terminal.frame();
+        assert_eq!(frame.rows[0][0].text.trim_end(), "new");
+        assert_eq!(frame.rows[1][0].text.trim_end(), "two");
+    }
+
+    #[test]
+    fn synchronized_output_flushes_on_timeout_without_new_input() {
+        let mut terminal = Terminal::new(Viewport::new(20, 4));
+        terminal.feed(b"old");
+        let baseline = terminal.frame();
+        terminal.feed(b"\x1b[?2026h\rnew");
+        assert!(terminal.synchronizing());
+        assert_eq!(terminal.frame(), baseline);
+        terminal.finish_expired_sync(Instant::now() + std::time::Duration::from_secs(1));
+        assert!(!terminal.synchronizing());
+        assert_eq!(terminal.frame().rows[0][0].text.trim_end(), "new");
+    }
 
     #[test]
     fn fragmented_utf8_and_escape_sequences_match_whole_stream() {

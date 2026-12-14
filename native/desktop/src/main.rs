@@ -3,63 +3,84 @@
 use gpui_kit::*;
 use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
+mod ssh_view;
+use ssh_view::{Launch, SshView};
+use std::process::ExitCode;
+
 // 与 src/styles/tokens.css 的 --mx-terminal、--mx-terminal-text 对齐。
 const SURFACE: u32 = 0x111827;
 const TEXT: u32 = 0xf8fafc;
 const CELL_WIDTH: f32 = 9.0;
 const LINE_HEIGHT: f32 = 24.0;
-
-struct TerminalView(Frame);
+const PADDING: f32 = 24.0;
 
 fn render_run(run: &Run) -> Div {
-    let foreground = run
-        .foreground
-        .map(|[r, g, b]| u32::from_be_bytes([0, r, g, b]))
-        .unwrap_or(TEXT);
+    let foreground = run.foreground.map(color).unwrap_or(TEXT);
     let element = div()
         .flex_none()
         .w(px(run.columns as f32 * CELL_WIDTH))
         .h(px(LINE_HEIGHT))
         .child(run.text.clone());
     if run.cursor {
-        element.bg(rgb(foreground)).text_color(rgb(SURFACE))
+        element
+            .bg(rgb(foreground))
+            .text_color(rgb(run.background.map(color).unwrap_or(SURFACE)))
     } else {
-        element.text_color(rgb(foreground))
+        element
+            .text_color(rgb(foreground))
+            .when_some(run.background, |element, background| {
+                element.bg(rgb(color(background)))
+            })
     }
 }
 
-impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+fn color([r, g, b]: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, r, g, b])
+}
+
+fn terminal_surface() -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(SURFACE))
+        .text_color(rgb(TEXT))
+        .font_family("Consolas")
+        .text_size(px(16.0))
+        .line_height(px(LINE_HEIGHT))
+        .whitespace_nowrap()
+        .p(px(PADDING))
+}
+
+fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
+    frame.rows.iter().map(|runs| {
         div()
-            .size_full()
             .flex()
-            .flex_col()
-            .bg(rgb(SURFACE))
-            .font_family("Consolas")
-            .text_size(px(16.0))
-            .line_height(px(LINE_HEIGHT))
-            .whitespace_nowrap()
-            .p(px(24.0))
-            .children(self.0.rows.iter().map(|runs| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(LINE_HEIGHT))
-                    .children(runs.iter().map(render_run))
-            }))
-    }
+            .flex_none()
+            .h(px(LINE_HEIGHT))
+            .children(runs.iter().map(render_run))
+    })
 }
 
-fn main() {
-    let frame = replay(FIXTURE.as_bytes().chunks(7));
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--self-test")) {
-        // 让无桌面的 Windows runner 校验成品 EXE 的加载和离线回放。
+enum Root {
+    Replay(Frame),
+    Ssh(Entity<SshView>),
+    Error(&'static str),
+}
+
+fn main() -> ExitCode {
+    let launch = ssh_view::parse(std::env::args_os().skip(1));
+    if matches!(launch, Launch::SelfTest) {
+        let frame = replay(FIXTURE.as_bytes().chunks(7));
         assert_eq!(frame.rows[3][0].text, "OK");
         assert_eq!(frame.rows[3][0].foreground, Some([87, 216, 174]));
         assert!(frame.rows[4][1].cursor);
-        return;
+        return ExitCode::SUCCESS;
     }
 
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let startup_failed = failed.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -80,16 +101,42 @@ fn main() {
                 window_min_size: Some(size(px(520.0), px(240.0))),
                 ..Default::default()
             };
-            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("NexaTerm Native · P0 只读回放");
-                cx.new(|_| TerminalView(frame))
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
+                Launch::Ssh(target) => {
+                    window.set_window_title("NexaTerm Native · P0 SSH");
+                    cx.new(|cx| Root::Ssh(cx.new(|cx| SshView::new(target, window, cx))))
+                }
+                Launch::Error(error) => {
+                    window.set_window_title("NexaTerm Native · 参数错误");
+                    cx.new(|_| Root::Error(error))
+                }
+                _ => {
+                    window.set_window_title("NexaTerm Native · P0 只读回放");
+                    cx.new(|_| Root::Replay(replay(FIXTURE.as_bytes().chunks(7))))
+                }
             });
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
+                    startup_failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("无法启动原生窗口：{error}");
                     cx.update(|cx| cx.quit());
                 }
             })
             .detach();
         });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        match self {
+            Self::Ssh(view) => div().size_full().child(view.clone()),
+            Self::Replay(frame) => terminal_surface().children(render_rows(frame)),
+            Self::Error(error) => terminal_surface().whitespace_normal().child(*error),
+        }
+    }
 }
