@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: desktop-bundle-icons-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   NODE_OPTIONS: --max-old-space-size=4096
@@ -59,7 +59,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential curl file libayatana-appindicator3-dev libudev-dev \
             librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev patchelf pkg-config rpm rpm2cpio \
-            wget cpio desktop-file-utils
+            wget cpio desktop-file-utils squashfs-tools
       - run: pnpm install --frozen-lockfile
       - name: Confirm generated artwork matches the tracked bundle inputs
         if: runner.os == 'Linux'
