@@ -185,6 +185,11 @@ jobs:
           echo "NEXATERM_MACOS_KEYCHAIN_PATH=$keychain_path" >> "$GITHUB_ENV"
           rm -f "$certificate_path"
 
+      - name: Enable local Mac bundle signing when no distribution identity is required
+        if: needs.policy.outputs.platformSigning == 'false' && matrix.target == 'macos-arm64'
+        shell: bash
+        run: echo 'APPLE_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
+
       - name: Build platform bundle
         env:
           NEXATERM_CREATE_UPDATER_ARTIFACTS: "1"
@@ -208,6 +213,11 @@ jobs:
             }
             Write-Host "Verified Authenticode signature: $target"
           }
+
+      - name: Verify the Mac app inside the actual DMG
+        if: matrix.target == 'macos-arm64'
+        shell: bash
+        run: bash scripts/verify-macos-dmg-bundle.sh "${{ matrix.bundle_root }}" src-tauri/icons/icon.icns
 
       - name: Verify macOS Developer ID signature and notarization
         if: needs.policy.outputs.platformSigning == 'true' && matrix.target == 'macos-arm64'
