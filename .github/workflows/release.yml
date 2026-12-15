@@ -102,6 +102,9 @@ jobs:
             patchelf \
             pkg-config \
             rpm \
+            libarchive-tools \
+            desktop-file-utils \
+            squashfs-tools \
             wget
 
       - name: Install dependencies
@@ -233,6 +236,11 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app_path"
           spctl --assess --type execute --verbose=2 "$app_path"
           xcrun stapler validate "$dmg_path"
+
+      - name: Verify icons in final Linux packages
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        run: bash scripts/verify-linux-bundle-icons.sh "${{ matrix.bundle_root }}" src-tauri/icons
 
       - name: Collect release assets
         shell: bash
@@ -395,13 +403,86 @@ jobs:
           name: nexaterm-release-assets
           path: release-assets
 
+      - name: Require a fresh preview draft
+        if: needs.policy.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/tags/v1.0.0-rc.2 ]]
+          grep -Fx "# NexaTerm $GITHUB_REF_NAME 预览版" <(head -n 1 docs/PRERELEASE_NOTES.md)
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s -c --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)]')"
+          [[ "$(jq -r length <<<"$existing")" == 0 ]] || { echo "::error::A release already exists for this tag; no files will be replaced."; exit 1; }
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
+          overwrite_files: false
           generate_release_notes: true
           draft: ${{ needs.policy.outputs.draft == 'true' }}
           prerelease: ${{ needs.policy.outputs.prerelease == 'true' }}
           make_latest: ${{ needs.policy.outputs.makeLatest }}
           body_path: ${{ needs.policy.outputs.prerelease == 'true' && 'docs/PRERELEASE_NOTES.md' || '' }}
           fail_on_unmatched_files: true
+
+      - name: Verify draft assets before publishing preview
+        if: needs.policy.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          drafts="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s -c --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)]')"
+          id="$(jq -er 'if length == 1 and .[0].draft and .[0].prerelease then .[0].id else error("Expected exactly one pre-release draft") end' <<<"$drafts")"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100" | jq -s 'add' > preview-assets.json
+          (cd release-assets && sha256sum --check --strict SHA256SUMS.txt)
+          python3 - <<'PY'
+          import hashlib, json, pathlib, zipfile
+          root = pathlib.Path("release-assets")
+          assets = json.loads(pathlib.Path("preview-assets.json").read_text())
+          saved = {x["name"]: x for x in assets}
+          local = {x.name: x for x in root.iterdir()}
+          if len(saved) != len(assets) or set(saved) != set(local):
+              raise SystemExit("Draft assets do not match the approved file set")
+          for name, p in local.items():
+              x = saved[name]
+              if not p.is_file() or x["state"] != "uploaded" or x["size"] != p.stat().st_size or not x["size"]:
+                  raise SystemExit("Invalid draft asset: " + name)
+              digest = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      digest.update(chunk)
+              if x.get("digest") != "sha256:" + digest.hexdigest():
+                  raise SystemExit("Draft asset digest mismatch: " + name)
+          for suffix in ("-windows-x64.exe", "-macos-arm64.dmg", "-linux-x64.AppImage", "-linux-x64.deb", "-linux-x64.rpm"):
+              if sum(n.endswith(suffix) for n in local) != 1:
+                  raise SystemExit("Missing or ambiguous runnable asset: " + suffix)
+          with zipfile.ZipFile(root / "NexaTerm-portable-windows-x64.zip") as zip_file:
+              entries = set(zip_file.namelist())
+              expected = {"nexaterm.exe", "nexaterm-mcp.exe", "portable.marker", "LICENSE", "THIRD_PARTY_LICENSES.md", "_up_/LICENSE", "_up_/THIRD_PARTY_LICENSES.md"}
+              if not expected <= entries or entries - expected - {"_up_/"} or zip_file.testzip() is not None:
+                  raise SystemExit("Unexpected Windows portable ZIP entries or CRC failure")
+          manifest = json.loads((root / "latest.json").read_text())
+          if manifest["version"] != "1.0.0-rc.2" or set(manifest["platforms"]) != {"windows-x86_64", "darwin-aarch64", "linux-x86_64"}:
+              raise SystemExit("Wrong preview manifest")
+          print("Verified draft hashes for " + str(len(local)) + " release assets")
+          PY
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false -F prerelease=true -f make_latest=false \
+            | jq -e --arg tag "$GITHUB_REF_NAME" '.tag_name == $tag and .draft == false and .prerelease == true' >/dev/null
+
+      - name: Verify public preview downloads
+        if: needs.policy.outputs.prerelease == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          public="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors "$public" > preview-public.json
+          jq -e --arg tag "$GITHUB_REF_NAME" '.tag_name == $tag and .prerelease and (.draft | not)' preview-public.json >/dev/null
+          jq -r '.assets[] | select(.name | test("(-windows-x64[.]exe|-macos-arm64[.]dmg|-linux-x64[.](AppImage|deb|rpm)|NexaTerm-portable-windows-x64[.]zip|^SHA256SUMS[.]txt|^latest[.]json)$")) | .browser_download_url' preview-public.json > preview-downloads.txt
+          test "$(wc -l < preview-downloads.txt)" -eq 8
+          while IFS= read -r url; do
+            curl --fail --silent --show-error --location --head --retry 4 --retry-all-errors --max-time 45 "$url" >/dev/null
+            echo "Verified public download: $url"
+          done < preview-downloads.txt

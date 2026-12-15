@@ -1,6 +1,6 @@
 [package]
 name = "nexaterm"
-version = "1.0.0"
+version = "1.0.0-rc.2"
 description = "Personal desktop SSH/SFTP client"
 authors = ["MNL"]
 edition = "2021"

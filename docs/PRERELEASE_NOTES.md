@@ -1,26 +1,16 @@
-# NexaTerm v0.1.17-rc.3 预发布试用说明
+# NexaTerm v1.0.0-rc.2 预览版
 
-此版本供早期试用，不代表 A15 三平台正式发布验收完成。
+这是从已合入的 1.0 主线构建的公开预览版。请从本页手动下载；不进入稳定自动更新通道。
 
-## RC3 更新内容
+## 相比 v1.0.0-rc.1
 
-- Files 侧栏只显示远程文件，保留从 Windows 资源管理器拖入上传。
-- 文件上传提示改用浮层，避免拖入时挤动目录行、改变当前上传目标。
-- 新建会话、终端等菜单按窗口实际可用高度显示；修正长会话名称导致的横向溢出。
+- 恢复「会话 → 新建会话 → 字符终端 → SSH…」入口，保留标题栏既有入口。
+- Mac 与 Linux 改用新版蓝色 N 图标，Windows 图标不变。
+- 重新打包 Apple Silicon DMG。对 App 进行完整的临时签名（ad hoc），并从最终 DMG 校验 App 的资源签名及图标。Linux 三种安装包也从成品解包核对图标。
 
-## 继承 RC2 的便携包改进
+## 下载与试用
 
-- 修正 Windows 便携 ZIP 的文件白名单，只包含运行所需文件、Tauri 运行资源和许可证文件；排除 `.fingerprint`、`nsis`、Cargo 锁文件、PDB、依赖缓存及其他编译中间产物。
-- 便携模式检测到程序同目录的 `portable.marker` 后，将应用数据统一存放在程序目录下的 `data/`，包括数据库、凭据保险库、MCP 数据和 RDP 窗口状态。
-- Windows 便携包只保留规范的 `nexaterm-mcp.exe`，移除重复的旧版 `mxterm-mcp.exe`。
-
-## 试用须知
-
-- Windows 预发布程序和安装包没有 Authenticode 签名，可能出现未知发布者或 SmartScreen 提示。
-- macOS 预发布安装包没有 Apple Developer ID 签名和公证，Gatekeeper 可能阻止首次打开。
-- updater 产物保留独立签名，可使用 `SHA256SUMS.txt` 校验下载文件；updater 签名不等于 Windows/macOS 平台代码签名。
-- 预发布不进入稳定版 latest 更新渠道。请从本 Release 页面手动下载。
-- RC1 在 Windows 11 上遇到的启动问题尚未完成根因确认；RC2 起已清理便携包并修正数据目录；RC3 的安装及菜单、拖拽交互仍请在真实 Windows 设备上复测。
-- RC1 便携版虽然带有 `portable.marker`，实际用户数据仍写入 `%APPDATA%\\com.nexaterm.app`；RC2 改为使用程序目录下的 `data/`，不会自动搬迁 RC1 的数据。若 RC1 已保存连接或凭据，请先完全退出程序并备份旧目录，再在首次启动新版前将旧目录内容复制到便携包的 `data/` 目录。
-- 尚未完成旧版 mXterm 的真实升级、数据迁移、回滚和完整性能验收；请先使用测试配置，不要直接使用唯一的生产数据目录。
-
+- Windows x64：NSIS 安装包和单独的便携 ZIP；未做 Authenticode 签名。安装包不会更新旧的便携目录。
+- macOS arm64：仅适用于 Apple 芯片，未做 Developer ID 签名或公证，系统仍可能阻止打开。隔离验收请使用独立 macOS 用户或虚拟机；改名不能隔离应用数据和钥匙串。
+- Linux x64：AppImage、DEB 和 RPM。使用测试环境验收；从预览版升级到正式版时不要假设系统包管理器会自动判定版本顺序。
+- 可用 `SHA256SUMS.txt` 核对下载。建议先用测试配置，避免覆盖唯一一份生产配置。
