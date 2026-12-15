@@ -1,0 +1,32 @@
+name: Dispatch NexaTerm 1.0.0-rc.2 release
+on:
+  push:
+    branches: [build/dispatch-v1.0.0-rc.2]
+    paths: [.github/workflows/dispatch-preview.yml]
+permissions:
+  contents: write
+  actions: write
+concurrency: nexaterm-v1-rc2-dispatch
+jobs:
+  dispatch:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Tag only the approved preview source and dispatch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_SHA: 38f5455d126e1a1fad742935d2b89ecf2c14d9ce
+          PREVIEW_TAG: v1.0.0-rc.2
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = DenisZheng/NexaTerm
+          expected="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/release/$PREVIEW_TAG" --jq '.object.sha')"
+          test "$expected" = "$PREVIEW_SHA"
+          main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          test "$main" = "68a8723f4fd49afe4b210d18d256bac79757e169"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$PREVIEW_SHA" --jq '.parents[0].sha')" = "$main"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$PREVIEW_TAG" -f "sha=$PREVIEW_SHA" \
+            | jq -e --arg sha "$PREVIEW_SHA" '.object.type == "commit" and .object.sha == $sha' >/dev/null
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$PREVIEW_TAG"
+          echo "Dispatched $PREVIEW_TAG at $PREVIEW_SHA"
