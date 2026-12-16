@@ -3,6 +3,7 @@
 use gpui_kit::*;
 use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
+mod split_view;
 mod ssh_view;
 use ssh_view::{Launch, SshView};
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ use std::process::ExitCode;
 // 与 src/styles/tokens.css 的 --mx-terminal、--mx-terminal-text 对齐。
 const SURFACE: u32 = 0x111827;
 const TEXT: u32 = 0xf8fafc;
+const TERMINAL_LINE: u32 = 0x263241;
 const CELL_WIDTH: f32 = 9.0;
 const LINE_HEIGHT: f32 = 24.0;
 const PADDING: f32 = 24.0;
@@ -67,6 +69,7 @@ fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
 enum Root {
     Replay(Frame),
     Ssh(Entity<SshView>),
+    Split(Entity<split_view::SplitView>),
     Error(&'static str),
 }
 
@@ -93,10 +96,14 @@ fn main() -> ExitCode {
             })
             .detach();
 
+            let is_split = matches!(launch, Launch::Split(_));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(600.0), px(280.0)),
+                    size(
+                        px(if is_split { 980.0 } else { 600.0 }),
+                        px(if is_split { 480.0 } else { 280.0 }),
+                    ),
                     cx,
                 ))),
                 window_min_size: Some(size(px(520.0), px(240.0))),
@@ -105,7 +112,13 @@ fn main() -> ExitCode {
             let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
                 Launch::Ssh(target) => {
                     window.set_window_title("NexaTerm Native · P0 SSH");
-                    cx.new(|cx| Root::Ssh(cx.new(|cx| SshView::new(target, window, cx))))
+                    cx.new(|cx| Root::Ssh(cx.new(|cx| SshView::new(target, "", true, window, cx))))
+                }
+                Launch::Split(targets) => {
+                    window.set_window_title("NexaTerm Native · P1 双窗格 SSH");
+                    cx.new(|cx| {
+                        Root::Split(cx.new(|cx| split_view::SplitView::new(targets, window, cx)))
+                    })
                 }
                 Launch::Error(error) => {
                     window.set_window_title("NexaTerm Native · 参数错误");
@@ -136,6 +149,7 @@ impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match self {
             Self::Ssh(view) => div().size_full().child(view.clone()),
+            Self::Split(view) => div().size_full().child(view.clone()),
             Self::Replay(frame) => terminal_surface().children(render_rows(frame)),
             Self::Error(error) => terminal_surface().whitespace_normal().child(*error),
         }

@@ -1,15 +1,16 @@
-use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::Cell, ffi::OsString, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::*;
 use session_core::{Connection, Fingerprint, Input, SendError, Status, Target};
 use terminal_runtime::{Frame, Terminal, Viewport};
 
-use crate::{CELL_WIDTH, LINE_HEIGHT, PADDING, render_rows, terminal_surface};
+use crate::{CELL_WIDTH, LINE_HEIGHT, render_rows, terminal_surface};
 
 pub enum Launch {
     Replay,
     SelfTest,
     Ssh(Target),
+    Split([Target; 2]),
     Error(&'static str),
 }
 
@@ -20,20 +21,34 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Launch {
     if flag == "--self-test" && args.next().is_none() {
         return Launch::SelfTest;
     }
-    if flag != "--ssh" {
-        return Launch::Error("参数无效。用法：--ssh HOST:PORT USER IDENTITY SHA256:FINGERPRINT");
+    let launch = if flag == "--ssh" {
+        parse_target(&mut args).map(Launch::Ssh)
+    } else if flag == "--ssh-split" {
+        parse_target(&mut args)
+            .and_then(|left| parse_target(&mut args).map(|right| Launch::Split([left, right])))
+    } else {
+        Err(USAGE)
+    };
+    match launch {
+        Ok(launch) if args.next().is_none() => launch,
+        Ok(_) => Launch::Error(USAGE),
+        Err(error) => Launch::Error(error),
     }
-    let (Some(address), Some(user), Some(key), Some(pin), None) = (
+}
+
+const USAGE: &str = "用法：--ssh HOST:PORT USER IDENTITY SHA256:FINGERPRINT；--ssh-split 后依次填写两组相同格式的参数。";
+
+fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'static str> {
+    let (Some(address), Some(user), Some(key), Some(pin)) = (
         args.next().and_then(|arg| arg.into_string().ok()),
         args.next().and_then(|arg| arg.into_string().ok()),
         args.next(),
         args.next().and_then(|arg| arg.into_string().ok()),
-        args.next(),
     ) else {
-        return Launch::Error("用法：--ssh HOST:PORT USER IDENTITY SHA256:FINGERPRINT");
+        return Err(USAGE);
     };
     let Some((host, port)) = address.rsplit_once(':') else {
-        return Launch::Error("SSH 地址必须包含端口。");
+        return Err("SSH 地址必须包含端口。");
     };
     let host_valid = if host.starts_with('[') && host.ends_with(']') {
         host[1..host.len() - 1]
@@ -51,15 +66,15 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Launch {
         || user.chars().any(|c| c.is_whitespace() || c.is_control())
         || key.is_empty()
     {
-        return Launch::Error("SSH 地址、端口、用户名或私钥路径无效。");
+        return Err("SSH 地址、端口、用户名或私钥路径无效。");
     }
     let Ok(host_key) = pin.parse::<Fingerprint>() else {
-        return Launch::Error("请填写从可信渠道取得的 SSH 主机 SHA256 指纹。");
+        return Err("请填写从可信渠道取得的 SSH 主机 SHA256 指纹。");
     };
     if !pin.starts_with("SHA256:") {
-        return Launch::Error("只接受 SSH 主机 SHA256 指纹。");
+        return Err("只接受 SSH 主机 SHA256 指纹。");
     }
-    Launch::Ssh(Target {
+    Ok(Target {
         address,
         user,
         identity: PathBuf::from(key),
@@ -68,6 +83,9 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Launch {
 }
 
 pub struct SshView {
+    label: &'static str,
+    pending: Option<Target>,
+    viewport: Rc<Cell<Option<Viewport>>>,
     connection: Option<Connection>,
     frame: Arc<Frame>,
     status: Status,
@@ -75,43 +93,57 @@ pub struct SshView {
 }
 
 impl SshView {
-    pub fn new(target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        target: Target,
+        label: &'static str,
+        initially_focused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let size = viewport(window);
-        let (connection, status) = match Connection::start(target, size) {
-            Ok(connection) => (Some(connection), Status::Connecting),
-            Err(_) => (None, Status::Failed("无法启动 SSH 后台任务。".into())),
-        };
-        if connection.is_some() {
-            cx.observe_window_bounds(window, |view, window, _| {
-                if let Some(connection) = &view.connection {
-                    connection.resize(viewport(window));
-                }
-            })
-            .detach();
-            let executor = cx.background_executor().clone();
-            cx.spawn_in(window, async move |view, cx| {
-                loop {
-                    executor.timer(Duration::from_millis(16)).await;
-                    if !view.update(cx, Self::refresh).unwrap_or(false) {
-                        break;
-                    }
-                }
-            })
-            .detach();
+        if initially_focused {
+            focus.focus(window, cx);
         }
+        cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
+        cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_millis(16)).await;
+                if !view.update(cx, Self::refresh).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
-            connection,
-            frame: Arc::new(Terminal::new(size).frame()),
-            status,
+            label,
+            pending: Some(target),
+            viewport: Rc::new(Cell::new(None)),
+            connection: None,
+            frame: Arc::new(Terminal::new(Viewport::new(2, 2)).frame()),
+            status: Status::Connecting,
             focus,
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(size) = self.viewport.take() {
+            if let Some(target) = self.pending.take() {
+                match Connection::start(target, size) {
+                    Ok(connection) => self.connection = Some(connection),
+                    Err(_) => {
+                        self.status = Status::Failed("无法启动 SSH 后台任务。".into());
+                        cx.notify();
+                        return false;
+                    }
+                }
+            } else if let Some(connection) = &self.connection {
+                connection.resize(size);
+            }
+        }
         let Some(connection) = self.connection.as_mut() else {
-            return false;
+            return self.pending.is_some();
         };
         let (status, frame) = connection.take_update();
         if let Some(status) = status {
@@ -129,8 +161,8 @@ impl SshView {
         running
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.status != Status::Connected {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || self.status != Status::Connected {
             return;
         }
         let (Some(connection), Some(input)) = (&self.connection, encode(&event.keystroke)) else {
@@ -153,7 +185,14 @@ impl SshView {
 }
 
 impl Render for SshView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus_marker = if self.label.is_empty() {
+            ""
+        } else if self.focus.is_focused(window) {
+            "● "
+        } else {
+            "○ "
+        };
         let status = match &self.status {
             Status::Connecting => "SSH：正在连接、校验指纹并登录…".into(),
             Status::Connected => "SSH：已连接".into(),
@@ -161,20 +200,52 @@ impl Render for SshView {
             Status::Closed(None) => "SSH：已断开".into(),
             Status::Failed(error) => error.clone(),
         };
+        let viewport = self.viewport.clone();
         terminal_surface()
             .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    view.focus.focus(window, cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::key_down))
-            .child(div().flex_none().h(px(LINE_HEIGHT)).child(status))
-            .children(render_rows(&self.frame))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(LINE_HEIGHT))
+                    .child(format!("{focus_marker}{}{status}", self.label)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .children(render_rows(&self.frame))
+                    // 布局已经排除状态栏和内边距。回调只记录尺寸，连接队列在下一次轮询更新。
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                viewport.set(grid_size(bounds.size));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            )
     }
 }
 
-fn viewport(window: &Window) -> Viewport {
-    let size = window.viewport_size();
-    Viewport::new(
-        ((f32::from(size.width) - 2.0 * PADDING) / CELL_WIDTH) as u16,
-        ((f32::from(size.height) - 2.0 * PADDING - LINE_HEIGHT) / LINE_HEIGHT) as u16,
-    )
+fn grid_size(size: Size<Pixels>) -> Option<Viewport> {
+    let columns = (f32::from(size.width) / CELL_WIDTH) as u16;
+    let rows = (f32::from(size.height) / LINE_HEIGHT) as u16;
+    (columns >= 2 && rows >= 2).then(|| Viewport::new(columns, rows))
 }
 
 fn encode(key: &Keystroke) -> Option<Input> {
@@ -241,6 +312,44 @@ mod tests {
         assert_eq!(encode(&key), Some(Input::Cursor(b'A')));
         key.key = "enter".into();
         assert_eq!(encode(&key), Some(Input::Bytes(vec![b'\r'])));
+    }
+
+    #[test]
+    fn split_launch_requires_two_independently_valid_targets() {
+        let pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut args = vec![
+            "--ssh-split",
+            "left:22",
+            "a",
+            "left-key",
+            pin,
+            "right:2200",
+            "b",
+            "right-key",
+            pin,
+        ];
+        let parse = |args: &[&str]| super::parse(args.iter().copied().map(OsString::from));
+        let Launch::Split([left, right]) = parse(&args) else {
+            panic!("expected two targets")
+        };
+        assert_eq!((&*left.address, &*right.address), ("left:22", "right:2200"));
+        assert_eq!((&*left.user, &*right.user), ("a", "b"));
+        args[5] = "right:0";
+        assert!(matches!(parse(&args), Launch::Error(_)));
+        assert!(matches!(parse(&args[..5]), Launch::Error(_)));
+        args[5] = "right:22";
+        args.push("extra");
+        assert!(matches!(parse(&args), Launch::Error(_)));
+    }
+
+    #[test]
+    fn each_grid_uses_its_own_content_size() {
+        use gpui_kit::{px, size};
+        let cells = |w, h| super::grid_size(size(px(w), px(h))).map(|v| (v.columns(), v.rows()));
+        assert_eq!(cells(310.0, 251.0), Some((34, 10)));
+        assert_eq!(cells(506.0, 251.0), Some((56, 10)));
+        assert_eq!(cells(0.0, 251.0), None);
+        assert_eq!(cells(506.0, 0.0), None);
     }
 
     #[test]

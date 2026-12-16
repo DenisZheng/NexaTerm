@@ -286,3 +286,39 @@ async fn dropping_connection_closes_transport() {
     drop(conn);
     fixture.done().await;
 }
+
+#[tokio::test]
+async fn two_connections_keep_input_replies_pty_and_close_independent() {
+    let (mut left, mut right) = tokio::join!(Fixture::new(false), Fixture::new(false));
+    let mut a = Connection::start(left.target.clone(), Viewport::new(40, 13)).unwrap();
+    let mut b = Connection::start(right.target.clone(), Viewport::new(61, 13)).unwrap();
+
+    for (fixture, cols) in [(&mut left, 40), (&mut right, 61)] {
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(cols, 13));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    }
+    for connection in [&mut a, &mut b] {
+        assert_eq!(
+            wait_status(connection, |s| *s != Status::Connecting).await,
+            Status::Connected
+        );
+    }
+    // 模拟仅拖动分隔条：总列数不变，两个远端收到不同尺寸。
+    a.resize(Viewport::new(32, 13));
+    b.resize(Viewport::new(69, 13));
+    assert_eq!(left.event().await, Seen::Resize(32, 13));
+    assert_eq!(right.event().await, Seen::Resize(69, 13));
+
+    b.input(Input::Bytes(b"only-right".to_vec())).unwrap();
+    assert_eq!(right.event().await, Seen::Bytes(b"only-right".to_vec()));
+    a.input(Input::Bytes(b"only-left".to_vec())).unwrap();
+    assert_eq!(left.event().await, Seen::Bytes(b"only-left".to_vec()));
+
+    drop(a);
+    left.done().await;
+    b.input(Input::Bytes(b"still-right".to_vec())).unwrap();
+    assert_eq!(right.event().await, Seen::Bytes(b"still-right".to_vec()));
+    drop(b);
+    right.done().await;
+}
