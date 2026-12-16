@@ -118,9 +118,14 @@ async fn connect(
     Ok((connection, channel, terminal))
 }
 
+pub(super) struct Inputs {
+    pub keys: mpsc::Receiver<Input>,
+    pub requests: crate::sftp::Worker,
+}
+
 pub(super) async fn run(
     target: Target,
-    mut keys: mpsc::Receiver<Input>,
+    inputs: Inputs,
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: &watch::Sender<Status>,
@@ -137,11 +142,23 @@ pub(super) async fn run(
         Err(_) => return Status::Failed("连接、认证或 PTY 请求超时。".into()),
     };
 
-    let outcome = tokio::select! {
-        _ = &mut cancelled => Ok(None),
-        result = pump(&mut channel, &mut terminal, &mut keys, &mut sizes, &frames, status, notices) => result,
+    // Files 只借用已认证的句柄；列表与传输各用独立 SSH 子通道，
+    // SFTP 等待服务器确认时 PTY 仍可处理键鼠、回显和 VT 回复。
+    let Inputs { mut keys, requests } = inputs;
+    let stop = requests.stop.clone();
+    let files = requests.run(&connection);
+    tokio::pin!(files);
+    let (outcome, files_done) = tokio::select! {
+        _ = &mut cancelled => (Ok(None), false),
+        result = pump(&mut channel, &mut terminal, &mut keys, &mut sizes, &frames, status, notices) => (result, false),
+        () = &mut files => (Ok(None), true),
     };
     frames.send_replace(Some(Arc::new(terminal.frame())));
+    if !files_done {
+        stop.cancel();
+        // 清理已确认创建的临时文件；断网时不无限阻塞重连。
+        let _ = timeout(CLOSE_LIMIT, files).await;
+    }
     let _ = timeout(
         CLOSE_LIMIT,
         connection.disconnect(Disconnect::ByApplication, "", ""),

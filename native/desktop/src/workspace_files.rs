@@ -1,0 +1,727 @@
+use gpui_kit::prelude::FluentBuilder;
+use std::{collections::HashSet, path::PathBuf};
+
+use gpui_kit::{
+    component::{
+        ActiveTheme, Disableable, Sizable,
+        button::{Button, ButtonVariants},
+        input::{Input, InputState},
+        menu::{ContextMenuExt, PopupMenuItem},
+    },
+    *,
+};
+use session_core::sftp::{Entry, ListTask, Listing, UploadState, UploadTask};
+
+use crate::{ssh_view::SshView, workspace::Workspace};
+
+const ROWS_PER_PAGE: usize = 200;
+
+fn page_count(length: usize) -> usize {
+    length.div_ceil(ROWS_PER_PAGE).max(1)
+}
+
+pub(crate) struct FileState {
+    generation: Option<u64>,
+    revision: u64,
+    initial: Option<String>,
+    jump: Entity<InputState>,
+    listing: Option<Listing>,
+    page: usize,
+    pending: Option<ListTask>,
+    refresh_after: HashSet<String>,
+    error: Option<String>,
+    drop_notice: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct FileTicket {
+    owner: EntityId,
+    context: u64,
+    generation: u64,
+    revision: u64,
+}
+
+impl FileState {
+    pub(crate) fn new(initial: Option<String>, jump: Entity<InputState>) -> Self {
+        Self {
+            generation: None,
+            revision: 0,
+            initial,
+            jump,
+            listing: None,
+            page: 0,
+            pending: None,
+            refresh_after: HashSet::new(),
+            error: None,
+            drop_notice: None,
+        }
+    }
+
+    fn reset(&mut self, generation: Option<u64>) {
+        self.generation = generation;
+        self.revision += 1;
+        self.pending = None;
+        self.refresh_after.clear();
+        self.listing = None;
+        self.page = 0;
+        self.error = None;
+        self.drop_notice = None;
+    }
+
+    fn request(&mut self, work: Result<ListTask, String>) {
+        self.revision += 1;
+        self.error = None;
+        self.pending = None;
+        match work {
+            Ok(task) => self.pending = Some(task),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(result) = self.pending.as_mut().and_then(ListTask::poll) else {
+            return false;
+        };
+        self.pending = None;
+        self.revision += 1;
+        match result {
+            Ok(listing) => {
+                if self
+                    .listing
+                    .as_ref()
+                    .is_none_or(|old| old.path != listing.path)
+                {
+                    self.page = 0;
+                } else {
+                    self.page = self.page.min(page_count(listing.entries.len()) - 1);
+                }
+                self.listing = Some(listing);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        true
+    }
+
+    fn ticket(&self, owner: EntityId, context: u64) -> Option<FileTicket> {
+        Some(FileTicket {
+            owner,
+            context,
+            generation: self.generation?,
+            revision: self.revision,
+        })
+    }
+
+    fn matches(&self, ticket: FileTicket) -> bool {
+        self.generation == Some(ticket.generation) && self.revision == ticket.revision
+    }
+}
+
+pub(crate) struct Transfer {
+    pub(crate) owner: EntityId,
+    generation: u64,
+    id: usize,
+    directory: String,
+    owner_name: String,
+    local_name: String,
+    task: UploadTask,
+    state: UploadState,
+}
+
+impl Transfer {
+    pub(crate) fn finished(&self) -> bool {
+        self.task.state().is_finished()
+    }
+    pub(crate) fn cancel(&mut self) {
+        self.task.cancel();
+    }
+}
+
+fn transfer_caption(state: &UploadState) -> String {
+    match state {
+        UploadState::Queued => "排队".into(),
+        UploadState::Running { bytes, total } => format!("上传中 {bytes}/{total} B"),
+        UploadState::Publishing => "提交到目标目录".into(),
+        UploadState::Complete => "已完成".into(),
+        UploadState::Cancelled => "已取消".into(),
+        UploadState::Failed(error) => format!("失败：{error}"),
+    }
+}
+
+fn remote_parent(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .filter(|parent| !parent.is_empty())
+        .unwrap_or("/")
+}
+
+fn shell_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return None;
+    }
+    // POSIX shell 单引号。仅走已有 Paste 语义，不追加 CR/LF。
+    Some(format!("'{}'", path.replace('\'', "'\\''")))
+}
+
+impl Workspace {
+    pub(crate) fn poll_files(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_pane().map(Entity::entity_id);
+        let panes = self.panes();
+        let mut changed = false;
+        for pane in &panes {
+            let owner = pane.entity_id();
+            let view = pane.read(cx);
+            let generation = view.file_generation();
+            let Some(files) = self.files.get_mut(&owner) else {
+                continue;
+            };
+            if files.generation != generation {
+                files.reset(generation);
+                if let Some(generation) = generation {
+                    let work = view.list_files(files.initial.as_deref().unwrap_or("."));
+                    files.request(work);
+                    if generation == 0 && Some(owner) == active && !self.profiles.editing() {
+                        self.show_files = true;
+                    }
+                }
+                changed = true;
+            }
+            changed |= files.poll();
+        }
+        for transfer in &mut self.transfers {
+            let state = transfer.task.state();
+            if state == transfer.state {
+                continue;
+            }
+            if matches!(state, UploadState::Complete)
+                && let Some(files) = self.files.get_mut(&transfer.owner)
+                && files.generation == Some(transfer.generation)
+                && (files.pending.is_some()
+                    || files
+                        .listing
+                        .as_ref()
+                        .is_some_and(|listing| listing.path == transfer.directory))
+            {
+                files.refresh_after.insert(transfer.directory.clone());
+            }
+            transfer.state = state;
+            changed = true;
+        }
+        for pane in panes {
+            if let Some(files) = self.files.get_mut(&pane.entity_id())
+                && files.pending.is_none()
+                && !files.refresh_after.is_empty()
+            {
+                let refresh = std::mem::take(&mut files.refresh_after);
+                if let Some(listing) = &files.listing
+                    && refresh.contains(&listing.path)
+                {
+                    files.request(pane.read(cx).list_files(&listing.path));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn ticket_pane(
+        &self,
+        ticket: FileTicket,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<SshView>> {
+        if !self.allows_file_action() || self.files_context != ticket.context {
+            return None;
+        }
+        let pane = self.active_pane()?;
+        // GPUI 更新实际焦点早于下一帧的 on_focus；此时拒绝旧 Files 画面的动作。
+        if self.panes().iter().any(|other| {
+            other.entity_id() != ticket.owner && other.read(cx).focus_handle().is_focused(window)
+        }) {
+            return None;
+        }
+        (pane.entity_id() == ticket.owner
+            && pane.read(cx).file_generation() == Some(ticket.generation)
+            && self.files.get(&ticket.owner)?.matches(ticket))
+        .then(|| pane.clone())
+    }
+
+    fn navigate(
+        &mut self,
+        ticket: FileTicket,
+        path: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.ticket_pane(ticket, window, cx) {
+            let work = pane.read(cx).list_files(path);
+            if let Some(files) = self.files.get_mut(&ticket.owner) {
+                files.request(work);
+            }
+            cx.notify();
+        }
+    }
+
+    fn file_page(
+        &mut self,
+        ticket: FileTicket,
+        page: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        if let Some(files) = self.files.get_mut(&ticket.owner)
+            && files
+                .listing
+                .as_ref()
+                .is_some_and(|listing| page < page_count(listing.entries.len()))
+        {
+            files.page = page;
+            files.revision += 1;
+            cx.notify();
+        }
+    }
+
+    fn files_drop(
+        &mut self,
+        ticket: FileTicket,
+        directory: &str,
+        paths: &[PathBuf],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        let owner_name = self.active_title().unwrap_or_default();
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        if files.pending.is_some() {
+            return;
+        }
+        files.drop_notice = None;
+        if paths.len() > 32 {
+            files.drop_notice = Some("本次最多拖入 32 个文件。".into());
+            cx.notify();
+            return;
+        }
+        // 保留当前操作结果；过多已结束记录优先从最早记录清理。
+        while self.transfers.len() + paths.len() > 128 {
+            let Some(old) = self.transfers.iter().position(Transfer::finished) else {
+                break;
+            };
+            self.transfers.remove(old);
+        }
+        if self.transfers.len() + paths.len() > 128 {
+            files.drop_notice = Some("上传队列已满，部分上传结束后再试。".into());
+            cx.notify();
+            return;
+        }
+        let mut accepted = 0;
+        let mut first_error = None;
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match pane.read(cx).upload_file(path.clone(), directory) {
+                Ok(task) => {
+                    accepted += 1;
+                    let id = self.next_transfer;
+                    self.next_transfer += 1;
+                    self.transfers.push(Transfer {
+                        owner: ticket.owner,
+                        generation: ticket.generation,
+                        id,
+                        directory: directory.to_owned(),
+                        owner_name: owner_name.clone(),
+                        local_name: name,
+                        task,
+                        state: UploadState::Queued,
+                    });
+                }
+                Err(error) => {
+                    first_error.get_or_insert_with(|| format!("{name}：{error}"));
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            files.drop_notice = Some(format!(
+                "已入队 {accepted} 项，未入队 {} 项。首个失败：{error}",
+                paths.len() - accepted
+            ));
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn insert_file_path(
+        &mut self,
+        ticket: FileTicket,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.ticket_pane(ticket, window, cx)
+            && let Some(text) = shell_path(path)
+        {
+            pane.update(cx, |pane, cx| pane.paste_text(text, window, cx));
+        }
+    }
+
+    fn file_row(
+        &self,
+        entry: &Entry,
+        index: usize,
+        ticket: FileTicket,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let path = entry.path.clone();
+        let drop_path = path.clone();
+        let menu_path = path.clone();
+        let owner = cx.weak_entity();
+        let is_dir = entry.is_dir;
+        let style = cx.theme().muted;
+        div()
+            .id(SharedString::from(format!(
+                "remote-file-{}-{}-{index}",
+                ticket.context, ticket.revision
+            )))
+            .flex()
+            .w_full()
+            .min_h(px(26.))
+            .items_center()
+            .gap_1()
+            .px_1()
+            .hover(|row| row.bg(style))
+            .when(is_dir, |row| {
+                row.cursor_pointer()
+                    .drag_over::<ExternalPaths>(move |row, _, _, _| row.bg(style))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        this.files_drop(ticket, &drop_path, paths.paths(), window, cx)
+                    }))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            this.navigate(ticket, &path, window, cx);
+                        }
+                    }))
+            })
+            .context_menu(move |menu, _, _| {
+                let insert_owner = owner.clone();
+                let insert_path = menu_path.clone();
+                let copy_owner = owner.clone();
+                let copy_path = menu_path.clone();
+                let open_owner = owner.clone();
+                let open_path = menu_path.clone();
+                menu.item(PopupMenuItem::new("打开文件夹").disabled(!is_dir).on_click(
+                    move |_, window, cx| {
+                        let _ = open_owner
+                            .update(cx, |this, cx| this.navigate(ticket, &open_path, window, cx));
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new("复制远端路径").on_click(move |_, window, cx| {
+                        let _ = copy_owner.update(cx, |this, cx| {
+                            if this.ticket_pane(ticket, window, cx).is_some() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            }
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("插入路径到终端")
+                        .disabled(shell_path(&menu_path).is_none())
+                        .on_click(move |_, window, cx| {
+                            let _ = insert_owner.update(cx, |this, cx| {
+                                this.insert_file_path(ticket, &insert_path, window, cx)
+                            });
+                        }),
+                )
+            })
+            .occlude(true)
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .child(if is_dir { "目录" } else { "文件" }),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .truncate()
+                    .child(entry.name.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn transfer_queue(&self, cx: &Context<Self>) -> AnyElement {
+        div()
+            .id("native-queue")
+            .max_h(px(148.))
+            .overflow_y_scroll()
+            .flex_none()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(div().px_1().text_xs().child("上传队列（全部会话）"))
+            .children(self.transfers.iter().rev().map(|transfer| {
+                let id = transfer.id;
+                let description = format!(
+                    "{} → {} ({})",
+                    transfer.local_name, transfer.directory, transfer.owner_name
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(div().text_xs().truncate().child(description))
+                            .child(div().text_xs().child(transfer_caption(&transfer.state))),
+                    )
+                    .when(
+                        matches!(
+                            transfer.state,
+                            UploadState::Queued | UploadState::Running { .. }
+                        ),
+                        |row| {
+                            row.child(
+                                Button::new(("native-cancel-upload", id))
+                                    .label("取消")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(transfer) = this
+                                            .transfers
+                                            .iter_mut()
+                                            .find(|transfer| transfer.id == id)
+                                        {
+                                            transfer.cancel();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
+            }))
+            .into_any_element()
+    }
+
+    pub(crate) fn render_files(&self, cx: &Context<Self>) -> AnyElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .min_h(px(0.))
+            .flex_1()
+            .overflow_hidden();
+        let frame = div().flex_1().min_h(px(0.)).flex().flex_col().px_2().pb_1();
+        let frame = if let Some(pane) = self.active_pane()
+            && let Some(files) = self.files.get(&pane.entity_id())
+            && let Some(ticket) = files.ticket(pane.entity_id(), self.files_context)
+        {
+            let path = files.listing.as_ref().map(|listing| listing.path.as_str());
+            let up = path.map(remote_parent).map(str::to_owned);
+            let refresh = path
+                .unwrap_or_else(|| files.initial.as_deref().unwrap_or("."))
+                .to_owned();
+            let jump = files.jump.clone();
+            let mut frame = frame
+                .child(
+                    div()
+                        .py_1()
+                        .text_xs()
+                        .truncate()
+                        .child(self.active_title().unwrap_or_default()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("remote-up")
+                                .label("上级")
+                                .xsmall()
+                                .disabled(
+                                    path.is_none_or(|path| path == "/") || files.pending.is_some(),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(up) = &up {
+                                        this.navigate(ticket, up, window, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-home")
+                                .label("用户目录")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate(ticket, ".", window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-refresh")
+                                .label("刷新")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate(ticket, &refresh, window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .py_1()
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .child(Input::new(&files.jump).small()),
+                        )
+                        .child(Button::new("remote-jump").label("访问").xsmall().on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                let path = jump.read(cx).value().to_string();
+                                if !path.is_empty() {
+                                    this.navigate(ticket, &path, window, cx);
+                                }
+                            }),
+                        )),
+                )
+                .children(path.map(|path| div().truncate().text_xs().py_1().child(path.to_owned())))
+                .children(
+                    files
+                        .error
+                        .iter()
+                        .chain(files.drop_notice.iter())
+                        .cloned()
+                        .map(|error| div().text_xs().child(error)),
+                );
+            if files.pending.is_some() {
+                frame = frame.child(div().text_xs().child("正在读取目录…"));
+            } else if let Some(listing) = &files.listing {
+                let directory = listing.path.clone();
+                let style = cx.theme().muted;
+                let region = div()
+                    .id("native-drop-directory")
+                    .flex_1()
+                    .min_h(px(48.))
+                    .p_2()
+                    .text_xs()
+                    .child("拖文件到空白区上传到当前目录，或拖到目录行。")
+                    .drag_over::<ExternalPaths>(move |region, _, _, _| region.bg(style))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        this.files_drop(ticket, &directory, paths.paths(), window, cx)
+                    }));
+                let page = files.page;
+                let total_pages = page_count(listing.entries.len());
+                frame = frame
+                    .when(total_pages > 1, |frame| {
+                        frame.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .child(
+                                    Button::new("files-prev-page")
+                                        .label("上一页")
+                                        .xsmall()
+                                        .disabled(page == 0)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.file_page(
+                                                ticket,
+                                                page.saturating_sub(1),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .child(format!("{} / {total_pages}", page + 1))
+                                .child(
+                                    Button::new("files-next-page")
+                                        .label("下一页")
+                                        .xsmall()
+                                        .disabled(page + 1 >= total_pages)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.file_page(ticket, page + 1, window, cx)
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(listing.skipped > 0, |frame| {
+                        frame.child(
+                            div()
+                                .text_xs()
+                                .child(format!("已跳过 {} 个无法显示的名称。", listing.skipped)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("native-file-rows", page))
+                            .min_h(px(0.))
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .min_h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .children(
+                                        listing
+                                            .entries
+                                            .iter()
+                                            .enumerate()
+                                            .skip(page * ROWS_PER_PAGE)
+                                            .take(ROWS_PER_PAGE)
+                                            .map(|(i, entry)| self.file_row(entry, i, ticket, cx)),
+                                    )
+                                    .child(region),
+                            ),
+                    );
+            }
+            frame
+        } else {
+            frame.child(div().text_sm().child("连接 SSH 后可查看远程文件。"))
+        };
+        body.child(frame)
+            .when(!self.transfers.is_empty(), |body| {
+                body.child(self.transfer_queue(cx))
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{page_count, remote_parent, shell_path};
+
+    #[test]
+    fn large_directories_have_reachable_last_page() {
+        assert_eq!(page_count(0), 1);
+        assert_eq!(page_count(200), 1);
+        assert_eq!(page_count(201), 2);
+    }
+
+    #[test]
+    fn remote_parent_keeps_root_and_server_home_segments() {
+        assert_eq!(remote_parent("/"), "/");
+        assert_eq!(remote_parent("/mnt/localhome/denis"), "/mnt/localhome");
+        assert_eq!(remote_parent("/odd name/"), "/");
+    }
+
+    #[test]
+    fn path_insertion_preserves_quotes_spaces_and_has_no_enter() {
+        assert_eq!(shell_path("/tmp/a'b c"), Some("'/tmp/a'\\''b c'".into()));
+        assert_eq!(shell_path("/tmp/a\nb"), None);
+        assert_eq!(shell_path("relative"), None);
+    }
+}

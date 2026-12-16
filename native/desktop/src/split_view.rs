@@ -19,6 +19,10 @@ impl Render for DragPreview {
 }
 
 impl SplitView {
+    pub(crate) fn panes(&self) -> [Entity<SshView>; 2] {
+        [self.left.clone(), self.right.clone()]
+    }
+
     pub fn new([left, right]: [Target; 2], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ime = crate::ssh_view::SharedIme::default();
         Self {

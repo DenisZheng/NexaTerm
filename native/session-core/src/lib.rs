@@ -1,6 +1,8 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
 mod pane;
 mod paste;
+pub mod profiles;
+pub mod sftp;
 mod transport;
 
 pub use pane::{PaneSession, PaneStatus};
@@ -76,6 +78,7 @@ pub enum SendError {
 
 pub struct Connection {
     input: mpsc::Sender<Input>,
+    files: sftp::Client,
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
@@ -87,6 +90,7 @@ pub struct Connection {
 impl Connection {
     pub fn start(target: Target, viewport: Viewport) -> std::io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
+        let (files, requests) = sftp::pair();
         let (sizes, size) = watch::channel(viewport);
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
@@ -100,7 +104,7 @@ impl Connection {
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
                     target,
-                    keys,
+                    transport::Inputs { keys, requests },
                     size,
                     frames_tx,
                     &status_tx,
@@ -111,6 +115,7 @@ impl Connection {
             })?;
         Ok(Self {
             input,
+            files,
             sizes,
             frames,
             status,
@@ -121,6 +126,7 @@ impl Connection {
 
     // 触发停止，但保留状态接收端以等待该连接的终态。
     pub(crate) fn cancel(&mut self) {
+        self.files.stop();
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }

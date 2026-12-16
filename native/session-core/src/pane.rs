@@ -67,6 +67,26 @@ impl PaneSession {
         self.generation
     }
 
+    fn files(&self) -> Result<&crate::sftp::Client, String> {
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection)) => Ok(&connection.files),
+            _ => Err("SSH 尚未连接，无法使用远程文件。".into()),
+        }
+    }
+
+    /// 首次打开用 "."，后续使用本窗格实际列出的绝对路径。
+    pub fn list(&self, path: &str) -> Result<crate::sftp::ListTask, String> {
+        self.files()?.list(path)
+    }
+
+    pub fn upload(
+        &self,
+        local: std::path::PathBuf,
+        directory: &str,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.upload(local, directory)
+    }
+
     pub fn take_notice(&mut self) -> Option<PasteError> {
         self.notice.take()
     }

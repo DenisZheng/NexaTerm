@@ -30,6 +30,7 @@ use crate::{
 };
 
 pub enum Launch {
+    Workspace,
     Replay,
     SelfTest,
     Ssh(Target),
@@ -39,12 +40,14 @@ pub enum Launch {
 
 pub fn parse(mut args: impl Iterator<Item = OsString>) -> Launch {
     let Some(flag) = args.next() else {
-        return Launch::Replay;
+        return Launch::Workspace;
     };
     if flag == "--self-test" && args.next().is_none() {
         return Launch::SelfTest;
     }
-    let launch = if flag == "--ssh" {
+    let launch = if flag == "--replay" {
+        Ok(Launch::Replay)
+    } else if flag == "--ssh" {
         parse_target(&mut args).map(Launch::Ssh)
     } else if flag == "--ssh-split" {
         parse_target(&mut args)
@@ -59,7 +62,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Launch {
     }
 }
 
-const USAGE: &str = "用法：--ssh HOST:PORT USER IDENTITY SHA256:FINGERPRINT；--ssh-split 后依次填写两组相同格式的参数。";
+const USAGE: &str = "用法：无参数打开工作区；--replay 打开回放；--ssh HOST:PORT USER IDENTITY SHA256:FINGERPRINT；--ssh-split 后依次填写两组相同格式的参数。";
 
 fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'static str> {
     let (Some(address), Some(user), Some(key), Some(pin)) = (
@@ -165,6 +168,26 @@ impl SshView {
         };
         view.start_polling(window, cx);
         view
+    }
+
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn file_generation(&self) -> Option<u64> {
+        (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
+    }
+
+    pub(crate) fn list_files(&self, path: &str) -> Result<session_core::sftp::ListTask, String> {
+        self.session.list(path)
+    }
+
+    pub(crate) fn upload_file(
+        &self,
+        file: PathBuf,
+        path: &str,
+    ) -> Result<session_core::sftp::UploadTask, String> {
+        self.session.upload(file, path)
     }
 
     fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -2,7 +2,7 @@ name: Native Windows prototype
 
 on:
   push:
-    branches: [feat/native-gpui-p1-preview]
+    branches: [feat/native-gpui-p1-preview, feat/native-gpui-p2-files]
     paths:
       - 'native/**'
       - '.github/workflows/native-windows.yml'
@@ -60,7 +60,7 @@ jobs:
           "$hash  nexaterm-native.exe" | Set-Content -Encoding utf8 ./out/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: NexaTerm-native-P1-preview-windows-x64-unsigned
+          name: ${{ (github.ref_name == 'feat/native-gpui-p2-files' || github.head_ref == 'feat/native-gpui-p2-files') && 'NexaTerm-native-P2-preview-windows-x64-unsigned' || 'NexaTerm-native-P1-preview-windows-x64-unsigned' }}
           path: native/out/
           if-no-files-found: error
           retention-days: 14

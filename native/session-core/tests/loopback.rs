@@ -1,4 +1,7 @@
 //! 只监听回环地址。运行时生成密钥；服务端没有执行系统命令的能力。
+#[path = "fixtures/files.rs"]
+mod files;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +28,9 @@ struct Peer {
     seen: mpsc::UnboundedSender<Seen>,
     reject_pty: bool,
     generation: usize,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+    shell: Option<ChannelId>,
+    remote: Arc<files::Remote>,
 }
 
 impl server::Handler for Peer {
@@ -53,10 +59,27 @@ impl server::Handler for Peer {
 
     async fn channel_open_session(
         &mut self,
-        _: Channel<Msg>,
+        channel: Channel<Msg>,
         _: &mut Session,
     ) -> Result<bool, Self::Error> {
+        self.channels.insert(channel.id(), channel);
         Ok(true)
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let channel = self.channels.remove(&id).unwrap();
+        if name != "sftp" || self.remote.disabled() {
+            return session.channel_failure(id);
+        }
+        session.channel_success(id)?;
+        let sftp = files::Backend::new(self.remote.clone(), self.generation);
+        russh_sftp::server::run(channel.into_stream(), sftp).await;
+        Ok(())
     }
 
     async fn pty_request(
@@ -70,6 +93,8 @@ impl server::Handler for Peer {
         _: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.shell = Some(id);
+        self.channels.remove(&id);
         assert_eq!(term, "xterm-256color");
         let _ = self.seen.send(Seen::Pty(cols, rows));
         if self.reject_pty {
@@ -112,6 +137,9 @@ impl server::Handler for Peer {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.shell != Some(id) {
+            return Ok(());
+        }
         let _ = self.seen.send(Seen::Bytes(data.to_vec()));
         if data == b"enable-mouse" {
             session.data(id, b"\x1b[?1000;1006h\r\nMOUSE-READY".as_slice())?;
@@ -137,6 +165,7 @@ struct Fixture {
     target: Target,
     events: mpsc::UnboundedReceiver<Seen>,
     task: JoinHandle<()>,
+    remote: Arc<files::Remote>,
 }
 
 impl Fixture {
@@ -165,6 +194,8 @@ impl Fixture {
             ..Default::default()
         });
         let (seen, events) = mpsc::unbounded_channel();
+        let remote = Arc::new(files::Remote::default());
+        let server_remote = remote.clone();
         let task = tokio::spawn(async move {
             for generation in 0..attempts {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -186,6 +217,9 @@ impl Fixture {
                         seen: seen.clone(),
                         reject_pty,
                         generation,
+                        channels: HashMap::new(),
+                        shell: None,
+                        remote: server_remote.clone(),
                     },
                 )
                 .await
@@ -200,6 +234,7 @@ impl Fixture {
             target,
             events,
             task,
+            remote,
         }
     }
 

@@ -1,0 +1,431 @@
+//! 回环 SSH 的内存 SFTP 子系统。可控屏障覆盖响应乱序、取消、同名竞争及重连。
+use super::{Fixture, Seen, wait_pane};
+use russh_sftp::protocol::{
+    Attrs, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+};
+use session_core::{
+    Input, PaneSession, PaneStatus,
+    sftp::{ListTask, Listing, UploadState, UploadTask},
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use terminal_runtime::Viewport;
+use tokio::{sync::Notify, time::timeout};
+
+const LIMIT: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+struct Barrier {
+    reached: Notify,
+    resume: Notify,
+}
+
+impl Barrier {
+    async fn pause(&self) {
+        self.reached.notify_one();
+        self.resume.notified().await;
+    }
+
+    async fn wait(&self) {
+        timeout(LIMIT, self.reached.notified()).await.unwrap();
+    }
+
+    fn release(&self) {
+        self.resume.notify_one();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Remote {
+    disabled: AtomicBool,
+    files: Mutex<HashMap<String, Vec<u8>>>,
+    list: Barrier,
+    write: Barrier,
+    publish: Barrier,
+}
+
+impl Remote {
+    pub(super) fn disabled(&self) -> bool {
+        self.disabled.load(Ordering::SeqCst)
+    }
+}
+
+pub(super) struct Backend {
+    remote: Arc<Remote>,
+    generation: usize,
+    listed: bool,
+}
+
+impl Backend {
+    pub(super) fn new(remote: Arc<Remote>, generation: usize) -> Self {
+        Self {
+            remote,
+            generation,
+            listed: false,
+        }
+    }
+}
+
+fn success(id: u32) -> Status {
+    Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: String::new(),
+        language_tag: String::new(),
+    }
+}
+
+impl russh_sftp::server::Handler for Backend {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let resolved = match path.as_str() {
+            "." => format!("/mnt/localhome/test-{}", self.generation),
+            "/moved" => "/substituted".to_string(),
+            _ => path,
+        };
+        Ok(Name {
+            id,
+            files: vec![File::dummy(resolved)],
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        Ok(Handle { id, handle: path })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        if self.listed {
+            return Err(StatusCode::Eof);
+        }
+        if handle == "/slow" {
+            self.remote.list.pause().await;
+        }
+        self.listed = true;
+        let entry = |name, mode| {
+            File::new(
+                name,
+                FileAttributes {
+                    permissions: Some(mode),
+                    size: Some(123),
+                    ..Default::default()
+                },
+            )
+        };
+        Ok(Name {
+            id,
+            files: vec![
+                File::dummy("."),
+                File::dummy(".."),
+                entry("a.txt", 0o100644),
+                entry("资料 A", 0o040755),
+                entry("link", 0o120777),
+                entry("../outside", 0o040755),
+                entry("bad\u{fffd}", 0o040755),
+                entry("bad\nname", 0o040755),
+                entry("device", 0o060644),
+            ],
+        })
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        if path.ends_with("/link") || self.remote.files.lock().unwrap().contains_key(&path) {
+            return Ok(Attrs {
+                id,
+                attrs: FileAttributes::dummy(),
+            });
+        }
+        if path.starts_with("/denied/") {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Err(StatusCode::NoSuchFile)
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        flags: OpenFlags,
+        attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        assert!(filename.contains("/.nexaterm-") && filename.ends_with(".part"));
+        assert_eq!(
+            flags.bits(),
+            (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE).bits()
+        );
+        assert_eq!(attrs.permissions, Some(0o600));
+        let mut files = self.remote.files.lock().unwrap();
+        assert!(files.insert(filename.clone(), Vec::new()).is_none());
+        Ok(Handle {
+            id,
+            handle: filename,
+        })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        if offset >= 32768 && handle.starts_with("/pause/") {
+            self.remote.write.pause().await;
+        }
+        if handle.starts_with("/full/") {
+            return Err(StatusCode::Failure);
+        }
+        let mut files = self.remote.files.lock().unwrap();
+        let bytes = files.get_mut(&handle).unwrap();
+        assert_eq!(bytes.len() as u64, offset);
+        bytes.extend(data);
+        Ok(success(id))
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        if handle.starts_with("/bad-close/") {
+            return Err(StatusCode::Failure);
+        }
+        Ok(success(id))
+    }
+
+    async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, Self::Error> {
+        if new.starts_with("/delayed/") {
+            self.remote.publish.pause().await;
+        }
+        let mut files = self.remote.files.lock().unwrap();
+        if files.contains_key(&new) {
+            return Err(StatusCode::Failure);
+        }
+        let data = files.remove(&old).unwrap();
+        files.insert(new, data);
+        Ok(success(id))
+    }
+
+    async fn remove(&mut self, id: u32, name: String) -> Result<Status, Self::Error> {
+        assert!(name.contains("/.nexaterm-") && name.ends_with(".part"));
+        self.remote.files.lock().unwrap().remove(&name).unwrap();
+        Ok(success(id))
+    }
+}
+
+async fn start(attempts: usize) -> (Fixture, PaneSession) {
+    let mut fixture = Fixture::with_attempts(false, attempts, false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    assert!(pane.list(".").is_err());
+    wait_pane(&mut pane, Viewport::new(45, 13), |p| {
+        *p.status() == PaneStatus::Connected
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(45, 13));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    (fixture, pane)
+}
+
+fn local(fixture: &Fixture, name: &str, data: &[u8]) -> PathBuf {
+    let path = fixture._tmp.path().join(name);
+    std::fs::write(&path, data).unwrap();
+    path
+}
+
+async fn listing(mut task: ListTask) -> Result<Listing, String> {
+    timeout(LIMIT, async {
+        loop {
+            if let Some(result) = task.poll() {
+                assert!(task.poll().is_none());
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn finished(task: &UploadTask) -> UploadState {
+    timeout(LIMIT, async {
+        loop {
+            let state = task.state();
+            if state.is_finished() {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn server_home_listing_and_superseded_requests_do_not_block_pty() {
+    let (mut fixture, mut pane) = start(1).await;
+    let first = listing(pane.list(".").unwrap()).await.unwrap();
+    assert_eq!(first.path, "/mnt/localhome/test-0");
+    assert_eq!(first.skipped, 3);
+    assert_eq!(first.entries.len(), 4);
+    assert_eq!(first.entries[0].path, "/mnt/localhome/test-0/资料 A");
+    assert!(first.entries[0].is_dir);
+    assert!(first.entries[1..].iter().all(|entry| !entry.is_dir));
+    assert_eq!(first.entries[1].size, Some(123));
+    assert!(pane.list("relative").is_err());
+    let old = pane.list("/slow").unwrap();
+    fixture.remote.list.wait().await;
+    assert!(pane.input(Input::Bytes(b"terminal".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"terminal".to_vec()));
+    drop(old);
+    assert_eq!(
+        listing(pane.list("/").unwrap()).await.unwrap().entries[0].path,
+        "/资料 A"
+    );
+    fixture.remote.list.release();
+    fixture.remote.disabled.store(true, Ordering::SeqCst);
+    assert!(listing(pane.list("/").unwrap()).await.is_err());
+    assert!(pane.input(Input::Bytes(b"still-alive".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"still-alive".to_vec()));
+    drop(pane);
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn upload_captures_destination_and_progress_without_blocking_listing() {
+    let (fixture, pane) = start(1).await;
+    let data = vec![65; 40_000];
+    let path = local(&fixture, "中文 a.txt", &data);
+    let running = pane.upload(path.clone(), "/pause").unwrap();
+    fixture.remote.write.wait().await;
+    assert_eq!(
+        running.state(),
+        UploadState::Running {
+            bytes: 32768,
+            total: 40_000
+        }
+    );
+    let queued = pane.upload(path.clone(), "/elsewhere").unwrap();
+    assert_eq!(queued.state(), UploadState::Queued);
+    queued.cancel();
+    assert_eq!(queued.state(), UploadState::Cancelled);
+    assert_eq!(
+        listing(pane.list("/elsewhere").unwrap())
+            .await
+            .unwrap()
+            .path,
+        "/elsewhere"
+    );
+    fixture.remote.write.release();
+    assert_eq!(finished(&running).await, UploadState::Complete);
+    let duplicate = pane.upload(path, "/pause").unwrap();
+    assert!(matches!(finished(&duplicate).await, UploadState::Failed(_)));
+    let files = fixture.remote.files.lock().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files["/pause/中文 a.txt"], data);
+}
+
+#[tokio::test]
+async fn cancelled_and_failed_uploads_clean_up_only_their_own_temporary_files() {
+    let (fixture, pane) = start(1).await;
+    let path = local(&fixture, "payload", &vec![90; 40_000]);
+    let running = pane.upload(path.clone(), "/pause").unwrap();
+    fixture.remote.write.wait().await;
+    running.cancel();
+    fixture.remote.write.release();
+    assert_eq!(finished(&running).await, UploadState::Cancelled);
+    for dir in ["/denied", "/moved", "/full", "/bad-close"] {
+        let task = pane.upload(path.clone(), dir).unwrap();
+        assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    }
+    assert!(pane.upload(path, "/bad/../destination").is_err());
+    let link = pane.upload(local(&fixture, "link", b""), "/").unwrap();
+    assert!(matches!(finished(&link).await, UploadState::Failed(_)));
+    let directory = pane.upload(fixture._tmp.path().to_owned(), "/").unwrap();
+    assert!(matches!(finished(&directory).await, UploadState::Failed(_)));
+    assert!(fixture.remote.files.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn publish_is_not_cancellable_and_never_overwrites_racing_destination() {
+    let (fixture, pane) = start(1).await;
+    for conflict in [true, false] {
+        let name = if conflict { "racing" } else { "empty" };
+        let task = pane.upload(local(&fixture, name, b""), "/delayed").unwrap();
+        fixture.remote.publish.wait().await;
+        assert_eq!(task.state(), UploadState::Publishing);
+        task.cancel();
+        if conflict {
+            fixture
+                .remote
+                .files
+                .lock()
+                .unwrap()
+                .insert("/delayed/racing".into(), b"other".to_vec());
+        }
+        fixture.remote.publish.release();
+        if conflict {
+            assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+        } else {
+            assert_eq!(finished(&task).await, UploadState::Complete);
+        }
+    }
+    let files = fixture.remote.files.lock().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files["/delayed/racing"], b"other");
+    assert!(files["/delayed/empty"].is_empty());
+}
+
+#[tokio::test]
+async fn reconnect_cannot_adopt_previous_list_or_queue() {
+    let (mut fixture, mut pane) = start(2).await;
+    let stale = pane.list("/slow").unwrap();
+    fixture.remote.list.wait().await;
+    let path = local(&fixture, "payload", &vec![90; 40_000]);
+    let old = pane.upload(path.clone(), "/pause").unwrap();
+    fixture.remote.write.wait().await;
+    let queued = pane.upload(path, "/other").unwrap();
+    assert!(pane.disconnect());
+    assert!(pane.list(".").is_err());
+    fixture.remote.write.release();
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(listing(stale).await.is_err());
+    fixture.remote.list.release();
+    assert_eq!(finished(&old).await, UploadState::Cancelled);
+    assert_eq!(finished(&queued).await, UploadState::Cancelled);
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    assert_eq!(
+        listing(pane.list(".").unwrap()).await.unwrap().path,
+        "/mnt/localhome/test-1"
+    );
+    assert!(fixture.remote.files.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disconnect_without_rename_reply_reports_unknown_not_cancelled() {
+    let (fixture, mut pane) = start(1).await;
+    let task = pane
+        .upload(local(&fixture, "uncertain", b"data"), "/delayed")
+        .unwrap();
+    fixture.remote.publish.wait().await;
+    assert_eq!(task.state(), UploadState::Publishing);
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, Viewport::new(45, 13), |p| {
+        *p.status() == PaneStatus::Closed(None)
+    })
+    .await;
+    assert!(
+        matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains("核对"))
+    );
+    fixture.remote.publish.release();
+}

@@ -1,0 +1,458 @@
+//! 原生预览的 SSH 配置。配置与已打开的实例相互独立，文件里只保留私钥路径。
+use crate::{Fingerprint, Target};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{DirBuilder, File},
+    io::{self, Error, ErrorKind, Read, Write},
+    net::{Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+const VERSION: u32 = 1;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub label: String,
+    pub address: String,
+    pub user: String,
+    pub identity: PathBuf,
+    pub host_key: String,
+    /// 仅用于 SFTP 首次定位；None 由服务器解析 "."，不向交互终端发送命令。
+    pub initial_dir: Option<String>,
+}
+
+fn invalid(message: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidInput, message)
+}
+
+fn valid_address(address: &str) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..)) {
+        return false;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<Ipv4Addr>().is_ok();
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn valid_identity(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    // 永远不以启动目录解析相对路径；不在保存或枚举配置时读取私钥。
+    if !path.is_absolute() || path.file_name().is_none() || text.chars().any(char::is_control) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        // 预览只接受本地盘符路径，不让配置指向 UNC、设备命名空间或备用数据流。
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_)) || text[2..].contains(':') {
+            return false;
+        }
+    }
+    !text.contains("PRIVATE KEY-----")
+}
+
+impl Profile {
+    fn checked_pin(&self) -> io::Result<Fingerprint> {
+        if self.label.is_empty()
+            || self.label.trim() != self.label
+            || self.label.chars().any(char::is_control)
+        {
+            return Err(invalid("连接名称不能为空，也不能包含首尾空白或控制字符。"));
+        }
+        if !valid_address(&self.address) {
+            return Err(invalid("请输入主机:端口或 [IPv6]:端口，端口范围 1–65535。"));
+        }
+        if self.user.is_empty()
+            || self.user.contains([':', '/'])
+            || self
+                .user
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(invalid("请单独填写 SSH 用户名，不要附带密码或空白字符。"));
+        }
+        if !valid_identity(&self.identity) {
+            return Err(invalid("请填写本地私钥文件的绝对路径，不要粘贴私钥正文。"));
+        }
+        if let Some(dir) = &self.initial_dir
+            && (!dir.starts_with('/')
+                || dir.contains(['\u{fffd}', '\\'])
+                || dir.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "Files 首开目录须为远端绝对路径，留空使用服务器默认目录。",
+            ));
+        }
+        self.host_key
+            .parse::<Fingerprint>()
+            .ok()
+            .filter(|pin| pin.is_sha256())
+            .ok_or_else(|| invalid("请填写从可信渠道核对的 SHA256 主机指纹。"))
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        self.checked_pin().map(|_| ())
+    }
+
+    pub fn target(&self) -> io::Result<Target> {
+        Ok(Target {
+            host_key: self.checked_pin()?,
+            address: self.address.clone(),
+            user: self.user.clone(),
+            identity: self.identity.clone(),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    version: u32,
+    profiles: Vec<Profile>,
+}
+
+fn read_profiles(path: &Path) -> io::Result<Vec<Profile>> {
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(file) => file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let bad_data = || Error::new(ErrorKind::InvalidData, "原生连接配置无效，请检查配置文件。");
+    if bytes.len() > MAX_BYTES {
+        return Err(bad_data());
+    }
+    let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
+    if doc.version != VERSION || doc.profiles.iter().any(|p| p.validate().is_err()) {
+        return Err(bad_data());
+    }
+    doc.profiles.sort_by(|a, b| a.label.cmp(&b.label));
+    if doc.profiles.windows(2).any(|p| p[0].label == p[1].label) {
+        return Err(bad_data());
+    }
+    Ok(doc.profiles)
+}
+
+pub struct ProfileStore {
+    path: PathBuf,
+    profiles: Vec<Profile>,
+}
+
+impl ProfileStore {
+    pub fn open() -> io::Result<Self> {
+        let data =
+            dirs::data_local_dir().ok_or_else(|| Error::other("找不到本机用户数据目录。"))?;
+        Self::at(data.join("NexaTermNativePreview").join("profiles.json"))
+    }
+
+    pub fn at(path: PathBuf) -> io::Result<Self> {
+        if !path.is_absolute() || path.file_name().is_none() {
+            return Err(invalid("原生连接配置文件须使用绝对路径。"));
+        }
+        let profiles = read_profiles(&path)?;
+        Ok(Self { path, profiles })
+    }
+
+    pub fn get(&self, label: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.label == label)
+    }
+
+    pub fn search(&self, query: &str) -> Vec<&Profile> {
+        let query = query.trim().to_lowercase();
+        self.profiles
+            .iter()
+            .filter(|p| {
+                query.is_empty()
+                    || p.label.to_lowercase().contains(&query)
+                    || format!("{}@{}", p.user, p.address)
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .collect()
+    }
+
+    /// 新建时使用，避免意外覆盖同名配置。
+    pub fn insert(&mut self, profile: Profile) -> io::Result<()> {
+        if self.get(&profile.label).is_some() {
+            return Err(Error::new(ErrorKind::AlreadyExists, "已有同名连接。"));
+        }
+        self.save(profile)
+    }
+
+    /// 显式保存同名配置时替换旧值。已打开的会话仍持有创建时的 Target。
+    pub fn save(&mut self, profile: Profile) -> io::Result<()> {
+        profile.validate()?;
+        let mut next = self.profiles.clone();
+        match next.binary_search_by(|p| p.label.cmp(&profile.label)) {
+            Ok(index) => next[index] = profile,
+            Err(index) => next.insert(index, profile),
+        }
+        self.commit(next)
+    }
+
+    pub fn remove(&mut self, label: &str) -> io::Result<()> {
+        let mut next = self.profiles.clone();
+        let index = next
+            .binary_search_by(|p| p.label.as_str().cmp(label))
+            .map_err(|_| Error::new(ErrorKind::NotFound, "连接不存在。"))?;
+        next.remove(index);
+        self.commit(next)
+    }
+
+    fn commit(&mut self, profiles: Vec<Profile>) -> io::Result<()> {
+        let dir = self.path.parent().expect("绝对文件路径包含父目录");
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(dir)?;
+
+        // 锁独立文件，避免替换目标文件导致不同进程持有不同的锁。
+        let mut lock_path = self.path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        lock.try_lock()?;
+        if read_profiles(&self.path)? != self.profiles {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "连接配置已在其他窗口修改，请重启预览程序后再编辑。",
+            ));
+        }
+        let doc = Document {
+            version: VERSION,
+            profiles,
+        };
+        let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| invalid("连接配置编码失败。"))?;
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid("连接配置不能超过 4 MiB。"));
+        }
+        // 同目录写入后替换（Windows 使用 MoveFileExW），从不先删除原文件。
+        let mut file = NamedTempFile::new_in(dir)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path).map_err(|e| e.error)?;
+        self.profiles = doc.profiles;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn profile(label: &str) -> Profile {
+        Profile {
+            label: label.into(),
+            address: "dev.example.invalid:2222".into(),
+            user: "Tester".into(),
+            identity: std::env::temp_dir().join("虚拟测试密钥"),
+            host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            initial_dir: None,
+        }
+    }
+
+    #[test]
+    fn round_trip_search_edit_and_delete_preserve_open_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview").join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        assert!(!path.exists());
+        let mut saved = profile("研发");
+        saved.identity = dir.path().join("测试密钥");
+        fs::write(&saved.identity, "key-content-marker").unwrap();
+        saved.initial_dir = Some("/mnt/localhome/工作 目录".into());
+        store.insert(saved.clone()).unwrap();
+        assert_eq!(
+            store.insert(saved.clone()).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        let mut other = profile("Lab");
+        other.address = "[::1]:22".into();
+        store.insert(other).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("key-content-marker")
+        );
+
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        assert!(store.get("研发") == Some(&saved));
+        assert_eq!(store.search("  ").len(), 2);
+        assert_eq!(store.search("laB")[0].address, "[::1]:22");
+        assert_eq!(store.search("tester@DEV")[0].label, "研发");
+        assert_eq!(store.search("发").len(), 1);
+        assert!(store.search("测试密钥").is_empty());
+
+        let open_target = store.get("研发").unwrap().target().unwrap();
+        saved.user = "edited".into();
+        store.save(saved.clone()).unwrap();
+        assert_eq!(open_target.user, "Tester");
+        assert_eq!(open_target.host_key, Fingerprint::Sha256([7; 32]));
+        store.remove("Lab").unwrap();
+        let restored = ProfileStore::at(path).unwrap();
+        assert!(restored.get("研发") == Some(&saved));
+        assert!(restored.get("Lab").is_none());
+    }
+
+    #[test]
+    fn validates_literal_endpoint_identity_and_pin_before_save_or_launch() {
+        for host in [
+            "[::1]:1",
+            "127.0.0.1:22",
+            "host:65535",
+            "vpn.example.invalid.:2022",
+        ] {
+            let mut p = profile("A");
+            p.address = host.into();
+            assert!(p.target().is_ok());
+        }
+        for host in [
+            "host",
+            "host:0",
+            "host:+22",
+            "host:65536",
+            "a..b:22",
+            "ssh://me:pw@host:22",
+            "host:22 ",
+            "999.0.0.1:22",
+            "::1:22",
+            "[host]:22",
+        ] {
+            let mut p = profile("A");
+            p.address = host.into();
+            assert!(p.target().is_err());
+        }
+        let p = profile("A");
+        for bad in [
+            profile(" "),
+            profile("A\nB"),
+            Profile {
+                user: "alice:password".into(),
+                ..p.clone()
+            },
+            Profile {
+                identity: PathBuf::from("relative"),
+                ..p.clone()
+            },
+            Profile {
+                host_key: Fingerprint::Sha512([9; 64]).to_string(),
+                ..p.clone()
+            },
+            Profile {
+                host_key: "SHA256:bad".into(),
+                ..p.clone()
+            },
+            Profile {
+                initial_dir: Some(r"/windows\path".into()),
+                ..p.clone()
+            },
+            Profile {
+                initial_dir: Some("/lossy-\u{fffd}".into()),
+                ..p.clone()
+            },
+            Profile {
+                initial_dir: Some("~".into()),
+                ..p.clone()
+            },
+            Profile {
+                initial_dir: Some("/mnt/x\n".into()),
+                ..p.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err());
+            assert!(bad.target().is_err());
+        }
+        #[cfg(windows)]
+        for key in [r"\\server\share\key", r"C:\key:stream", r"\\.\disk\key"] {
+            assert!(!valid_identity(Path::new(key)));
+        }
+    }
+
+    #[test]
+    fn concurrent_writer_and_validation_failure_do_not_clobber_disk_or_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut a = ProfileStore::at(path.clone()).unwrap();
+        let mut stale = ProfileStore::at(path.clone()).unwrap();
+        a.save(profile("A")).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            stale.save(profile("B")).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(stale.search("").is_empty());
+        assert!(a.save(profile("")).is_err());
+        assert!(a.get("A").is_some());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn failed_replacement_never_discards_existing_file_or_cached_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let mut edited = profile("existing");
+        store.insert(edited.clone()).unwrap();
+        let before = fs::read(&path).unwrap();
+        edited.initial_dir = Some(format!("/{}", "x".repeat(MAX_BYTES)));
+        assert_eq!(
+            store.save(edited).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(store.get("existing").unwrap().initial_dir.is_none());
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn rejects_unknown_secrets_duplicates_and_unreadable_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let p = profile("A");
+        let mut injected = serde_json::to_value(&p).unwrap();
+        injected["password"] = "marker".into();
+        for data in [
+            serde_json::json!({"version": 1, "profiles": [injected]}),
+            serde_json::json!({"version": 1, "profiles": [&p, &p]}),
+            serde_json::json!({"version": 1, "profiles": [profile("")]}),
+            serde_json::json!({"version": 2, "profiles": []}),
+            serde_json::Value::Null,
+        ] {
+            let bytes = serde_json::to_vec(&data).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(ProfileStore::at(path.clone()).is_err());
+            assert_eq!(
+                store.save(p.clone()).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(store.get("A").is_none());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+}
