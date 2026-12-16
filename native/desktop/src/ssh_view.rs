@@ -1,4 +1,10 @@
-use std::{cell::Cell, ffi::OsString, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::OsString,
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_kit::{
     component::{
@@ -11,8 +17,14 @@ use gpui_kit::{
 use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target};
 use terminal_runtime::Viewport;
 
+use crate::ime_state::{ImeState, ImeTicket};
 use crate::ssh_selection::{Selection, cell_at};
 use crate::{CELL_WIDTH, LINE_HEIGHT, TERMINAL_LINE, TEXT, render_rows, terminal_surface};
+#[cfg(windows)]
+use crate::{
+    ime_state::{Preedit, committed_bytes},
+    ssh_ime::{TerminalInput, caret_bounds},
+};
 
 pub enum Launch {
     Replay,
@@ -90,8 +102,15 @@ fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'s
     })
 }
 
+pub type SharedIme = Rc<RefCell<ImeState>>;
+
 pub struct SshView {
     label: &'static str,
+    ime: SharedIme,
+    pane_id: u64,
+    focus_epoch: u64,
+    #[cfg(windows)]
+    last_ime_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
     session: PaneSession,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
@@ -105,6 +124,7 @@ impl SshView {
         target: Target,
         label: &'static str,
         initially_focused: bool,
+        ime: SharedIme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -113,9 +133,18 @@ impl SshView {
             focus.focus(window, cx);
         }
         cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
-        cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+        cx.on_blur(&focus, window, |pane, _, cx| {
+            pane.abandon_ime();
+            cx.notify();
+        })
+        .detach();
         let mut view = Self {
             label,
+            ime,
+            pane_id: cx.entity_id().as_u64(),
+            focus_epoch: 0,
+            #[cfg(windows)]
+            last_ime_caret: Rc::new(Cell::new(None)),
             session: PaneSession::new(target),
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
@@ -145,7 +174,11 @@ impl SshView {
             .grid_bounds
             .get()
             .and_then(|bounds| grid_size(bounds.size));
+        let connected = self.session.status() == &PaneStatus::Connected;
         if self.session.poll(size) {
+            if connected && self.session.status() != &PaneStatus::Connected {
+                self.abandon_ime();
+            }
             if let Some(notice) = self.session.take_notice() {
                 self.notice = Some(notice.message());
             }
@@ -166,10 +199,77 @@ impl SshView {
 
     fn disconnect(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.session.disconnect() {
+            self.abandon_ime();
             self.selection = None;
             self.notice = None;
             cx.notify();
         }
+    }
+
+    fn ticket(&self) -> ImeTicket {
+        ImeTicket {
+            pane: self.pane_id,
+            connection: self.session.generation(),
+            focus: self.focus_epoch,
+        }
+    }
+
+    fn abandon_ime(&mut self) {
+        self.ime.borrow_mut().abandon(self.ticket());
+        self.focus_epoch += 1;
+        #[cfg(windows)]
+        self.last_ime_caret.set(None);
+    }
+
+    #[cfg(windows)]
+    pub fn accepts_native_input(&self, ticket: ImeTicket, window: &Window) -> bool {
+        self.ticket() == ticket
+            && self.focus.is_focused(window)
+            && self.session.status() == &PaneStatus::Connected
+    }
+
+    #[cfg(windows)]
+    pub fn ime_marked(&self) -> Option<Preedit> {
+        self.ime.borrow().marked(self.ticket()).cloned()
+    }
+
+    #[cfg(windows)]
+    pub fn ime_mark(
+        &mut self,
+        ticket: ImeTicket,
+        text: &str,
+        selected: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_native_input(ticket, window) {
+            return;
+        }
+        self.ime.borrow_mut().mark(ticket, text, selected);
+        self.selection = None;
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    pub fn ime_commit(
+        &mut self,
+        ticket: ImeTicket,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accepts_native_input(ticket, window) {
+            self.ime.borrow_mut().forget_stale_result(ticket);
+            return;
+        }
+        let accepted = self.ime.borrow_mut().finish(ticket);
+        if accepted && let Some(bytes) = committed_bytes(text) {
+            self.selection = None;
+            self.notice = None;
+            self.session.input(Input::Bytes(bytes));
+        }
+        cx.notify();
     }
 
     fn begin_selection(
@@ -237,6 +337,15 @@ impl SshView {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        self.paste_text(text, window, cx);
+    }
+
+    pub(crate) fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.status() != &PaneStatus::Connected
+            || self.ime.borrow().marked(self.ticket()).is_some()
+        {
+            return;
+        }
         self.selection = None;
         self.notice = None;
         match Paste::new(text) {
@@ -252,6 +361,10 @@ impl SshView {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) {
+            return;
+        }
+        // 组合中由平台处理候选键，不能同时送给 PTY。
+        if self.ime.borrow().marked(self.ticket()).is_some() {
             return;
         }
         let key = &event.keystroke;
@@ -278,6 +391,14 @@ impl SshView {
         if key.key == "escape" && self.selection.take().is_some() {
             cx.notify();
             cx.stop_propagation();
+            return;
+        }
+        // Windows 的 WM_CHAR 和 IME 提交只走 NativeInput。控制键仍使用终端编码。
+        #[cfg(windows)]
+        if !key.modifiers.platform
+            && ((!key.modifiers.control && !key.modifiers.alt) || event.prefer_character_input)
+            && (key.key_char.is_some() || key.key == "space")
+        {
             return;
         }
         if let Some(input) = encode(key) {
@@ -353,6 +474,22 @@ impl Render for SshView {
             .unwrap_or_else(|| self.session.frame());
         let pane = cx.weak_entity();
         let menu_focus = self.focus.clone();
+        #[cfg(windows)]
+        let native_input = (state == &PaneStatus::Connected).then(|| {
+            (
+                self.focus.clone(),
+                pane.clone(),
+                self.ticket(),
+                self.session.frame().cursor_cell,
+                self.last_ime_caret.clone(),
+                self.ime_marked().is_some(),
+            )
+        });
+        #[cfg(windows)]
+        let preedit = self
+            .ime_marked()
+            .map(|marked| (self.session.frame().cursor_cell, marked.text));
+
         terminal_surface()
             .on_key_down(cx.listener(Self::key_down))
             .child(
@@ -386,10 +523,45 @@ impl Render for SshView {
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
                     .children(render_rows(shown))
+                    .children({
+                        #[cfg(windows)]
+                        let overlay = preedit.map(|(cursor, text)| {
+                            div()
+                                .absolute()
+                                .left(px(cursor.col as f32 * CELL_WIDTH))
+                                .top(px(cursor.row as f32 * LINE_HEIGHT))
+                                .h(px(LINE_HEIGHT))
+                                .bg(rgb(TERMINAL_LINE))
+                                .underline()
+                                .child(text)
+                        });
+                        #[cfg(not(windows))]
+                        let overlay: Option<Div> = None;
+                        overlay
+                    })
                     .child(
                         canvas(
                             move |bounds, _, _| grid_bounds.set(Some(bounds)),
-                            move |bounds, (), window, _| {
+                            move |bounds, (), window, _cx| {
+                                #[cfg(windows)]
+                                if let Some((focus, pane, ticket, cursor, last, marked)) =
+                                    native_input
+                                    && focus.is_focused(window)
+                                {
+                                    let caret = caret_bounds(bounds, cursor);
+                                    window.handle_input(
+                                        &focus,
+                                        TerminalInput {
+                                            pane,
+                                            ticket,
+                                            caret,
+                                        },
+                                        _cx,
+                                    );
+                                    if last.replace(Some(caret)) != Some(caret) && marked {
+                                        window.invalidate_character_coordinates();
+                                    }
+                                }
                                 if let Some(selection) = selection {
                                     selection.paint(bounds, window);
                                 }

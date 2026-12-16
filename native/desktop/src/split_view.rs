@@ -20,9 +20,10 @@ impl Render for DragPreview {
 
 impl SplitView {
     pub fn new([left, right]: [Target; 2], window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ime = crate::ssh_view::SharedIme::default();
         Self {
-            left: cx.new(|cx| SshView::new(left, "左窗格 · ", true, window, cx)),
-            right: cx.new(|cx| SshView::new(right, "右窗格 · ", false, window, cx)),
+            left: cx.new(|cx| SshView::new(left, "左窗格 · ", true, ime.clone(), window, cx)),
+            right: cx.new(|cx| SshView::new(right, "右窗格 · ", false, ime, window, cx)),
             ratio: 0.5,
         }
     }

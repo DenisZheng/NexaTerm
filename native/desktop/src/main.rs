@@ -3,7 +3,10 @@
 use gpui_kit::*;
 use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
+mod ime_state;
 mod split_view;
+#[cfg(windows)]
+mod ssh_ime;
 mod ssh_selection;
 mod ssh_view;
 use ssh_view::{Launch, SshView};
@@ -113,7 +116,11 @@ fn main() -> ExitCode {
             let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
                 Launch::Ssh(target) => {
                     window.set_window_title("NexaTerm Native · P0 SSH");
-                    cx.new(|cx| Root::Ssh(cx.new(|cx| SshView::new(target, "", true, window, cx))))
+                    cx.new(|cx| {
+                        Root::Ssh(cx.new(|cx| {
+                            SshView::new(target, "", true, Default::default(), window, cx)
+                        }))
+                    })
                 }
                 Launch::Split(targets) => {
                     window.set_window_title("NexaTerm Native · P1 双窗格 SSH");

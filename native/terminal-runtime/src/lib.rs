@@ -66,6 +66,7 @@ pub struct Run {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub rows: Vec<Vec<Run>>,
+    pub cursor_cell: CellPoint,
     copy_rows: Vec<CopyRow>,
 }
 
@@ -279,7 +280,14 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
         rows.push(row);
         copy_rows.push(copy);
     }
-    Frame { rows, copy_rows }
+    Frame {
+        rows,
+        copy_rows,
+        cursor_cell: CellPoint {
+            row: cursor.point.line.0.max(0) as usize,
+            col: cursor.point.column.0,
+        },
+    }
 }
 
 #[cfg(test)]
