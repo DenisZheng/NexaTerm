@@ -1,8 +1,13 @@
 name: Native Windows prototype
 
 on:
+  push:
+    branches: [feat/native-gpui-p1-preview]
+    paths:
+      - 'native/**'
+      - '.github/workflows/native-windows.yml'
   pull_request:
-    branches: [feat/native-gpui, feat/native-gpui-p0-replay, feat/native-gpui-p0-ssh, feat/native-gpui-p1-split, feat/native-gpui-p1-reconnect, feat/native-gpui-p1-clipboard]
+    branches: [feat/native-gpui, feat/native-gpui-p0-replay, feat/native-gpui-p0-ssh, feat/native-gpui-p1-split, feat/native-gpui-p1-reconnect, feat/native-gpui-p1-clipboard, feat/native-gpui-p1-ime]
     paths:
       - 'native/**'
       - '.github/workflows/native-windows.yml'
@@ -47,9 +52,15 @@ jobs:
             throw 'Native self-test timed out'
           }
           if ($process.ExitCode -ne 0) { throw "Native self-test failed: $($process.ExitCode)" }
+      - name: Record executable identity
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          $hash = (Get-FileHash ./out/nexaterm-native.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "commit=$commit" | Set-Content -Encoding utf8 ./out/BUILD.txt
+          "$hash  nexaterm-native.exe" | Set-Content -Encoding utf8 ./out/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: NexaTerm-native-P1-SSH-ime-windows-x64-unsigned
+          name: NexaTerm-native-P1-preview-windows-x64-unsigned
           path: native/out/
           if-no-files-found: error
           retention-days: 14

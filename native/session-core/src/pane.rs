@@ -1,7 +1,7 @@
 //! 单窗格连接生命周期。每一代的传输、队列和终端状态只属于该窗格。
 
 use std::sync::Arc;
-use terminal_runtime::{Frame, Terminal, Viewport};
+use terminal_runtime::{Frame, MouseInput, MouseKind, Terminal, Viewport};
 
 use crate::{Connection, Input, PasteError, SendError, Status, Target};
 
@@ -97,7 +97,17 @@ impl PaneSession {
             return false;
         }
         let connection = self.connection.as_ref().expect("连接态持有当前传输");
+        let motion = matches!(
+            &input,
+            Input::Mouse(MouseInput {
+                kind: MouseKind::Move { .. },
+                ..
+            })
+        );
         if let Err(error) = connection.input(input) {
+            if motion && error == SendError::Full {
+                return true;
+            }
             let message = match error {
                 SendError::Full => "发送队列已满，连接已停止，本次按键未发送。",
                 SendError::Closed => "连接已关闭，本次按键未发送。",

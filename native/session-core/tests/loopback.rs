@@ -8,7 +8,7 @@ use russh::{
     server::{self, Auth, Msg, Session},
 };
 use session_core::{Connection, Input, PaneSession, PaneStatus, Paste, PasteError, Status, Target};
-use terminal_runtime::Viewport;
+use terminal_runtime::{CellPoint, MouseInput, MouseKind, Viewport};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,6 +113,9 @@ impl server::Handler for Peer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let _ = self.seen.send(Seen::Bytes(data.to_vec()));
+        if data == b"enable-mouse" {
+            session.data(id, b"\x1b[?1000;1006h\r\nMOUSE-READY".as_slice())?;
+        }
         if data == b"enable-paste" {
             session.data(id, b"\x1b[?2004h\r\nPASTE-READY".as_slice())?;
         }
@@ -485,6 +488,45 @@ async fn paste_uses_only_its_live_session_mode() {
     // 收到同一队列的哨兵后，之前被拒绝的粘贴不可能延后进入网线。
     b.poll(Some(size));
     assert_eq!(b.take_notice(), Some(PasteError::NeedsBracketedMode));
+    drop(a);
+    drop(b);
+    left.done().await;
+    right.done().await;
+}
+
+#[tokio::test]
+async fn remote_mouse_is_scoped_to_live_mode_and_pty_size() {
+    let (mut left, mut right) = tokio::join!(Fixture::new(false), Fixture::new(false));
+    let size = Viewport::new(45, 13);
+    let mut a = PaneSession::new(left.target.clone());
+    let mut b = PaneSession::new(right.target.clone());
+    for (pane, fixture) in [(&mut a, &mut left), (&mut b, &mut right)] {
+        wait_pane(pane, size, |p| *p.status() == PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(45, 13));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    }
+    assert!(a.input(Input::Bytes(b"enable-mouse".to_vec())));
+    assert_eq!(left.event().await, Seen::Bytes(b"enable-mouse".to_vec()));
+    wait_pane(&mut a, size, |p| has_marker(p, "MOUSE-READY")).await;
+    let mut mouse = MouseInput {
+        at: CellPoint { row: 3, col: 4 },
+        grid: Viewport::new(55, 13),
+        kind: MouseKind::PrimaryDown,
+        alt: false,
+        control: false,
+        local: false,
+    };
+    assert!(a.input(Input::Mouse(mouse))); // 旧布局不能点击当前远端应用。
+    mouse.grid = size;
+    assert!(a.input(Input::Mouse(mouse)));
+    assert_eq!(left.event().await, Seen::Bytes(b"\x1b[<0;5;4M".to_vec()));
+    assert!(b.input(Input::Mouse(mouse))); // 右格未启用 SGR，不能收到转投。
+    assert!(b.input(Input::Bytes(b"right-marker".to_vec())));
+    assert_eq!(right.event().await, Seen::Bytes(b"right-marker".to_vec()));
+    mouse.kind = MouseKind::PrimaryUp;
+    assert!(a.input(Input::Mouse(mouse)));
+    assert_eq!(left.event().await, Seen::Bytes(b"\x1b[<0;5;4m".to_vec()));
     drop(a);
     drop(b);
     left.done().await;

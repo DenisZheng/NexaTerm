@@ -7,7 +7,7 @@ pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
 
 use std::{path::PathBuf, sync::Arc};
-use terminal_runtime::{Frame, Viewport};
+use terminal_runtime::{Frame, MouseInput, MouseKind, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use russh::keys::ssh_key::Fingerprint;
@@ -33,23 +33,38 @@ pub enum Input {
     Bytes(Vec<u8>),
     Cursor(u8),
     Paste(Paste),
+    Mouse(MouseInput),
+    FollowOutput,
 }
 
 impl Input {
-    fn encode(
+    fn apply(
         self,
-        application_cursor: bool,
-        bracketed_paste: bool,
-    ) -> Result<Vec<u8>, PasteError> {
-        match self {
-            Self::Bytes(bytes) => Ok(bytes),
-            Self::Cursor(key) => Ok(vec![
+        terminal: &mut terminal_runtime::Terminal,
+        latest_size: Viewport,
+    ) -> Result<(Vec<u8>, bool), PasteError> {
+        let bytes = match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Cursor(key) => vec![
                 0x1b,
-                if application_cursor { b'O' } else { b'[' },
+                if terminal.application_cursor() {
+                    b'O'
+                } else {
+                    b'['
+                },
                 key,
-            ]),
-            Self::Paste(paste) => paste.encode(bracketed_paste),
-        }
+            ],
+            Self::Paste(paste) => paste.encode(terminal.bracketed_paste())?,
+            Self::Mouse(mouse) => {
+                if !mouse.local && mouse.kind != MouseKind::PrimaryUp && mouse.grid != latest_size {
+                    return Ok((Vec::new(), false));
+                }
+                let outcome = terminal.mouse(mouse);
+                return Ok((outcome.bytes, outcome.redraw));
+            }
+            Self::FollowOutput => Vec::new(),
+        };
+        Ok((bytes, terminal.follow_output()))
     }
 }
 

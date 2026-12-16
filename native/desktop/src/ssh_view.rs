@@ -15,10 +15,13 @@ use gpui_kit::{
     *,
 };
 use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target};
-use terminal_runtime::Viewport;
+use terminal_runtime::{CellPoint, Viewport};
+
+#[path = "ssh_pointer.rs"]
+mod ssh_pointer;
 
 use crate::ime_state::{ImeState, ImeTicket};
-use crate::ssh_selection::{Selection, cell_at};
+use crate::ssh_selection::Selection;
 use crate::{CELL_WIDTH, LINE_HEIGHT, TERMINAL_LINE, TEXT, render_rows, terminal_surface};
 #[cfg(windows)]
 use crate::{
@@ -114,6 +117,10 @@ pub struct SshView {
     session: PaneSession,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
+    remote_drag: bool,
+    last_motion: Option<CellPoint>,
+    wheel_remainder: f32,
+    wheel_local: Option<bool>,
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
     focus: FocusHandle,
@@ -148,6 +155,10 @@ impl SshView {
             session: PaneSession::new(target),
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
+            remote_drag: false,
+            last_motion: None,
+            wheel_remainder: 0.0,
+            wheel_local: None,
             notice: None,
             polling: None,
             focus,
@@ -178,6 +189,7 @@ impl SshView {
         if self.session.poll(size) {
             if connected && self.session.status() != &PaneStatus::Connected {
                 self.abandon_ime();
+                self.reset_pointer();
             }
             if let Some(notice) = self.session.take_notice() {
                 self.notice = Some(notice.message());
@@ -191,6 +203,7 @@ impl SshView {
         if self.session.reconnect() {
             self.selection = None;
             self.notice = None;
+            self.reset_pointer();
             self.focus.focus(window, cx);
             self.start_polling(window, cx);
             cx.notify();
@@ -200,6 +213,7 @@ impl SshView {
     fn disconnect(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.session.disconnect() {
             self.abandon_ime();
+            self.reset_pointer();
             self.selection = None;
             self.notice = None;
             cx.notify();
@@ -245,6 +259,9 @@ impl SshView {
         if !self.accepts_native_input(ticket, window) {
             return;
         }
+        if !text.is_empty() && self.session.frame().display_offset > 0 {
+            self.session.input(Input::FollowOutput);
+        }
         self.ime.borrow_mut().mark(ticket, text, selected);
         self.selection = None;
         window.invalidate_character_coordinates();
@@ -268,50 +285,6 @@ impl SshView {
             self.selection = None;
             self.notice = None;
             self.session.input(Input::Bytes(bytes));
-        }
-        cx.notify();
-    }
-
-    fn begin_selection(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus.focus(window, cx);
-        let frame = self.session.snapshot();
-        self.selection = self.grid_bounds.get().and_then(|bounds| {
-            cell_at(&frame, bounds, event.position).map(|at| Selection::new(frame, at))
-        });
-        cx.notify();
-    }
-
-    fn update_selection(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        if let (Some(selection), Some(bounds)) = (self.selection.as_mut(), self.grid_bounds.get())
-            && selection.dragging
-            && let Some(at) = cell_at(&selection.frame, bounds, event.position)
-            && at != selection.head
-        {
-            selection.head = at;
-            cx.notify();
-        }
-    }
-
-    fn finish_selection(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(selection) = self.selection.as_mut().filter(|s| s.dragging) else {
-            return;
-        };
-        if let Some(bounds) = self.grid_bounds.get()
-            && let Some(at) = cell_at(&selection.frame, bounds, event.position)
-        {
-            selection.head = at;
-        }
-        selection.dragging = false;
-        if selection.anchor == selection.head {
-            self.selection = None;
         }
         cx.notify();
     }
@@ -462,6 +435,8 @@ impl Render for SshView {
             format!("{status} · {notice}")
         } else if self.selection.is_some() {
             format!("{status} · 选区快照")
+        } else if self.session.frame().display_offset > 0 {
+            format!("{status} · 回看")
         } else {
             status
         };
@@ -520,6 +495,7 @@ impl Render for SshView {
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
                     .on_mouse_move(cx.listener(Self::update_selection))
+                    .on_scroll(cx.listener(Self::wheel))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
                     .children(render_rows(shown))

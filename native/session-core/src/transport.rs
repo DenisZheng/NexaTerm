@@ -203,10 +203,18 @@ async fn pump(
                 _ => {}
             },
             input = keys.recv(), if ready => match input {
-                Some(input) => match input.encode(terminal.application_cursor(), terminal.bracketed_paste()) {
-                    Ok(bytes) => write(channel, bytes).await?,
-                    Err(error) => { notices.send_replace(Some(error)); }
-                },
+                Some(input) => {
+                    let latest_size = *sizes.borrow();
+                    match input.apply(terminal, latest_size) {
+                        Ok((bytes, redraw)) => {
+                            dirty |= redraw;
+                            if !bytes.is_empty() {
+                                write(channel, bytes).await?;
+                            }
+                        }
+                        Err(error) => { notices.send_replace(Some(error)); }
+                    }
+                }
                 None => return Ok(code),
             },
             changed = sizes.changed(), if ready => {

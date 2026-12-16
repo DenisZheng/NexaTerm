@@ -1,6 +1,8 @@
 //! 每个流独占解析器和网格，只导出有所有权的画面。
 
+mod mouse;
 mod selection;
+pub use mouse::{MouseInput, MouseKind, MouseOutcome};
 pub use selection::CellPoint;
 use selection::CopyRow;
 
@@ -67,6 +69,8 @@ pub struct Run {
 pub struct Frame {
     pub rows: Vec<Vec<Run>>,
     pub cursor_cell: CellPoint,
+    pub display_offset: usize,
+    pub remote_mouse: bool,
     copy_rows: Vec<CopyRow>,
 }
 
@@ -90,6 +94,7 @@ pub struct Terminal {
     term: Term<TerminalEvents>,
     viewport: Viewport,
     events: TerminalEvents,
+    mouse_pressed: Option<CellPoint>,
 }
 
 impl Terminal {
@@ -100,11 +105,18 @@ impl Terminal {
             term: Term::new(Config::default(), &viewport, events.clone()),
             viewport,
             events,
+            mouse_pressed: None,
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        let was_alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.parser.advance(&mut self.term, bytes);
+        if was_alternate != self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !mouse::reporting(*self.term.mode(), self.term.grid().display_offset())
+        {
+            self.mouse_pressed = None;
+        }
         self.replies()
     }
 
@@ -216,10 +228,12 @@ fn resolve_color(
 fn frame(terminal: &Term<TerminalEvents>) -> Frame {
     let grid = terminal.grid();
     let cursor = terminal.renderable_content().cursor;
+    let display_offset = grid.display_offset();
     let mut rows = Vec::with_capacity(grid.screen_lines());
     let mut copy_rows = Vec::with_capacity(grid.screen_lines());
     for y in 0..grid.screen_lines() {
-        let edge = grid[Point::new(Line(y as i32), Column(grid.columns() - 1))].flags;
+        let line = Line(y as i32 - display_offset as i32);
+        let edge = grid[Point::new(line, Column(grid.columns() - 1))].flags;
         let mut copy = CopyRow::new(
             grid.columns(),
             edge.contains(Flags::WRAPLINE),
@@ -227,7 +241,7 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
         );
         let mut row: Vec<Run> = Vec::new();
         for x in 0..grid.columns() {
-            let point = Point::new(Line(y as i32), Column(x));
+            let point = Point::new(line, Column(x));
             let cell = &grid[point];
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
@@ -239,7 +253,8 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
             };
             let foreground = resolve_color(terminal, fg, NamedColor::Foreground);
             let background = resolve_color(terminal, bg, NamedColor::Background);
-            let at_cursor = cursor.shape != CursorShape::Hidden && cursor.point == point;
+            let at_cursor =
+                display_offset == 0 && cursor.shape != CursorShape::Hidden && cursor.point == point;
             let run = match row.last_mut() {
                 Some(run)
                     if run.foreground == foreground
@@ -283,6 +298,8 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
     Frame {
         rows,
         copy_rows,
+        display_offset,
+        remote_mouse: mouse::reporting(*terminal.mode(), display_offset),
         cursor_cell: CellPoint {
             row: cursor.point.line.0.max(0) as usize,
             col: cursor.point.column.0,
