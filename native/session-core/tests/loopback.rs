@@ -7,7 +7,7 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey, ssh_key::LineEnding},
     server::{self, Auth, Msg, Session},
 };
-use session_core::{Connection, Input, Status, Target};
+use session_core::{Connection, Input, PaneSession, PaneStatus, Status, Target};
 use terminal_runtime::Viewport;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 
@@ -24,6 +24,7 @@ struct Peer {
     user_key: PublicKey,
     seen: mpsc::UnboundedSender<Seen>,
     reject_pty: bool,
+    generation: usize,
 }
 
 impl server::Handler for Peer {
@@ -84,8 +85,12 @@ impl server::Handler for Peer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(id)?;
-        session.data(id, b"fixture $ \x1b[6".as_slice())?;
-        session.data(id, b"n\x1b[?1h".as_slice())
+        if self.generation == 0 {
+            session.data(id, b"fixture $ \x1b[6".as_slice())?;
+            session.data(id, b"n\x1b[?1h".as_slice())
+        } else {
+            session.data(id, b"fresh   $ \x1b[6n".as_slice())
+        }
     }
 
     async fn window_change_request(
@@ -108,6 +113,9 @@ impl server::Handler for Peer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let _ = self.seen.send(Seen::Bytes(data.to_vec()));
+        if data == b"old-frame" {
+            session.data(id, b"\r\nold-frame".as_slice())?;
+        }
         if data == b"exit\r" {
             session.data(id, b"\r\nbye".as_slice())?;
             session.exit_status_request(id, 0)?;
@@ -127,6 +135,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(reject_pty: bool) -> Self {
+        Self::with_attempts(reject_pty, 1, false).await
+    }
+
+    async fn with_attempts(reject_pty: bool, attempts: usize, rotate_host_key: bool) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -148,21 +160,34 @@ impl Fixture {
         });
         let (seen, events) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            if let Ok(session) = server::run_stream(
-                cfg,
-                stream,
-                Peer {
-                    user_key,
-                    seen: seen.clone(),
-                    reject_pty,
-                },
-            )
-            .await
-            {
-                let _ = session.await;
+            for generation in 0..attempts {
+                let (stream, _) = listener.accept().await.unwrap();
+                let session_cfg = if generation > 0 && rotate_host_key {
+                    Arc::new(server::Config {
+                        keys: vec![
+                            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
+                        ],
+                        ..Default::default()
+                    })
+                } else {
+                    cfg.clone()
+                };
+                if let Ok(session) = server::run_stream(
+                    session_cfg,
+                    stream,
+                    Peer {
+                        user_key: user_key.clone(),
+                        seen: seen.clone(),
+                        reject_pty,
+                        generation,
+                    },
+                )
+                .await
+                {
+                    let _ = session.await;
+                }
+                let _ = seen.send(Seen::Closed);
             }
-            let _ = seen.send(Seen::Closed);
         });
         Self {
             _tmp: tmp,
@@ -321,4 +346,111 @@ async fn two_connections_keep_input_replies_pty_and_close_independent() {
     assert_eq!(right.event().await, Seen::Bytes(b"still-right".to_vec()));
     drop(b);
     right.done().await;
+}
+
+async fn wait_pane(pane: &mut PaneSession, size: Viewport, ready: impl Fn(&PaneSession) -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !ready(pane) {
+            pane.poll(Some(size));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("窗格未进入预期状态");
+}
+
+fn has_marker(pane: &PaneSession, marker: &str) -> bool {
+    pane.frame()
+        .rows
+        .iter()
+        .flatten()
+        .any(|run| run.text.contains(marker))
+}
+
+#[tokio::test]
+async fn manual_reconnect_reuses_only_its_target_and_starts_clean() {
+    let (mut left, mut right) =
+        tokio::join!(Fixture::with_attempts(false, 2, false), Fixture::new(false));
+    let mut a = PaneSession::new(left.target.clone());
+    let mut b = PaneSession::new(right.target.clone());
+    let initial = Viewport::new(43, 15);
+    let changed = Viewport::new(52, 15);
+
+    // 尚未有布局时也能取消；布局出现后不能自行连接。
+    assert!(!a.poll(None));
+    assert!(a.disconnect());
+    assert!(!a.poll(Some(initial)));
+    assert!(a.reconnect());
+    assert!(!a.reconnect());
+    assert!(!a.poll(None));
+
+    for (pane, fixture) in [(&mut a, &mut left), (&mut b, &mut right)] {
+        wait_pane(pane, initial, |p| *p.status() == PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(43, 15));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    }
+
+    assert!(a.input(Input::Cursor(b'A')));
+    assert_eq!(left.event().await, Seen::Bytes(b"\x1bOA".to_vec()));
+    assert!(a.input(Input::Bytes(b"old-frame".to_vec())));
+    assert_eq!(left.event().await, Seen::Bytes(b"old-frame".to_vec()));
+    wait_pane(&mut a, initial, |p| has_marker(p, "old-frame")).await;
+
+    assert!(a.disconnect());
+    assert_eq!(*a.status(), PaneStatus::Disconnecting);
+    assert!(!a.reconnect());
+    assert!(!a.input(Input::Bytes(b"after-stop".to_vec())));
+    assert!(b.input(Input::Bytes(b"right-keeps-working".to_vec())));
+    assert_eq!(
+        right.event().await,
+        Seen::Bytes(b"right-keeps-working".to_vec())
+    );
+    wait_pane(&mut a, changed, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(left.event().await, Seen::Closed);
+    assert!(has_marker(&a, "old-frame"));
+
+    assert!(a.reconnect());
+    assert!(!has_marker(&a, "old-frame"));
+    wait_pane(&mut a, changed, |p| {
+        *p.status() == PaneStatus::Connected && has_marker(p, "fresh")
+    })
+    .await;
+    assert_eq!(left.event().await, Seen::Auth);
+    assert_eq!(left.event().await, Seen::Pty(52, 15));
+    assert_eq!(left.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert!(a.input(Input::Cursor(b'A')));
+    assert_eq!(left.event().await, Seen::Bytes(b"\x1b[A".to_vec()));
+    assert_eq!(*b.status(), PaneStatus::Connected);
+
+    drop(a);
+    drop(b);
+    left.done().await;
+    right.done().await;
+}
+
+#[tokio::test]
+async fn reconnect_rejects_a_rotated_host_key_without_authenticating() {
+    let mut fixture = Fixture::with_attempts(false, 2, true).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(43, 15);
+    wait_pane(&mut pane, size, |p| *p.status() == PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(43, 15));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        *p.status() == PaneStatus::Closed(Some(0))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(has_marker(&pane, "bye"));
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Failed(_))
+    })
+    .await;
+    assert!(matches!(pane.status(), PaneStatus::Failed(error) if error.contains("指纹不匹配")));
+    fixture.done().await; // 相同地址的新主机密钥不被信任；没有第二次 Seen::Auth。
 }

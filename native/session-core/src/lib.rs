@@ -1,5 +1,8 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
+mod pane;
 mod transport;
+
+pub use pane::{PaneSession, PaneStatus};
 
 use std::{path::PathBuf, sync::Arc};
 use terminal_runtime::{Frame, Viewport};
@@ -50,7 +53,7 @@ pub struct Connection {
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
     // 视图销毁也会撤销连接；无需等 SSH 网络读取返回。
-    _cancel: oneshot::Sender<()>,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl Connection {
@@ -76,8 +79,15 @@ impl Connection {
             sizes,
             frames,
             status,
-            _cancel: cancel,
+            cancel: Some(cancel),
         })
+    }
+
+    // 触发停止，但保留状态接收端以等待该连接的终态。
+    pub(crate) fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
     }
 
     pub fn resize(&self, viewport: Viewport) {

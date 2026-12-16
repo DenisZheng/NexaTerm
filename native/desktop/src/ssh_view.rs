@@ -1,10 +1,16 @@
-use std::{cell::Cell, ffi::OsString, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, ffi::OsString, path::PathBuf, rc::Rc, time::Duration};
 
-use gpui_kit::*;
-use session_core::{Connection, Fingerprint, Input, SendError, Status, Target};
-use terminal_runtime::{Frame, Terminal, Viewport};
+use gpui_kit::{
+    component::{
+        Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+    },
+    *,
+};
+use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Target};
+use terminal_runtime::Viewport;
 
-use crate::{CELL_WIDTH, LINE_HEIGHT, render_rows, terminal_surface};
+use crate::{CELL_WIDTH, LINE_HEIGHT, TERMINAL_LINE, TEXT, render_rows, terminal_surface};
 
 pub enum Launch {
     Replay,
@@ -84,11 +90,9 @@ fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'s
 
 pub struct SshView {
     label: &'static str,
-    pending: Option<Target>,
+    session: PaneSession,
     viewport: Rc<Cell<Option<Viewport>>>,
-    connection: Option<Connection>,
-    frame: Arc<Frame>,
-    status: Status,
+    polling: Option<Task<()>>,
     focus: FocusHandle,
 }
 
@@ -106,81 +110,63 @@ impl SshView {
         }
         cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
         cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+        let mut view = Self {
+            label,
+            session: PaneSession::new(target),
+            viewport: Rc::new(Cell::new(None)),
+            polling: None,
+            focus,
+        };
+        view.start_polling(window, cx);
+        view
+    }
+
+    fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |view, cx| {
+        // 每格只持有一个任务。替换句柄会取消上一次轮询。
+        self.polling = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(Duration::from_millis(16)).await;
                 if !view.update(cx, Self::refresh).unwrap_or(false) {
                     break;
                 }
             }
-        })
-        .detach();
-        Self {
-            label,
-            pending: Some(target),
-            viewport: Rc::new(Cell::new(None)),
-            connection: None,
-            frame: Arc::new(Terminal::new(Viewport::new(2, 2)).frame()),
-            status: Status::Connecting,
-            focus,
-        }
+        }));
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(size) = self.viewport.take() {
-            if let Some(target) = self.pending.take() {
-                match Connection::start(target, size) {
-                    Ok(connection) => self.connection = Some(connection),
-                    Err(_) => {
-                        self.status = Status::Failed("无法启动 SSH 后台任务。".into());
-                        cx.notify();
-                        return false;
-                    }
-                }
-            } else if let Some(connection) = &self.connection {
-                connection.resize(size);
-            }
-        }
-        let Some(connection) = self.connection.as_mut() else {
-            return self.pending.is_some();
-        };
-        let (status, frame) = connection.take_update();
-        if let Some(status) = status {
-            self.status = status;
+        if self.session.poll(self.viewport.get()) {
             cx.notify();
         }
-        if let Some(frame) = frame {
-            self.frame = frame;
+        !self.session.status().can_reconnect()
+    }
+
+    fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.reconnect() {
+            self.focus.focus(window, cx);
+            self.start_polling(window, cx);
             cx.notify();
         }
-        let running = matches!(self.status, Status::Connecting | Status::Connected);
-        if !running {
-            self.connection = None;
+    }
+
+    fn disconnect(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.session.disconnect() {
+            cx.notify();
         }
-        running
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) || self.status != Status::Connected {
+        if !self.focus.is_focused(window) {
             return;
         }
-        let (Some(connection), Some(input)) = (&self.connection, encode(&event.keystroke)) else {
-            return;
-        };
-        if let Err(error) = connection.input(input) {
-            // 队列满时不静默丢按键，也不重放，直接撤销这个连接。
-            self.connection = None;
-            self.status = Status::Failed(
-                match error {
-                    SendError::Full => "发送队列已满，连接已停止，本次按键未发送。",
-                    SendError::Closed => "连接已关闭，本次按键未发送。",
-                }
-                .into(),
-            );
-            cx.notify();
+        if let Some(input) = encode(&event.keystroke)
+            && self.session.input(input)
+        {
+            if self.session.status() == &PaneStatus::Disconnecting {
+                cx.notify();
+            }
+            cx.stop_propagation();
         }
-        cx.stop_propagation();
     }
 }
 
@@ -193,13 +179,37 @@ impl Render for SshView {
         } else {
             "○ "
         };
-        let status = match &self.status {
-            Status::Connecting => "SSH：正在连接、校验指纹并登录…".into(),
-            Status::Connected => "SSH：已连接".into(),
-            Status::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
-            Status::Closed(None) => "SSH：已断开".into(),
-            Status::Failed(error) => error.clone(),
+        let state = self.session.status();
+        let status = match state {
+            PaneStatus::WaitingForLayout => "SSH：等待窗格布局…".into(),
+            PaneStatus::Connecting => "SSH：正在连接、校验指纹并登录…".into(),
+            PaneStatus::Connected => "SSH：已连接".into(),
+            PaneStatus::Disconnecting => "SSH：正在断开…".into(),
+            PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
+            PaneStatus::Closed(None) => "SSH：已断开".into(),
+            PaneStatus::Failed(error) => error.clone(),
         };
+        let control_style = ButtonCustomVariant::new(cx)
+            .color(rgb(TERMINAL_LINE).into())
+            .foreground(rgb(TEXT).into())
+            .hover(rgb(TERMINAL_LINE).into())
+            .active(rgb(TERMINAL_LINE).into());
+        let action = if state.can_reconnect() {
+            Some(
+                Button::new("ssh-reconnect")
+                    .label("重连")
+                    .on_click(cx.listener(Self::reconnect)),
+            )
+        } else if state.can_disconnect() {
+            Some(
+                Button::new("ssh-disconnect")
+                    .label("断开")
+                    .on_click(cx.listener(Self::disconnect)),
+            )
+        } else {
+            None
+        }
+        .map(|button| button.custom(control_style).xsmall().compact().flex_none());
         let viewport = self.viewport.clone();
         terminal_surface()
             .track_focus(&self.focus)
@@ -212,9 +222,19 @@ impl Render for SshView {
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
                     .flex_none()
                     .h(px(LINE_HEIGHT))
-                    .child(format!("{focus_marker}{}{status}", self.label)),
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(format!("{focus_marker}{}{status}", self.label)),
+                    )
+                    .children(action),
             )
             .child(
                 div()
@@ -224,7 +244,7 @@ impl Render for SshView {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
-                    .children(render_rows(&self.frame))
+                    .children(render_rows(self.session.frame()))
                     // 布局已经排除状态栏和内边距。回调只记录尺寸，连接队列在下一次轮询更新。
                     .child(
                         canvas(
