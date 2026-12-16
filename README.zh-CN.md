@@ -5,6 +5,8 @@
 
 [English](README.md) | 简体中文
 
+**[下载 v1.0.0-rc.2 预览版](https://github.com/DenisZheng/NexaTerm/releases/tag/v1.0.0-rc.2)** · [全部版本](https://github.com/DenisZheng/NexaTerm/releases)
+
 **在一个桌面工作区中管理会话、终端、远程文件与运维工具。**
 
 NexaTerm 是一个基于 Tauri、React 和 Rust 构建的轻量跨平台远程工作台。它将会话管理、终端、远程文件、分屏工作区、MultiExec、隧道和远程桌面整合在统一的桌面应用中。
@@ -110,9 +112,22 @@ NexaTerm 正在完成 **v1 最终发布验收**。**A01–A14 核心工作流已
 
 ## 下载
 
-[GitHub Releases](https://github.com/DenisZheng/NexaTerm/releases) · [最新发布](https://github.com/DenisZheng/NexaTerm/releases/latest)
+**当前预览版：[NexaTerm v1.0.0-rc.2](https://github.com/DenisZheng/NexaTerm/releases/tag/v1.0.0-rc.2)** · [全部版本](https://github.com/DenisZheng/NexaTerm/releases)
 
-截至本次文档更新，仓库尚未发布公开的 GitHub Release。可用构建将通过 GitHub Releases 分发；“最新发布”链接目前跳转到发布列表，首次发布后才会指向具体版本。A15 最终签字仍待完成。
+根据你的平台选择安装包：
+
+| 平台 | 安装包 | 下载 |
+| --- | --- | --- |
+| Windows x64 | NSIS 安装版 | [.exe 安装包](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_x64-setup-windows-x64.exe) |
+| Windows x64 | 便携版 | [.zip 绿色版](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm-portable-windows-x64.zip) |
+| macOS Apple Silicon | 磁盘映像 | [ARM64 .dmg](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_aarch64-macos-arm64.dmg) |
+| Linux x64 | AppImage | [.AppImage](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_amd64-linux-x64.AppImage) |
+| Linux x64 | Debian / Ubuntu | [.deb](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_amd64-linux-x64.deb) |
+| Linux x64 | Fedora / RPM 系 | [.rpm](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm-1.0.0-rc.2-1.x86_64-linux-x64.rpm) |
+
+这是用于试用的**预发布版本**。Windows 安装包尚未进行 Authenticode 签名；macOS Apple Silicon 应用尚未进行 Developer ID 签名和公证，系统可能会阻止打开。安装前请阅读[版本说明](https://github.com/DenisZheng/NexaTerm/releases/tag/v1.0.0-rc.2)，并使用 [SHA256SUMS.txt](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/SHA256SUMS.txt) 校验下载文件。建议先备份重要数据，并使用非生产配置试用。
+
+v1 正式版发布门禁仍在完成中，详见[当前发布状态](#当前发布状态)和[路线图](ROADMAP.md)。
 
 ## 平台支持
 
