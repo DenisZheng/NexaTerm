@@ -5,6 +5,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+**[Download v1.0.0-rc.2 Preview](https://github.com/DenisZheng/NexaTerm/releases/tag/v1.0.0-rc.2)** · [All releases](https://github.com/DenisZheng/NexaTerm/releases)
+
 **Sessions, terminals, remote files and operations tools in one desktop workspace.**
 
 NexaTerm is a lightweight, cross-platform remote workstation built with Tauri, React and Rust. It brings session management, terminals, remote files, split workspaces, MultiExec, tunnels and remote desktops into a unified desktop app.
@@ -110,9 +112,22 @@ Release signing, notarization and updater pipelines are implemented and undergoi
 
 ## Download
 
-[GitHub Releases](https://github.com/DenisZheng/NexaTerm/releases) · [Latest Release](https://github.com/DenisZheng/NexaTerm/releases/latest)
+**Current preview: [NexaTerm v1.0.0-rc.2](https://github.com/DenisZheng/NexaTerm/releases/tag/v1.0.0-rc.2)** · [All releases](https://github.com/DenisZheng/NexaTerm/releases)
 
-No public GitHub Release has been published at this documentation update. Available builds will be distributed through GitHub Releases; the Latest Release link currently redirects to the release list and will point to a version after the first publication. Final A15 sign-off is still pending.
+Choose the package for your platform:
+
+| Platform | Package | Download |
+| --- | --- | --- |
+| Windows x64 | Installer (NSIS) | [.exe installer](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_x64-setup-windows-x64.exe) |
+| Windows x64 | Portable | [.zip portable build](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm-portable-windows-x64.zip) |
+| macOS Apple Silicon | Disk image | [ARM64 .dmg](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_aarch64-macos-arm64.dmg) |
+| Linux x64 | AppImage | [.AppImage](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_amd64-linux-x64.AppImage) |
+| Linux x64 | Debian / Ubuntu | [.deb](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm_1.0.0-rc.2_amd64-linux-x64.deb) |
+| Linux x64 | Fedora / RPM-based | [.rpm](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/NexaTerm-1.0.0-rc.2-1.x86_64-linux-x64.rpm) |
+
+This is a **pre-release build** for evaluation. The Windows installer is not Authenticode-signed. The macOS Apple Silicon app is not Developer ID-signed or notarized, so macOS may block it from opening. Review the [release notes](https://github.com/DenisZheng/NexaTerm/releases/tag/v1.0.0-rc.2) before installing, and use [SHA256SUMS.txt](https://github.com/DenisZheng/NexaTerm/releases/download/v1.0.0-rc.2/SHA256SUMS.txt) to verify downloads. Back up important data and test with a non-production profile.
+
+The v1 release gate is still being completed; see [Current release status](#current-release-status) and the [roadmap](ROADMAP.md).
 
 ## Platform support
 
