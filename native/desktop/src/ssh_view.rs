@@ -4,12 +4,14 @@ use gpui_kit::{
     component::{
         Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
+        menu::{ContextMenuExt, PopupMenuItem},
     },
     *,
 };
-use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Target};
+use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target};
 use terminal_runtime::Viewport;
 
+use crate::ssh_selection::{Selection, cell_at};
 use crate::{CELL_WIDTH, LINE_HEIGHT, TERMINAL_LINE, TEXT, render_rows, terminal_surface};
 
 pub enum Launch {
@@ -91,7 +93,9 @@ fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'s
 pub struct SshView {
     label: &'static str,
     session: PaneSession,
-    viewport: Rc<Cell<Option<Viewport>>>,
+    grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    selection: Option<Selection>,
+    notice: Option<&'static str>,
     polling: Option<Task<()>>,
     focus: FocusHandle,
 }
@@ -113,7 +117,9 @@ impl SshView {
         let mut view = Self {
             label,
             session: PaneSession::new(target),
-            viewport: Rc::new(Cell::new(None)),
+            grid_bounds: Rc::new(Cell::new(None)),
+            selection: None,
+            notice: None,
             polling: None,
             focus,
         };
@@ -135,7 +141,14 @@ impl SshView {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.session.poll(self.viewport.get()) {
+        let size = self
+            .grid_bounds
+            .get()
+            .and_then(|bounds| grid_size(bounds.size));
+        if self.session.poll(size) {
+            if let Some(notice) = self.session.take_notice() {
+                self.notice = Some(notice.message());
+            }
             cx.notify();
         }
         !self.session.status().can_reconnect()
@@ -143,6 +156,8 @@ impl SshView {
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.reconnect() {
+            self.selection = None;
+            self.notice = None;
             self.focus.focus(window, cx);
             self.start_polling(window, cx);
             cx.notify();
@@ -151,21 +166,133 @@ impl SshView {
 
     fn disconnect(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.session.disconnect() {
+            self.selection = None;
+            self.notice = None;
             cx.notify();
         }
+    }
+
+    fn begin_selection(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let frame = self.session.snapshot();
+        self.selection = self.grid_bounds.get().and_then(|bounds| {
+            cell_at(&frame, bounds, event.position).map(|at| Selection::new(frame, at))
+        });
+        cx.notify();
+    }
+
+    fn update_selection(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let (Some(selection), Some(bounds)) = (self.selection.as_mut(), self.grid_bounds.get())
+            && selection.dragging
+            && let Some(at) = cell_at(&selection.frame, bounds, event.position)
+            && at != selection.head
+        {
+            selection.head = at;
+            cx.notify();
+        }
+    }
+
+    fn finish_selection(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.as_mut().filter(|s| s.dragging) else {
+            return;
+        };
+        if let Some(bounds) = self.grid_bounds.get()
+            && let Some(at) = cell_at(&selection.frame, bounds, event.position)
+        {
+            selection.head = at;
+        }
+        selection.dragging = false;
+        if selection.anchor == selection.head {
+            self.selection = None;
+        }
+        cx.notify();
+    }
+
+    fn copy(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.session.generation() != generation {
+            return;
+        }
+        if let Some(selection) = self.selection.take() {
+            if let Some(text) = selection.text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.notify();
+        }
+    }
+
+    fn paste(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.generation() != generation
+            || self.session.status() != &PaneStatus::Connected
+        {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        self.selection = None;
+        self.notice = None;
+        match Paste::new(text) {
+            Ok(Some(paste)) => {
+                self.focus.focus(window, cx);
+                self.session.input(Input::Paste(paste));
+            }
+            Ok(None) => {}
+            Err(error) => self.notice = Some(error.message()),
+        }
+        cx.notify();
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) {
             return;
         }
-        if let Some(input) = encode(&event.keystroke)
-            && self.session.input(input)
+        let key = &event.keystroke;
+        if key.modifiers.control
+            && key.modifiers.shift
+            && !key.modifiers.alt
+            && !key.modifiers.platform
         {
-            if self.session.status() == &PaneStatus::Disconnecting {
+            let generation = self.session.generation();
+            match key.key.as_str() {
+                "c" => {
+                    self.copy(generation, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    self.paste(generation, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key.key == "escape" && self.selection.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(input) = encode(key) {
+            let cleared = self.selection.take().is_some();
+            if self.session.input(input) {
+                if self.notice.take().is_some()
+                    || self.session.status() == &PaneStatus::Disconnecting
+                {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            if cleared {
                 cx.notify();
             }
-            cx.stop_propagation();
         }
     }
 }
@@ -210,15 +337,23 @@ impl Render for SshView {
             None
         }
         .map(|button| button.custom(control_style).xsmall().compact().flex_none());
-        let viewport = self.viewport.clone();
+        let status = if let Some(notice) = self.notice {
+            format!("{status} · {notice}")
+        } else if self.selection.is_some() {
+            format!("{status} · 选区快照")
+        } else {
+            status
+        };
+        let grid_bounds = self.grid_bounds.clone();
+        let selection = self.selection.clone();
+        let shown = self
+            .selection
+            .as_ref()
+            .map(|selection| &*selection.frame)
+            .unwrap_or_else(|| self.session.frame());
+        let pane = cx.weak_entity();
+        let menu_focus = self.focus.clone();
         terminal_surface()
-            .track_focus(&self.focus)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _, window, cx| {
-                    view.focus.focus(window, cx);
-                }),
-            )
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
@@ -238,26 +373,60 @@ impl Render for SshView {
             )
             .child(
                 div()
+                    .id(("ssh-grid", cx.entity_id()))
+                    .track_focus(&self.focus)
                     .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
-                    .children(render_rows(self.session.frame()))
-                    // 布局已经排除状态栏和内边距。回调只记录尺寸，连接队列在下一次轮询更新。
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
+                    .on_mouse_move(cx.listener(Self::update_selection))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
+                    .children(render_rows(shown))
                     .child(
                         canvas(
-                            move |bounds, _, _| {
-                                viewport.set(grid_size(bounds.size));
+                            move |bounds, _, _| grid_bounds.set(Some(bounds)),
+                            move |bounds, (), window, _| {
+                                if let Some(selection) = selection {
+                                    selection.paint(bounds, window);
+                                }
                             },
-                            |_, _, _, _| {},
                         )
                         .absolute()
                         .top_0()
                         .left_0()
                         .size_full(),
-                    ),
+                    )
+                    .context_menu(move |menu, _, cx| {
+                        let Some(view) = pane.upgrade() else {
+                            return menu;
+                        };
+                        let model = view.read(cx);
+                        let generation = model.session.generation();
+                        let has_selection = model.selection.is_some();
+                        let connected = model.session.status() == &PaneStatus::Connected;
+                        let copy = pane.clone();
+                        let paste = pane.clone();
+                        menu.action_context(menu_focus.clone())
+                            .item(
+                                PopupMenuItem::new("复制")
+                                    .disabled(!has_selection)
+                                    .on_click(move |_, _, app| {
+                                        let _ =
+                                            copy.update(app, |pane, cx| pane.copy(generation, cx));
+                                    }),
+                            )
+                            .item(PopupMenuItem::new("粘贴").disabled(!connected).on_click(
+                                move |_, window, app| {
+                                    let _ = paste
+                                        .update(app, |pane, cx| pane.paste(generation, window, cx));
+                                },
+                            ))
+                    })
+                    .occlude(true),
             )
     }
 }

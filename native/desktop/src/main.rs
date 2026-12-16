@@ -4,6 +4,7 @@ use gpui_kit::*;
 use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
 mod split_view;
+mod ssh_selection;
 mod ssh_view;
 use ssh_view::{Launch, SshView};
 use std::process::ExitCode;

@@ -1,8 +1,10 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
 mod pane;
+mod paste;
 mod transport;
 
 pub use pane::{PaneSession, PaneStatus};
+pub use paste::{Paste, PasteError};
 
 use std::{path::PathBuf, sync::Arc};
 use terminal_runtime::{Frame, Viewport};
@@ -30,13 +32,23 @@ pub enum Status {
 pub enum Input {
     Bytes(Vec<u8>),
     Cursor(u8),
+    Paste(Paste),
 }
 
 impl Input {
-    fn encode(self, application_cursor: bool) -> Vec<u8> {
+    fn encode(
+        self,
+        application_cursor: bool,
+        bracketed_paste: bool,
+    ) -> Result<Vec<u8>, PasteError> {
         match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Cursor(key) => vec![0x1b, if application_cursor { b'O' } else { b'[' }, key],
+            Self::Bytes(bytes) => Ok(bytes),
+            Self::Cursor(key) => Ok(vec![
+                0x1b,
+                if application_cursor { b'O' } else { b'[' },
+                key,
+            ]),
+            Self::Paste(paste) => paste.encode(bracketed_paste),
         }
     }
 }
@@ -52,6 +64,7 @@ pub struct Connection {
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
+    notices: watch::Receiver<Option<PasteError>>,
     // 视图销毁也会撤销连接；无需等 SSH 网络读取返回。
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -62,6 +75,7 @@ impl Connection {
         let (sizes, size) = watch::channel(viewport);
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
+        let (notices_tx, notices) = watch::channel(None);
         let (cancel, cancelled) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -70,7 +84,13 @@ impl Connection {
             .name("nexaterm-ssh".into())
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
-                    target, keys, size, frames_tx, &status_tx, cancelled,
+                    target,
+                    keys,
+                    size,
+                    frames_tx,
+                    &status_tx,
+                    &notices_tx,
+                    cancelled,
                 ));
                 status_tx.send_replace(status);
             })?;
@@ -79,6 +99,7 @@ impl Connection {
             sizes,
             frames,
             status,
+            notices,
             cancel: Some(cancel),
         })
     }
@@ -123,6 +144,14 @@ impl Connection {
         let status = self.take_status();
         let frame = self.take_frame();
         (status, frame)
+    }
+
+    pub fn take_notice(&mut self) -> Option<PasteError> {
+        if self.notices.has_changed().unwrap_or(true) {
+            *self.notices.borrow_and_update()
+        } else {
+            None
+        }
     }
 
     pub fn take_status(&mut self) -> Option<Status> {

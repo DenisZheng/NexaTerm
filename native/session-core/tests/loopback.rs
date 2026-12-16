@@ -7,7 +7,7 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey, ssh_key::LineEnding},
     server::{self, Auth, Msg, Session},
 };
-use session_core::{Connection, Input, PaneSession, PaneStatus, Status, Target};
+use session_core::{Connection, Input, PaneSession, PaneStatus, Paste, PasteError, Status, Target};
 use terminal_runtime::Viewport;
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 
@@ -113,6 +113,9 @@ impl server::Handler for Peer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let _ = self.seen.send(Seen::Bytes(data.to_vec()));
+        if data == b"enable-paste" {
+            session.data(id, b"\x1b[?2004h\r\nPASTE-READY".as_slice())?;
+        }
         if data == b"old-frame" {
             session.data(id, b"\r\nold-frame".as_slice())?;
         }
@@ -453,4 +456,37 @@ async fn reconnect_rejects_a_rotated_host_key_without_authenticating() {
     .await;
     assert!(matches!(pane.status(), PaneStatus::Failed(error) if error.contains("指纹不匹配")));
     fixture.done().await; // 相同地址的新主机密钥不被信任；没有第二次 Seen::Auth。
+}
+
+#[tokio::test]
+async fn paste_uses_only_its_live_session_mode() {
+    let (mut left, mut right) = tokio::join!(Fixture::new(false), Fixture::new(false));
+    let size = Viewport::new(45, 13);
+    let mut a = PaneSession::new(left.target.clone());
+    let mut b = PaneSession::new(right.target.clone());
+    for (pane, fixture) in [(&mut a, &mut left), (&mut b, &mut right)] {
+        wait_pane(pane, size, |p| *p.status() == PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(45, 13));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    }
+    assert!(a.input(Input::Bytes(b"enable-paste".to_vec())));
+    assert_eq!(left.event().await, Seen::Bytes(b"enable-paste".to_vec()));
+    wait_pane(&mut a, size, |p| has_marker(p, "PASTE-READY")).await;
+    let text = Paste::new("第一行\r\n第二行".into()).unwrap().unwrap();
+    assert!(a.input(Input::Paste(text.clone())));
+    assert!(b.input(Input::Paste(text)));
+    assert_eq!(
+        left.event().await,
+        Seen::Bytes("\x1b[200~第一行\n第二行\x1b[201~".as_bytes().to_vec())
+    );
+    assert!(b.input(Input::Bytes(b"right-marker".to_vec())));
+    assert_eq!(right.event().await, Seen::Bytes(b"right-marker".to_vec()));
+    // 收到同一队列的哨兵后，之前被拒绝的粘贴不可能延后进入网线。
+    b.poll(Some(size));
+    assert_eq!(b.take_notice(), Some(PasteError::NeedsBracketedMode));
+    drop(a);
+    drop(b);
+    left.done().await;
+    right.done().await;
 }

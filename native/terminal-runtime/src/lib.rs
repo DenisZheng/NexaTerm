@@ -1,5 +1,9 @@
 //! 每个流独占解析器和网格，只导出有所有权的画面。
 
+mod selection;
+pub use selection::CellPoint;
+use selection::CopyRow;
+
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
@@ -62,6 +66,7 @@ pub struct Run {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub rows: Vec<Vec<Run>>,
+    copy_rows: Vec<CopyRow>,
 }
 
 #[derive(Clone, Default)]
@@ -148,6 +153,10 @@ impl Terminal {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
     pub fn frame(&self) -> Frame {
         frame(&self.term)
     }
@@ -207,7 +216,14 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
     let grid = terminal.grid();
     let cursor = terminal.renderable_content().cursor;
     let mut rows = Vec::with_capacity(grid.screen_lines());
+    let mut copy_rows = Vec::with_capacity(grid.screen_lines());
     for y in 0..grid.screen_lines() {
+        let edge = grid[Point::new(Line(y as i32), Column(grid.columns() - 1))].flags;
+        let mut copy = CopyRow::new(
+            grid.columns(),
+            edge.contains(Flags::WRAPLINE),
+            edge.contains(Flags::LEADING_WIDE_CHAR_SPACER),
+        );
         let mut row: Vec<Run> = Vec::new();
         for x in 0..grid.columns() {
             let point = Point::new(Line(y as i32), Column(x));
@@ -242,19 +258,28 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
                     row.last_mut().unwrap()
                 }
             };
-            run.text.push(cell.c);
-            if let Some(extra) = cell.zerowidth() {
-                run.text.extend(extra);
-            }
-            run.columns += if cell.flags.contains(Flags::WIDE_CHAR) {
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
                 2
             } else {
                 1
             };
+            if cell.flags.contains(Flags::HIDDEN) {
+                run.text.extend(std::iter::repeat_n(' ', width));
+                for _ in 0..width {
+                    copy.push(' ', &[], 1);
+                }
+            } else {
+                let extra = cell.zerowidth().unwrap_or_default();
+                run.text.push(cell.c);
+                run.text.extend(extra);
+                copy.push(cell.c, extra, width);
+            }
+            run.columns += width;
         }
         rows.push(row);
+        copy_rows.push(copy);
     }
-    Frame { rows }
+    Frame { rows, copy_rows }
 }
 
 #[cfg(test)]

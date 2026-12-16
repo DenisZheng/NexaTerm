@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use terminal_runtime::{Frame, Terminal, Viewport};
 
-use crate::{Connection, Input, SendError, Status, Target};
+use crate::{Connection, Input, PasteError, SendError, Status, Target};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PaneStatus {
@@ -34,6 +34,8 @@ pub struct PaneSession {
     connection: Option<Connection>,
     frame: Arc<Frame>,
     stop_error: Option<&'static str>,
+    notice: Option<PasteError>,
+    generation: u64,
 }
 
 impl PaneSession {
@@ -44,6 +46,8 @@ impl PaneSession {
             connection: None,
             frame: blank(Viewport::new(2, 2)),
             stop_error: None,
+            notice: None,
+            generation: 0,
         }
     }
 
@@ -55,10 +59,24 @@ impl PaneSession {
         &self.frame
     }
 
+    pub fn snapshot(&self) -> Arc<Frame> {
+        self.frame.clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn take_notice(&mut self) -> Option<PasteError> {
+        self.notice.take()
+    }
+
     pub fn reconnect(&mut self) -> bool {
         if !self.state.can_reconnect() {
             return false;
         }
+        self.generation += 1;
+        self.notice = None;
         self.frame = blank(Viewport::new(2, 2));
         self.state = PaneStatus::WaitingForLayout;
         true
@@ -137,7 +155,11 @@ impl PaneSession {
             return true;
         }
 
-        let mut changed = false;
+        let notice = connection.take_notice();
+        let mut changed = notice.is_some();
+        if let Some(notice) = notice {
+            self.notice = Some(notice);
+        }
         if let Some(status) = status {
             let next = match status {
                 Status::Connecting => PaneStatus::Connecting,
@@ -145,7 +167,7 @@ impl PaneSession {
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
-            changed = self.state != next;
+            changed |= self.state != next;
             self.state = next;
         }
         if let Some(frame) = frame {

@@ -13,7 +13,7 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 
-use crate::{Fingerprint, Input, Status, Target};
+use crate::{Fingerprint, Input, PasteError, Status, Target};
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
@@ -124,6 +124,7 @@ pub(super) async fn run(
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: &watch::Sender<Status>,
+    notices: &watch::Sender<Option<PasteError>>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
     let started = tokio::select! {
@@ -138,7 +139,7 @@ pub(super) async fn run(
 
     let outcome = tokio::select! {
         _ = &mut cancelled => Ok(None),
-        result = pump(&mut channel, &mut terminal, &mut keys, &mut sizes, &frames, status) => result,
+        result = pump(&mut channel, &mut terminal, &mut keys, &mut sizes, &frames, status, notices) => result,
     };
     frames.send_replace(Some(Arc::new(terminal.frame())));
     let _ = timeout(
@@ -174,6 +175,7 @@ async fn pump(
     sizes: &mut watch::Receiver<Viewport>,
     frames: &watch::Sender<Option<Arc<Frame>>>,
     status: &watch::Sender<Status>,
+    notices: &watch::Sender<Option<PasteError>>,
 ) -> Result<Option<u32>> {
     let mut frames_tick = interval(Duration::from_millis(16));
     frames_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -201,7 +203,10 @@ async fn pump(
                 _ => {}
             },
             input = keys.recv(), if ready => match input {
-                Some(input) => write(channel, input.encode(terminal.application_cursor())).await?,
+                Some(input) => match input.encode(terminal.application_cursor(), terminal.bracketed_paste()) {
+                    Ok(bytes) => write(channel, bytes).await?,
+                    Err(error) => { notices.send_replace(Some(error)); }
+                },
                 None => return Ok(code),
             },
             changed = sizes.changed(), if ready => {
