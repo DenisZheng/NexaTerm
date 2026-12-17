@@ -39,7 +39,32 @@ pub(crate) fn migrate(db: &Connection) -> Result<(), AppError> {
     if has_tree(db)? {
         return Ok(());
     }
-    // VACUUM INTO 包含 WAL 中已提交内容，不能使用 fs::copy 只复制主数据库。
+
+    // Serialize the complete backup-and-migrate sequence across threads and
+    // processes. The lock file is persistent: deleting a locked file can split
+    // the lock identity on Windows and allow another process into the migration.
+    let _migration_lock = if let Some(path) = db.path().filter(|p| !p.is_empty()) {
+        let lock_path = format!("{path}.wf04a-v2-migration.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(migration_error)?;
+        file.lock().map_err(migration_error)?;
+        Some(file)
+    } else {
+        None
+    };
+
+    // Another opener may have completed the migration while this caller waited.
+    if has_tree(db)? {
+        return Ok(());
+    }
+
+    // VACUUM INTO contains committed WAL content; fs::copy would omit it.
+    // It must run before the migration transaction, under the same file lock.
     let existing: bool = db
         .query_row("SELECT EXISTS(SELECT 1 FROM schema_migrations)", [], |r| {
             r.get(0)
