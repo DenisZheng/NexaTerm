@@ -262,8 +262,22 @@ fn concurrent_v2_schema_upgrade_preserves_rows() {
     for thread in threads {
         thread.join().unwrap().unwrap();
     }
-    let db = Connection::open(path).unwrap();
+    let db = Connection::open(&path).unwrap();
     assert_eq!(list(&db).unwrap().len(), 2);
+
+    // Exactly one opener takes the pre-migration backup; waiters re-check the
+    // schema after acquiring the migration lock and return without backing up
+    // the already-upgraded database.
+    let prefix = format!(
+        "{}.wf04a-v2-",
+        path.file_name().unwrap().to_str().unwrap()
+    );
+    let backups: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .collect();
+    assert_eq!(backups.len(), 1);
 }
 
 #[test]
