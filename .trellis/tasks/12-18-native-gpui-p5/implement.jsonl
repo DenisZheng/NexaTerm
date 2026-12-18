@@ -1,0 +1,3 @@
+{"file":"docs/NATIVE_RUST_BRANCH_PLAN.md","reason":"P5 阶段边界与原生独立预览"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"CI 质量门禁与构建证据"}
+{"file":".trellis/spec/backend/security-evidence.md","reason":"artifact 与凭据隔离"}
