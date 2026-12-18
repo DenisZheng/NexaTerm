@@ -8,7 +8,9 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use session_core::sftp::{TEXT_MAX_BYTES, TextTask, UploadState, UploadTask};
+use session_core::sftp::{
+    TEXT_MAX_BYTES, TextBaseline, TextSnapshot, TextTask, UploadState, UploadTask,
+};
 
 use crate::ssh_view::SshView;
 
@@ -94,7 +96,7 @@ struct FileVersion {
 }
 
 impl FileVersion {
-    fn acknowledge_copy(&mut self, current: Option<u64>, path: String, submitted: String) -> bool {
+    fn acknowledge_save(&mut self, current: Option<u64>, path: String, submitted: String) -> bool {
         if current != Some(self.generation) {
             return false;
         }
@@ -104,11 +106,25 @@ impl FileVersion {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveKind {
+    Copy,
+    Replace,
+}
+
 struct Save {
+    kind: SaveKind,
     path: String,
     text: String,
+    wire: String,
     work: UploadTask,
     observed: UploadState,
+}
+
+fn matching_baseline(expected: &str, observed: Option<TextSnapshot>) -> Option<TextBaseline> {
+    observed
+        .filter(|snapshot| snapshot.text == expected)
+        .and_then(|snapshot| snapshot.baseline)
 }
 
 struct Comparison {
@@ -138,6 +154,9 @@ pub(crate) struct Document {
     editor: Entity<EditorState>,
     focus: FocusHandle,
     naming: Option<Entity<InputState>>,
+    confirm_replace: bool,
+    baseline: Option<TextBaseline>,
+    recheck: Option<(String, TextTask)>,
     saving: Option<Save>,
     compare_read: Option<(String, TextTask)>,
     compared: Option<Comparison>,
@@ -150,11 +169,11 @@ impl Document {
         owner: &Entity<SshView>,
         generation: u64,
         path: String,
-        text: String,
+        snapshot: TextSnapshot,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, &'static str> {
-        let (format, saved) = Format::decode(text)?;
+        let (format, saved) = Format::decode(snapshot.text)?;
         Ok(cx.new(|cx| {
             let editor = cx.new(|cx| EditorState::new(window, cx).default_value(saved.as_str()));
             let changes = cx.subscribe(&editor, |_, _, event: &InputEvent, cx| {
@@ -173,6 +192,9 @@ impl Document {
                 editor,
                 focus: cx.focus_handle(),
                 naming: None,
+                confirm_replace: false,
+                baseline: snapshot.baseline,
+                recheck: None,
                 saving: None,
                 compare_read: None,
                 compared: None,
@@ -224,8 +246,38 @@ impl Document {
             .filter(|pane| pane.read(cx).file_generation() == Some(self.version.generation))
     }
 
+    fn idle(&self) -> bool {
+        !self.saving()
+            && self.naming.is_none()
+            && !self.confirm_replace
+            && self.recheck.is_none()
+            && self.compare_read.is_none()
+            && self.compared.is_none()
+    }
+
+    fn prepare_replace(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.idle()
+            && self.baseline.is_some()
+            && self.current_owner(cx).is_some()
+            && self.dirty(cx)
+        {
+            self.confirm_replace = true;
+            cx.notify();
+        }
+    }
+
+    fn submit_replace(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.confirm_replace || !self.dirty(cx) {
+            self.confirm_replace = false;
+            cx.notify();
+            return;
+        }
+        let path = self.version.path.clone();
+        self.enqueue_save(SaveKind::Replace, path, window, cx);
+    }
+
     fn begin_save_as(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving() || self.naming.is_some() || self.current_owner(cx).is_none() {
+        if !self.idle() || self.current_owner(cx).is_none() {
             return;
         }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件名"));
@@ -236,17 +288,32 @@ impl Document {
     }
 
     fn submit_as(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(input), Some(owner)) = (&self.naming, self.current_owner(cx)) else {
-            return;
-        };
-        if self.saving() {
-            return;
-        }
+        let Some(input) = &self.naming else { return };
         let Some(path) = sibling(&self.version.path, &input.read(cx).value()) else {
             self.notice = "请输入同目录的新文件名，不能使用原文件名、分隔符或控制字符。".into();
             cx.notify();
             return;
         };
+        self.enqueue_save(SaveKind::Copy, path, window, cx);
+    }
+
+    fn enqueue_save(
+        &mut self,
+        kind: SaveKind,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.current_owner(cx) else {
+            return;
+        };
+        if self.saving()
+            || self.recheck.is_some()
+            || self.compare_read.is_some()
+            || self.compared.is_some()
+        {
+            return;
+        }
         // GPUI 粘贴可带 CRLF；先规范化，再按文档格式写回。
         let submitted = match self.capture_draft(cx) {
             Ok(text) => text,
@@ -257,29 +324,46 @@ impl Document {
             }
         };
         let text = submitted.replace("\r\n", "\n");
-        let result = self
-            .format
-            .encode(&text)
-            .map_err(str::to_owned)
-            .and_then(|bytes| owner.read(cx).save_text_as(&path, bytes));
+        let wire = match self.format.encode(&text) {
+            Ok(wire) => wire,
+            Err(error) => {
+                self.notice = error.into();
+                cx.notify();
+                return;
+            }
+        };
+        let result = match kind {
+            SaveKind::Copy => owner.read(cx).save_text_as(&path, wire.clone()),
+            SaveKind::Replace => self
+                .baseline
+                .as_ref()
+                .ok_or_else(|| "缺少可验证的远端基线，请另存为。".to_owned())
+                .and_then(|baseline| owner.read(cx).save_text(&path, baseline, wire.clone())),
+        };
         match result {
             Ok(work) => {
                 self.naming = None;
+                self.confirm_replace = false;
                 self.saving = Some(Save {
+                    kind,
                     path,
                     text: submitted.to_string(),
+                    wire,
                     work,
                     observed: UploadState::Queued,
                 });
-                self.notice = "另存为已排队。".into();
+                self.notice = "保存已排队。".into();
                 self.focus(window, cx);
             }
-            Err(error) => self.notice = error,
+            Err(error) => {
+                self.confirm_replace = false;
+                self.notice = error;
+            }
         }
         cx.notify();
     }
 
-    fn cancel_copy(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_save(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(save) = &self.saving {
             save.work.cancel();
             self.notice = "正在确认取消状态…".into();
@@ -291,7 +375,7 @@ impl Document {
         let Some(owner) = self.current_owner(cx) else {
             return;
         };
-        if self.saving() || self.naming.is_some() || self.compare_read.is_some() {
+        if !self.idle() {
             return;
         }
         let draft = match self.capture_draft(cx) {
@@ -312,7 +396,7 @@ impl Document {
         cx.notify();
     }
 
-    /// 返回新文件路径供原 pane 刷新列表。失败或失联都不修改已保存基线。
+    /// 返回已确认写入的路径供原 pane 刷新列表；失败不确认草稿。
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let current = self
             .owner
@@ -325,8 +409,8 @@ impl Document {
             if state != save.observed && !state.is_finished() {
                 self.notice = match state {
                     UploadState::Publishing => "正在发布到目标目录，等待远端确认。".into(),
-                    UploadState::Running { .. } => "正在传输另存为文件…".into(),
-                    _ => "另存为已排队。".into(),
+                    UploadState::Running { .. } => "正在传输保存内容…".into(),
+                    _ => "保存已排队。".into(),
                 };
                 save.observed = state;
                 cx.notify();
@@ -340,29 +424,66 @@ impl Document {
                 UploadState::Complete => {
                     if self
                         .version
-                        .acknowledge_copy(current, save.path.clone(), save.text)
+                        .acknowledge_save(current, save.path.clone(), save.text)
                     {
-                        published = Some(save.path);
-                        self.notice = if self.dirty(cx) {
-                            "已创建新文件；之后的编辑尚未保存。".into()
+                        self.baseline = None;
+                        published = Some(save.path.clone());
+                        let label = if save.kind == SaveKind::Copy {
+                            "已创建新文件。"
                         } else {
-                            "已创建新文件。".into()
+                            "远端已确认替换。"
                         };
+                        self.notice = if self.dirty(cx) {
+                            format!("{label}提交后的修改尚未保存。")
+                        } else {
+                            label.into()
+                        };
+                        if let Some(owner) = self.current_owner(cx) {
+                            match owner.read(cx).read_text(&save.path) {
+                                Ok(read) => self.recheck = Some((save.wire, read)),
+                                Err(_) => self
+                                    .notice
+                                    .push_str(" 无法核验下一次保存的基线，请另存为。"),
+                            }
+                        }
                     } else {
-                        self.notice = format!("旧连接已创建 {}；当前草稿未改绑。", save.path);
+                        self.notice = format!("旧连接确认写入 {}；当前草稿未改绑。", save.path);
                     }
                 }
-                UploadState::Failed(error) => self.notice = error,
-                _ => self.notice = "已取消另存为，草稿仍保留。".into(),
+                UploadState::Failed(error) => {
+                    if save.kind == SaveKind::Replace {
+                        // 所有替换失败均锁住旧基线，特别是请求已提交但应答丢失。
+                        self.baseline = None;
+                        self.notice = format!("{error} 草稿已保留，可先与远端比较或另存为。");
+                    } else {
+                        self.notice = error;
+                    }
+                }
+                _ => self.notice = "已取消保存，草稿仍保留。".into(),
             }
             cx.notify();
         }
         if !connected {
-            let interrupted = self.compare_read.take().is_some() | self.naming.take().is_some();
+            let interrupted = self.compare_read.take().is_some()
+                | self.naming.take().is_some()
+                | std::mem::take(&mut self.confirm_replace)
+                | self.recheck.take().is_some();
             if interrupted {
                 self.notice = "原连接已结束，草稿仍保留。".into();
                 cx.notify();
             }
+        } else if let Some(result) = self
+            .recheck
+            .as_mut()
+            .and_then(|(_, work)| work.poll_snapshot())
+        {
+            let (expected, _) = self.recheck.take().unwrap();
+            self.baseline = matching_baseline(&expected, result.ok());
+            if self.baseline.is_none() {
+                self.notice
+                    .push_str(" 下一次保存的远端基线不可用，请比较或另存为。");
+            }
+            cx.notify();
         } else if let Some(result) = self.compare_read.as_mut().and_then(|(_, work)| work.poll()) {
             let (draft, _) = self.compare_read.take().unwrap();
             match result.and_then(|text| Format::decode(text).map_err(str::to_owned)) {
@@ -427,10 +548,14 @@ impl Render for Document {
                     .text_color(cx.theme().muted_foreground)
                     .child(if !connected {
                         "原连接已结束，无法保存到新连接。"
+                    } else if self.recheck.is_some() {
+                        "正在核对下一次保存的远端基线。"
+                    } else if self.baseline.is_none() {
+                        "远端基线不可用，可比较或另存为。"
                     } else if dirty {
                         "有未保存修改"
                     } else {
-                        "UTF-8 · 预览仅支持不覆盖另存为"
+                        "UTF-8"
                     }),
             );
         if let Some(comparison) = &self.compared {
@@ -472,7 +597,7 @@ impl Render for Document {
         }
         let editor = self.editor.clone();
         let replace_editor = editor.clone();
-        let busy = self.saving() || self.naming.is_some() || self.compare_read.is_some();
+        let busy = !self.idle();
         let cancellable = self.saving.as_ref().is_some_and(|save| {
             matches!(
                 save.observed,
@@ -504,6 +629,11 @@ impl Render for Document {
                             }),
                     )
                     .child(
+                        Button::new("editor-save").small().label("保存…")
+                            .disabled(!connected || busy || !dirty || self.baseline.is_none())
+                            .on_click(cx.listener(Self::prepare_replace)),
+                    )
+                    .child(
                         Button::new("editor-save-as")
                             .small()
                             .label("另存为…")
@@ -515,8 +645,8 @@ impl Render for Document {
                             Button::new("editor-copy-cancel")
                                 .small()
                                 .ghost()
-                                .label("取消另存为")
-                                .on_click(cx.listener(Self::cancel_copy)),
+                                .label("取消保存")
+                                .on_click(cx.listener(Self::cancel_save)),
                         )
                     })
                     .child(
@@ -528,6 +658,19 @@ impl Render for Document {
                             .on_click(cx.listener(Self::begin_compare)),
                     ),
             )
+            .when(self.confirm_replace && connected, |frame| {
+                frame.child(div().flex().flex_col().gap_1()
+                    .child(div().text_sm().child("替换原文件。只核对普通权限和所有者/组；不保证保留 ACL、扩展属性或硬链接。核对与替换之间仍可能发生外部修改。"))
+                    .child(div().flex().flex_wrap().gap_2()
+                        .child(Button::new("editor-commit-save").small().label("确认替换")
+                            .on_click(cx.listener(Self::submit_replace)))
+                        .child(Button::new("editor-cancel-save").small().ghost().label("返回")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_replace = false;
+                                this.focus(window, cx);
+                                cx.notify();
+                            })))))
+            })
             .children(self.naming.as_ref().filter(|_| connected).map(|input| {
                 div()
                     .flex()
@@ -606,16 +749,16 @@ mod tests {
     }
 
     #[test]
-    fn copy_acknowledges_only_submitted_text_and_original_generation() {
+    fn save_acknowledges_only_submitted_text_and_original_generation() {
         let mut version = FileVersion {
             generation: 3,
             path: "/x/original".into(),
             saved: "original".into(),
         };
-        assert!(!version.acknowledge_copy(Some(4), "/x/stale".into(), "stale".into()));
+        assert!(!version.acknowledge_save(Some(4), "/x/stale".into(), "stale".into()));
         assert_eq!(version.path, "/x/original");
         assert_eq!(version.saved, "original");
-        assert!(version.acknowledge_copy(Some(3), "/x/new".into(), "submitted".into()));
+        assert!(version.acknowledge_save(Some(3), "/x/new".into(), "submitted".into()));
         assert_eq!(version.path, "/x/new");
         assert_eq!(version.saved, "submitted");
         assert_ne!(version.saved, "edited again during save");

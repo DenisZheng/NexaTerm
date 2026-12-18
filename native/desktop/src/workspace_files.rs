@@ -307,7 +307,7 @@ impl Workspace {
             let target = self.ticket_pane(pending.ticket, window, cx);
             let owner = pending.ticket.owner;
             if let Some(pane) = target {
-                if let Some(result) = pending.work.poll() {
+                if let Some(result) = pending.work.poll_snapshot() {
                     match result.and_then(|text| {
                         Document::open(
                             &pane,

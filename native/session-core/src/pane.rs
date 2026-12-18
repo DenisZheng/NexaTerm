@@ -93,6 +93,15 @@ impl PaneSession {
         self.files()?.save_text_as(path, text)
     }
 
+    pub fn save_text(
+        &self,
+        path: &str,
+        baseline: &crate::sftp::TextBaseline,
+        text: String,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.save_text(path, baseline, text)
+    }
+
     pub fn upload(
         &self,
         local: std::path::PathBuf,

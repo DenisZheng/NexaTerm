@@ -1,11 +1,11 @@
 //! 回环 SSH 的内存 SFTP 子系统。可控屏障覆盖响应乱序、取消、同名竞争及重连。
 use super::{Fixture, Seen, wait_pane};
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
 use session_core::{
     Input, PaneSession, PaneStatus,
-    sftp::{ListTask, Listing, TEXT_MAX_BYTES, TextTask, UploadState, UploadTask},
+    sftp::{ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask, UploadState, UploadTask},
 };
 use std::{
     collections::HashMap,
@@ -45,6 +45,9 @@ impl Barrier {
 #[derive(Default)]
 pub(super) struct Remote {
     disabled: AtomicBool,
+    posix: AtomicBool,
+    permissions: Mutex<HashMap<String, u32>>,
+    replacements: AtomicUsize,
     files: Mutex<HashMap<String, Vec<u8>>>,
     list: Barrier,
     read: Barrier,
@@ -66,8 +69,12 @@ impl Remote {
     fn attrs(&self, path: &str) -> Result<FileAttributes, StatusCode> {
         let (mode, size) = if path.ends_with("/link") {
             (0o120777, None)
-        } else if path.ends_with("/dir") {
+        } else if matches!(path, "/owned" | "/pause" | "/drop-replace") {
+            (0o040700, None)
+        } else if path.ends_with("/dir") || path == "/public-read" {
             (0o040755, None)
+        } else if path == "/public-write" {
+            (0o040777, None)
         } else if path.ends_with("/socket") {
             (0o140777, None)
         } else {
@@ -84,8 +91,22 @@ impl Remote {
                 (!path.ends_with(".nosize")).then_some(bytes.len() as u64),
             )
         };
+        let mode = self
+            .permissions
+            .lock()
+            .unwrap()
+            .get(path)
+            .map_or(mode, |bits| (mode & !0o7777) | bits);
         Ok(FileAttributes {
             permissions: Some(mode),
+            uid: Some(if path.starts_with("/owned/file-with-other-owner") {
+                2000
+            } else {
+                1000
+            }),
+            gid: Some(100),
+            atime: Some(28),
+            mtime: Some(42),
             size,
             ..Default::default()
         })
@@ -122,6 +143,20 @@ impl russh_sftp::server::Handler for Backend {
 
     fn unimplemented(&self) -> Self::Error {
         StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        let mut version = Version::new();
+        if self.remote.posix.load(Ordering::SeqCst) {
+            version
+                .extensions
+                .insert("posix-rename@openssh.com".into(), "1".into());
+        }
+        Ok(version)
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
@@ -213,6 +248,11 @@ impl russh_sftp::server::Handler for Backend {
         assert_eq!(attrs.permissions, Some(0o600));
         let mut files = self.remote.files.lock().unwrap();
         assert!(files.insert(filename.clone(), Vec::new()).is_none());
+        self.remote
+            .permissions
+            .lock()
+            .unwrap()
+            .insert(filename.clone(), 0o600);
         Ok(Handle {
             id,
             handle: filename,
@@ -283,13 +323,73 @@ impl russh_sftp::server::Handler for Backend {
             return Err(StatusCode::Failure);
         }
         let data = files.remove(&old).unwrap();
+        let mut permissions = self.remote.permissions.lock().unwrap();
+        if let Some(mode) = permissions.remove(&old) {
+            permissions.insert(new.clone(), mode);
+        }
         files.insert(new, data);
         Ok(success(id))
     }
 
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        if !handle.contains("/.nexaterm-")
+            || !self.remote.files.lock().unwrap().contains_key(&handle)
+        {
+            return Err(StatusCode::Failure);
+        }
+        assert!(attrs.uid.is_none() && attrs.gid.is_none() && attrs.size.is_none());
+        let mode = attrs.permissions.ok_or(StatusCode::BadMessage)?;
+        assert_eq!(mode & !0o777, 0);
+        self.remote.permissions.lock().unwrap().insert(handle, mode);
+        Ok(success(id))
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" || !self.remote.posix.load(Ordering::SeqCst) {
+            return Err(StatusCode::OpUnsupported);
+        }
+        fn path(data: &[u8]) -> Option<(&str, &[u8])> {
+            let n = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
+            let rest = data.get(4..)?;
+            Some((std::str::from_utf8(rest.get(..n)?).ok()?, rest.get(n..)?))
+        }
+        let (source, rest) = path(&data).ok_or(StatusCode::BadMessage)?;
+        let (target, trailing) = path(rest).ok_or(StatusCode::BadMessage)?;
+        assert!(trailing.is_empty() && source.contains("/.nexaterm-"));
+        {
+            let mut files = self.remote.files.lock().unwrap();
+            let mut permissions = self.remote.permissions.lock().unwrap();
+            let bytes = files.remove(source).ok_or(StatusCode::NoSuchFile)?;
+            let mode = permissions.remove(source).unwrap();
+            files.insert(target.into(), bytes);
+            permissions.insert(target.into(), mode);
+            self.remote.replacements.fetch_add(1, Ordering::SeqCst);
+        }
+        if target.starts_with("/drop-replace/") {
+            self.remote.publish.pause().await;
+        }
+        Ok(Packet::Status(success(id)))
+    }
+
     async fn remove(&mut self, id: u32, name: String) -> Result<Status, Self::Error> {
         assert!(name.contains("/.nexaterm-") && name.ends_with(".part"));
-        self.remote.files.lock().unwrap().remove(&name).unwrap();
+        self.remote
+            .files
+            .lock()
+            .unwrap()
+            .remove(&name)
+            .ok_or(StatusCode::NoSuchFile)?;
+        self.remote.permissions.lock().unwrap().remove(&name);
         Ok(success(id))
     }
 }
@@ -684,4 +784,150 @@ async fn disconnect_without_rename_reply_reports_unknown_not_cancelled() {
         matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains("核对"))
     );
     fixture.remote.publish.release();
+}
+
+async fn snapshot(pane: &PaneSession, path: &str) -> TextSnapshot {
+    let mut task = pane.read_text(path).unwrap();
+    timeout(LIMIT, async {
+        loop {
+            if let Some(result) = task.poll_snapshot() {
+                return result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn replaces_only_with_negotiated_extension_and_preserves_posix_attributes() {
+    let (fixture, pane) = start(1).await;
+    let remote = &fixture.remote;
+    for (path, mode) in [("/owned/run.sh", 0o750), ("/owned/config", 0o600)] {
+        remote.put(path, b"original");
+        remote.permissions.lock().unwrap().insert(path.into(), mode);
+        assert!(snapshot(&pane, path).await.baseline.is_none());
+        remote.posix.store(true, Ordering::SeqCst);
+        let baseline = snapshot(&pane, path).await.baseline.unwrap();
+        assert!(
+            pane.save_text("/owned/wrong", &baseline, "wrong".into())
+                .is_err()
+        );
+        let wire = "﻿中
+";
+        let save = pane.save_text(path, &baseline, wire.into()).unwrap();
+        assert_eq!(finished(&save).await, UploadState::Complete);
+        let after = remote.attrs(path).unwrap();
+        assert_eq!(after.permissions, Some(0o100000 | mode));
+        assert_eq!((after.uid, after.gid), (Some(1000), Some(100)));
+        assert_eq!(snapshot(&pane, path).await.text, wire);
+        let stale = pane
+            .save_text(path, &baseline, "never reuse old snapshot".into())
+            .unwrap();
+        assert!(matches!(finished(&stale).await, UploadState::Failed(e) if e.contains("已变化")));
+        remote.posix.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(remote.replacements.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn final_compare_catches_same_size_same_mtime_change_during_upload() {
+    let (fixture, pane) = start(1).await;
+    let remote = &fixture.remote;
+    remote.posix.store(true, Ordering::SeqCst);
+    let path = "/pause/config";
+    remote.put(path, b"base");
+    let baseline = snapshot(&pane, path).await.baseline.unwrap();
+    let save = pane.save_text(path, &baseline, "x".repeat(40_000)).unwrap();
+    remote.write.wait().await;
+    let before = remote.attrs(path).unwrap();
+    remote.put(path, b"racy");
+    let after = remote.attrs(path).unwrap();
+    assert_eq!((before.size, before.mtime), (after.size, after.mtime));
+    remote.write.release();
+    assert!(matches!(finished(&save).await, UploadState::Failed(e) if e.contains("已变化")));
+    assert_eq!(snapshot(&pane, path).await.text, "racy");
+    assert_eq!(remote.replacements.load(Ordering::SeqCst), 0);
+    assert_eq!(remote.files.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn permission_drift_unpreservable_owner_and_capability_change_never_publish() {
+    let (fixture, pane) = start(1).await;
+    let remote = &fixture.remote;
+    remote.posix.store(true, Ordering::SeqCst);
+    let path = "/owned/target";
+    remote.put(path, b"original");
+    let baseline = snapshot(&pane, path).await.baseline.unwrap();
+    remote
+        .permissions
+        .lock()
+        .unwrap()
+        .insert(path.into(), 0o600);
+    let save = pane.save_text(path, &baseline, "changed".into()).unwrap();
+    assert!(matches!(finished(&save).await, UploadState::Failed(e) if e.contains("已变化")));
+    let current = snapshot(&pane, path).await.baseline.unwrap();
+    remote.posix.store(false, Ordering::SeqCst);
+    let save = pane.save_text(path, &current, "changed".into()).unwrap();
+    assert!(matches!(finished(&save).await, UploadState::Failed(e) if e.contains("另存为")));
+    remote.posix.store(true, Ordering::SeqCst);
+    let other = "/owned/file-with-other-owner";
+    remote.put(other, b"other owner's original");
+    let baseline = snapshot(&pane, other).await.baseline.unwrap();
+    let save = pane.save_text(other, &baseline, "changed".into()).unwrap();
+    assert!(matches!(finished(&save).await, UploadState::Failed(e) if e.contains("属主")));
+    assert_eq!(snapshot(&pane, path).await.text, "original");
+    assert_eq!(snapshot(&pane, other).await.text, "other owner's original");
+    assert_eq!(remote.replacements.load(Ordering::SeqCst), 0);
+    assert_eq!(remote.files.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rejects_unsafe_shared_staging_directories() {
+    let (fixture, pane) = start(1).await;
+    let remote = &fixture.remote;
+    remote.posix.store(true, Ordering::SeqCst);
+    for path in ["/public-write/config", "/public-read/config"] {
+        remote.put(path, b"original");
+        if let Some(baseline) = snapshot(&pane, path).await.baseline {
+            let save = pane.save_text(path, &baseline, "changed".into()).unwrap();
+            assert!(matches!(finished(&save).await, UploadState::Failed(_)));
+        }
+        assert_eq!(snapshot(&pane, path).await.text, "original");
+    }
+    assert_eq!(remote.replacements.load(Ordering::SeqCst), 0);
+    assert_eq!(remote.files.lock().unwrap().len(), 2);
+    let group_writable = "/owned/group-writable";
+    remote.put(group_writable, b"original");
+    remote
+        .permissions
+        .lock()
+        .unwrap()
+        .insert(group_writable.into(), 0o660);
+    assert!(snapshot(&pane, group_writable).await.baseline.is_none());
+}
+
+#[tokio::test]
+async fn replaced_but_lost_ack_reports_unknown_without_resubmitting() {
+    let (fixture, mut pane) = start(1).await;
+    let remote = &fixture.remote;
+    remote.posix.store(true, Ordering::SeqCst);
+    let path = "/drop-replace/config";
+    remote.put(path, b"original");
+    let baseline = snapshot(&pane, path).await.baseline.unwrap();
+    let save = pane.save_text(path, &baseline, "submitted".into()).unwrap();
+    remote.publish.wait().await;
+    assert_eq!(save.state(), UploadState::Publishing);
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, Viewport::new(45, 13), |p| {
+        *p.status() == PaneStatus::Closed(None)
+    })
+    .await;
+    assert!(matches!(finished(&save).await, UploadState::Failed(e) if e.contains("核对")));
+    remote.publish.release();
+    assert_eq!(remote.replacements.load(Ordering::SeqCst), 1);
+    let files = remote.files.lock().unwrap();
+    assert_eq!(files[path], b"submitted");
+    assert_eq!(files.len(), 1);
 }

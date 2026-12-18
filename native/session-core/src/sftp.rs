@@ -1,14 +1,16 @@
 //! 每一代 SSH 连接独立持有 Files 队列。目录查询、文本读取和串行上传
 //! 与 PTY 共用已认证的连接，各用独立子通道，不执行 shell 命令。
 use std::{
+    ops::Deref,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use russh::{ChannelMsg, client};
 use russh_sftp::{
     client::{RawSftpSession as Sftp, error::Error},
-    protocol::{FileAttributes, OpenFlags, StatusCode},
+    protocol::{FileAttributes, OpenFlags, Packet, StatusCode},
 };
 use tokio::{
     fs::{self, File},
@@ -37,6 +39,9 @@ type Reply<T> = Result<T, String>;
 pub const TEXT_MAX_BYTES: usize = 1024 * 1024;
 const TEXT_LIMIT: &str = "文本超过 1 MiB，未打开或上传。";
 const TEXT_ENCODING: &str = "仅支持不含 NUL 的 UTF-8 文本。";
+const POSIX_RENAME: &str = "posix-rename@openssh.com";
+const NO_REPLACE: &str = "服务器未协商 POSIX 原子替换，请使用另存为。";
+const CONFLICT: &str = "远端原文件的内容或属性已变化，未覆盖；请先比较或另存为。";
 
 /// 每次刷新都使用新的返回通道。切换目录时丢弃旧任务即可取消旧列表。
 pub struct ListTask(Option<oneshot::Receiver<Reply<Listing>>>);
@@ -49,12 +54,77 @@ impl ListTask {
 
 /// 文件内容保留原始 BOM 和换行字节。丢弃任务会取消待处理的读取。
 pub struct TextTask {
-    response: Option<oneshot::Receiver<Reply<String>>>,
+    response: Option<oneshot::Receiver<Reply<TextImage>>>,
     stop: CancellationToken,
+    owner: Arc<()>,
+    path: String,
+}
+
+pub struct TextSnapshot {
+    pub text: String,
+    pub baseline: Option<TextBaseline>,
+}
+
+// 连接、路径、原始文本和可验证属性必须一同来自已完成的读取。
+#[derive(Clone)]
+pub struct TextBaseline {
+    owner: Arc<()>,
+    path: String,
+    text: Arc<str>,
+    metadata: TextMetadata,
+}
+
+struct TextImage {
+    text: String,
+    metadata: Option<TextMetadata>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextMetadata {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    size: u64,
+    mtime: u32,
+}
+
+impl TextMetadata {
+    fn from_attrs(attrs: &FileAttributes) -> Option<Self> {
+        let mode = attrs.permissions?;
+        if !attrs.file_type().is_file() || mode & 0o7022 != 0 {
+            return None;
+        }
+        Some(Self {
+            uid: attrs.uid?,
+            gid: attrs.gid?,
+            mode: mode & 0o777,
+            size: attrs.size?,
+            mtime: attrs.mtime?,
+        })
+    }
 }
 
 impl TextTask {
     pub fn poll(&mut self) -> Option<Reply<String>> {
+        self.poll_image()
+            .map(|result| result.map(|image| image.text))
+    }
+
+    pub fn poll_snapshot(&mut self) -> Option<Reply<TextSnapshot>> {
+        self.poll_image().map(|result| {
+            result.map(|image| TextSnapshot {
+                baseline: image.metadata.map(|metadata| TextBaseline {
+                    owner: self.owner.clone(),
+                    path: self.path.clone(),
+                    text: Arc::from(image.text.as_str()),
+                    metadata,
+                }),
+                text: image.text,
+            })
+        })
+    }
+
+    fn poll_image(&mut self) -> Option<Reply<TextImage>> {
         let closed = "SFTP 文本读取已中止。";
         if self.stop.is_cancelled() {
             return self.response.take().map(|_| Err(closed.into()));
@@ -142,20 +212,22 @@ struct Upload {
     source: UploadSource,
     directory: String,
     destination: String,
+    replacement: Option<TextBaseline>,
     state: watch::Sender<UploadState>,
     stop: CancellationToken,
 }
 
 pub(crate) struct Client {
+    owner: Arc<()>,
     lists: mpsc::Sender<ReadRequest<Listing>>,
-    texts: mpsc::Sender<ReadRequest<String>>,
+    texts: mpsc::Sender<ReadRequest<TextImage>>,
     uploads: mpsc::Sender<Upload>,
     stop: CancellationToken,
 }
 
 pub(crate) struct Worker {
     lists: mpsc::Receiver<ReadRequest<Listing>>,
-    texts: mpsc::Receiver<ReadRequest<String>>,
+    texts: mpsc::Receiver<ReadRequest<TextImage>>,
     uploads: mpsc::Receiver<Upload>,
     pub stop: CancellationToken,
 }
@@ -167,6 +239,7 @@ pub(crate) fn pair() -> (Client, Worker) {
     let stop = CancellationToken::new();
     (
         Client {
+            owner: Arc::new(()),
             lists: list_tx,
             texts: text_tx,
             uploads: upload_tx,
@@ -214,6 +287,8 @@ impl Client {
         Ok(TextTask {
             response: Some(response),
             stop: self.stop.clone(),
+            owner: self.owner.clone(),
+            path: path.into(),
         })
     }
 
@@ -227,13 +302,32 @@ impl Client {
             .filter(|name| valid_leaf(name))
             .ok_or("不支持该文件名。")?;
         let destination = child_path(directory, name);
-        self.enqueue(UploadSource::Local(local), directory, destination)
+        self.enqueue(UploadSource::Local(local), directory, destination, None)
     }
 
     pub fn save_text_as(&self, path: &str, text: String) -> Result<UploadTask, String> {
         let directory = remote_file_path(path).ok_or("请使用有效的远端绝对文件路径。")?;
         validate_text_bytes(text.as_bytes())?;
-        self.enqueue(UploadSource::Text(text), directory, path.into())
+        self.enqueue(UploadSource::Text(text), directory, path.into(), None)
+    }
+
+    pub fn save_text(
+        &self,
+        path: &str,
+        baseline: &TextBaseline,
+        text: String,
+    ) -> Result<UploadTask, String> {
+        if !Arc::ptr_eq(&self.owner, &baseline.owner) || baseline.path != path {
+            return Err("原连接或文件路径已变化，未覆盖。".into());
+        }
+        let directory = remote_file_path(path).ok_or("请使用有效的远端绝对文件路径。")?;
+        validate_text_bytes(text.as_bytes())?;
+        self.enqueue(
+            UploadSource::Text(text),
+            directory,
+            path.into(),
+            Some(baseline.clone()),
+        )
     }
 
     fn enqueue(
@@ -241,6 +335,7 @@ impl Client {
         source: UploadSource,
         directory: &str,
         destination: String,
+        replacement: Option<TextBaseline>,
     ) -> Result<UploadTask, String> {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
@@ -249,6 +344,7 @@ impl Client {
                 source,
                 directory: directory.into(),
                 destination,
+                replacement,
                 state,
                 stop: stop.clone(),
             })
@@ -296,7 +392,7 @@ async fn read_loop<H: client::Handler, T>(
     ssh: &client::Handle<H>,
     stop: &CancellationToken,
     mut requests: mpsc::Receiver<ReadRequest<T>>,
-    read: impl AsyncFn(&Sftp, &str) -> Reply<T>,
+    read: impl AsyncFn(&Negotiated, &str) -> Reply<T>,
     timeout_message: &str,
 ) {
     loop {
@@ -358,7 +454,20 @@ where
     app
 }
 
-async fn open<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Sftp, String> {
+struct Negotiated {
+    raw: Sftp,
+    posix_rename: bool,
+}
+
+impl Deref for Negotiated {
+    type Target = Sftp;
+
+    fn deref(&self) -> &Sftp {
+        &self.raw
+    }
+}
+
+async fn open<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Negotiated, String> {
     let mut channel = timeout(Duration::from_secs(10), ssh.channel_open_session())
         .await
         .map_err(|_| "打开 SFTP 通道超时。")?
@@ -386,7 +495,10 @@ async fn open<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Sftp, Strin
     if version.version != 3 {
         return Err("服务器未协商 SFTP v3。".into());
     }
-    Ok(sftp)
+    Ok(Negotiated {
+        raw: sftp,
+        posix_rename: version.extensions.get(POSIX_RENAME).map(String::as_str) == Some("1"),
+    })
 }
 
 // russh-sftp 2.4 以 U+FFFD 替代无效 UTF-8；即使是合法的同名字面字符也不猜测原始字节。
@@ -430,7 +542,7 @@ async fn canonicalize(sftp: &Sftp, directory: &str) -> Result<String, String> {
     Ok(files.into_iter().next().unwrap().filename)
 }
 
-async fn read_directory(sftp: &Sftp, directory: &str) -> Reply<Listing> {
+async fn read_directory(sftp: &Negotiated, directory: &str) -> Reply<Listing> {
     let path = canonicalize(sftp, directory).await?;
     let handle = sftp
         .opendir(&path)
@@ -524,7 +636,7 @@ fn check_directory(expected: &str, resolved: &str) -> Result<(), String> {
     }
 }
 
-async fn read_text(sftp: &Sftp, path: &str) -> Reply<String> {
+async fn read_text(sftp: &Negotiated, path: &str) -> Reply<TextImage> {
     let directory = remote_file_path(path).ok_or("请使用有效的远端绝对文件路径。")?;
     check_directory(directory, &canonicalize(sftp, directory).await?)?;
     let original = regular_path(sftp, path).await?;
@@ -538,9 +650,17 @@ async fn read_text(sftp: &Sftp, path: &str) -> Reply<String> {
         .close(handle)
         .await
         .map_err(|_| "远端未确认文件关闭。".to_owned());
-    let text = result?;
+    let mut image = result?;
     closed?;
-    Ok(text)
+    if let Some(metadata) = image.metadata
+        && (!sftp.posix_rename
+            || check_replace_directory(sftp, directory, metadata.mode)
+                .await
+                .is_err())
+    {
+        image.metadata = None;
+    }
+    Ok(image)
 }
 
 async fn read_open_text(
@@ -549,11 +669,12 @@ async fn read_open_text(
     directory: &str,
     path: &str,
     original: FileAttributes,
-) -> Reply<String> {
+) -> Reply<TextImage> {
     // SFTP v3 无原子 OPEN_NOFOLLOW。检查路径与句柄只能发现服务器可见的变化。
     let opened = regular_handle(sftp, handle).await?;
     check_text_revision(&original, &opened)?;
-    check_text_revision(&opened, &regular_path(sftp, path).await?)?;
+    let named_before = regular_path(sftp, path).await?;
+    check_text_revision(&opened, &named_before)?;
     let mut bytes = Vec::new();
     loop {
         // 达到上限还要请求 1 字节，防止把大文件前缀误当作全文。
@@ -569,14 +690,24 @@ async fn read_open_text(
             _ => return Err("读取远端文件失败。".into()),
         }
     }
-    check_text_revision(&opened, &regular_handle(sftp, handle).await?)?;
-    check_text_revision(&opened, &regular_path(sftp, path).await?)?;
+    let handle_after = regular_handle(sftp, handle).await?;
+    let named_after = regular_path(sftp, path).await?;
+    check_text_revision(&opened, &handle_after)?;
+    check_text_revision(&opened, &named_after)?;
     check_directory(directory, &canonicalize(sftp, directory).await?)?;
     if opened.size.is_some_and(|size| size != bytes.len() as u64) {
         return Err("读取期间远端文件已变化，请刷新。".into());
     }
     validate_text_bytes(&bytes)?;
-    String::from_utf8(bytes).map_err(|_| TEXT_ENCODING.into())
+    let metadata = TextMetadata::from_attrs(&opened).filter(|expected| {
+        [&original, &named_before, &handle_after, &named_after]
+            .iter()
+            .all(|attrs| TextMetadata::from_attrs(attrs) == Some(*expected))
+    });
+    Ok(TextImage {
+        text: String::from_utf8(bytes).map_err(|_| TEXT_ENCODING.to_owned())?,
+        metadata,
+    })
 }
 
 fn check_text_revision(a: &FileAttributes, b: &FileAttributes) -> Result<(), String> {
@@ -584,6 +715,22 @@ fn check_text_revision(a: &FileAttributes, b: &FileAttributes) -> Result<(), Str
         || a.mtime.zip(b.mtime).is_some_and(|(a, b)| a != b)
     {
         return Err("读取期间远端文件已变化，请刷新。".into());
+    }
+    Ok(())
+}
+
+async fn check_replace_directory(sftp: &Sftp, directory: &str, file_mode: u32) -> Reply<()> {
+    check_directory(directory, &canonicalize(sftp, directory).await?)?;
+    let attrs = sftp
+        .lstat(directory)
+        .await
+        .map_err(|_| "无法核对原文件所在目录，未覆盖。")?
+        .attrs;
+    if !attrs.file_type().is_dir() || attrs.permissions.is_none_or(|mode| mode & 0o022 != 0) {
+        return Err("所在目录权限无法核验或允许属组／其他用户写入，未覆盖。".into());
+    }
+    if file_mode & 0o077 != 0 && attrs.permissions.is_some_and(|mode| mode & 0o011 != 0) {
+        return Err("文件和目录权限可能暴露暂存内容，请使用另存为。".into());
     }
     Ok(())
 }
@@ -633,10 +780,71 @@ async fn vacant(sftp: &Sftp, destination: &str) -> Result<(), String> {
 }
 
 impl Upload {
+    async fn check_destination(&self, sftp: &Negotiated) -> Reply<()> {
+        let Some(baseline) = &self.replacement else {
+            return vacant(sftp, &self.destination).await;
+        };
+        if !sftp.posix_rename {
+            return Err(NO_REPLACE.into());
+        }
+        check_replace_directory(sftp, &self.directory, baseline.metadata.mode).await?;
+        let observed = timeout(Duration::from_secs(30), read_text(sftp, &self.destination))
+            .await
+            .map_err(|_| "原文件核对超时，未覆盖。")?
+            .map_err(|_| CONFLICT)?;
+        if observed.metadata != Some(baseline.metadata)
+            || observed.text.as_str() != baseline.text.as_ref()
+        {
+            return Err(CONFLICT.into());
+        }
+        Ok(())
+    }
+
+    async fn verify_temp(
+        &self,
+        sftp: &Sftp,
+        handle: &str,
+        total: u64,
+    ) -> Reply<Option<TextMetadata>> {
+        let Some(baseline) = &self.replacement else {
+            return Ok(None);
+        };
+        let wanted = baseline.metadata;
+        let check = |attrs: &FileAttributes| {
+            attrs.file_type().is_file()
+                && attrs.uid == Some(wanted.uid)
+                && attrs.gid == Some(wanted.gid)
+                && attrs.size == Some(total)
+        };
+        let original = regular_handle(sftp, handle).await?;
+        if !check(&original) {
+            return Err("无法保留原文件的属主或属组，或临时文件长度不符；未覆盖。".into());
+        }
+        let applied = if original.permissions.map(|mode| mode & 0o7777) != Some(wanted.mode) {
+            check_replace_directory(sftp, &self.directory, wanted.mode).await?;
+            let attrs = FileAttributes {
+                permissions: Some(wanted.mode),
+                ..Default::default()
+            };
+            sftp.fsetstat(handle, attrs)
+                .await
+                .map_err(|_| "无法保留原文件的权限，未覆盖。")?;
+            regular_handle(sftp, handle).await?
+        } else {
+            original
+        };
+        if !check(&applied) || applied.permissions.map(|mode| mode & 0o7777) != Some(wanted.mode) {
+            return Err("服务器未保留所需权限或属性，未覆盖。".into());
+        }
+        TextMetadata::from_attrs(&applied)
+            .map(Some)
+            .ok_or_else(|| "临时文件缺少可核验属性，未覆盖。".into())
+    }
+
     async fn prepare<H: client::Handler>(
         &self,
         ssh: &client::Handle<H>,
-    ) -> Result<(Sftp, Box<dyn AsyncRead + Unpin + Send + '_>, u64), String> {
+    ) -> Result<(Negotiated, Box<dyn AsyncRead + Unpin + Send + '_>, u64), String> {
         let (reader, total): (Box<dyn AsyncRead + Unpin + Send>, _) = match &self.source {
             UploadSource::Local(local) => {
                 let (file, total) = source(local).await?;
@@ -652,7 +860,7 @@ impl Upload {
             &self.directory,
             &canonicalize(&sftp, &self.directory).await?,
         )?;
-        vacant(&sftp, &self.destination).await?;
+        self.check_destination(&sftp).await?;
         Ok((sftp, reader, total))
     }
 
@@ -687,18 +895,27 @@ impl Upload {
         };
         let copied = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => Ok(()),
-            result = self.copy(&sftp, &mut file, &handle, total) => result,
+            _ = self.stop.cancelled() => Ok(None),
+            result = async {
+                self.copy(&sftp, &mut file, &handle, total).await?;
+                self.verify_temp(&sftp, &handle, total).await
+            } => result,
         };
         let closed = sftp
             .close(handle)
             .await
             .map_err(|_| "远端未确认文件关闭。".to_owned());
-        let result = match copied.and(closed) {
-            Err(reason) => Failed(reason),
-            Ok(_) if self.stop.is_cancelled() => Cancelled,
-            Ok(_) => self.publish(&sftp, &temp).await,
+        let (result, keep_temp) = match copied.and_then(|temporary| closed.map(|_| temporary)) {
+            Err(reason) => (Failed(reason), false),
+            Ok(_) if self.stop.is_cancelled() => (Cancelled, false),
+            Ok(temporary) => self.publish(&sftp, &temp, temporary).await,
         };
+        if keep_temp && self.replacement.is_some() {
+            return match result {
+                Failed(reason) => Failed(format!("{reason} 请核对临时路径（若仍存在）：{temp}")),
+                state => state,
+            };
+        }
         if result != Complete && sftp.remove(&temp).await.is_err() {
             return Failed(format!(
                 "{} 请检查临时文件：{temp}",
@@ -754,19 +971,89 @@ impl Upload {
         })
     }
 
-    async fn publish(&self, sftp: &Sftp, temp: &str) -> UploadState {
+    async fn publish(
+        &self,
+        sftp: &Negotiated,
+        temp: &str,
+        temporary: Option<TextMetadata>,
+    ) -> (UploadState, bool) {
         use UploadState::*;
-        if let Err(reason) = vacant(sftp, &self.destination).await {
-            return Failed(reason);
+        // 核对与 rename 之间仍有竞争窗口；协议没有条件替换。
+        if let Err(reason) = self.check_destination(sftp).await {
+            return (Failed(reason), false);
+        }
+        if self.replacement.is_some() {
+            let named = regular_path(sftp, temp)
+                .await
+                .ok()
+                .and_then(|attrs| TextMetadata::from_attrs(&attrs));
+            if temporary.is_none() || temporary != named {
+                return (Failed("无法确认远端临时文件仍匹配，未覆盖。".into()), true);
+            }
         }
         if !self.enter(Publishing) {
-            return Cancelled;
+            return (Cancelled, false);
+        }
+        if self.replacement.is_some() {
+            return match sftp
+                .extended(POSIX_RENAME, rename_payload(temp, &self.destination))
+                .await
+            {
+                Ok(Packet::Status(status)) if status.status_code == StatusCode::Ok => {
+                    (Complete, false)
+                }
+                Ok(Packet::Status(_)) => (Failed("服务器拒绝原子替换，未覆盖。".into()), false),
+                _ => (Failed(UNKNOWN.into()), true),
+            };
         }
         // 使用 v3 标准 RENAME 的同名拒绝语义，不用允许覆盖的 posix-rename 扩展。
         match sftp.rename(temp, &self.destination).await {
-            Ok(_) => Complete,
-            Err(Error::Status(_)) => Failed("发布失败，请检查权限或同名冲突。".into()),
-            Err(_) => Failed(UNKNOWN.into()),
+            Ok(_) => (Complete, false),
+            Err(Error::Status(_)) => (Failed("发布失败，请检查权限或同名冲突。".into()), false),
+            Err(_) => (Failed(UNKNOWN.into()), true),
         }
+    }
+}
+
+fn rename_payload(from: &str, to: &str) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for path in [from, to] {
+        payload.extend_from_slice(&(path.len() as u32).to_be_bytes());
+        payload.extend_from_slice(path.as_bytes());
+    }
+    payload
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::{TextMetadata, rename_payload};
+    use russh_sftp::protocol::FileAttributes;
+
+    #[test]
+    fn replacement_metadata_rejects_links_special_modes_shared_writes_and_missing_attrs() {
+        let mut attrs = FileAttributes {
+            permissions: Some(0o100644),
+            uid: Some(1000),
+            gid: Some(100),
+            size: Some(10),
+            mtime: Some(100),
+            ..Default::default()
+        };
+        assert!(TextMetadata::from_attrs(&attrs).is_some());
+        for mode in [0o120644, 0o104644, 0o102644, 0o101644, 0o100664, 0o100646] {
+            attrs.permissions = Some(mode);
+            assert!(TextMetadata::from_attrs(&attrs).is_none(), "mode {mode:o}");
+        }
+        attrs.permissions = Some(0o100600);
+        attrs.gid = None;
+        assert!(TextMetadata::from_attrs(&attrs).is_none());
+    }
+
+    #[test]
+    fn posix_rename_payload_uses_two_ssh_strings_with_utf8_byte_lengths() {
+        assert_eq!(
+            rename_payload("/a", "/中文"),
+            b"\0\0\0\x02/a\0\0\0\x07/\xe4\xb8\xad\xe6\x96\x87"
+        );
     }
 }

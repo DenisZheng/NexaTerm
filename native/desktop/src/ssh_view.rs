@@ -188,6 +188,15 @@ impl SshView {
         self.session.read_text(path)
     }
 
+    pub(crate) fn save_text(
+        &self,
+        path: &str,
+        baseline: &session_core::sftp::TextBaseline,
+        text: String,
+    ) -> Result<session_core::sftp::UploadTask, String> {
+        self.session.save_text(path, baseline, text)
+    }
+
     pub(crate) fn save_text_as(
         &self,
         path: &str,
