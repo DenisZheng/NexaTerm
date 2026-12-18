@@ -1,5 +1,5 @@
-//! 每一代 SSH 连接独立持有 Files 队列。列表可被替换，上传串行推进，
-//! 两者与 PTY 共用已认证的连接，均不执行 shell 命令。
+//! 每一代 SSH 连接独立持有 Files 队列。目录查询、文本读取和串行上传
+//! 与 PTY 共用已认证的连接，各用独立子通道，不执行 shell 命令。
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -33,21 +33,47 @@ pub struct Listing {
     pub skipped: usize,
 }
 
-type Reply = Result<Listing, String>;
+type Reply<T> = Result<T, String>;
+pub const TEXT_MAX_BYTES: usize = 1024 * 1024;
+const TEXT_LIMIT: &str = "文本超过 1 MiB，未打开或上传。";
+const TEXT_ENCODING: &str = "仅支持不含 NUL 的 UTF-8 文本。";
 
 /// 每次刷新都使用新的返回通道。切换目录时丢弃旧任务即可取消旧列表。
-pub struct ListTask(Option<oneshot::Receiver<Reply>>);
+pub struct ListTask(Option<oneshot::Receiver<Reply<Listing>>>);
 
 impl ListTask {
-    pub fn poll(&mut self) -> Option<Reply> {
-        let result = match self.0.as_mut()?.try_recv() {
-            Ok(result) => result,
-            Err(oneshot::error::TryRecvError::Empty) => return None,
-            Err(oneshot::error::TryRecvError::Closed) => Err("SFTP 列表请求已中止。".into()),
-        };
-        self.0 = None;
-        Some(result)
+    pub fn poll(&mut self) -> Option<Reply<Listing>> {
+        poll_response(&mut self.0, "SFTP 列表请求已中止。")
     }
+}
+
+/// 文件内容保留原始 BOM 和换行字节。丢弃任务会取消待处理的读取。
+pub struct TextTask {
+    response: Option<oneshot::Receiver<Reply<String>>>,
+    stop: CancellationToken,
+}
+
+impl TextTask {
+    pub fn poll(&mut self) -> Option<Reply<String>> {
+        let closed = "SFTP 文本读取已中止。";
+        if self.stop.is_cancelled() {
+            return self.response.take().map(|_| Err(closed.into()));
+        }
+        poll_response(&mut self.response, closed)
+    }
+}
+
+fn poll_response<T>(
+    response: &mut Option<oneshot::Receiver<Reply<T>>>,
+    closed: &str,
+) -> Option<Reply<T>> {
+    let result = match response.as_mut()?.try_recv() {
+        Ok(result) => result,
+        Err(oneshot::error::TryRecvError::Empty) => return None,
+        Err(oneshot::error::TryRecvError::Closed) => Err(closed.into()),
+    };
+    *response = None;
+    Some(result)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,13 +128,18 @@ impl Drop for UploadTask {
     }
 }
 
-struct List {
+struct ReadRequest<T> {
     path: String,
-    reply: oneshot::Sender<Reply>,
+    reply: oneshot::Sender<Reply<T>>,
+}
+
+enum UploadSource {
+    Local(PathBuf),
+    Text(String),
 }
 
 struct Upload {
-    local: PathBuf,
+    source: UploadSource,
     directory: String,
     destination: String,
     state: watch::Sender<UploadState>,
@@ -116,29 +147,34 @@ struct Upload {
 }
 
 pub(crate) struct Client {
-    lists: mpsc::Sender<List>,
+    lists: mpsc::Sender<ReadRequest<Listing>>,
+    texts: mpsc::Sender<ReadRequest<String>>,
     uploads: mpsc::Sender<Upload>,
     stop: CancellationToken,
 }
 
 pub(crate) struct Worker {
-    lists: mpsc::Receiver<List>,
+    lists: mpsc::Receiver<ReadRequest<Listing>>,
+    texts: mpsc::Receiver<ReadRequest<String>>,
     uploads: mpsc::Receiver<Upload>,
     pub stop: CancellationToken,
 }
 
 pub(crate) fn pair() -> (Client, Worker) {
     let (list_tx, lists) = mpsc::channel(8);
+    let (text_tx, texts) = mpsc::channel(2);
     let (upload_tx, uploads) = mpsc::channel(32);
     let stop = CancellationToken::new();
     (
         Client {
             lists: list_tx,
+            texts: text_tx,
             uploads: upload_tx,
             stop: stop.clone(),
         },
         Worker {
             lists,
+            texts,
             uploads,
             stop,
         },
@@ -156,12 +192,29 @@ impl Client {
         }
         let (reply, response) = oneshot::channel();
         self.lists
-            .try_send(List {
+            .try_send(ReadRequest {
                 path: path.into(),
                 reply,
             })
             .map_err(|_| "列表请求繁忙或连接已结束，请刷新。")?;
         Ok(ListTask(Some(response)))
+    }
+
+    pub fn read_text(&self, path: &str) -> Result<TextTask, String> {
+        if remote_file_path(path).is_none() {
+            return Err("请使用有效的远端绝对文件路径。".into());
+        }
+        let (reply, response) = oneshot::channel();
+        self.texts
+            .try_send(ReadRequest {
+                path: path.into(),
+                reply,
+            })
+            .map_err(|_| "文本读取繁忙或连接已结束，请重试。")?;
+        Ok(TextTask {
+            response: Some(response),
+            stop: self.stop.clone(),
+        })
     }
 
     pub fn upload(&self, local: PathBuf, directory: &str) -> Result<UploadTask, String> {
@@ -174,11 +227,26 @@ impl Client {
             .filter(|name| valid_leaf(name))
             .ok_or("不支持该文件名。")?;
         let destination = child_path(directory, name);
+        self.enqueue(UploadSource::Local(local), directory, destination)
+    }
+
+    pub fn save_text_as(&self, path: &str, text: String) -> Result<UploadTask, String> {
+        let directory = remote_file_path(path).ok_or("请使用有效的远端绝对文件路径。")?;
+        validate_text_bytes(text.as_bytes())?;
+        self.enqueue(UploadSource::Text(text), directory, path.into())
+    }
+
+    fn enqueue(
+        &self,
+        source: UploadSource,
+        directory: &str,
+        destination: String,
+    ) -> Result<UploadTask, String> {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
         self.uploads
             .try_send(Upload {
-                local,
+                source,
                 directory: directory.into(),
                 destination,
                 state,
@@ -201,36 +269,13 @@ impl Drop for Client {
 impl Worker {
     pub async fn run<H: client::Handler>(self, ssh: &client::Handle<H>) {
         let Self {
-            mut lists,
+            lists,
+            texts,
             mut uploads,
             stop,
         } = self;
-        let list_loop = async {
-            loop {
-                let Some(mut request) = (tokio::select! {
-                    _ = stop.cancelled() => None,
-                    request = lists.recv() => request,
-                }) else {
-                    break;
-                };
-                if request.reply.is_closed() {
-                    continue;
-                }
-                // russh 在 into_stream 前不会自动关闭通道。先收完开通应答，
-                // 避免快速连续刷新时遗留无人接收的 SSH 会话。
-                let result = match open(ssh).await {
-                    Err(reason) => Err(reason),
-                    Ok(sftp) => tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break,
-                        _ = request.reply.closed() => continue,
-                        result = timeout(Duration::from_secs(30), read_directory(&sftp, request.path)) =>
-                            result.unwrap_or_else(|_| Err("读取目录超时，请重试。".into())),
-                    },
-                };
-                let _ = request.reply.send(result);
-            }
-        };
+        let list_loop = read_loop(ssh, &stop, lists, read_directory, "读取目录超时，请重试。");
+        let text_loop = read_loop(ssh, &stop, texts, read_text, "读取文本超时，请重试。");
         let upload_loop = async {
             loop {
                 let Some(job) = (tokio::select! {
@@ -243,7 +288,41 @@ impl Worker {
                 job.state.send_replace(result);
             }
         };
-        tokio::join!(list_loop, upload_loop);
+        tokio::join!(list_loop, text_loop, upload_loop);
+    }
+}
+
+async fn read_loop<H: client::Handler, T>(
+    ssh: &client::Handle<H>,
+    stop: &CancellationToken,
+    mut requests: mpsc::Receiver<ReadRequest<T>>,
+    read: impl AsyncFn(&Sftp, &str) -> Reply<T>,
+    timeout_message: &str,
+) {
+    loop {
+        let Some(mut request) = (tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            request = requests.recv() => request,
+        }) else {
+            break;
+        };
+        if request.reply.is_closed() {
+            continue;
+        }
+        // russh 在 into_stream 前不会自动关闭通道。先收完开通应答，
+        // 避免快速连续读取时遗留无人接收的 SSH 会话。
+        let result = match open(ssh).await {
+            Err(reason) => Err(reason),
+            Ok(sftp) => tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                _ = request.reply.closed() => continue,
+                result = timeout(Duration::from_secs(30), read(&sftp, &request.path)) =>
+                    result.unwrap_or_else(|_| Err(timeout_message.into())),
+            },
+        };
+        let _ = request.reply.send(result);
     }
 }
 
@@ -330,6 +409,15 @@ fn child_path(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
+fn remote_file_path(path: &str) -> Option<&str> {
+    let (parent, name) = path.rsplit_once('/')?;
+    (canonical_path(path) && valid_leaf(name)).then_some(if parent.is_empty() {
+        "/"
+    } else {
+        parent
+    })
+}
+
 async fn canonicalize(sftp: &Sftp, directory: &str) -> Result<String, String> {
     let files = sftp
         .realpath(directory)
@@ -342,8 +430,8 @@ async fn canonicalize(sftp: &Sftp, directory: &str) -> Result<String, String> {
     Ok(files.into_iter().next().unwrap().filename)
 }
 
-async fn read_directory(sftp: &Sftp, directory: String) -> Reply {
-    let path = canonicalize(sftp, &directory).await?;
+async fn read_directory(sftp: &Sftp, directory: &str) -> Reply<Listing> {
+    let path = canonicalize(sftp, directory).await?;
     let handle = sftp
         .opendir(&path)
         .await
@@ -389,6 +477,115 @@ async fn read_directory(sftp: &Sftp, directory: String) -> Reply {
         entries,
         skipped,
     })
+}
+
+fn validate_text_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > TEXT_MAX_BYTES {
+        Err(TEXT_LIMIT.into())
+    } else if bytes.contains(&0) {
+        Err(TEXT_ENCODING.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn regular_text_file(attrs: FileAttributes) -> Result<FileAttributes, String> {
+    // 不用 is_regular() 位包含判断，S_IFLNK/S_IFSOCK 与 S_IFREG 有重叠位。
+    if !attrs.file_type().is_file() {
+        return Err("仅支持服务器可识别的普通文件，不能读取目录、链接或设备。".into());
+    }
+    if attrs.size.is_some_and(|size| size > TEXT_MAX_BYTES as u64) {
+        return Err(TEXT_LIMIT.into());
+    }
+    Ok(attrs)
+}
+
+async fn regular_path(sftp: &Sftp, path: &str) -> Result<FileAttributes, String> {
+    let attrs = sftp
+        .lstat(path)
+        .await
+        .map_err(|_| "无法读取远端文件属性。")?;
+    regular_text_file(attrs.attrs)
+}
+
+async fn regular_handle(sftp: &Sftp, handle: &str) -> Result<FileAttributes, String> {
+    let attrs = sftp
+        .fstat(handle)
+        .await
+        .map_err(|_| "无法核对已打开的文件属性。")?;
+    regular_text_file(attrs.attrs)
+}
+
+fn check_directory(expected: &str, resolved: &str) -> Result<(), String> {
+    if expected != resolved {
+        Err("目标目录已变化，请刷新后重试。".into())
+    } else {
+        Ok(())
+    }
+}
+
+async fn read_text(sftp: &Sftp, path: &str) -> Reply<String> {
+    let directory = remote_file_path(path).ok_or("请使用有效的远端绝对文件路径。")?;
+    check_directory(directory, &canonicalize(sftp, directory).await?)?;
+    let original = regular_path(sftp, path).await?;
+    let handle = sftp
+        .open(path, OpenFlags::READ, FileAttributes::default())
+        .await
+        .map_err(|_| "无法打开远端文件。")?
+        .handle;
+    let result = read_open_text(sftp, &handle, directory, path, original).await;
+    let closed = sftp
+        .close(handle)
+        .await
+        .map_err(|_| "远端未确认文件关闭。".to_owned());
+    let text = result?;
+    closed?;
+    Ok(text)
+}
+
+async fn read_open_text(
+    sftp: &Sftp,
+    handle: &str,
+    directory: &str,
+    path: &str,
+    original: FileAttributes,
+) -> Reply<String> {
+    // SFTP v3 无原子 OPEN_NOFOLLOW。检查路径与句柄只能发现服务器可见的变化。
+    let opened = regular_handle(sftp, handle).await?;
+    check_text_revision(&original, &opened)?;
+    check_text_revision(&opened, &regular_path(sftp, path).await?)?;
+    let mut bytes = Vec::new();
+    loop {
+        // 达到上限还要请求 1 字节，防止把大文件前缀误当作全文。
+        let count = (TEXT_MAX_BYTES - bytes.len() + 1).min(32 * 1024);
+        match sftp.read(handle, bytes.len() as u64, count as u32).await {
+            Ok(chunk) if !chunk.data.is_empty() && chunk.data.len() <= count => {
+                if bytes.len() + chunk.data.len() > TEXT_MAX_BYTES {
+                    return Err(TEXT_LIMIT.into());
+                }
+                bytes.extend(chunk.data);
+            }
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
+            _ => return Err("读取远端文件失败。".into()),
+        }
+    }
+    check_text_revision(&opened, &regular_handle(sftp, handle).await?)?;
+    check_text_revision(&opened, &regular_path(sftp, path).await?)?;
+    check_directory(directory, &canonicalize(sftp, directory).await?)?;
+    if opened.size.is_some_and(|size| size != bytes.len() as u64) {
+        return Err("读取期间远端文件已变化，请刷新。".into());
+    }
+    validate_text_bytes(&bytes)?;
+    String::from_utf8(bytes).map_err(|_| TEXT_ENCODING.into())
+}
+
+fn check_text_revision(a: &FileAttributes, b: &FileAttributes) -> Result<(), String> {
+    if a.size.zip(b.size).is_some_and(|(a, b)| a != b)
+        || a.mtime.zip(b.mtime).is_some_and(|(a, b)| a != b)
+    {
+        return Err("读取期间远端文件已变化，请刷新。".into());
+    }
+    Ok(())
 }
 
 async fn source(path: &Path) -> Result<(File, u64), String> {
@@ -439,14 +636,24 @@ impl Upload {
     async fn prepare<H: client::Handler>(
         &self,
         ssh: &client::Handle<H>,
-    ) -> Result<(Sftp, File, u64), String> {
-        let (file, total) = source(&self.local).await?;
+    ) -> Result<(Sftp, Box<dyn AsyncRead + Unpin + Send + '_>, u64), String> {
+        let (reader, total): (Box<dyn AsyncRead + Unpin + Send>, _) = match &self.source {
+            UploadSource::Local(local) => {
+                let (file, total) = source(local).await?;
+                (Box::new(file), total)
+            }
+            UploadSource::Text(text) => (
+                Box::new(std::io::Cursor::new(text.as_bytes())),
+                text.len() as u64,
+            ),
+        };
         let sftp = open(ssh).await?;
-        if canonicalize(&sftp, &self.directory).await? != self.directory {
-            return Err("目标目录已变化，请刷新后重试。".into());
-        }
+        check_directory(
+            &self.directory,
+            &canonicalize(&sftp, &self.directory).await?,
+        )?;
         vacant(&sftp, &self.destination).await?;
-        Ok((sftp, file, total))
+        Ok((sftp, reader, total))
     }
 
     async fn run<H: client::Handler>(&self, ssh: &client::Handle<H>) -> UploadState {
@@ -507,7 +714,7 @@ impl Upload {
     async fn copy(
         &self,
         sftp: &Sftp,
-        file: &mut File,
+        file: &mut (impl AsyncRead + Unpin),
         handle: &str,
         total: u64,
     ) -> Result<(), String> {

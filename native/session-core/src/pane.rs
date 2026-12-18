@@ -79,6 +79,20 @@ impl PaneSession {
         self.files()?.list(path)
     }
 
+    /// 路径来自本窗格的列表。调用方按连接代次校验迟到的结果。
+    pub fn read_text(&self, path: &str) -> Result<crate::sftp::TextTask, String> {
+        self.files()?.read_text(path)
+    }
+
+    /// 只创建新文件；目标已存在时沿用上传的拒绝覆盖语义。
+    pub fn save_text_as(
+        &self,
+        path: &str,
+        text: String,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.save_text_as(path, text)
+    }
+
     pub fn upload(
         &self,
         local: std::path::PathBuf,

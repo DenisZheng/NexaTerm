@@ -11,6 +11,7 @@ mod ssh_ime;
 mod ssh_selection;
 mod ssh_view;
 mod workspace;
+mod workspace_editor;
 mod workspace_files;
 mod workspace_profiles;
 use ssh_view::Launch;

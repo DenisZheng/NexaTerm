@@ -14,7 +14,8 @@ use session_core::{Target, profiles::ProfileStore};
 use crate::{
     split_view::SplitView,
     ssh_view::{Launch, SshView},
-    workspace_files::{FileState, Transfer},
+    workspace_editor::Document,
+    workspace_files::{FileState, PendingEditor, Transfer},
     workspace_profiles::Profiles,
 };
 
@@ -28,6 +29,10 @@ pub(crate) struct Workspace {
     pub(crate) transfers: Vec<Transfer>,
     pub(crate) next_transfer: usize,
     pub(crate) files_context: u64,
+    pub(crate) documents: HashMap<EntityId, Entity<Document>>,
+    pub(crate) shown_editor: Option<EntityId>,
+    pub(crate) pending_editor: Option<PendingEditor>,
+    close_notice: Option<Close>,
     closing: Option<Close>,
     closing_wait: bool,
 }
@@ -35,6 +40,7 @@ pub(crate) struct Workspace {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Close {
     Tab(EntityId),
+    Editor(EntityId),
     Window,
 }
 
@@ -79,6 +85,10 @@ impl Workspace {
             transfers: Vec::new(),
             next_transfer: 0,
             files_context: 0,
+            documents: HashMap::new(),
+            shown_editor: None,
+            pending_editor: None,
+            close_notice: None,
             closing: None,
             closing_wait: false,
         };
@@ -109,7 +119,13 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(100)).await;
-                if this.update(cx, Self::poll_files).is_err() {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.poll_files(cx);
+                        this.poll_editors(window, cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -122,14 +138,7 @@ impl Workspace {
                     if this.closing.is_some() {
                         return false;
                     }
-                    if this.transfers.iter().any(|transfer| !transfer.finished()) {
-                        this.closing = Some(Close::Window);
-                        this.files_context += 1;
-                        cx.notify();
-                        false
-                    } else {
-                        true
-                    }
+                    this.guard_close(Close::Window, cx)
                 })
                 .unwrap_or(true)
         });
@@ -188,6 +197,7 @@ impl Workspace {
         }
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
+        self.shown_editor = None;
         self.files_context += 1;
         self.show_files = false;
         cx.notify();
@@ -224,10 +234,50 @@ impl Workspace {
     fn switch(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab != Some(id) {
             self.files_context += 1;
+            self.shown_editor = None;
         }
         self.active_tab = Some(id);
+        if let Some(editor) = self
+            .shown_editor
+            .and_then(|owner| self.documents.get(&owner))
+        {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        } else if let Some(pane) = self.active_pane() {
+            pane.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn show_editor(
+        &mut self,
+        owner: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing.is_none()
+            && self
+                .active_pane()
+                .is_some_and(|pane| pane.entity_id() == owner)
+            && let Some(editor) = self.documents.get(&owner)
+        {
+            self.shown_editor = Some(owner);
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn hide_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown_editor = None;
         if let Some(pane) = self.active_pane() {
             pane.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_editor(&mut self, owner: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        self.documents.remove(&owner);
+        if self.shown_editor == Some(owner) {
+            self.hide_editor(window, cx);
         }
         cx.notify();
     }
@@ -240,6 +290,10 @@ impl Workspace {
         for pane in &tab.panes {
             let owner = pane.entity_id();
             self.files.remove(&owner);
+            self.documents.remove(&owner);
+            if self.shown_editor == Some(owner) {
+                self.shown_editor = None;
+            }
             for transfer in self
                 .transfers
                 .iter_mut()
@@ -259,28 +313,51 @@ impl Workspace {
         cx.notify();
     }
 
-    fn request_close(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closing.is_some() {
-            return;
+    fn close_owners(&self, target: Close) -> Vec<EntityId> {
+        match target {
+            Close::Tab(id) => self
+                .tabs
+                .iter()
+                .find(|tab| tab.id() == id)
+                .map(|tab| tab.panes.iter().map(Entity::entity_id).collect())
+                .unwrap_or_default(),
+            Close::Editor(owner) => vec![owner],
+            Close::Window => self.panes().iter().map(Entity::entity_id).collect(),
         }
-        let busy = self
-            .tabs
-            .iter()
-            .find(|tab| tab.id() == id)
-            .is_some_and(|tab| {
-                self.transfers.iter().any(|transfer| {
-                    !transfer.finished()
-                        && tab
-                            .panes
-                            .iter()
-                            .any(|pane| pane.entity_id() == transfer.owner)
-                })
-            });
-        if busy {
-            self.closing = Some(Close::Tab(id));
+    }
+
+    fn close_state(&self, target: Close, cx: &App) -> (bool, bool, bool) {
+        let owners = self.close_owners(target);
+        let mut saving = false;
+        let mut dirty = false;
+        for document in owners.iter().filter_map(|owner| self.documents.get(owner)) {
+            saving |= document.read(cx).saving();
+            dirty |= document.read(cx).dirty(cx);
+        }
+        let uploads = !matches!(target, Close::Editor(_))
+            && self
+                .transfers
+                .iter()
+                .any(|t| owners.contains(&t.owner) && !t.finished());
+        (saving, dirty, uploads)
+    }
+
+    fn guard_close(&mut self, target: Close, cx: &mut Context<Self>) -> bool {
+        if self.closing.is_some() {
+            return false;
+        }
+        let (saving, dirty, uploads) = self.close_state(target, cx);
+        self.close_notice = saving.then_some(target);
+        if !saving && (dirty || uploads) {
+            self.closing = Some(target);
             self.files_context += 1;
-            cx.notify();
-        } else {
+        }
+        cx.notify();
+        !(saving || dirty || uploads)
+    }
+
+    fn request_close(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.guard_close(Close::Tab(id), cx) {
             self.close_tab(id, window, cx);
         }
     }
@@ -292,15 +369,26 @@ impl Workspace {
         if self.closing_wait {
             return;
         }
-        let owners: Vec<_> = match target {
-            Close::Tab(id) => self
-                .tabs
-                .iter()
-                .find(|tab| tab.id() == id)
-                .map(|tab| tab.panes.iter().map(Entity::entity_id).collect())
-                .unwrap_or_default(),
-            Close::Window => self.panes().iter().map(Entity::entity_id).collect(),
-        };
+        if self.close_state(target, cx).0 {
+            self.close_notice = Some(target);
+            self.closing = None;
+            cx.notify();
+            return;
+        }
+        if let Close::Editor(owner) = target {
+            self.closing = None;
+            self.close_editor(owner, window, cx);
+            return;
+        }
+        let owners = self.close_owners(target);
+        let drafts: Vec<_> = owners
+            .iter()
+            .filter_map(|owner| {
+                self.documents
+                    .get(owner)
+                    .map(|editor| (editor.clone(), editor.read(cx).buffer(cx)))
+            })
+            .collect();
         for transfer in self
             .transfers
             .iter_mut()
@@ -318,16 +406,31 @@ impl Workspace {
                         if this.closing != Some(target) {
                             return true;
                         }
+                        if this.close_state(target, cx).0 {
+                            this.closing = None;
+                            this.closing_wait = false;
+                            this.close_notice = Some(target);
+                            cx.notify();
+                            return true;
+                        }
                         if this.transfers.iter().any(|transfer| {
                             owners.contains(&transfer.owner) && !transfer.finished()
                         }) {
                             return false;
                         }
-                        this.closing = None;
                         this.closing_wait = false;
+                        // 输入法结束等迟到修改仍需用户确认，不能默默丢弃。
+                        if drafts.iter().any(|(editor, acknowledged)| {
+                            editor.read(cx).buffer(cx) != *acknowledged
+                        }) {
+                            cx.notify();
+                            return true;
+                        }
+                        this.closing = None;
                         match target {
                             Close::Tab(id) => this.close_tab(id, window, cx),
                             Close::Window => window.remove_window(),
+                            Close::Editor(_) => unreachable!(),
                         }
                         true
                     });
@@ -438,6 +541,7 @@ impl Render for Workspace {
         let confirm = self.closing.map(|close| {
             let destination = match close {
                 Close::Window => "整个窗口".to_owned(),
+                Close::Editor(_) => "编辑器".to_owned(),
                 Close::Tab(id) => self
                     .tabs
                     .iter()
@@ -445,6 +549,7 @@ impl Render for Workspace {
                     .map(|tab| tab.title.clone())
                     .unwrap_or_else(|| "指定标签".into()),
             };
+            let (_, dirty, uploads) = self.close_state(close, cx);
             div()
                 .flex()
                 .items_center()
@@ -455,12 +560,23 @@ impl Render for Workspace {
                 .child(if self.closing_wait {
                     format!("{destination}：正在收尾上传…")
                 } else {
-                    format!("{destination}有未结束的上传。确认取消并关闭？")
+                    let affected = match (dirty, uploads) {
+                        (true, true) => "有未保存修改和未结束上传",
+                        (true, false) => "有未保存修改",
+                        (false, true) => "有未结束上传",
+                        _ => "仍待确认关闭",
+                    };
+                    format!("{destination}：{affected}。")
                 })
                 .when(!self.closing_wait, |row| {
                     row.child(
                         Button::new("close-confirm")
-                            .label("取消上传并关闭")
+                            .label(match (dirty, uploads) {
+                                (true, true) => "放弃修改、取消上传并关闭",
+                                (true, false) => "放弃修改并关闭",
+                                (false, true) => "取消上传并关闭",
+                                _ => "关闭",
+                            })
                             .small()
                             .on_click(cx.listener(Self::confirm_close)),
                     )
@@ -476,6 +592,66 @@ impl Render for Workspace {
                     )
                 })
         });
+        let saving_notice = self
+            .close_notice
+            .is_some_and(|target| self.close_state(target, cx).0);
+        let content = self
+            .shown_editor
+            .and_then(|owner| self.documents.get(&owner).map(|view| (owner, view)))
+            .map(|(owner, view)| {
+                if self.closing_wait
+                    && self
+                        .closing
+                        .is_some_and(|target| self.close_owners(target).contains(&owner))
+                {
+                    return div()
+                        .p_6()
+                        .child("正在收尾操作，编辑器暂时锁定。")
+                        .into_any_element();
+                }
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .p_1()
+                            .items_center()
+                            .child(
+                                Button::new("editor-hide")
+                                    .small()
+                                    .ghost()
+                                    .label("返回终端")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.hide_editor(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("editor-close")
+                                    .small()
+                                    .ghost()
+                                    .label("关闭编辑器")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.shown_editor == Some(owner)
+                                            && this.guard_close(Close::Editor(owner), cx)
+                                        {
+                                            this.close_editor(owner, window, cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h(px(0.)).child(view.clone()))
+                    .into_any_element()
+            })
+            .or_else(|| self.active().map(Tab::view))
+            .unwrap_or_else(|| {
+                div()
+                    .p_6()
+                    .child("从左侧保存或打开 SSH 连接。")
+                    .into_any_element()
+            });
         div()
             .size_full()
             .flex()
@@ -483,6 +659,14 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .children(confirm)
+            .when(saving_notice, |frame| {
+                frame.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child("等待另存为结果后再关闭，以免丢失写入状态。"),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -497,14 +681,13 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .child(self.tab_strip(cx))
-                            .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(
-                                self.active().map(Tab::view).unwrap_or_else(|| {
-                                    div()
-                                        .p_6()
-                                        .child("从左侧保存或打开 SSH 连接。")
-                                        .into_any_element()
-                                }),
-                            )),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .overflow_hidden()
+                                    .child(content),
+                            ),
                     ),
             )
     }

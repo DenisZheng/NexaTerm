@@ -10,9 +10,9 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::sftp::{Entry, ListTask, Listing, UploadState, UploadTask};
+use session_core::sftp::{Entry, ListTask, Listing, TextTask, UploadState, UploadTask};
 
-use crate::{ssh_view::SshView, workspace::Workspace};
+use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
 
@@ -31,6 +31,7 @@ pub(crate) struct FileState {
     refresh_after: HashSet<String>,
     error: Option<String>,
     drop_notice: Option<String>,
+    editor_notice: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +40,12 @@ struct FileTicket {
     context: u64,
     generation: u64,
     revision: u64,
+}
+
+pub(crate) struct PendingEditor {
+    ticket: FileTicket,
+    path: String,
+    work: TextTask,
 }
 
 impl FileState {
@@ -54,6 +61,7 @@ impl FileState {
             refresh_after: HashSet::new(),
             error: None,
             drop_notice: None,
+            editor_notice: None,
         }
     }
 
@@ -66,6 +74,7 @@ impl FileState {
         self.page = 0;
         self.error = None;
         self.drop_notice = None;
+        self.editor_notice = None;
     }
 
     fn request(&mut self, work: Result<ListTask, String>) {
@@ -248,6 +257,100 @@ impl Workspace {
         .then(|| pane.clone())
     }
 
+    fn open_remote_editor(
+        &mut self,
+        ticket: FileTicket,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        if let Some(editor) = self.documents.get(&ticket.owner) {
+            let current = editor.read(cx);
+            let matching = current.path() == path && current.generation() == ticket.generation;
+            self.show_editor(ticket.owner, window, cx);
+            if !matching {
+                self.editor_notice(ticket.owner, "先关闭当前文件，再打开另一文件。");
+                cx.notify();
+            }
+            return;
+        }
+        match pane.read(cx).read_text(path) {
+            Ok(work) => {
+                if let Some(old) = self.pending_editor.take()
+                    && let Some(files) = self.files.get_mut(&old.ticket.owner)
+                {
+                    files.editor_notice = None;
+                }
+                self.pending_editor = Some(PendingEditor {
+                    ticket,
+                    path: path.to_owned(),
+                    work,
+                });
+                self.editor_notice(ticket.owner, "正在读取远端文本…");
+            }
+            Err(error) => self.editor_notice(ticket.owner, error),
+        }
+        cx.notify();
+    }
+
+    fn editor_notice(&mut self, owner: EntityId, notice: impl Into<String>) {
+        if let Some(files) = self.files.get_mut(&owner) {
+            files.editor_notice = Some(notice.into());
+        }
+    }
+
+    pub(crate) fn poll_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut pending) = self.pending_editor.take() {
+            let target = self.ticket_pane(pending.ticket, window, cx);
+            let owner = pending.ticket.owner;
+            if let Some(pane) = target {
+                if let Some(result) = pending.work.poll() {
+                    match result.and_then(|text| {
+                        Document::open(
+                            &pane,
+                            pending.ticket.generation,
+                            pending.path,
+                            text,
+                            window,
+                            cx,
+                        )
+                        .map_err(str::to_owned)
+                    }) {
+                        Ok(editor) => {
+                            self.documents.insert(owner, editor);
+                            self.show_editor(owner, window, cx);
+                            if let Some(files) = self.files.get_mut(&owner) {
+                                files.editor_notice = None;
+                            }
+                        }
+                        Err(error) => self.editor_notice(owner, error),
+                    }
+                    cx.notify();
+                } else {
+                    self.pending_editor = Some(pending);
+                }
+            } else if let Some(files) = self.files.get_mut(&owner)
+                && files.editor_notice.as_deref() == Some("正在读取远端文本…")
+            {
+                files.editor_notice = None;
+                cx.notify();
+            }
+        }
+
+        for (&owner, editor) in &self.documents {
+            let path = editor.update(cx, |editor, cx| editor.poll(window, cx));
+            if let Some(path) = path
+                && let Some(files) = self.files.get_mut(&owner)
+                && files.generation == Some(editor.read(cx).generation())
+            {
+                files.refresh_after.insert(remote_parent(&path).to_owned());
+            }
+        }
+    }
+
     fn navigate(
         &mut self,
         ticket: FileTicket,
@@ -367,7 +470,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(pane) = self.ticket_pane(ticket, window, cx)
+        if self.shown_editor.is_none()
+            && let Some(pane) = self.ticket_pane(ticket, window, cx)
             && let Some(text) = shell_path(path)
         {
             pane.update(cx, |pane, cx| pane.paste_text(text, window, cx));
@@ -386,6 +490,7 @@ impl Workspace {
         let menu_path = path.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
+        let terminal_visible = self.shown_editor.is_none();
         let style = cx.theme().muted;
         div()
             .id(SharedString::from(format!(
@@ -414,6 +519,8 @@ impl Workspace {
             .context_menu(move |menu, _, _| {
                 let insert_owner = owner.clone();
                 let insert_path = menu_path.clone();
+                let edit_owner = owner.clone();
+                let edit_path = menu_path.clone();
                 let copy_owner = owner.clone();
                 let copy_path = menu_path.clone();
                 let open_owner = owner.clone();
@@ -425,6 +532,15 @@ impl Workspace {
                     },
                 ))
                 .item(
+                    PopupMenuItem::new("编辑 UTF-8 文本…")
+                        .disabled(is_dir)
+                        .on_click(move |_, window, cx| {
+                            let _ = edit_owner.update(cx, |this, cx| {
+                                this.open_remote_editor(ticket, &edit_path, window, cx)
+                            });
+                        }),
+                )
+                .item(
                     PopupMenuItem::new("复制远端路径").on_click(move |_, window, cx| {
                         let _ = copy_owner.update(cx, |this, cx| {
                             if this.ticket_pane(ticket, window, cx).is_some() {
@@ -435,7 +551,7 @@ impl Workspace {
                 )
                 .item(
                     PopupMenuItem::new("插入路径到终端")
-                        .disabled(shell_path(&menu_path).is_none())
+                        .disabled(!terminal_visible || shell_path(&menu_path).is_none())
                         .on_click(move |_, window, cx| {
                             let _ = insert_owner.update(cx, |this, cx| {
                                 this.insert_file_path(ticket, &insert_path, window, cx)
@@ -602,6 +718,7 @@ impl Workspace {
                         .error
                         .iter()
                         .chain(files.drop_notice.iter())
+                        .chain(files.editor_notice.iter())
                         .cloned()
                         .map(|error| div().text_xs().child(error)),
                 );
@@ -692,11 +809,25 @@ impl Workspace {
         } else {
             frame.child(div().text_sm().child("连接 SSH 后可查看远程文件。"))
         };
-        body.child(frame)
-            .when(!self.transfers.is_empty(), |body| {
-                body.child(self.transfer_queue(cx))
-            })
-            .into_any_element()
+        let open_editor = self.active_pane().map(Entity::entity_id).filter(|owner| {
+            self.documents.contains_key(owner) && self.shown_editor != Some(*owner)
+        });
+        body.children(open_editor.map(|owner| {
+            div().px_2().pb_1().child(
+                Button::new("resume-remote-editor")
+                    .small()
+                    .ghost()
+                    .label("返回远程编辑器")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_editor(owner, window, cx);
+                    })),
+            )
+        }))
+        .child(frame)
+        .when(!self.transfers.is_empty(), |body| {
+            body.child(self.transfer_queue(cx))
+        })
+        .into_any_element()
     }
 }
 

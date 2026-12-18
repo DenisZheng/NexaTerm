@@ -1,18 +1,18 @@
 //! 回环 SSH 的内存 SFTP 子系统。可控屏障覆盖响应乱序、取消、同名竞争及重连。
 use super::{Fixture, Seen, wait_pane};
 use russh_sftp::protocol::{
-    Attrs, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
 };
 use session_core::{
     Input, PaneSession, PaneStatus,
-    sftp::{ListTask, Listing, UploadState, UploadTask},
+    sftp::{ListTask, Listing, TEXT_MAX_BYTES, TextTask, UploadState, UploadTask},
 };
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -47,6 +47,9 @@ pub(super) struct Remote {
     disabled: AtomicBool,
     files: Mutex<HashMap<String, Vec<u8>>>,
     list: Barrier,
+    read: Barrier,
+    opened_reads: AtomicUsize,
+    closed_reads: AtomicUsize,
     write: Barrier,
     publish: Barrier,
 }
@@ -54,6 +57,38 @@ pub(super) struct Remote {
 impl Remote {
     pub(super) fn disabled(&self) -> bool {
         self.disabled.load(Ordering::SeqCst)
+    }
+
+    fn put(&self, path: &str, bytes: impl Into<Vec<u8>>) {
+        self.files.lock().unwrap().insert(path.into(), bytes.into());
+    }
+
+    fn attrs(&self, path: &str) -> Result<FileAttributes, StatusCode> {
+        let (mode, size) = if path.ends_with("/link") {
+            (0o120777, None)
+        } else if path.ends_with("/dir") {
+            (0o040755, None)
+        } else if path.ends_with("/socket") {
+            (0o140777, None)
+        } else {
+            let files = self.files.lock().unwrap();
+            let bytes = files.get(path).ok_or_else(|| {
+                if path.starts_with("/denied/") {
+                    StatusCode::PermissionDenied
+                } else {
+                    StatusCode::NoSuchFile
+                }
+            })?;
+            (
+                0o100644,
+                (!path.ends_with(".nosize")).then_some(bytes.len() as u64),
+            )
+        };
+        Ok(FileAttributes {
+            permissions: Some(mode),
+            size,
+            ..Default::default()
+        })
     }
 }
 
@@ -140,16 +175,18 @@ impl russh_sftp::server::Handler for Backend {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        if path.ends_with("/link") || self.remote.files.lock().unwrap().contains_key(&path) {
-            return Ok(Attrs {
-                id,
-                attrs: FileAttributes::dummy(),
-            });
+        Ok(Attrs {
+            id,
+            attrs: self.remote.attrs(&path)?,
+        })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+        let mut attrs = self.remote.attrs(&handle)?;
+        if handle == "/changed-type" {
+            attrs.permissions = Some(0o060644);
         }
-        if path.starts_with("/denied/") {
-            return Err(StatusCode::PermissionDenied);
-        }
-        Err(StatusCode::NoSuchFile)
+        Ok(Attrs { id, attrs })
     }
 
     async fn open(
@@ -159,6 +196,15 @@ impl russh_sftp::server::Handler for Backend {
         flags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if flags.bits() == OpenFlags::READ.bits() {
+            assert!(attrs.permissions.is_none());
+            assert!(self.remote.attrs(&filename)?.file_type().is_file());
+            self.remote.opened_reads.fetch_add(1, Ordering::SeqCst);
+            return Ok(Handle {
+                id,
+                handle: filename,
+            });
+        }
         assert!(filename.contains("/.nexaterm-") && filename.ends_with(".part"));
         assert_eq!(
             flags.bits(),
@@ -170,6 +216,29 @@ impl russh_sftp::server::Handler for Backend {
         Ok(Handle {
             id,
             handle: filename,
+        })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        if handle == "/slow-read" && offset == 0 {
+            self.remote.read.pause().await;
+        }
+        let files = self.remote.files.lock().unwrap();
+        let bytes = files.get(&handle).ok_or(StatusCode::NoSuchFile)?;
+        let start = offset as usize;
+        if start >= bytes.len() {
+            return Err(StatusCode::Eof);
+        }
+        let end = (start + len as usize).min(bytes.len());
+        Ok(Data {
+            id,
+            data: bytes[start..end].to_vec(),
         })
     }
 
@@ -196,6 +265,11 @@ impl russh_sftp::server::Handler for Backend {
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
         if handle.starts_with("/bad-close/") {
             return Err(StatusCode::Failure);
+        }
+        if !handle.contains("/.nexaterm-")
+            && self.remote.files.lock().unwrap().contains_key(&handle)
+        {
+            self.remote.closed_reads.fetch_add(1, Ordering::SeqCst);
         }
         Ok(success(id))
     }
@@ -266,6 +340,188 @@ async fn finished(task: &UploadTask) -> UploadState {
     })
     .await
     .unwrap()
+}
+
+async fn read_result(mut task: TextTask) -> Result<String, String> {
+    timeout(LIMIT, async {
+        loop {
+            if let Some(result) = task.poll() {
+                assert!(task.poll().is_none());
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn remote_editor_reads_bounded_utf8_and_only_regular_files() {
+    let (fixture, pane) = start(1).await;
+    let text = "\u{feff}中文\r\n二\r\n";
+    fixture.remote.put("/稿件.txt", text.as_bytes());
+    fixture.remote.put("/empty", []);
+    fixture.remote.put("/exact", vec![b'a'; TEXT_MAX_BYTES]);
+    fixture
+        .remote
+        .put("/oversize", vec![b'a'; TEXT_MAX_BYTES + 1]);
+    fixture
+        .remote
+        .put("/oversize.nosize", vec![b'a'; TEXT_MAX_BYTES + 1]);
+    fixture.remote.put("/invalid", [0xff]);
+    fixture.remote.put("/nul", b"a\0b");
+    fixture.remote.put("/changed-type", b"irrelevant");
+    fixture.remote.put("/moved/file.txt", b"wrong destination");
+
+    assert_eq!(
+        read_result(pane.read_text("/稿件.txt").unwrap())
+            .await
+            .unwrap(),
+        text
+    );
+    assert!(
+        read_result(pane.read_text("/empty").unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        read_result(pane.read_text("/exact").unwrap())
+            .await
+            .unwrap()
+            .len(),
+        TEXT_MAX_BYTES
+    );
+    for path in ["/oversize", "/oversize.nosize"] {
+        assert!(
+            read_result(pane.read_text(path).unwrap())
+                .await
+                .unwrap_err()
+                .contains("1 MiB")
+        );
+    }
+    for path in ["/invalid", "/nul"] {
+        assert!(
+            read_result(pane.read_text(path).unwrap())
+                .await
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+    }
+    for path in ["/link", "/dir", "/socket", "/changed-type"] {
+        assert!(
+            read_result(pane.read_text(path).unwrap())
+                .await
+                .unwrap_err()
+                .contains("普通文件")
+        );
+    }
+    assert!(
+        read_result(pane.read_text("/moved/file.txt").unwrap())
+            .await
+            .unwrap_err()
+            .contains("已变化")
+    );
+    for path in ["/", "relative", "/a/../b", "/a//b", "/a/"] {
+        assert!(pane.read_text(path).is_err());
+    }
+    assert_eq!(fixture.remote.opened_reads.load(Ordering::SeqCst), 7);
+    assert_eq!(fixture.remote.closed_reads.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
+async fn pending_text_read_does_not_block_pty_or_listing_and_can_be_dropped() {
+    let (mut fixture, mut pane) = start(1).await;
+    fixture.remote.put("/slow-read", b"old");
+    fixture.remote.put("/fast", b"new");
+    let old = pane.read_text("/slow-read").unwrap();
+    fixture.remote.read.wait().await;
+    assert!(pane.input(Input::Bytes(b"terminal".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"terminal".to_vec()));
+    assert!(listing(pane.list(".").unwrap()).await.is_ok());
+    drop(old);
+    assert_eq!(
+        read_result(pane.read_text("/fast").unwrap()).await.unwrap(),
+        "new"
+    );
+    fixture.remote.read.release();
+}
+
+#[tokio::test]
+async fn text_reader_refuses_observed_remote_change_instead_of_loading_partial_text() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/slow-read", b"old");
+    let pending = pane.read_text("/slow-read").unwrap();
+    fixture.remote.read.wait().await;
+    fixture.remote.put("/slow-read", b"new, longer");
+    fixture.remote.read.release();
+    assert!(read_result(pending).await.unwrap_err().contains("已变化"));
+    assert_eq!(fixture.remote.closed_reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reconnect_rejects_results_from_previous_text_reader() {
+    let (mut fixture, mut pane) = start(2).await;
+    fixture.remote.put("/slow-read", b"old");
+    fixture.remote.put("/fast", b"new");
+    let buffered = pane.read_text("/fast").unwrap();
+    let stale = pane.read_text("/slow-read").unwrap();
+    fixture.remote.read.wait().await;
+    assert!(pane.disconnect());
+    assert!(pane.read_text("/fast").is_err());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(read_result(stale).await.unwrap_err().contains("已中止"));
+    assert!(read_result(buffered).await.unwrap_err().contains("已中止"));
+    fixture.remote.read.release();
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    assert_eq!(
+        read_result(pane.read_text("/fast").unwrap()).await.unwrap(),
+        "new"
+    );
+}
+
+#[tokio::test]
+async fn editor_save_as_round_trips_bytes_and_refuses_existing_or_racing_names() {
+    let (fixture, pane) = start(1).await;
+    let text = "\u{feff}中文\r\n";
+    let created = pane.save_text_as("/draft.txt", text.into()).unwrap();
+    assert_eq!(finished(&created).await, UploadState::Complete);
+    assert_eq!(
+        read_result(pane.read_text("/draft.txt").unwrap())
+            .await
+            .unwrap(),
+        text
+    );
+    for same in ["/draft.txt", "/link", "/dir", "/socket"] {
+        let duplicate = pane.save_text_as(same, "replacement".into()).unwrap();
+        assert!(matches!(finished(&duplicate).await, UploadState::Failed(_)));
+    }
+    assert_eq!(
+        read_result(pane.read_text("/draft.txt").unwrap())
+            .await
+            .unwrap(),
+        text
+    );
+    assert!(pane.save_text_as("/bad/../draft", "".into()).is_err());
+    assert!(
+        pane.save_text_as("/big", "x".repeat(TEXT_MAX_BYTES + 1))
+            .is_err()
+    );
+    assert!(pane.save_text_as("/nul", "x\0".into()).is_err());
+    let racing = pane.save_text_as("/delayed/racing", text.into()).unwrap();
+    fixture.remote.publish.wait().await;
+    assert_eq!(racing.state(), UploadState::Publishing);
+    fixture.remote.put("/delayed/racing", b"external");
+    fixture.remote.publish.release();
+    assert!(matches!(finished(&racing).await, UploadState::Failed(_)));
+    let files = fixture.remote.files.lock().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files["/delayed/racing"], b"external");
+    assert_eq!(files["/draft.txt"], text.as_bytes());
 }
 
 #[tokio::test]
