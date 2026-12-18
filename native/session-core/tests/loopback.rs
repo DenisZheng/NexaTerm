@@ -147,6 +147,10 @@ impl server::Handler for Peer {
         if data == b"enable-paste" {
             session.data(id, b"\x1b[?2004h\r\nPASTE-READY".as_slice())?;
         }
+        if data == b"only-left" || data == b"only-right" {
+            session.data(id, b"\r\n".as_slice())?;
+            session.data(id, data.to_vec())?;
+        }
         if data == b"old-frame" {
             session.data(id, b"\r\nold-frame".as_slice())?;
         }
@@ -283,6 +287,12 @@ async fn pty_keys_query_resize_exit_and_final_output() {
         wait_status(&mut conn, |s| *s != Status::Connecting).await,
         Status::Connected
     );
+    let history = timeout(Duration::from_secs(2), conn.request_history().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.find_literal("fixture $", 10).len(), 1);
     conn.input(Input::Cursor(b'A')).unwrap();
     assert_eq!(fixture.event().await, Seen::Bytes(b"\x1bOA".to_vec()));
     conn.resize(Viewport::new(91, 31));
@@ -380,6 +390,29 @@ async fn two_connections_keep_input_replies_pty_and_close_independent() {
     assert_eq!(right.event().await, Seen::Bytes(b"only-right".to_vec()));
     a.input(Input::Bytes(b"only-left".to_vec())).unwrap();
     assert_eq!(left.event().await, Seen::Bytes(b"only-left".to_vec()));
+
+    for (connection, own, other) in [
+        (&a, "only-left", "only-right"),
+        (&b, "only-right", "only-left"),
+    ] {
+        let snapshot = timeout(Duration::from_secs(5), async {
+            loop {
+                let history = connection
+                    .request_history()
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if !history.find_literal(own, 1).is_empty() {
+                    break history;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(snapshot.find_literal(other, 1).is_empty());
+    }
 
     drop(a);
     left.done().await;

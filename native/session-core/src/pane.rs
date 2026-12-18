@@ -87,6 +87,14 @@ impl PaneSession {
         self.files()?.upload(local, directory)
     }
 
+    /// 只从已连接的这一代窗格读取，调用方按代次校验迟到的结果。
+    pub fn request_history(&self) -> Result<crate::HistoryRequest, SendError> {
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection)) => connection.request_history(),
+            _ => Err(SendError::Closed),
+        }
+    }
+
     pub fn take_notice(&mut self) -> Option<PasteError> {
         self.notice.take()
     }

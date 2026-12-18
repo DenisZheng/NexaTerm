@@ -118,9 +118,12 @@ async fn connect(
     Ok((connection, channel, terminal))
 }
 
+pub(super) type HistoryReply = oneshot::Sender<Option<terminal_runtime::HistoryText>>;
+
 pub(super) struct Inputs {
     pub keys: mpsc::Receiver<Input>,
     pub requests: crate::sftp::Worker,
+    pub history: mpsc::Receiver<HistoryReply>,
 }
 
 pub(super) async fn run(
@@ -144,13 +147,18 @@ pub(super) async fn run(
 
     // Files 只借用已认证的句柄；列表与传输各用独立 SSH 子通道，
     // SFTP 等待服务器确认时 PTY 仍可处理键鼠、回显和 VT 回复。
-    let Inputs { mut keys, requests } = inputs;
+    let Inputs {
+        keys,
+        requests,
+        history,
+    } = inputs;
+    let mut interactive = Interactive { keys, history };
     let stop = requests.stop.clone();
     let files = requests.run(&connection);
     tokio::pin!(files);
     let (outcome, files_done) = tokio::select! {
         _ = &mut cancelled => (Ok(None), false),
-        result = pump(&mut channel, &mut terminal, &mut keys, &mut sizes, &frames, status, notices) => (result, false),
+        result = pump(&mut channel, &mut terminal, &mut interactive, &mut sizes, &frames, status, notices) => (result, false),
         () = &mut files => (Ok(None), true),
     };
     frames.send_replace(Some(Arc::new(terminal.frame())));
@@ -185,10 +193,15 @@ async fn feed(channel: &SshChannel, terminal: &mut Terminal, data: &[u8]) -> Res
     Ok(())
 }
 
+struct Interactive {
+    keys: mpsc::Receiver<Input>,
+    history: mpsc::Receiver<HistoryReply>,
+}
+
 async fn pump(
     channel: &mut SshChannel,
     terminal: &mut Terminal,
-    keys: &mut mpsc::Receiver<Input>,
+    interactive: &mut Interactive,
     sizes: &mut watch::Receiver<Viewport>,
     frames: &watch::Sender<Option<Arc<Frame>>>,
     status: &watch::Sender<Status>,
@@ -219,7 +232,12 @@ async fn pump(
                 None | Some(ChannelMsg::Close) => return Ok(code),
                 _ => {}
             },
-            input = keys.recv(), if ready => match input {
+            Some(reply) = interactive.history.recv(), if ready && !terminal.synchronizing() => {
+                if !reply.is_closed() {
+                    let _ = reply.send(terminal.history_text());
+                }
+            }
+            input = interactive.keys.recv(), if ready => match input {
                 Some(input) => {
                     let latest_size = *sizes.borrow();
                     match input.apply(terminal, latest_size) {

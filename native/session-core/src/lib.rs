@@ -76,7 +76,10 @@ pub enum SendError {
     Closed,
 }
 
+pub type HistoryRequest = oneshot::Receiver<Option<terminal_runtime::HistoryText>>;
+
 pub struct Connection {
+    history: mpsc::Sender<transport::HistoryReply>,
     input: mpsc::Sender<Input>,
     files: sftp::Client,
     sizes: watch::Sender<Viewport>,
@@ -90,6 +93,7 @@ pub struct Connection {
 impl Connection {
     pub fn start(target: Target, viewport: Viewport) -> std::io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
+        let (history, history_requests) = mpsc::channel(1);
         let (files, requests) = sftp::pair();
         let (sizes, size) = watch::channel(viewport);
         let (frames_tx, frames) = watch::channel(None);
@@ -104,7 +108,11 @@ impl Connection {
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
                     target,
-                    transport::Inputs { keys, requests },
+                    transport::Inputs {
+                        keys,
+                        requests,
+                        history: history_requests,
+                    },
                     size,
                     frames_tx,
                     &status_tx,
@@ -114,6 +122,7 @@ impl Connection {
                 status_tx.send_replace(status);
             })?;
         Ok(Self {
+            history,
             input,
             files,
             sizes,
@@ -148,6 +157,16 @@ impl Connection {
             mpsc::error::TrySendError::Full(_) => SendError::Full,
             mpsc::error::TrySendError::Closed(_) => SendError::Closed,
         })
+    }
+
+    /// 只取本连接保留的历史；队列繁忙不会撤销 SSH。
+    pub fn request_history(&self) -> Result<HistoryRequest, SendError> {
+        let (reply, request) = oneshot::channel();
+        self.history.try_send(reply).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => SendError::Full,
+            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+        })?;
+        Ok(request)
     }
 
     // 只覆盖完整画面。已解析的 SSH 字节始终保留在终端模型中。

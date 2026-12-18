@@ -1,5 +1,7 @@
 //! 每个流独占解析器和网格，只导出有所有权的画面。
 
+mod history;
+pub use history::HistoryText;
 mod mouse;
 mod selection;
 pub use mouse::{MouseInput, MouseKind, MouseOutcome};
