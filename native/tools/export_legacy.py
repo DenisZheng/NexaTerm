@@ -119,13 +119,23 @@ def read_theme(path):
     return value
 
 
+def write_status(stream, localized, fallback):
+    # Windows 的重定向管道可能仍使用旧代码页。确认可编码后再写，避免
+    # JSON 已成功生成但状态输出异常导致进程报告失败。
+    try:
+        localized.encode(stream.encoding or "utf-8")
+    except UnicodeEncodeError:
+        localized = fallback
+    print(localized, file=stream)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backup", type=Path, help="用户创建的离线 mxterm.db 备份")
-    parser.add_argument("output", type=Path, help="迁移 JSON 的新文件名（不覆盖）")
+    parser.add_argument("backup", type=Path, help="offline mxterm.db backup")
+    parser.add_argument("output", type=Path, help="new migration JSON path (never overwrite)")
     theme = parser.add_mutually_exclusive_group()
-    theme.add_argument("--theme", choices=THEMES, help="由用户从旧版设置页核对的主题")
-    theme.add_argument("--settings-json", type=Path, help="可选的旧版设置 JSON 备份")
+    theme.add_argument("--theme", choices=THEMES, help="theme reviewed in the previous app")
+    theme.add_argument("--settings-json", type=Path, help="optional legacy settings JSON backup")
     args = parser.parse_args()
     try:
         mode = read_theme(args.settings_json) if args.settings_json else args.theme
@@ -134,15 +144,23 @@ def main():
         with open(args.output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
             out.write(data)
     except FileExistsError:
-        sys.exit("导出目标已存在，请使用新文件名。")
+        write_status(sys.stderr, "导出目标已存在，请使用新文件名。", "Output already exists; choose a new filename.")
+        return 1
     except sqlite3.Error:
-        sys.exit("旧版数据库备份不可读取或结构不符合 schema 4。")
+        write_status(sys.stderr, "旧版数据库备份不可读取或结构不符合 schema 4。",
+                     "Cannot read the backup or the database does not match schema 4.")
+        return 1
     except OSError:
-        sys.exit("备份读取或导出写入失败，请检查路径和权限。")
+        write_status(sys.stderr, "备份读取或导出写入失败，请检查路径和权限。",
+                     "Backup read or export write failed; check paths and permissions.")
+        return 1
     except ValueError as error:
-        sys.exit(str(error))
-    print("已生成迁移文件。仅含连接元数据、公钥、指纹和可选主题，请妥善保管。")
+        write_status(sys.stderr, str(error), "Export refused; check the offline backup, its schema and settings.")
+        return 1
+    write_status(sys.stdout, "已生成迁移文件。仅含连接元数据、公钥、指纹和可选主题，请妥善保管。",
+                 "Created migration JSON. Keep its connection metadata and host pins private.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

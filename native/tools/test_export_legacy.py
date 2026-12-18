@@ -1,6 +1,8 @@
 import base64
 import hashlib
+from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -88,8 +90,9 @@ class ExportTest(unittest.TestCase):
             export(self.backup)
         self.assertEqual(wal.read_bytes(), b"fixture")
         wal.unlink()
-        with sqlite3.connect(self.backup) as db:
+        with closing(sqlite3.connect(self.backup)) as db:
             db.execute("INSERT INTO schema_migrations VALUES (5, '')")
+            db.commit()
         with self.assertRaises(ValueError):
             export(self.backup)
 
@@ -101,7 +104,8 @@ class ExportTest(unittest.TestCase):
         output = self.root / "export.json"
         args = [sys.executable, str(Path(__file__).with_name("export_legacy.py")), str(self.backup),
                 str(output), "--settings-json", str(settings)]
-        subprocess.run(args, check=True, capture_output=True)
+        result = subprocess.run(args, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr[:1024])
         before = output.read_bytes()
         self.assertNotIn(FAKE_SECRET.encode(), before)
         self.assertEqual(json.loads(before)["theme"], "system")
@@ -112,6 +116,30 @@ class ExportTest(unittest.TestCase):
         args[3] = str(self.backup)
         self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
         self.assertEqual(self.backup.read_bytes(), original)
+
+    def test_cli_under_redirected_cp1252(self):
+        output = self.root / "redirected.json"
+        args = [sys.executable, "-B", str(Path(__file__).with_name("export_legacy.py")),
+                str(self.backup), str(output)]
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+        before = self.backup.read_bytes()
+        first = subprocess.run(args, capture_output=True, env=env)
+        self.assertEqual(first.returncode, 0, first.stderr[:1024])
+        self.assertIn(b"Created migration JSON", first.stdout)
+        receipt = output.read_bytes()
+        self.assertEqual(len(json.loads(receipt)["connections"]), 2)
+        again = subprocess.run(args, capture_output=True, env=env)
+        self.assertEqual(again.returncode, 1, again.stderr[:1024])
+        self.assertIn(b"Output already exists", again.stderr)
+        self.assertEqual(output.read_bytes(), receipt)
+        output.unlink()
+        wal = self.root / "mxterm.db-wal"
+        wal.write_bytes(b"fixture")
+        refused = subprocess.run(args, capture_output=True, env=env)
+        self.assertEqual(refused.returncode, 1, refused.stderr[:1024])
+        self.assertIn(b"Export refused", refused.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual(self.backup.read_bytes(), before)
 
 
 if __name__ == "__main__":
