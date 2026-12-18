@@ -1,6 +1,21 @@
-# NexaTerm Native · P3 编辑器预览
+# NexaTerm Native · P4 迁移预览
 
-未签名 Windows x64 开发包。解压到单独目录即可运行，不安装、不更新、不读取现有 NexaTerm 的连接、凭据或配置。
+未签名 Windows x64 ZIP。解压到独立目录，启动 `nexaterm-native.exe`。它不安装、不使用 Tauri 更新通道，启动时不会扫描旧版数据。预览使用独立应用标识 `com.nexaterm.native.preview` 和已有的 `%LOCALAPPDATA%\NexaTermNativePreview`；不使用旧版凭据库。
+
+## P4 实机验收：从 Tauri 单向迁移
+
+请用一次性 Windows 账户、测试 SSH 主机和测试密钥。先验证旧版可以连接、关闭旧版（含托盘），备份旧版数据和原生预览的 `profiles.json`。Tauri 安装版默认旧库为 `%APPDATA%\com.nexaterm.app\mxterm.db`；便携版通常在旧 EXE 旁的 `data` 目录，若自己配置过数据目录，以旧版实际路径为准。
+
+1. **只使用离线备份。** 在退出旧版后，将 schema 4 的 `mxterm.db` 单独复制到受限的测试目录。如果旧数据库旁仍有 `-wal`、`-shm` 或 `-journal`，不要只复制主库，也不要手动删日志。等旧版正常退出并完成检查点，或由管理员生成 SQLite 一致性备份，再导出。导出工具不会处理旧库日志或替你检查原目录。
+2. 导出需要 Python 3.11+（使用标准库中的 SQLite JSON 函数，运行 EXE 不需要 Python）。在预览解压目录打开 PowerShell，指定备份和不存在的目标文件。主题可按旧版设置填 `light`、`dark`、`system`，省略则不迁移；如已有单独备份的旧版设置对象 JSON，可改用 `--settings-json <路径>`，只取 `appearance.themeMode`。
+
+   ```powershell
+   py -3 .\export_legacy.py "C:\NexaTest\backup\mxterm.db" "C:\NexaTest\nexa-migration.json" --theme dark
+   ```
+
+3. 新版左侧「会话 → 导入…」选迁移 JSON。核对连接名、地址、私钥路径和已知主机指纹，先点「取消」确认无变化，再点「确认导入」。只导入可信来源的备份；公钥和指纹的一致性校验不能证明文件来源。确认后重启，检查两条连接、原生同名条目未变化、主题是否生效（已有原生主题优先）。只有点开连接才发起网络连接，主机指纹不符应拒绝。
+4. 用带代理／跳板、只有其他端口的主机 pin、密码或口令引用、一个端点多把旧主机公钥的测试条目做反向验收：这些记录应被跳过。迁移仅保留受支持的 SSH 直连、已有主机 pin 和本地私钥路径。组、名字相同的连接、其它协议、非 UTF-8 终端、X11、自定义超时或 keepalive、凭据与密钥正文均不迁移；缺失的旧路径请在原生配置中手工修改。不会将不受支持的代理或跳板连接改成直连。
+5. 对比旧应用连接和旧库哈希，确保从导出到导入没有写回旧版。重复导入应跳过已存在的连接。迁移 JSON 含内部主机地址、用户及本地路径，留在受限目录，验收后妥善移除。旧 P3 预览无法读取已写入主题的 P4 配置；如需回退，先退出 P4，保留 P4 基线并还原迁移前的原生配置备份。Tauri 稳定版不受影响。
 
 ## P2 实机验收：保存连接、单栏 Files 和上传
 

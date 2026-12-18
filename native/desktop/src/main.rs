@@ -18,6 +18,7 @@ use ssh_view::Launch;
 use std::process::ExitCode;
 
 // 与 src/styles/tokens.css 的 --mx-terminal、--mx-terminal-text 对齐。
+const APP_ID: &str = "com.nexaterm.native.preview";
 const SURFACE: u32 = 0x111827;
 const TEXT: u32 = 0xf8fafc;
 const TERMINAL_LINE: u32 = 0x263241;
@@ -96,6 +97,7 @@ fn main() -> ExitCode {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            cx.set_app_identity(APP_ID, "NexaTerm Native Preview");
             gpui_kit::init(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -109,6 +111,7 @@ fn main() -> ExitCode {
                 Launch::Workspace | Launch::Ssh(_) | Launch::Split(_)
             );
             let options = WindowOptions {
+                app_id: Some(APP_ID.into()),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(
@@ -126,7 +129,7 @@ fn main() -> ExitCode {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
                 launch @ (Launch::Workspace | Launch::Ssh(_) | Launch::Split(_)) => {
-                    window.set_window_title("NexaTerm Native · P3");
+                    window.set_window_title("NexaTerm Native · P4 预览");
                     cx.new(|cx| {
                         Root::Workspace(cx.new(|cx| workspace::Workspace::new(launch, window, cx)))
                     })

@@ -1,0 +1,3 @@
+{"file":"docs/NATIVE_RUST_BRANCH_PLAN.md","reason":"P4 范围与 Windows 预览隔离"}
+{"file":".trellis/spec/backend/security-evidence.md","reason":"凭据与构建证据边界"}
+{"file":".trellis/spec/frontend/index.md","reason":"Sessions 内复用现有控件与验收规则"}

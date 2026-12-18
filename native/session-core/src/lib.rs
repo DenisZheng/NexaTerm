@@ -1,4 +1,5 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
+pub mod migration;
 mod pane;
 mod paste;
 pub mod profiles;

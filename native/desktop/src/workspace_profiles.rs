@@ -6,10 +6,14 @@ use gpui_kit::{
         Disableable, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
+        theme::{Theme, ThemeMode},
     },
     *,
 };
-use session_core::profiles::{Profile, ProfileStore};
+use session_core::{
+    migration::Migration,
+    profiles::{PreviewTheme, Profile, ProfileStore},
+};
 
 use crate::workspace::Workspace;
 
@@ -19,6 +23,9 @@ pub(crate) struct Profiles {
     form: Option<Form>,
     message: Option<String>,
     pending_delete: Option<String>,
+    migration: Option<Migration>,
+    choosing_migration: bool,
+    migration_page: usize,
 }
 
 struct Form {
@@ -41,6 +48,19 @@ impl Profiles {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
+        match store.as_ref().ok().and_then(ProfileStore::theme) {
+            Some(PreviewTheme::Light) => Theme::change(ThemeMode::Light, None, cx),
+            Some(PreviewTheme::Dark) => Theme::change(ThemeMode::Dark, None, cx),
+            Some(PreviewTheme::System) => {
+                Theme::sync_system_appearance(Some(window), cx);
+                window
+                    .observe_window_appearance(|window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx);
+                    })
+                    .detach();
+            }
+            None => {}
+        }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索连接"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -59,6 +79,9 @@ impl Profiles {
             form: None,
             message,
             pending_delete: None,
+            migration: None,
+            choosing_migration: false,
+            migration_page: 0,
         }
     }
 
@@ -178,13 +201,141 @@ impl Workspace {
         cx.notify();
     }
 
+    fn choose_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profiles.store.is_none()
+            || self.profiles.form.is_some()
+            || self.profiles.choosing_migration
+            || self.profiles.migration.is_some()
+        {
+            return;
+        }
+        self.profiles.pending_delete = None;
+        self.profiles.choosing_migration = true;
+        self.profiles.migration_page = 0;
+        self.profiles.message = None;
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择从已备份的 NexaTerm 导出的迁移 JSON".into()),
+        });
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match selected.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let path = paths.remove(0);
+                    executor
+                        .spawn(async move { Migration::from_file(&path).map(Some) })
+                        .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err(io::Error::other("无法选择迁移文件。")),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.profiles.choosing_migration = false;
+                match result {
+                    Ok(Some(plan)) => {
+                        if let Some(store) = this.profiles.store.as_ref() {
+                            this.profiles.migration = Some(plan.without_existing(store));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        this.profiles.message =
+                            Some("无法读取迁移文件。请确认选择的是受支持的迁移 JSON。".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn confirm_migration(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.profiles.migration.take() else {
+            return;
+        };
+        let Some(store) = self.profiles.store.as_mut() else {
+            return;
+        };
+        let count = plan.profiles().len();
+        let skipped = plan.skipped();
+        let theme = plan.theme().is_some();
+        self.profiles.message = Some(match store.apply_migration(plan) {
+            Ok(()) => format!(
+                "导入 {count} 条，跳过 {skipped} 条。{}",
+                if theme {
+                    "重启后应用外观。"
+                } else {
+                    ""
+                }
+            ),
+            Err(error) => format!("导入未完成，原有配置保留：{error}"),
+        });
+        cx.notify();
+    }
+
+    fn render_migration(&self, plan: &Migration, cx: &Context<Self>) -> Div {
+        let theme = match plan.theme() {
+            Some(PreviewTheme::Light) => "浅色",
+            Some(PreviewTheme::Dark) => "深色",
+            Some(PreviewTheme::System) => "跟随系统",
+            None => "保持原样",
+        };
+        const PAGE_SIZE: usize = 20;
+        let pages = plan.profiles().len().div_ceil(PAGE_SIZE).max(1);
+        let page = self.profiles.migration_page;
+        div().flex().flex_col().gap_2().p_1()
+            .child(div().text_sm().child(format!("可导入 {} 条；跳过 {} 条；外观：{theme}。", plan.profiles().len(), plan.skipped())))
+            .child(div().text_xs().child("请仅导入可信备份。不会覆盖同名连接或自动登录；含跳板、代理、密码或不明确主机密钥的条目会跳过。"))
+            .child(div().flex().gap_1()
+                .child(Button::new("import-legacy-confirm").small().primary().label("确认导入")
+                    .disabled(plan.profiles().is_empty() && plan.theme().is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.confirm_migration(cx))))
+                .child(Button::new("import-legacy-cancel").small().ghost().label("取消")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.profiles.migration = None;
+                        cx.notify();
+                    }))))
+            .when(pages > 1, |list| list.child(div().flex().items_center().gap_1()
+                .child(Button::new("import-legacy-prev").small().ghost().label("上一页").disabled(page == 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.profiles.migration_page = this.profiles.migration_page.saturating_sub(1);
+                        cx.notify();
+                    })))
+                .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
+                .child(Button::new("import-legacy-next").small().ghost().label("下一页").disabled(page + 1 >= pages)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.profiles.migration_page = (this.profiles.migration_page + 1).min(pages - 1);
+                        cx.notify();
+                    })))))
+            .children(plan.profiles().iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).map(|profile| {
+                div().text_xs()
+                    .child(div().child(format!("{} · {}@{}", profile.label, profile.user, profile.address)))
+                    .child(div().child(profile.host_key.clone()))
+                    .child(div().child(format!("本地私钥路径：{}", profile.identity.display())))
+            }))
+    }
+
     pub(crate) fn render_profiles(&self, cx: &Context<Self>) -> AnyElement {
         let base = div()
             .id("native-profiles")
             .p_2()
             .flex_1()
             .min_h(px(0.))
-            .overflow_y_scroll()
+            .overflow_y_scroll();
+        if self.profiles.choosing_migration {
+            return base
+                .child(div().text_sm().child("正在读取迁移文件…"))
+                .into_any_element();
+        }
+        if let Some(plan) = &self.profiles.migration {
+            return base
+                .child(self.render_migration(plan, cx))
+                .into_any_element();
+        }
+        let base = base
             .child(
                 div()
                     .flex()
@@ -202,6 +353,17 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit_profile(None, window, cx)
                             })),
+                    )
+                    .child(
+                        Button::new("profile-import")
+                            .label("导入…")
+                            .small()
+                            .disabled(self.profiles.store.is_none() || self.profiles.form.is_some())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.choose_migration(window, cx)
+                                }),
+                            ),
                     ),
             )
             .children(

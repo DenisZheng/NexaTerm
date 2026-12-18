@@ -10,7 +10,8 @@ use std::{
 use tempfile::NamedTempFile;
 
 const VERSION: u32 = 1;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+const THEME_VERSION: u32 = 2;
+pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,13 +132,29 @@ impl Profile {
 struct Document {
     version: u32,
     profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    theme: Option<PreviewTheme>,
 }
 
-fn read_profiles(path: &Path) -> io::Result<Vec<Profile>> {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewTheme {
+    Light,
+    Dark,
+    System,
+}
+
+fn read_profiles(path: &Path) -> io::Result<Document> {
     let mut bytes = Vec::new();
     match File::open(path) {
         Ok(file) => file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Document {
+                version: VERSION,
+                profiles: Vec::new(),
+                theme: None,
+            });
+        }
         Err(e) => return Err(e),
     };
     let bad_data = || Error::new(ErrorKind::InvalidData, "原生连接配置无效，请检查配置文件。");
@@ -145,19 +162,44 @@ fn read_profiles(path: &Path) -> io::Result<Vec<Profile>> {
         return Err(bad_data());
     }
     let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
-    if doc.version != VERSION || doc.profiles.iter().any(|p| p.validate().is_err()) {
+    if !matches!(
+        (doc.version, doc.theme),
+        (VERSION, None) | (THEME_VERSION, Some(_))
+    ) || doc.profiles.iter().any(|p| p.validate().is_err())
+    {
         return Err(bad_data());
     }
     doc.profiles.sort_by(|a, b| a.label.cmp(&b.label));
     if doc.profiles.windows(2).any(|p| p[0].label == p[1].label) {
         return Err(bad_data());
     }
-    Ok(doc.profiles)
+    Ok(doc)
+}
+
+// 不跟随原生目录、配置文件或锁文件上的符号链接/Windows junction。
+pub(crate) fn ordinary_path(path: &Path, directory: bool) -> io::Result<()> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(invalid("原生配置不支持 Windows 重解析点。"));
+        }
+    }
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(invalid("原生配置路径须为普通目录和文件。"));
+    }
+    Ok(())
 }
 
 pub struct ProfileStore {
     path: PathBuf,
     profiles: Vec<Profile>,
+    theme: Option<PreviewTheme>,
 }
 
 impl ProfileStore {
@@ -171,12 +213,49 @@ impl ProfileStore {
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(invalid("原生连接配置文件须使用绝对路径。"));
         }
-        let profiles = read_profiles(&path)?;
-        Ok(Self { path, profiles })
+        ordinary_path(path.parent().expect("绝对文件有父目录"), true)?;
+        ordinary_path(&path, false)?;
+        let Document {
+            profiles, theme, ..
+        } = read_profiles(&path)?;
+        Ok(Self {
+            path,
+            profiles,
+            theme,
+        })
+    }
+
+    pub fn theme(&self) -> Option<PreviewTheme> {
+        self.theme
+    }
+
+    /// 在同一原子保存中合并连接和主题，不替换旧连接或主题。
+    pub fn apply_migration(&mut self, migration: crate::migration::Migration) -> io::Result<()> {
+        let mut next = self.profiles.clone();
+        for profile in migration.profiles {
+            profile.validate()?;
+            match next.binary_search_by(|entry| entry.label.cmp(&profile.label)) {
+                Ok(_) => {
+                    return Err(Error::new(
+                        ErrorKind::AlreadyExists,
+                        "原生连接列表已变化，请重新预览。",
+                    ));
+                }
+                Err(index) => next.insert(index, profile),
+            }
+        }
+        let theme = self.theme.or(migration.theme);
+        if next == self.profiles && theme == self.theme {
+            return Ok(());
+        }
+        self.commit(next, theme)
     }
 
     pub fn get(&self, label: &str) -> Option<&Profile> {
-        self.profiles.iter().find(|p| p.label == label)
+        self.profiles
+            .binary_search_by(|p| p.label.as_str().cmp(label))
+            .ok()
+            .map(|index| &self.profiles[index])
     }
 
     pub fn search(&self, query: &str) -> Vec<&Profile> {
@@ -209,7 +288,7 @@ impl ProfileStore {
             Ok(index) => next[index] = profile,
             Err(index) => next.insert(index, profile),
         }
-        self.commit(next)
+        self.commit(next, self.theme)
     }
 
     pub fn remove(&mut self, label: &str) -> io::Result<()> {
@@ -218,11 +297,13 @@ impl ProfileStore {
             .binary_search_by(|p| p.label.as_str().cmp(label))
             .map_err(|_| Error::new(ErrorKind::NotFound, "连接不存在。"))?;
         next.remove(index);
-        self.commit(next)
+        self.commit(next, self.theme)
     }
 
-    fn commit(&mut self, profiles: Vec<Profile>) -> io::Result<()> {
+    fn commit(&mut self, profiles: Vec<Profile>, theme: Option<PreviewTheme>) -> io::Result<()> {
         let dir = self.path.parent().expect("绝对文件路径包含父目录");
+        ordinary_path(dir, true)?;
+        ordinary_path(&self.path, false)?;
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -231,21 +312,30 @@ impl ProfileStore {
         // 锁独立文件，避免替换目标文件导致不同进程持有不同的锁。
         let mut lock_path = self.path.as_os_str().to_owned();
         lock_path.push(".lock");
+        ordinary_path(dir, true)?;
+        ordinary_path(Path::new(&lock_path), false)?;
         let lock = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(lock_path)?;
         lock.try_lock()?;
-        if read_profiles(&self.path)? != self.profiles {
+        ordinary_path(&self.path, false)?;
+        let current = read_profiles(&self.path)?;
+        if current.profiles != self.profiles || current.theme != self.theme {
             return Err(Error::new(
                 ErrorKind::WouldBlock,
                 "连接配置已在其他窗口修改，请重启预览程序后再编辑。",
             ));
         }
         let doc = Document {
-            version: VERSION,
+            version: if theme.is_some() {
+                THEME_VERSION
+            } else {
+                VERSION
+            },
             profiles,
+            theme,
         };
         let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| invalid("连接配置编码失败。"))?;
         if bytes.len() > MAX_BYTES {
@@ -257,6 +347,7 @@ impl ProfileStore {
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|e| e.error)?;
         self.profiles = doc.profiles;
+        self.theme = doc.theme;
         Ok(())
     }
 }
