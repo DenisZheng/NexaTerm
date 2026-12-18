@@ -6653,6 +6653,7 @@ dependencies = [
  "terminal-runtime",
  "tokio",
  "tokio-util",
+ "zeroize",
 ]
 
 [[package]]

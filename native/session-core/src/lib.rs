@@ -15,6 +15,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 pub use russh::keys::ssh_key::Fingerprint;
 
+/// 仅供当前连接尝试使用；不复制、不调试输出，释放时清零。
+pub struct KeyPassphrase(zeroize::Zeroizing<String>);
+
+impl KeyPassphrase {
+    pub fn new(value: String) -> Option<Self> {
+        let value = zeroize::Zeroizing::new(value);
+        (1..=4096).contains(&value.len()).then_some(Self(value))
+    }
+}
+
 #[derive(Clone)]
 pub struct Target {
     pub address: String,
@@ -27,6 +37,8 @@ pub struct Target {
 pub enum Status {
     Connecting,
     Connected,
+    PassphraseRequired,
+    PassphraseRejected,
     Closed(Option<u32>),
     Failed(String),
 }
@@ -93,6 +105,14 @@ pub struct Connection {
 
 impl Connection {
     pub fn start(target: Target, viewport: Viewport) -> std::io::Result<Self> {
+        Self::start_attempt(target, viewport, None)
+    }
+
+    pub(crate) fn start_attempt(
+        target: Target,
+        viewport: Viewport,
+        passphrase: Option<KeyPassphrase>,
+    ) -> std::io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (files, requests) = sftp::pair();
@@ -108,7 +128,7 @@ impl Connection {
             .name("nexaterm-ssh".into())
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
-                    target,
+                    (target, passphrase),
                     transport::Inputs {
                         keys,
                         requests,

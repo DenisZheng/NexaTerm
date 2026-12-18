@@ -5,15 +5,19 @@ use std::{
 
 use russh::{
     Channel, ChannelMsg, Disconnect, client,
-    keys::{HashAlg, PrivateKeyWithHashAlg, load_secret_key, ssh_key::PublicKey},
+    keys::{
+        HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key,
+        ssh_key::{Kdf, PublicKey},
+    },
 };
 use terminal_runtime::{Frame, Terminal, Viewport};
 use tokio::{
+    io::AsyncReadExt as _,
     sync::{mpsc, oneshot, watch},
     time::{MissedTickBehavior, interval, timeout},
 };
 
-use crate::{Fingerprint, Input, PasteError, Status, Target};
+use crate::{Fingerprint, Input, KeyPassphrase, PasteError, Status, Target};
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
@@ -45,10 +49,88 @@ type SshChannel = Channel<client::Msg>;
 type SshClient = client::Handle<Pin>;
 type Result<T> = std::result::Result<T, String>;
 
+enum StartError {
+    PassphraseRequired,
+    PassphraseRejected,
+    Failed(String),
+}
+
+impl From<String> for StartError {
+    fn from(value: String) -> Self {
+        Self::Failed(value)
+    }
+}
+
+impl From<&str> for StartError {
+    fn from(value: &str) -> Self {
+        Self::Failed(value.into())
+    }
+}
+
+const MAX_KEY_BYTES: u64 = 1024 * 1024;
+// 同步 KDF 在后台连接线程运行，限制本地文件可请求的计算量。
+const MAX_OPENSSH_ROUNDS: u32 = 256;
+
+async fn load_key(
+    identity: &std::path::Path,
+    passphrase: Option<KeyPassphrase>,
+) -> std::result::Result<PrivateKey, StartError> {
+    let unreadable = || StartError::from("无法读取本地 SSH 私钥。");
+    if !tokio::fs::metadata(identity)
+        .await
+        .map_err(|_| unreadable())?
+        .is_file()
+    {
+        return Err(unreadable());
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    tokio::fs::File::open(identity)
+        .await
+        .map_err(|_| unreadable())?
+        .take(MAX_KEY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| unreadable())?;
+    if bytes.len() as u64 > MAX_KEY_BYTES {
+        return Err(unreadable());
+    }
+    let contents = std::str::from_utf8(&bytes).map_err(|_| unreadable())?;
+    if let Ok(key) = PrivateKey::from_openssh(contents.trim()) {
+        return match (key.is_encrypted(), passphrase) {
+            (false, None) => Ok(key),
+            // 不允许改成一个并未使用本次口令的私钥。
+            (false, Some(_)) => Err(StartError::from("私钥已变更，请取消后重新打开连接。")),
+            (true, supplied) => {
+                if !matches!(
+                    key.kdf(),
+                    Kdf::Bcrypt {
+                        rounds: 1..=MAX_OPENSSH_ROUNDS,
+                        ..
+                    }
+                ) {
+                    return Err(StartError::from("不支持此 OpenSSH 私钥的加密参数。"));
+                }
+                let phrase = supplied.ok_or(StartError::PassphraseRequired)?;
+                key.decrypt(phrase.0.as_bytes())
+                    .map_err(|_| StartError::PassphraseRejected)
+            }
+        };
+    }
+    if passphrase.is_some() {
+        return Err(StartError::from(
+            "私钥已变更或格式不受支持，请取消后重新打开连接。",
+        ));
+    }
+    // 既有的其它无口令格式仍使用 russh 的读取规则。
+    decode_secret_key(contents, None)
+        .map_err(|_| StartError::from("无法读取私钥。仅 OpenSSH 格式的加密私钥支持单次口令。"))
+}
+
 async fn connect(
     target: Target,
+    passphrase: Option<KeyPassphrase>,
     sizes: &mut watch::Receiver<Viewport>,
-) -> Result<(SshClient, SshChannel, Terminal)> {
+) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         nodelay: true,
@@ -67,8 +149,19 @@ async fn connect(
         })?;
 
     // 握手和可信指纹通过之后才读取私钥，更不会在拒绝分支发认证请求。
-    let key = load_secret_key(&target.identity, None)
-        .map_err(|_| "私钥无法读取：请使用无口令的临时测试密钥。")?;
+    let key = match load_key(&target.identity, passphrase).await {
+        Ok(key) => key,
+        Err(error) => {
+            let _ = timeout(
+                CLOSE_LIMIT,
+                connection.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    // 解密是同步计算；交还一次调度，让期间到达的取消先于认证请求。
+    tokio::task::yield_now().await;
     let hash = connection
         .best_supported_rsa_hash()
         .await
@@ -127,7 +220,7 @@ pub(super) struct Inputs {
 }
 
 pub(super) async fn run(
-    target: Target,
+    attempt: (Target, Option<KeyPassphrase>),
     inputs: Inputs,
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -135,13 +228,17 @@ pub(super) async fn run(
     notices: &watch::Sender<Option<PasteError>>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
+    let (target, passphrase) = attempt;
     let started = tokio::select! {
+        biased;
         _ = &mut cancelled => return Status::Closed(None),
-        result = timeout(START_LIMIT, connect(target, &mut sizes)) => result,
+        result = timeout(START_LIMIT, connect(target, passphrase, &mut sizes)) => result,
     };
     let (connection, mut channel, mut terminal) = match started {
         Ok(Ok(open)) => open,
-        Ok(Err(error)) => return Status::Failed(error),
+        Ok(Err(StartError::PassphraseRequired)) => return Status::PassphraseRequired,
+        Ok(Err(StartError::PassphraseRejected)) => return Status::PassphraseRejected,
+        Ok(Err(StartError::Failed(error))) => return Status::Failed(error),
         Err(_) => return Status::Failed("连接、认证或 PTY 请求超时。".into()),
     };
 

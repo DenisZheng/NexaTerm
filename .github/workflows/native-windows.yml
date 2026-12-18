@@ -2,7 +2,7 @@ name: Native Windows prototype
 
 on:
   push:
-    branches: [feat/native-gpui-p1-preview, feat/native-gpui-p2-files, feat/native-gpui-p3-history-ui, feat/native-gpui-p3-editor, feat/native-gpui-p3-save, feat/native-gpui-p4-migration]
+    branches: [feat/native-gpui-p1-preview, feat/native-gpui-p2-files, feat/native-gpui-p3-history-ui, feat/native-gpui-p3-editor, feat/native-gpui-p3-save, feat/native-gpui-p4-migration, feat/native-gpui-p6-passphrase]
     paths:
       - 'native/**'
       - '.github/workflows/native-windows.yml'
@@ -37,17 +37,17 @@ jobs:
           components: rustfmt, clippy
           targets: x86_64-pc-windows-msvc
       - uses: actions/setup-python@v5
-        if: github.ref_name == 'feat/native-gpui-p4-migration'
+        if: github.ref_name == 'feat/native-gpui-p4-migration' || github.ref_name == 'feat/native-gpui-p6-passphrase'
         with:
           python-version: '3.13'
       - name: Test the read-only migration exporter
-        if: github.ref_name == 'feat/native-gpui-p4-migration'
+        if: github.ref_name == 'feat/native-gpui-p4-migration' || github.ref_name == 'feat/native-gpui-p6-passphrase'
         run: python -B -m unittest discover -s tools -v
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - name: Test legacy SQLite through native profile import
-        if: github.ref_name == 'feat/native-gpui-p4-migration'
+        if: github.ref_name == 'feat/native-gpui-p4-migration' || github.ref_name == 'feat/native-gpui-p6-passphrase'
         env:
           NEXATERM_TEST_PYTHON: python
         run: cargo test --locked -p session-core legacy_sqlite_export_to_native_profile -- --ignored
@@ -58,7 +58,7 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/nexaterm-native.exe out/
           Copy-Item README.md,../LICENSE out/
           Copy-Item -Recurse licenses out/
-          if ($env:GITHUB_REF_NAME -eq 'feat/native-gpui-p4-migration') {
+          if ($env:GITHUB_REF_NAME -in @('feat/native-gpui-p4-migration', 'feat/native-gpui-p6-passphrase')) {
             Copy-Item tools/export_legacy.py out/
           }
           $process = Start-Process -FilePath ./out/nexaterm-native.exe -ArgumentList '--self-test' -PassThru
@@ -73,13 +73,13 @@ jobs:
           $hash = (Get-FileHash ./out/nexaterm-native.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "commit=$commit" | Set-Content -Encoding utf8 ./out/BUILD.txt
           "$hash  nexaterm-native.exe" | Set-Content -Encoding utf8 ./out/SHA256SUMS
-          if ($env:GITHUB_REF_NAME -eq 'feat/native-gpui-p4-migration') {
+          if ($env:GITHUB_REF_NAME -in @('feat/native-gpui-p4-migration', 'feat/native-gpui-p6-passphrase')) {
             $exportHash = (Get-FileHash ./out/export_legacy.py -Algorithm SHA256).Hash.ToLowerInvariant()
             "$exportHash  export_legacy.py" | Add-Content -Encoding utf8 ./out/SHA256SUMS
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref_name == 'feat/native-gpui-p4-migration' && 'NexaTerm-native-P4-migration-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p3-save' && 'NexaTerm-native-P3-save-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p3-editor' && 'NexaTerm-native-P3-editor-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p3-history-ui' && 'NexaTerm-native-P3-history-windows-x64-unsigned' || (github.ref_name == 'feat/native-gpui-p2-files' || github.head_ref == 'feat/native-gpui-p2-files') && 'NexaTerm-native-P2-preview-windows-x64-unsigned' || 'NexaTerm-native-P1-preview-windows-x64-unsigned' }}
+          name: ${{ github.ref_name == 'feat/native-gpui-p6-passphrase' && 'NexaTerm-native-P6-passphrase-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p4-migration' && 'NexaTerm-native-P4-migration-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p3-save' && 'NexaTerm-native-P3-save-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p3-editor' && 'NexaTerm-native-P3-editor-windows-x64-unsigned' || github.ref_name == 'feat/native-gpui-p3-history-ui' && 'NexaTerm-native-P3-history-windows-x64-unsigned' || (github.ref_name == 'feat/native-gpui-p2-files' || github.head_ref == 'feat/native-gpui-p2-files') && 'NexaTerm-native-P2-preview-windows-x64-unsigned' || 'NexaTerm-native-P1-preview-windows-x64-unsigned' }}
           path: native/out/
           if-no-files-found: error
           retention-days: 14

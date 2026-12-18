@@ -129,7 +129,7 @@ fn main() -> ExitCode {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
                 launch @ (Launch::Workspace | Launch::Ssh(_) | Launch::Split(_)) => {
-                    window.set_window_title("NexaTerm Native · P4 预览");
+                    window.set_window_title("NexaTerm Native · P6 预览");
                     cx.new(|cx| {
                         Root::Workspace(cx.new(|cx| workspace::Workspace::new(launch, window, cx)))
                     })

@@ -1,15 +1,22 @@
 //! 单窗格连接生命周期。每一代的传输、队列和终端状态只属于该窗格。
 
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use terminal_runtime::{Frame, MouseInput, MouseKind, Terminal, Viewport};
 
-use crate::{Connection, Input, PasteError, SendError, Status, Target};
+use crate::{Connection, Input, KeyPassphrase, PasteError, SendError, Status, Target};
+
+const PASSPHRASE_LAYOUT_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PaneStatus {
     WaitingForLayout,
     Connecting,
     Connected,
+    PassphraseRequired,
+    PassphraseRejected,
     Disconnecting,
     Closed(Option<u32>),
     Failed(String),
@@ -19,7 +26,11 @@ impl PaneStatus {
     pub fn can_disconnect(&self) -> bool {
         matches!(
             self,
-            Self::WaitingForLayout | Self::Connecting | Self::Connected
+            Self::WaitingForLayout
+                | Self::Connecting
+                | Self::Connected
+                | Self::PassphraseRequired
+                | Self::PassphraseRejected
         )
     }
 
@@ -36,6 +47,7 @@ pub struct PaneSession {
     stop_error: Option<&'static str>,
     notice: Option<PasteError>,
     generation: u64,
+    passphrase: Option<(Instant, KeyPassphrase)>,
 }
 
 impl PaneSession {
@@ -48,6 +60,7 @@ impl PaneSession {
             stop_error: None,
             notice: None,
             generation: 0,
+            passphrase: None,
         }
     }
 
@@ -126,16 +139,46 @@ impl PaneSession {
         if !self.state.can_reconnect() {
             return false;
         }
-        self.generation += 1;
+        self.next_attempt(None)
+    }
+
+    /// 接受且消费当前窗格当前代次的一次性口令；只在有效布局后开始新握手。
+    pub fn retry_with_passphrase(
+        &mut self,
+        expected_generation: u64,
+        passphrase: KeyPassphrase,
+    ) -> bool {
+        if self.generation != expected_generation
+            || !matches!(
+                self.state,
+                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected
+            )
+        {
+            return false;
+        }
+        self.next_attempt(Some(passphrase))
+    }
+
+    fn next_attempt(&mut self, passphrase: Option<KeyPassphrase>) -> bool {
+        let Some(generation) = self.generation.checked_add(1) else {
+            return false;
+        };
+        self.generation = generation;
         self.notice = None;
         self.frame = blank(Viewport::new(2, 2));
+        self.passphrase = passphrase.map(|phrase| (Instant::now() + PASSPHRASE_LAYOUT_TTL, phrase));
         self.state = PaneStatus::WaitingForLayout;
         true
     }
 
     pub fn disconnect(&mut self) -> bool {
         match self.state {
-            PaneStatus::WaitingForLayout => self.state = PaneStatus::Closed(None),
+            PaneStatus::WaitingForLayout
+            | PaneStatus::PassphraseRequired
+            | PaneStatus::PassphraseRejected => {
+                self.passphrase = None;
+                self.state = PaneStatus::Closed(None);
+            }
             PaneStatus::Connecting | PaneStatus::Connected => self.begin_stop(None),
             _ => return false,
         }
@@ -178,10 +221,23 @@ impl PaneSession {
     // 返回可见状态或画面是否变化。无有效布局时不自动用整窗/旧尺寸建立连接。
     pub fn poll(&mut self, viewport: Option<Viewport>) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            if self
+                .passphrase
+                .as_ref()
+                .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+            {
+                self.passphrase = None;
+                self.state = PaneStatus::PassphraseRequired;
+                return true;
+            }
             let Some(size) = viewport else {
                 return false;
             };
-            match Connection::start(self.target.clone(), size) {
+            match Connection::start_attempt(
+                self.target.clone(),
+                size,
+                self.passphrase.take().map(|(_, phrase)| phrase),
+            ) {
                 Ok(connection) => {
                     self.connection = Some(connection);
                     self.frame = blank(size);
@@ -203,7 +259,15 @@ impl PaneSession {
         // 先观察终态后读取最后的完整快照；手动断开时则冻结断开前已显示的画面。
         let (status, frame) = connection.take_update();
         if stopping {
-            if !matches!(status, Some(Status::Closed(_) | Status::Failed(_))) {
+            if !matches!(
+                status,
+                Some(
+                    Status::Closed(_)
+                        | Status::Failed(_)
+                        | Status::PassphraseRequired
+                        | Status::PassphraseRejected
+                )
+            ) {
                 return false;
             }
             self.connection = None;
@@ -225,6 +289,8 @@ impl PaneSession {
             let next = match status {
                 Status::Connecting => PaneStatus::Connecting,
                 Status::Connected => PaneStatus::Connected,
+                Status::PassphraseRequired => PaneStatus::PassphraseRequired,
+                Status::PassphraseRejected => PaneStatus::PassphraseRejected,
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
@@ -235,7 +301,12 @@ impl PaneSession {
             self.frame = frame;
             changed = true;
         }
-        if self.state.can_reconnect() {
+        if self.state.can_reconnect()
+            || matches!(
+                self.state,
+                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected
+            )
+        {
             self.connection = None;
         }
         changed
@@ -244,4 +315,28 @@ impl PaneSession {
 
 fn blank(size: Viewport) -> Arc<Frame> {
     Arc::new(Terminal::new(size).frame())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Fingerprint;
+
+    #[test]
+    fn expired_phrase_waiting_for_layout_is_dropped_without_starting_ssh() {
+        let mut pane = PaneSession::new(Target {
+            address: "never-used.invalid:22".into(),
+            user: "fixture".into(),
+            identity: "never-opened".into(),
+            host_key: Fingerprint::Sha256([0; 32]),
+        });
+        pane.passphrase = Some((
+            Instant::now(),
+            KeyPassphrase::new("synthetic".into()).unwrap(),
+        ));
+        assert!(pane.poll(None));
+        assert!(pane.passphrase.is_none());
+        assert!(pane.connection.is_none());
+        assert_eq!(pane.status(), &PaneStatus::PassphraseRequired);
+    }
 }

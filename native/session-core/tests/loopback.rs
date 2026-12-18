@@ -10,7 +10,9 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey, ssh_key::LineEnding},
     server::{self, Auth, Msg, Session},
 };
-use session_core::{Connection, Input, PaneSession, PaneStatus, Paste, PasteError, Status, Target};
+use session_core::{
+    Connection, Input, KeyPassphrase, PaneSession, PaneStatus, Paste, PasteError, Status, Target,
+};
 use terminal_runtime::{CellPoint, MouseInput, MouseKind, Viewport};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 
@@ -178,13 +180,30 @@ impl Fixture {
     }
 
     async fn with_attempts(reject_pty: bool, attempts: usize, rotate_host_key: bool) -> Self {
+        Self::with_key(reject_pty, attempts, rotate_host_key, None).await
+    }
+
+    async fn with_key(
+        reject_pty: bool,
+        attempts: usize,
+        rotate_host_key: bool,
+        passphrase: Option<&str>,
+    ) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let identity = tmp.path().join("test-key");
-        user_key
-            .write_openssh_file(&identity, LineEnding::LF)
-            .unwrap();
+        if let Some(phrase) = passphrase {
+            user_key
+                .encrypt(&mut rand::rng(), phrase)
+                .unwrap()
+                .write_openssh_file(&identity, LineEnding::LF)
+                .unwrap();
+        } else {
+            user_key
+                .write_openssh_file(&identity, LineEnding::LF)
+                .unwrap();
+        }
         let user_key = user_key.public_key().clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = Target {
@@ -599,4 +618,148 @@ async fn remote_mouse_is_scoped_to_live_mode_and_pty_size() {
     drop(b);
     left.done().await;
     right.done().await;
+}
+
+const SYNTHETIC_PASSPHRASE: &str = " \u{6d4b}\u{8bd5} fixture only ";
+
+fn phrase(value: &str) -> KeyPassphrase {
+    KeyPassphrase::new(value.to_owned()).unwrap()
+}
+
+#[test]
+fn passphrase_constructor_limits_utf8_bytes_without_trimming() {
+    assert!(KeyPassphrase::new(String::new()).is_none());
+    assert!(KeyPassphrase::new(" ".into()).is_some());
+    assert!(KeyPassphrase::new("é".repeat(2048)).is_some());
+    assert!(KeyPassphrase::new("é".repeat(2049)).is_none());
+}
+
+#[tokio::test]
+async fn encrypted_identity_requires_a_new_attempt_and_only_correct_phrase_authenticates() {
+    let mut fixture = Fixture::with_key(false, 3, false, Some(SYNTHETIC_PASSPHRASE)).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.reconnect());
+    assert!(!pane.input(Input::Bytes(b"not sent".to_vec())));
+    assert!(pane.list(".").is_err());
+    let first = pane.generation();
+
+    assert!(pane.retry_with_passphrase(first, phrase(SYNTHETIC_PASSPHRASE.trim())));
+    let second = pane.generation();
+    assert_ne!(second, first);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRejected
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.retry_with_passphrase(first, phrase(SYNTHETIC_PASSPHRASE)));
+    assert_eq!(pane.generation(), second);
+
+    assert!(pane.retry_with_passphrase(second, phrase(SYNTHETIC_PASSPHRASE)));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn retried_pin_is_checked_before_reading_identity_or_authenticating() {
+    let mut fixture = Fixture::with_key(false, 2, true, Some(SYNTHETIC_PASSPHRASE)).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+
+    // 第二次如果先读取私钥，会报文件缺失，而不是可信指纹不匹配。
+    std::fs::remove_file(&fixture.target.identity).unwrap();
+    assert!(pane.retry_with_passphrase(pane.generation(), phrase(SYNTHETIC_PASSPHRASE)));
+    wait_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(), PaneStatus::Failed(message) if message.contains("主机指纹不匹配")),
+    )
+    .await;
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn retry_never_uses_an_unencrypted_replacement_identity() {
+    let mut fixture = Fixture::with_key(false, 2, false, Some(SYNTHETIC_PASSPHRASE)).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .unwrap()
+        .write_openssh_file(&fixture.target.identity, LineEnding::LF)
+        .unwrap();
+    assert!(pane.retry_with_passphrase(pane.generation(), phrase(SYNTHETIC_PASSPHRASE)));
+    wait_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(), PaneStatus::Failed(message) if message.contains("私钥已变更")),
+    )
+    .await;
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn prompt_and_queued_retry_can_be_cancelled_ignoring_stale_submissions() {
+    let mut fixture = Fixture::with_key(false, 3, false, Some(SYNTHETIC_PASSPHRASE)).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let cancelled = pane.generation();
+    assert!(pane.disconnect());
+    assert!(!pane.retry_with_passphrase(cancelled, phrase(SYNTHETIC_PASSPHRASE)));
+    assert!(pane.reconnect());
+
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.retry_with_passphrase(cancelled, phrase(SYNTHETIC_PASSPHRASE)));
+    assert!(pane.retry_with_passphrase(pane.generation(), phrase("wrong test phrase")));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRejected
+    })
+    .await;
+    let wrong = pane.generation();
+    assert!(pane.disconnect());
+    assert!(!pane.retry_with_passphrase(wrong, phrase(SYNTHETIC_PASSPHRASE)));
+    fixture.done().await;
+
+    let fixture = Fixture::with_key(false, 1, false, Some(SYNTHETIC_PASSPHRASE)).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert!(pane.retry_with_passphrase(pane.generation(), phrase(SYNTHETIC_PASSPHRASE)));
+    assert_eq!(pane.status(), &PaneStatus::WaitingForLayout);
+    assert!(!pane.poll(None));
+    assert!(pane.disconnect());
+    assert!(!pane.poll(Some(size)));
+    assert_eq!(pane.status(), &PaneStatus::Closed(None));
+    fixture.done().await;
 }

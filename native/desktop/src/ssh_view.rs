@@ -17,6 +17,9 @@ use gpui_kit::{
 use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target};
 use terminal_runtime::{CellPoint, Viewport};
 
+#[path = "ssh_passphrase.rs"]
+mod ssh_passphrase;
+
 #[path = "ssh_pointer.rs"]
 mod ssh_pointer;
 
@@ -127,6 +130,7 @@ pub struct SshView {
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
     history_loading: bool,
+    passphrase_prompt: Option<ssh_passphrase::PassphrasePrompt>,
     focus: FocusHandle,
 }
 
@@ -166,6 +170,7 @@ impl SshView {
             notice: None,
             polling: None,
             history_loading: false,
+            passphrase_prompt: None,
             focus,
         };
         view.start_polling(window, cx);
@@ -293,9 +298,11 @@ impl SshView {
             cx.notify();
         }
         !self.session.status().can_reconnect()
+            && !ssh_passphrase::awaits_passphrase(self.session.status())
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_passphrase(window, cx);
         if self.session.reconnect() {
             self.selection = None;
             self.notice = None;
@@ -306,7 +313,8 @@ impl SshView {
         }
     }
 
-    fn disconnect(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_passphrase(window, cx);
         if self.session.disconnect() {
             self.abandon_ime();
             self.reset_pointer();
@@ -504,6 +512,8 @@ impl Render for SshView {
             PaneStatus::Disconnecting => "SSH：正在断开…".into(),
             PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
             PaneStatus::Closed(None) => "SSH：已断开".into(),
+            PaneStatus::PassphraseRequired => "SSH：加密私钥需要口令。".into(),
+            PaneStatus::PassphraseRejected => "SSH：无法解锁私钥，请核对口令后再试。".into(),
             PaneStatus::Failed(error) => error.clone(),
         };
         let control_style = ButtonCustomVariant::new(cx)
@@ -511,22 +521,34 @@ impl Render for SshView {
             .foreground(rgb(TEXT).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action = if state.can_reconnect() {
-            Some(
-                Button::new("ssh-reconnect")
-                    .label("重连")
-                    .on_click(cx.listener(Self::reconnect)),
-            )
-        } else if state.can_disconnect() {
-            Some(
-                Button::new("ssh-disconnect")
-                    .label("断开")
-                    .on_click(cx.listener(Self::disconnect)),
-            )
-        } else {
-            None
-        }
-        .map(|button| button.custom(control_style).xsmall().compact().flex_none());
+        let action =
+            if ssh_passphrase::awaits_passphrase(state) && self.passphrase_prompt.is_none() {
+                let generation = self.session.generation();
+                Some(
+                    Button::new("ssh-request-passphrase")
+                        .label("输入口令…")
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.open_passphrase(generation, window, cx)
+                        })),
+                )
+            } else if ssh_passphrase::awaits_passphrase(state) {
+                None
+            } else if state.can_reconnect() {
+                Some(
+                    Button::new("ssh-reconnect")
+                        .label("重连")
+                        .on_click(cx.listener(Self::reconnect)),
+                )
+            } else if state.can_disconnect() {
+                Some(
+                    Button::new("ssh-disconnect")
+                        .label("断开")
+                        .on_click(cx.listener(Self::disconnect)),
+                )
+            } else {
+                None
+            }
+            .map(|button| button.custom(control_style).xsmall().compact().flex_none());
         let status = if self.history_loading {
             format!("{status} · 正在读取历史…")
         } else if let Some(notice) = self.notice {
@@ -581,6 +603,7 @@ impl Render for SshView {
                     )
                     .children(action),
             )
+            .children(self.render_passphrase(cx))
             .child(
                 div()
                     .id(("ssh-grid", cx.entity_id()))
