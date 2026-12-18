@@ -4322,6 +4322,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "session-core",
+ "tempfile",
  "terminal-runtime",
 ]
 

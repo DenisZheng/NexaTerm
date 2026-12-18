@@ -8,3 +8,4 @@ publish.workspace = true
 terminal-runtime = { path = "../terminal-runtime" }
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 session-core = { path = "../session-core" }
+tempfile = "=3.27.0"

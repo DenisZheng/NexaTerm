@@ -12,7 +12,7 @@
   "assignee": "dot",
   "createdAt": "2026-12-17",
   "completedAt": null,
-  "branch": "feat/native-gpui-p3-history",
+  "branch": "feat/native-gpui-p3-history-ui",
   "base_branch": "feat/native-gpui-p2-files",
   "worktree_path": null,
   "commit": null,

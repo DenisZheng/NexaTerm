@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     path::PathBuf,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -126,6 +126,7 @@ pub struct SshView {
     wheel_local: Option<bool>,
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
+    history_loading: bool,
     focus: FocusHandle,
 }
 
@@ -164,6 +165,7 @@ impl SshView {
             wheel_local: None,
             notice: None,
             polling: None,
+            history_loading: false,
             focus,
         };
         view.start_polling(window, cx);
@@ -188,6 +190,56 @@ impl SshView {
         path: &str,
     ) -> Result<session_core::sftp::UploadTask, String> {
         self.session.upload(file, path)
+    }
+
+    fn open_history(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_generation() != Some(generation) || self.history_loading {
+            return;
+        }
+        let Ok(mut history) = self.session.request_history() else {
+            self.notice = Some("终端历史请求繁忙，请重试。");
+            cx.notify();
+            return;
+        };
+        self.focus.focus(window, cx);
+        self.history_loading = true;
+        let executor = cx.background_executor().clone();
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let snapshot = loop {
+                match history.try_recv() {
+                    Ok(value) => break Ok(value),
+                    Err(_) if history.is_terminated() || Instant::now() >= deadline => {
+                        break Err(());
+                    }
+                    Err(_) => executor.timer(Duration::from_millis(16)).await,
+                }
+            };
+            let owner = view.clone();
+            let _ = cx.update(|window, app| {
+                let _ = view.update(app, |pane, cx| {
+                    pane.history_loading = false;
+                    if pane.file_generation() == Some(generation)
+                        && pane.focus.is_rendered(window)
+                        && pane.focus.is_focused(window)
+                    {
+                        match snapshot {
+                            Ok(Some(snapshot)) => {
+                                let shown = crate::ssh_history::show(
+                                    pane.label, owner, generation, snapshot, window, cx,
+                                );
+                                pane.notice = (!shown).then_some("请先关闭当前对话框。");
+                            }
+                            Ok(None) => pane.notice = Some("备用屏没有可导出的主屏历史。"),
+                            Err(()) => pane.notice = Some("读取终端历史超时或已中止。"),
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -454,7 +506,9 @@ impl Render for SshView {
             None
         }
         .map(|button| button.custom(control_style).xsmall().compact().flex_none());
-        let status = if let Some(notice) = self.notice {
+        let status = if self.history_loading {
+            format!("{status} · 正在读取历史…")
+        } else if let Some(notice) = self.notice {
             format!("{status} · {notice}")
         } else if self.selection.is_some() {
             format!("{status} · 选区快照")
@@ -581,6 +635,8 @@ impl Render for SshView {
                         let connected = model.session.status() == &PaneStatus::Connected;
                         let copy = pane.clone();
                         let paste = pane.clone();
+                        let history = pane.clone();
+                        let loading = model.history_loading;
                         menu.action_context(menu_focus.clone())
                             .item(
                                 PopupMenuItem::new("复制")
@@ -596,6 +652,15 @@ impl Render for SshView {
                                         .update(app, |pane, cx| pane.paste(generation, window, cx));
                                 },
                             ))
+                            .item(
+                                PopupMenuItem::new("查找／导出滚动区…")
+                                    .disabled(!connected || loading)
+                                    .on_click(move |_, window, app| {
+                                        let _ = history.update(app, |pane, cx| {
+                                            pane.open_history(generation, window, cx);
+                                        });
+                                    }),
+                            )
                     })
                     .occlude(true),
             )

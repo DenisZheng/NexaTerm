@@ -5,6 +5,7 @@ use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
 mod ime_state;
 mod split_view;
+mod ssh_history;
 #[cfg(windows)]
 mod ssh_ime;
 mod ssh_selection;
@@ -124,7 +125,7 @@ fn main() -> ExitCode {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
                 launch @ (Launch::Workspace | Launch::Ssh(_) | Launch::Split(_)) => {
-                    window.set_window_title("NexaTerm Native · P2");
+                    window.set_window_title("NexaTerm Native · P3");
                     cx.new(|cx| {
                         Root::Workspace(cx.new(|cx| workspace::Workspace::new(launch, window, cx)))
                     })
