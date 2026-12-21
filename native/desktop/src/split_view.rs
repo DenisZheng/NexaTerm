@@ -7,9 +7,11 @@ pub struct SplitView {
     left: Entity<SshView>,
     right: Entity<SshView>,
     ratio: f32,
+    stacked: bool,
+    layout_epoch: u64,
 }
 
-struct DividerDrag;
+struct DividerDrag(EntityId, u64);
 
 struct DragPreview;
 impl Render for DragPreview {
@@ -23,31 +25,74 @@ impl SplitView {
         [self.left.clone(), self.right.clone()]
     }
 
+    pub(crate) fn stacked(&self) -> bool {
+        self.stacked
+    }
+
+    pub(crate) fn toggle_layout(&mut self, cx: &mut Context<Self>) {
+        self.stacked = !self.stacked;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
     pub fn new([left, right]: [Target; 2], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ime = crate::ssh_view::SharedIme::default();
         Self {
-            left: cx.new(|cx| SshView::new(left, "左窗格 · ", true, ime.clone(), window, cx)),
-            right: cx.new(|cx| SshView::new(right, "右窗格 · ", false, ime, window, cx)),
+            left: cx.new(|cx| SshView::new(left, "窗格 A · ", true, ime.clone(), window, cx)),
+            right: cx.new(|cx| SshView::new(right, "窗格 B · ", false, ime, window, cx)),
             ratio: 0.5,
+            stacked: false,
+            layout_epoch: 0,
         }
     }
 }
 
-fn drag_ratio(offset: f32, width: f32) -> Option<f32> {
-    (width > 0.0).then(|| (offset / width).clamp(0.2, 0.8))
+fn drag_ratio(offset: f32, extent: f32) -> Option<f32> {
+    (offset.is_finite() && extent.is_finite() && extent > 0.0)
+        .then(|| (offset / extent).clamp(0.2, 0.8))
+}
+
+fn layout_drag_ratio(stacked: bool, offset: [f32; 2], size: [f32; 2]) -> Option<f32> {
+    let axis = usize::from(stacked);
+    drag_ratio(offset[axis], size[axis])
 }
 
 impl Render for SplitView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .overflow_hidden()
+        let owner = cx.entity_id();
+        let epoch = self.layout_epoch;
+        let first = div().flex_none().min_w(px(0.0)).min_h(px(0.0));
+        let second = div().flex_1().min_w(px(0.0)).min_h(px(0.0));
+        let divider = div().id("ssh-divider").flex_none().bg(rgb(TERMINAL_LINE));
+        let bounds = div().size_full().flex().overflow_hidden();
+        let (first, second, divider, bounds) = if self.stacked {
+            (
+                first.w_full().h(relative(self.ratio)),
+                second.w_full(),
+                divider.w_full().h(px(6.0)).cursor_row_resize(),
+                bounds.flex_col(),
+            )
+        } else {
+            (
+                first.h_full().w(relative(self.ratio)),
+                second.h_full(),
+                divider.h_full().w(px(6.0)).cursor_col_resize(),
+                bounds,
+            )
+        };
+        bounds
             .on_drag_move::<DividerDrag>(cx.listener(
-                |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
-                    if let Some(ratio) = drag_ratio(
-                        f32::from(event.event.position.x - event.bounds.origin.x),
-                        f32::from(event.bounds.size.width),
+                move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.0 != owner || drag.1 != this.layout_epoch {
+                        return;
+                    }
+                    let offset = event.event.position - event.bounds.origin;
+                    let size = event.bounds.size;
+                    if let Some(ratio) = layout_drag_ratio(
+                        this.stacked,
+                        [f32::from(offset.x), f32::from(offset.y)],
+                        [f32::from(size.width), f32::from(size.height)],
                     ) && ratio != this.ratio
                     {
                         this.ratio = ratio;
@@ -55,35 +100,25 @@ impl Render for SplitView {
                     }
                 },
             ))
-            .child(
-                div()
-                    .h_full()
-                    .flex_none()
-                    .w(relative(self.ratio))
-                    .child(self.left.clone()),
-            )
-            .child(
-                div()
-                    .id("ssh-divider")
-                    .flex_none()
-                    .h_full()
-                    .w(px(6.0))
-                    .bg(rgb(TERMINAL_LINE))
-                    .cursor_col_resize()
-                    .on_drag(DividerDrag, |_, _, _, cx| cx.new(|_| DragPreview)),
-            )
-            .child(
-                div()
-                    .h_full()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(self.right.clone()),
-            )
+            .child(first.child(self.left.clone()))
+            .child(divider.on_drag(DividerDrag(owner, epoch), |_, _, _, cx| {
+                cx.new(|_| DragPreview)
+            }))
+            .child(second.child(self.right.clone()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drag_axis_follows_layout_only() {
+        let offset = [160.0, 360.0];
+        let size = [640.0, 480.0];
+        assert_eq!(super::layout_drag_ratio(false, offset, size), Some(0.25));
+        assert_eq!(super::layout_drag_ratio(true, offset, size), Some(0.75));
+        assert_eq!(super::layout_drag_ratio(true, offset, [640.0, 0.0]), None);
+    }
+
     #[test]
     fn drag_ratio_keeps_both_panes_visible() {
         assert_eq!(super::drag_ratio(300.0, 600.0), Some(0.5));

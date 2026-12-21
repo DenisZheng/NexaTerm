@@ -266,7 +266,11 @@ impl Workspace {
             TerminalTab::Split(_) => format!(
                 "{} · {}",
                 tab.title,
-                if tab.active == 0 { "左" } else { "右" }
+                if tab.active == 0 {
+                    "窗格 A"
+                } else {
+                    "窗格 B"
+                }
             ),
         })
     }
@@ -535,6 +539,38 @@ impl Workspace {
     #[cfg(not(windows))]
     fn wsl_panel(&self, _cx: &Context<Self>) -> Option<AnyElement> {
         None
+    }
+
+    fn split_layout_button(&self, cx: &Context<Self>) -> Option<Button> {
+        let tab = self.active()?;
+        let TerminalTab::Split(view) = &tab.view else {
+            return None;
+        };
+        let tab_id = tab.id();
+        let label = if view.read(cx).stacked() {
+            "切换为左右"
+        } else {
+            "切换为上下"
+        };
+        Some(
+            Button::new("native-split-layout")
+                .xsmall()
+                .ghost()
+                .label(label)
+                .disabled(self.closing.is_some() || self.shown_editor.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.closing.is_some() || this.shown_editor.is_some() {
+                        return;
+                    }
+                    let Some(tab) = this.active().filter(|tab| tab.id() == tab_id) else {
+                        return;
+                    };
+                    if let TerminalTab::Split(view) = &tab.view {
+                        view.update(cx, |view, cx| view.toggle_layout(cx));
+                        cx.notify();
+                    }
+                })),
+        )
     }
 
     fn tab_strip(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -836,7 +872,14 @@ impl Render for Workspace {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .child(self.tab_strip(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .min_w(px(0.0))
+                                    .child(div().flex_1().min_w(px(0.0)).child(self.tab_strip(cx)))
+                                    .children(self.split_layout_button(cx)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
