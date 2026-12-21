@@ -121,6 +121,7 @@ impl Workspace {
             }
         };
         let initial_dir = current.initial_dir.clone();
+        let right_title = current.label.clone();
         let tab_id = draft.origin.tab;
         let left = self.active_pane().expect("已核对原窗格").clone();
         let ime = left.read(cx).shared_ime();
@@ -135,6 +136,7 @@ impl Workspace {
         tab.panes.push(right);
         tab.focus_hooks.push(hook);
         tab.view = TerminalTab::Split(split);
+        tab.split_titles = Some([tab.title.clone(), right_title]);
         self.grow = None;
         left.update(cx, |pane, cx| pane.mark_split_left(cx));
         left.read(cx).focus_handle().focus(window, cx);

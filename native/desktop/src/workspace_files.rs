@@ -180,6 +180,12 @@ pub(crate) struct PendingEditor {
     work: TextTask,
 }
 
+impl PendingEditor {
+    pub(crate) fn owner(&self) -> EntityId {
+        self.ticket.owner
+    }
+}
+
 impl FileState {
     pub(crate) fn new(initial: Option<String>, jump: Entity<InputState>) -> Self {
         Self {

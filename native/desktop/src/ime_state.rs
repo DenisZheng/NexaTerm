@@ -51,6 +51,14 @@ impl ImeState {
         }
     }
 
+    // 拆掉的窗格不会再结束组合；按窗格清除，不依赖已推进的焦点代次。
+    pub fn retire_pane(&mut self, pane: u64) {
+        if self.owner.is_some_and(|owner| owner.pane == pane) {
+            self.owner = None;
+            self.preedit = None;
+        }
+    }
+
     #[cfg(any(windows, test))]
     pub fn forget_stale_result(&mut self, ticket: ImeTicket) {
         if self.owner == Some(ticket) && self.preedit.is_none() {
@@ -157,5 +165,28 @@ mod tests {
         assert_eq!(utf16_slice("中🙂e", 1..2), None);
         assert_eq!(utf16_slice("中🙂e", 4..4), Some(""));
         assert_eq!(utf16_slice("", 0..0), Some(""));
+    }
+    #[test]
+    fn retired_ime_owner_does_not_swallow_the_survivors_fresh_phrase() {
+        for (removed, survivor) in [(A, B), (B, A)] {
+            for late_completion in [false, true] {
+                let mut state = ImeState::default();
+                state.mark(removed, "old", None);
+                state.abandon(removed);
+                state.retire_pane(removed.pane);
+                state.mark(survivor, "xin", None);
+                if late_completion {
+                    // 旧 TerminalInput 的 ticket 不再有效；走拒收分支。
+                    state.forget_stale_result(removed);
+                }
+                assert_eq!(state.marked(survivor).map(|m| m.text.as_str()), Some("xin"));
+                assert!(state.finish(survivor));
+                assert_eq!(committed_bytes("新词"), Some("新词".as_bytes().to_vec()));
+            }
+            let mut state = ImeState::default();
+            state.mark(survivor, "keep", None);
+            state.retire_pane(removed.pane);
+            assert!(state.marked(survivor).is_some());
+        }
     }
 }

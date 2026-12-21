@@ -46,6 +46,7 @@ pub(crate) struct Workspace {
     close_notice: Option<Close>,
     closing: Option<Close>,
     closing_wait: bool,
+    close_epoch: u64,
 }
 
 // 运行期标签身份不随分屏容器替换，也不写入恢复文件。
@@ -55,6 +56,7 @@ struct TabId(u64);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Close {
     Tab(TabId),
+    Pane(TabId, EntityId, EntityId),
     Editor(EntityId),
     Window,
 }
@@ -69,6 +71,7 @@ enum CloseBlock {
 struct Tab {
     id: TabId,
     title: String,
+    split_titles: Option<[String; 2]>,
     panes: Vec<Entity<SshView>>,
     active: EntityId,
     view: TerminalTab,
@@ -86,6 +89,18 @@ fn update_pane_focus(
     }
     *active = owner;
     true
+}
+
+fn close_pane_index(
+    expected_split: EntityId,
+    current_split: EntityId,
+    panes: &[EntityId],
+    owner: EntityId,
+) -> Option<usize> {
+    if expected_split != current_split || panes.len() != 2 {
+        return None;
+    }
+    panes.iter().position(|member| *member == owner)
 }
 
 enum TerminalTab {
@@ -126,6 +141,7 @@ impl Workspace {
             close_notice: None,
             closing: None,
             closing_wait: false,
+            close_epoch: 0,
         };
         match launch {
             Launch::Ssh(target) => {
@@ -205,6 +221,7 @@ impl Workspace {
         if !self.allows_open_connection() {
             return;
         }
+        let titles = [a.address.clone(), b.address.clone()];
         let view = cx.new(|cx| SplitView::new([a, b], window, cx));
         self.add_with_dirs(
             "双窗格 SSH".into(),
@@ -213,6 +230,7 @@ impl Workspace {
             window,
             cx,
         );
+        self.tabs.last_mut().expect("刚打开的标签").split_titles = Some(titles);
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
@@ -251,6 +269,7 @@ impl Workspace {
         let mut tab = Tab {
             id: tab_id,
             title,
+            split_titles: None,
             active: panes[0].entity_id(),
             panes,
             view,
@@ -406,20 +425,7 @@ impl Workspace {
         };
         let tab = self.tabs.remove(index);
         for pane in &tab.panes {
-            pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
-            let owner = pane.entity_id();
-            self.files.remove(&owner);
-            self.documents.remove(&owner);
-            if self.shown_editor == Some(owner) {
-                self.shown_editor = None;
-            }
-            for transfer in self
-                .transfers
-                .iter_mut()
-                .filter(|transfer| transfer.owner == owner)
-            {
-                transfer.cancel();
-            }
+            self.release_pane(pane, window, cx);
         }
         if self.active_tab == Some(id) {
             self.active_tab = None;
@@ -432,6 +438,118 @@ impl Workspace {
         cx.notify();
     }
 
+    fn release_pane(
+        &mut self,
+        pane: &Entity<SshView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        pane.update(cx, |pane, cx| pane.retire_from_workspace(window, cx));
+        let owner = pane.entity_id();
+        self.files.remove(&owner);
+        self.documents.remove(&owner);
+        if self
+            .pending_editor
+            .as_ref()
+            .is_some_and(|pending| pending.owner() == owner)
+        {
+            self.pending_editor = None;
+        }
+        if self.shown_editor == Some(owner) {
+            self.shown_editor = None;
+        }
+        for transfer in self
+            .transfers
+            .iter_mut()
+            .filter(|transfer| transfer.owner == owner)
+        {
+            transfer.cancel();
+        }
+    }
+
+    fn pane_close_slot(
+        &self,
+        tab_id: TabId,
+        split_id: EntityId,
+        owner: EntityId,
+    ) -> Option<(usize, usize)> {
+        let tab_index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+        let tab = &self.tabs[tab_index];
+        let TerminalTab::Split(split) = &tab.view else {
+            return None;
+        };
+        let panes = tab.panes.iter().map(Entity::entity_id).collect::<Vec<_>>();
+        close_pane_index(split_id, split.entity_id(), &panes, owner).map(|index| (tab_index, index))
+    }
+
+    fn close_pane(
+        &mut self,
+        id: TabId,
+        split: EntityId,
+        owner: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_index, index)) = self.pane_close_slot(id, split, owner) else {
+            return;
+        };
+        let tab = &mut self.tabs[tab_index];
+        let previous = tab.active;
+        let departing = tab.panes.remove(index);
+        drop(tab.focus_hooks.remove(index));
+        let survivor = tab.panes[0].clone();
+        let survivor_id = survivor.entity_id();
+        tab.active = survivor_id;
+        tab.view = TerminalTab::One(survivor.clone());
+        if let Some(mut titles) = tab.split_titles.take() {
+            tab.title = std::mem::take(&mut titles[1 - index]);
+        }
+        self.release_pane(&departing, window, cx);
+        survivor.update(cx, |pane, cx| pane.mark_single(cx));
+        if self.active_tab == Some(id) && previous != survivor_id {
+            self.files_context += 1;
+        }
+        if self.active_tab == Some(id) && self.shown_editor.is_none() {
+            survivor.read(cx).focus_handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_pane_buttons(&self, cx: &Context<Self>) -> Vec<Button> {
+        let Some(tab) = self.active() else {
+            return Vec::new();
+        };
+        let TerminalTab::Split(split) = &tab.view else {
+            return Vec::new();
+        };
+        let id = tab.id;
+        let split = split.entity_id();
+        tab.panes
+            .iter()
+            .enumerate()
+            .map(|(index, pane)| {
+                let owner = pane.entity_id();
+                Button::new(("close-split-pane", owner.as_u64()))
+                    .xsmall()
+                    .ghost()
+                    .label(if index == 0 {
+                        "关闭窗格 A"
+                    } else {
+                        "关闭窗格 B"
+                    })
+                    .disabled(self.closing.is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.active_tab == Some(id)
+                            && this.pane_close_slot(id, split, owner).is_some()
+                            && this.guard_close(Close::Pane(id, split, owner), cx)
+                        {
+                            this.close_pane(id, split, owner, window, cx);
+                        }
+                    }))
+            })
+            .collect()
+    }
+
     fn close_owners(&self, target: Close) -> Vec<EntityId> {
         match target {
             Close::Tab(id) => self
@@ -440,6 +558,9 @@ impl Workspace {
                 .find(|tab| tab.id == id)
                 .map(|tab| tab.panes.iter().map(Entity::entity_id).collect())
                 .unwrap_or_default(),
+            Close::Pane(id, split, owner) => self
+                .pane_close_slot(id, split, owner)
+                .map_or_else(Vec::new, |_| vec![owner]),
             Close::Editor(owner) => vec![owner],
             Close::Window => self.panes().iter().map(Entity::entity_id).collect(),
         }
@@ -479,6 +600,7 @@ impl Workspace {
             return false;
         }
         self.grow = None;
+        self.close_epoch += 1;
         let (blocked, dirty, uploads) = self.close_state(target, cx);
         self.close_notice = blocked.map(|_| target);
         if blocked.is_none() && (dirty || uploads) {
@@ -498,11 +620,11 @@ impl Workspace {
         }
     }
 
-    fn confirm_close(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_close(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.closing else {
             return;
         };
-        if self.closing_wait {
+        if self.closing_wait || self.close_epoch != epoch {
             return;
         }
         if self.close_state(target, cx).0.is_some() {
@@ -539,7 +661,7 @@ impl Workspace {
                 executor.timer(Duration::from_millis(100)).await;
                 let done =
                     this.update_in(cx, |this, window, cx| {
-                        if this.closing != Some(target) {
+                        if this.closing != Some(target) || this.close_epoch != epoch {
                             return true;
                         }
                         if this.close_state(target, cx).0.is_some() {
@@ -565,6 +687,9 @@ impl Workspace {
                         this.closing = None;
                         match target {
                             Close::Tab(id) => this.close_tab(id, window, cx),
+                            Close::Pane(id, split, owner) => {
+                                this.close_pane(id, split, owner, window, cx)
+                            }
                             Close::Window => window.remove_window(),
                             Close::Editor(_) => unreachable!(),
                         }
@@ -770,10 +895,17 @@ impl Render for Workspace {
             } else {
                 self.render_profiles(cx)
             });
+        let close_epoch = self.close_epoch;
         let confirm = self.closing.map(|close| {
             let destination = match close {
                 Close::Window => "整个窗口".to_owned(),
                 Close::Editor(_) => "编辑器".to_owned(),
+                Close::Pane(id, split, owner) => self
+                    .pane_close_slot(id, split, owner)
+                    .map_or("指定窗格", |(_, index)| {
+                        if index == 0 { "窗格 A" } else { "窗格 B" }
+                    })
+                    .into(),
                 Close::Tab(id) => self
                     .tabs
                     .iter()
@@ -810,16 +942,20 @@ impl Render for Workspace {
                                 _ => "关闭",
                             })
                             .small()
-                            .on_click(cx.listener(Self::confirm_close)),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_close(close_epoch, window, cx)
+                            })),
                     )
                     .child(
                         Button::new("close-keep")
                             .label("返回")
                             .small()
                             .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.closing = None;
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.closing_wait && this.close_epoch == close_epoch {
+                                    this.closing = None;
+                                    cx.notify();
+                                }
                             })),
                     )
                 })
@@ -914,7 +1050,8 @@ impl Render for Workspace {
                                 .label("已知悉结果未确认")
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.close_notice != Some(target)
+                                    if this.close_epoch != close_epoch
+                                        || this.close_notice != Some(target)
                                         || this.close_state(target, cx).0
                                             != Some(CloseBlock::RemoteUnknown)
                                     {
@@ -951,7 +1088,8 @@ impl Render for Workspace {
                                     .min_w(px(0.0))
                                     .child(div().flex_1().min_w(px(0.0)).child(self.tab_strip(cx)))
                                     .children(self.grow_button(cx))
-                                    .children(self.split_layout_button(cx)),
+                                    .children(self.split_layout_button(cx))
+                                    .children(self.close_pane_buttons(cx)),
                             )
                             .child(
                                 div()
@@ -985,5 +1123,14 @@ mod tab_tests {
             [a, replacement]
         ));
         assert_eq!(active, replacement);
+    }
+    #[::core::prelude::v1::test]
+    fn close_pane_slot_is_exact_and_never_selects_the_sibling() {
+        let [split, old_split, a, b, stale] = [1_u64, 2, 3, 4, 5].map(EntityId::from);
+        assert_eq!(close_pane_index(split, split, &[a, b], b), Some(1));
+        assert_eq!(close_pane_index(split, split, &[a, b], a), Some(0));
+        assert_eq!(close_pane_index(old_split, split, &[a, b], b), None);
+        assert_eq!(close_pane_index(split, split, &[a, b], stale), None);
+        assert_eq!(close_pane_index(split, split, &[b], b), None);
     }
 }

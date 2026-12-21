@@ -250,6 +250,18 @@ impl SshView {
         cx.notify();
     }
 
+    pub(crate) fn mark_single(&mut self, cx: &mut Context<Self>) {
+        self.label = "";
+        cx.notify();
+    }
+
+    pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_auth_prompt(window, cx);
+        self.abandon_ime();
+        self.ime.borrow_mut().retire_pane(self.pane_id);
+        self.session.disconnect();
+    }
+
     pub(crate) fn is_ssh(&self) -> bool {
         self.session.is_ssh()
     }
