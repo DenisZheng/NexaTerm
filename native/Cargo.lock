@@ -6648,12 +6648,14 @@ dependencies = [
  "rand 0.10.5",
  "russh",
  "russh-sftp",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "terminal-runtime",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

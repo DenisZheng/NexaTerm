@@ -20,3 +20,9 @@ zeroize = "=1.9.2"
 # russh 0.61.1 Debug can print the encoded USERAUTH_REQUEST.
 # Keep Debug/Trace compiled out for the native workspace in both profiles.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }

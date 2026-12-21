@@ -22,9 +22,13 @@ use tokio_util::sync::CancellationToken;
 
 mod change;
 mod download;
+mod tree_download;
+mod tree_manifest;
+mod tree_publish;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
+use tree_download::TreeDownload;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Entry {
@@ -166,7 +170,17 @@ fn poll_response<T>(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UploadState {
     Queued,
-    Running { bytes: u64, total: u64 },
+    TreeScanning,
+    Running {
+        bytes: u64,
+        total: u64,
+    },
+    TreeRunning {
+        bytes: u64,
+        total: u64,
+        files: usize,
+        file_count: usize,
+    },
     Publishing,
     Complete,
     Cancelled,
@@ -184,6 +198,7 @@ const UNKNOWN: &str = "未收到发布确认，请刷新远端目录核对结果
 pub struct UploadTask {
     state: watch::Receiver<UploadState>,
     download: bool,
+    tree: bool,
     stop: CancellationToken,
 }
 
@@ -193,6 +208,9 @@ impl UploadTask {
         let state = self.state.borrow().clone();
         match state {
             UploadState::Queued if self.stop.is_cancelled() || closed => UploadState::Cancelled,
+            UploadState::TreeScanning | UploadState::TreeRunning { .. } if closed => {
+                UploadState::Failed("目录下载中断，未发布目标；本地可能留有暂存目录。".into())
+            }
             UploadState::Running { .. } if closed => UploadState::Failed(
                 if self.download {
                     "下载中断，未发布目标文件。"
@@ -202,7 +220,9 @@ impl UploadTask {
                 .into(),
             ),
             UploadState::Publishing if closed => UploadState::Failed(
-                if self.download {
+                if self.tree {
+                    "未收到目录提交结果，请核对本地目标；不会自动重试。"
+                } else if self.download {
                     "未收到下载提交结果，请核对本地目标。"
                 } else {
                     UNKNOWN
@@ -216,7 +236,13 @@ impl UploadTask {
     /// 与开始发布共用同一状态锁。已经发起的发布只能等待结果，不能承诺撤销。
     pub fn cancel(&self) {
         let state = self.state.borrow();
-        if matches!(*state, UploadState::Queued | UploadState::Running { .. }) {
+        if matches!(
+            *state,
+            UploadState::Queued
+                | UploadState::TreeScanning
+                | UploadState::Running { .. }
+                | UploadState::TreeRunning { .. }
+        ) {
             self.stop.cancel();
         }
     }
@@ -252,12 +278,17 @@ enum WriteJob {
     Change(Change),
 }
 
+enum DownloadJob {
+    File(Download),
+    Tree(TreeDownload),
+}
+
 pub(crate) struct Client {
     owner: Arc<()>,
     lists: mpsc::Sender<ReadRequest<Listing>>,
     texts: mpsc::Sender<ReadRequest<TextImage>>,
     writes: mpsc::Sender<WriteJob>,
-    downloads: mpsc::Sender<Download>,
+    downloads: mpsc::Sender<DownloadJob>,
     stop: CancellationToken,
 }
 
@@ -265,7 +296,7 @@ pub(crate) struct Worker {
     lists: mpsc::Receiver<ReadRequest<Listing>>,
     texts: mpsc::Receiver<ReadRequest<TextImage>>,
     writes: mpsc::Receiver<WriteJob>,
-    downloads: mpsc::Receiver<Download>,
+    downloads: mpsc::Receiver<DownloadJob>,
     pub stop: CancellationToken,
 }
 
@@ -353,16 +384,45 @@ impl Client {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
         self.downloads
-            .try_send(Download {
+            .try_send(DownloadJob::File(Download {
                 remote: remote.into(),
                 local,
                 state,
                 stop: stop.clone(),
-            })
+            }))
             .map_err(|_| "下载队列已满或连接已结束。")?;
         Ok(UploadTask {
             state: events,
             download: true,
+            tree: false,
+            stop,
+        })
+    }
+
+    pub fn download_tree(&self, remote: &str, local: PathBuf) -> Reply<UploadTask> {
+        remote_file_path(remote).ok_or("请选择一个普通远端目录，不能下载根目录。")?;
+        if !local.is_absolute()
+            || local
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_none_or(|leaf| !valid_leaf(leaf) || !download::ordinary_windows_leaf(leaf))
+        {
+            return Err("请选择有效的本地目录名。".into());
+        }
+        let stop = self.stop.child_token();
+        let (state, events) = watch::channel(UploadState::Queued);
+        self.downloads
+            .try_send(DownloadJob::Tree(TreeDownload {
+                remote: remote.into(),
+                local,
+                state,
+                stop: stop.clone(),
+            }))
+            .map_err(|_| "下载队列已满或连接已结束。")?;
+        Ok(UploadTask {
+            state: events,
+            download: true,
+            tree: true,
             stop,
         })
     }
@@ -430,6 +490,7 @@ impl Client {
         Ok(UploadTask {
             state: events,
             download: false,
+            tree: false,
             stop,
         })
     }
@@ -478,8 +539,16 @@ impl Worker {
                 }) else {
                     break;
                 };
-                let result = job.run(ssh).await;
-                job.state.send_replace(result);
+                match job {
+                    DownloadJob::File(job) => {
+                        let result = job.run(ssh).await;
+                        job.state.send_replace(result);
+                    }
+                    DownloadJob::Tree(job) => {
+                        let result = job.run(ssh).await;
+                        job.state.send_replace(result);
+                    }
+                }
             }
         };
         tokio::join!(list_loop, text_loop, write_loop, download_loop);

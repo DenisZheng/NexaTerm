@@ -185,6 +185,9 @@ impl russh_sftp::server::Handler for Backend {
         if path == "/later" {
             return Err(StatusCode::NoSuchFile);
         }
+        if path.starts_with("/trees/") {
+            self.listed = false;
+        }
         Ok(Handle { id, handle: path })
     }
 
@@ -196,6 +199,20 @@ impl russh_sftp::server::Handler for Backend {
             self.remote.list.pause().await;
         }
         self.listed = true;
+        if handle.starts_with("/trees/") {
+            let prefix = format!("{handle}/");
+            let mut paths: Vec<_> = self.remote.files.lock().unwrap().keys().cloned().collect();
+            paths.extend(self.remote.folders.lock().unwrap().iter().cloned());
+            if handle == "/trees/link-case" {
+                paths.push(format!("{handle}/link"));
+            }
+            let mut files = vec![File::dummy("."), File::dummy("..")];
+            files.extend(paths.into_iter().filter_map(|path| {
+                let leaf = path.strip_prefix(&prefix)?;
+                (!leaf.contains('/')).then(|| File::new(leaf, self.remote.attrs(&path).unwrap()))
+            }));
+            return Ok(Name { id, files });
+        }
         if handle == "/delete" {
             let mut paths = {
                 let files = self.remote.files.lock().unwrap();
@@ -301,7 +318,7 @@ impl russh_sftp::server::Handler for Backend {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        if handle == "/slow-read" && offset == 0 {
+        if matches!(handle.as_str(), "/slow-read" | "/trees/cancel/a.bin") && offset == 0 {
             self.remote.read.pause().await;
         }
         let files = self.remote.files.lock().unwrap();
@@ -584,6 +601,132 @@ async fn finished(task: &UploadTask) -> UploadState {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn bounded_tree_download_preserves_topology_and_bytes() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.folders.lock().unwrap().extend(
+        [
+            "/trees/complete",
+            "/trees/complete/资料",
+            "/trees/complete/empty",
+        ]
+        .map(str::to_owned),
+    );
+    fixture
+        .remote
+        .put("/trees/complete/资料/日志.bin", [0, 10, 255]);
+    fixture.remote.put("/trees/complete/root.txt", b"end");
+    let destination = tempfile::tempdir().unwrap();
+    let target = destination.path().join("complete");
+    let task = pane
+        .download_tree("/trees/complete", target.clone())
+        .unwrap();
+    assert_eq!(finished(&task).await, UploadState::Complete);
+    assert_eq!(
+        std::fs::read(target.join("资料/日志.bin")).unwrap(),
+        [0, 10, 255]
+    );
+    assert_eq!(std::fs::read(target.join("root.txt")).unwrap(), b"end");
+    assert!(target.join("empty").is_dir());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+    assert_eq!(fixture.remote.sent_changes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tree_refuses_directory_and_mixed_sibling_collision_or_symlink() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.folders.lock().unwrap().extend(
+        [
+            "/trees/case",
+            "/trees/case/Logs",
+            "/trees/case/logs",
+            "/trees/mixed",
+            "/trees/mixed/report",
+            "/trees/link-case",
+        ]
+        .map(str::to_owned),
+    );
+    fixture.remote.put("/trees/case/Logs/today.txt", b"today");
+    fixture
+        .remote
+        .put("/trees/case/logs/yesterday.txt", b"yesterday");
+    fixture.remote.put("/trees/mixed/Report", b"file");
+    fixture
+        .remote
+        .put("/trees/mixed/report/unrelated.txt", b"directory child");
+    fixture
+        .remote
+        .put("/trees/link-case/file.txt", b"good control");
+    let destination = tempfile::tempdir().unwrap();
+    let marker = destination.path().join("existing");
+    std::fs::write(&marker, b"sentinel").unwrap();
+    for (name, error) in [
+        ("case", "名称冲突"),
+        ("mixed", "名称冲突"),
+        ("link-case", "普通文件"),
+    ] {
+        let target = destination.path().join(name);
+        let task = pane
+            .download_tree(&format!("/trees/{name}"), target.clone())
+            .unwrap();
+        assert!(
+            matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains(error))
+        );
+        assert!(!target.exists());
+    }
+    assert_eq!(std::fs::read(marker).unwrap(), b"sentinel");
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+    assert_eq!(fixture.remote.opened_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelling_tree_before_publish_removes_stage_and_never_exposes_target() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/cancel".into());
+    fixture.remote.put("/trees/cancel/a.bin", vec![7; 64_000]);
+    let destination = tempfile::tempdir().unwrap();
+    let target = destination.path().join("cancel");
+    let task = pane.download_tree("/trees/cancel", target.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    assert!(!target.exists());
+    task.cancel();
+    assert_eq!(finished(&task).await, UploadState::Cancelled);
+    fixture.remote.read.release();
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn tree_publish_race_does_not_replace_or_merge_existing_directory() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/cancel".into());
+    fixture.remote.put("/trees/cancel/a.bin", b"remote bytes");
+    let destination = tempfile::tempdir().unwrap();
+    let target = destination.path().join("raced");
+    let task = pane.download_tree("/trees/cancel", target.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("marker"), b"sentinel").unwrap();
+    fixture.remote.read.release();
+    assert!(
+        matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains("未覆盖"))
+    );
+    assert_eq!(std::fs::read(target.join("marker")).unwrap(), b"sentinel");
+    assert!(!target.join("a.bin").exists());
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
 }
 
 async fn read_result(mut task: TextTask) -> Result<String, String> {

@@ -394,10 +394,19 @@ impl Transfer {
 fn transfer_caption(state: &UploadState, download: bool) -> String {
     match state {
         UploadState::Queued => "排队".into(),
+        UploadState::TreeScanning => "正在核对远端目录清单…".into(),
         UploadState::Running { bytes, total } => format!(
             "{}中 {bytes}/{total} B",
             if download { "下载" } else { "上传" }
         ),
+        UploadState::TreeRunning {
+            bytes,
+            total,
+            files,
+            file_count,
+        } => {
+            format!("下载目录中 {files}/{file_count} 个文件，{bytes}/{total} B")
+        }
         UploadState::Publishing => "提交到目标目录".into(),
         UploadState::Complete => "已完成".into(),
         UploadState::Cancelled => "已取消".into(),
@@ -1147,6 +1156,7 @@ impl Workspace {
         ticket: FileTicket,
         remote: String,
         name: String,
+        tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1154,17 +1164,40 @@ impl Workspace {
             return;
         }
         let folder = std::env::home_dir().or_else(|| std::env::current_dir().ok());
-        let name = if name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        let proposed = if name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
             || name.ends_with(['.', ' '])
         {
             "nexaterm-download"
         } else {
             &name
         };
-        let chosen = cx.prompt_for_new_path(folder.as_deref().unwrap_or(Path::new("")), Some(name));
+        let chosen_file = (!tree).then(|| {
+            cx.prompt_for_new_path(folder.as_deref().unwrap_or(Path::new("")), Some(proposed))
+        });
+        let chosen_parent = tree.then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("选择父目录；下载会创建一个新的同名文件夹".into()),
+            })
+        });
         self.choosing_download = true;
         cx.spawn_in(window, async move |this, cx| {
-            let result = chosen.await;
+            let result = if let Some(chosen) = chosen_parent {
+                match chosen.await {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        Ok(Some(paths.remove(0).join(&name)))
+                    }
+                    Ok(Ok(None)) => Ok(None),
+                    _ => Err("无法打开本地文件夹选择器。"),
+                }
+            } else {
+                match chosen_file.unwrap().await {
+                    Ok(Ok(path)) => Ok(path),
+                    _ => Err("无法打开系统保存对话框。"),
+                }
+            };
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_download = false;
@@ -1172,11 +1205,11 @@ impl Workspace {
                         return;
                     };
                     let local = match result {
-                        Ok(Ok(Some(path))) => path,
-                        Ok(Ok(None)) => return,
-                        _ => {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return,
+                        Err(error) => {
                             this.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                                Some("无法打开系统保存对话框。".into());
+                                Some(error.into());
                             cx.notify();
                             return;
                         }
@@ -1191,7 +1224,12 @@ impl Workspace {
                             return;
                         }
                     }
-                    let result = pane.read(cx).download_file(&remote, local.clone());
+                    let view = pane.read(cx);
+                    let result = if tree {
+                        view.download_tree(&remote, local.clone())
+                    } else {
+                        view.download_file(&remote, local.clone())
+                    };
                     let owner_name = this.active_title().unwrap_or_default();
                     let files = this.files.get_mut(&ticket.owner).unwrap();
                     files.drop_notice = None;
@@ -1252,6 +1290,7 @@ impl Workspace {
         let menu_name = entry.name.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
+        let can_download = entry.is_dir || entry.is_regular;
         let delete_entry = entry.clone();
         let can_delete = entry.allows_delete();
         let change_blocked = self
@@ -1306,19 +1345,26 @@ impl Workspace {
                             .update(cx, |this, cx| this.navigate(ticket, &open_path, window, cx));
                     },
                 ))
-                .item(PopupMenuItem::new("下载到本地…").disabled(is_dir).on_click(
-                    move |_, window, cx| {
+                .item(
+                    PopupMenuItem::new(if is_dir {
+                        "下载文件夹到本地…"
+                    } else {
+                        "下载到本地…"
+                    })
+                    .disabled(!can_download)
+                    .on_click(move |_, window, cx| {
                         let _ = download_owner.update(cx, |this, cx| {
                             this.choose_download(
                                 ticket,
                                 download_path.clone(),
                                 download_name.clone(),
+                                is_dir,
                                 window,
                                 cx,
                             )
                         });
-                    },
-                ))
+                    }),
+                )
                 .item(
                     PopupMenuItem::new("重命名…")
                         .disabled(change_blocked)
@@ -1419,7 +1465,10 @@ impl Workspace {
                     .when(
                         matches!(
                             transfer.state,
-                            UploadState::Queued | UploadState::Running { .. }
+                            UploadState::Queued
+                                | UploadState::TreeScanning
+                                | UploadState::Running { .. }
+                                | UploadState::TreeRunning { .. }
                         ),
                         |row| {
                             row.child(

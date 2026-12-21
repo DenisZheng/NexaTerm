@@ -247,6 +247,14 @@ impl SshView {
         self.session.download(remote, local)
     }
 
+    pub(crate) fn download_tree(
+        &self,
+        remote: &str,
+        local: PathBuf,
+    ) -> Result<session_core::sftp::UploadTask, String> {
+        self.session.download_tree(remote, local)
+    }
+
     fn open_history(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_generation() != Some(generation) || self.history_loading {
             return;

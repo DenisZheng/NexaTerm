@@ -1,6 +1,6 @@
 //! Binary SFTP downloads to a task-owned local sibling temp file.
 use super::{
-    Error, File, FileAttributes, Negotiated, OpenFlags, Reply, StatusCode, UploadState,
+    Error, File, FileAttributes, Negotiated, OpenFlags, Reply, Sftp, StatusCode, UploadState,
     canonicalize, check_directory, open_cancellable, remote_file_path, set_transfer_state,
 };
 use russh::client;
@@ -77,7 +77,9 @@ impl Download {
         let copied = tokio::select! {
             biased;
             _ = self.stop.cancelled() => Ok(false),
-            result = self.copy(sftp, &handle, &mut file, total, &original) => result.map(|()| true),
+            result = copy_checked(sftp, &self.remote, &handle, &mut file, total, &original, |bytes| {
+                self.state.send_replace(UploadState::Running { bytes, total });
+            }) => result.map(|()| true),
         };
         let closed = tokio::select! {
             biased;
@@ -105,67 +107,67 @@ impl Download {
             .map_err(|_| "未收到下载提交结果，请核对本地目标。")??;
         Ok(true)
     }
+}
 
-    async fn copy(
-        &self,
-        sftp: &Negotiated,
-        handle: &str,
-        file: &mut File,
-        total: u64,
-        original: &FileAttributes,
-    ) -> Reply<()> {
-        let opened = sftp
-            .fstat(handle)
-            .await
-            .map_err(|_| "无法核对远端文件。")?
-            .attrs;
-        check_download_revision(original, &opened, total)?;
-        let named = sftp
-            .lstat(&self.remote)
-            .await
-            .map_err(|_| "无法核对远端路径。")?
-            .attrs;
-        check_download_revision(original, &named, total)?;
-        let mut bytes = 0;
-        loop {
-            let count = (total - bytes).clamp(1, 32768) as u32;
-            match sftp.read(handle, bytes, count).await {
-                Ok(chunk)
-                    if !chunk.data.is_empty()
-                        && chunk.data.len() <= count as usize
-                        && chunk.data.len() as u64 <= total - bytes =>
-                {
-                    file.write_all(&chunk.data)
-                        .await
-                        .map_err(|_| "写入本地下载失败。")?;
-                    bytes += chunk.data.len() as u64;
-                    self.state
-                        .send_replace(UploadState::Running { bytes, total });
-                }
-                Err(Error::Status(status))
-                    if status.status_code == StatusCode::Eof && bytes == total =>
-                {
-                    break;
-                }
-                _ => return Err("读取远端文件失败，或下载期间文件长度已变化。".into()),
+pub(super) async fn copy_checked(
+    sftp: &Sftp,
+    remote: &str,
+    handle: &str,
+    file: &mut File,
+    total: u64,
+    original: &FileAttributes,
+    mut report: impl FnMut(u64),
+) -> Reply<()> {
+    let opened = sftp
+        .fstat(handle)
+        .await
+        .map_err(|_| "无法核对远端文件。")?
+        .attrs;
+    check_download_revision(original, &opened, total)?;
+    let named = sftp
+        .lstat(remote)
+        .await
+        .map_err(|_| "无法核对远端路径。")?
+        .attrs;
+    check_download_revision(original, &named, total)?;
+    let mut bytes = 0;
+    loop {
+        let count = (total - bytes).clamp(1, 32768) as u32;
+        match sftp.read(handle, bytes, count).await {
+            Ok(chunk)
+                if !chunk.data.is_empty()
+                    && chunk.data.len() <= count as usize
+                    && chunk.data.len() as u64 <= total - bytes =>
+            {
+                file.write_all(&chunk.data)
+                    .await
+                    .map_err(|_| "写入本地下载失败。")?;
+                bytes += chunk.data.len() as u64;
+                report(bytes);
             }
+            Err(Error::Status(status))
+                if status.status_code == StatusCode::Eof && bytes == total =>
+            {
+                break;
+            }
+            _ => return Err("读取远端文件失败，或下载期间文件长度已变化。".into()),
         }
-        let after = sftp
-            .fstat(handle)
-            .await
-            .map_err(|_| "无法复核远端文件。")?
-            .attrs;
-        let named = sftp
-            .lstat(&self.remote)
-            .await
-            .map_err(|_| "无法复核远端路径。")?
-            .attrs;
-        check_download_revision(original, &after, total)?;
-        check_download_revision(original, &named, total)?;
-        let directory = remote_file_path(&self.remote).expect("already validated");
-        check_directory(directory, &canonicalize(sftp, directory).await?)?;
-        file.flush().await.map_err(|_| "写入本地下载失败。".into())
     }
+    let after = sftp
+        .fstat(handle)
+        .await
+        .map_err(|_| "无法复核远端文件。")?
+        .attrs;
+    let named = sftp
+        .lstat(remote)
+        .await
+        .map_err(|_| "无法复核远端路径。")?
+        .attrs;
+    check_download_revision(original, &after, total)?;
+    check_download_revision(original, &named, total)?;
+    let directory = remote_file_path(remote).expect("already validated");
+    check_directory(directory, &canonicalize(sftp, directory).await?)?;
+    file.flush().await.map_err(|_| "写入本地下载失败。".into())
 }
 
 fn download_length(attrs: &FileAttributes) -> Reply<u64> {
@@ -177,14 +179,18 @@ fn download_length(attrs: &FileAttributes) -> Reply<u64> {
         .ok_or_else(|| "服务器未提供文件长度，无法安全完成下载。".into())
 }
 
-fn check_download_revision(a: &FileAttributes, b: &FileAttributes, total: u64) -> Reply<()> {
+pub(super) fn check_download_revision(
+    a: &FileAttributes,
+    b: &FileAttributes,
+    total: u64,
+) -> Reply<()> {
     if download_length(b)? != total || a.mtime != b.mtime {
         return Err("下载期间远端文件已变化，请刷新。".into());
     }
     Ok(())
 }
 
-fn download_target(local: &Path) -> Reply<PathBuf> {
+pub(super) fn download_target(local: &Path) -> Reply<PathBuf> {
     let parent = local.parent().ok_or("本地目标目录无效。")?;
     let leaf = local.file_name().ok_or("本地文件名无效。")?;
     // Windows ADS can modify an existing file without replacing its directory entry.
@@ -196,8 +202,7 @@ fn download_target(local: &Path) -> Reply<PathBuf> {
     Ok(parent.join(leaf))
 }
 
-#[cfg(any(windows, test))]
-fn ordinary_windows_leaf(leaf: &str) -> bool {
+pub(super) fn ordinary_windows_leaf(leaf: &str) -> bool {
     if leaf.is_empty()
         || leaf.ends_with(['.', ' '])
         || leaf.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
