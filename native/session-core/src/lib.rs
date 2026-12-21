@@ -5,6 +5,7 @@ mod pane;
 mod paste;
 pub mod profiles;
 mod remote_cwd;
+pub mod serial;
 pub mod sftp;
 mod transport;
 #[cfg(any(windows, test))]

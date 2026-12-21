@@ -52,7 +52,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential binutils pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends build-essential binutils pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libudev-dev
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -75,6 +75,13 @@ jobs:
             cargo test --locked --target "$NATIVE_TARGET" -p session-core "pane::tests::$test" -- --ignored --exact | tee "$receipt"
             grep -F "test pane::tests::$test ... ok" "$receipt"
           done
+      - name: Test Linux serial byte transport and handle release
+        if: runner.os == 'Linux'
+        run: |
+          receipt="$(mktemp)"
+          trap 'rm -f "$receipt"' EXIT
+          cargo test --locked --target "$NATIVE_TARGET" -p session-core serial::tests::linux_loopback_releases_handle_and_reports_hangup -- --exact | tee "$receipt"
+          grep -F 'test serial::tests::linux_loopback_releases_handle_and_reports_hangup ... ok' "$receipt"
       - name: Test SQLite through native profile import
         env:
           NEXATERM_TEST_PYTHON: python3

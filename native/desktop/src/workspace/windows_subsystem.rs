@@ -85,6 +85,7 @@ impl Workspace {
         if !self.allows_open_connection() || matches!(self.wsl, Some(WslPanel::Loading(_))) {
             return;
         }
+        self.serial = None;
         self.show_files = false;
         self.files_context += 1;
         let stop = Arc::new(AtomicBool::new(false));

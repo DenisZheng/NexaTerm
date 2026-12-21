@@ -19,12 +19,14 @@ use crate::{
     workspace_profiles::Profiles,
 };
 
+mod serial_terminal;
 #[cfg(windows)]
 mod windows_subsystem;
 
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     tabs: Vec<Tab>,
+    serial: Option<serial_terminal::SerialPanel>,
     #[cfg(windows)]
     wsl: Option<windows_subsystem::WslPanel>,
     ordinals: HashMap<String, usize>,
@@ -91,6 +93,7 @@ impl Workspace {
         let mut this = Self {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             tabs: Vec::new(),
+            serial: None,
             #[cfg(windows)]
             wsl: None,
             ordinals: HashMap::new(),
@@ -242,6 +245,7 @@ impl Workspace {
         {
             self.wsl = None;
         }
+        self.serial = None;
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
         self.shown_editor = None;
@@ -595,8 +599,13 @@ impl Render for Workspace {
                             .label("会话")
                             .small()
                             .ghost()
-                            .selected(!self.show_files && !self.wsl_selecting())
+                            .selected(
+                                !self.show_files && !self.wsl_selecting() && self.serial.is_none(),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.serial.take().is_some() {
+                                    cx.notify();
+                                }
                                 #[cfg(windows)]
                                 if this.wsl.take().is_some() {
                                     cx.notify();
@@ -625,6 +634,7 @@ impl Render for Workspace {
                                     {
                                         this.wsl = None;
                                     }
+                                    this.serial = None;
                                     this.show_files = true;
                                     this.files_context += 1;
                                     cx.notify();
@@ -640,9 +650,12 @@ impl Render for Workspace {
                                 cx.listener(|this, _, window, cx| this.open_local(window, cx)),
                             ),
                     )
-                    .children(self.wsl_button(cx)),
+                    .children(self.wsl_button(cx))
+                    .child(self.serial_button(cx)),
             )
-            .child(if let Some(panel) = self.wsl_panel(cx) {
+            .child(if let Some(panel) = self.serial_panel(cx) {
+                panel
+            } else if let Some(panel) = self.wsl_panel(cx) {
                 panel
             } else if self.show_files {
                 self.render_files(cx)

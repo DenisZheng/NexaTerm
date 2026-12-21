@@ -1,0 +1,493 @@
+//! Local serial byte transport. A port is opened only for an explicit pane.
+use std::{
+    io::{self, Read, Write},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub use serialport::{DataBits, FlowControl, Parity, StopBits};
+use terminal_runtime::{Frame, Terminal, Viewport};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::{Connection, Input, PasteError, RemoteDirectories, Status, transport::HistoryReply};
+
+const IO_TIMEOUT: Duration = Duration::from_millis(25);
+const WRITE_CHUNK: usize = 1024;
+const INPUT_LIMIT: usize = 64 * 1024;
+const READ_FAILED: &str = "串口读取失败，连接已关闭。";
+const WRITE_FAILED: &str = "串口发送中断；部分字节可能已发送，不会自动重发。";
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SerialBackspace {
+    #[default]
+    Delete,
+    Backspace,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SerialConfig {
+    pub port: String,
+    pub baud_rate: u32,
+    pub data_bits: DataBits,
+    pub parity: Parity,
+    pub stop_bits: StopBits,
+    pub flow_control: FlowControl,
+    pub backspace: SerialBackspace,
+}
+
+impl Default for SerialConfig {
+    fn default() -> Self {
+        Self {
+            port: String::new(),
+            baud_rate: 9600,
+            data_bits: DataBits::Eight,
+            parity: Parity::None,
+            stop_bits: StopBits::One,
+            flow_control: FlowControl::None,
+            backspace: SerialBackspace::Delete,
+        }
+    }
+}
+
+impl SerialConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_port_name(&self.port) {
+            return Err("请选择有效的本机串口。".into());
+        }
+        if self.baud_rate == 0 {
+            return Err("波特率必须大于 0。".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn valid_port_name(port: &str) -> bool {
+    let Some((prefix, number)) = port.split_at_checked(3) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("COM")
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u16>().is_ok_and(|value| value != 0)
+}
+
+#[cfg(unix)]
+fn valid_port_name(port: &str) -> bool {
+    use std::path::{Component, Path};
+    if port.len() > 512 || port.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(tail) = port.strip_prefix("/dev/") else {
+        return false;
+    };
+    // Exact ordinary components only: do not re-interpret empty or dot pieces.
+    !tail.is_empty()
+        && tail.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && Path::new(tail)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn valid_port_name(_port: &str) -> bool {
+    false
+}
+
+/// Enumerate device names only; never open a serial device here.
+pub fn list_ports() -> Result<Vec<String>, String> {
+    let mut ports: Vec<_> = serialport::available_ports()
+        .map_err(|_| "无法枚举本机串口。")?
+        .into_iter()
+        .map(|info| info.port_name)
+        .filter(|name| valid_port_name(name))
+        .collect();
+    #[cfg(windows)]
+    for name in &mut ports {
+        name.make_ascii_uppercase();
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+struct Worker {
+    input: mpsc::Receiver<Input>,
+    history: mpsc::Receiver<HistoryReply>,
+    sizes: watch::Receiver<Viewport>,
+    frames: watch::Sender<Option<Arc<Frame>>>,
+    status: watch::Sender<Status>,
+    notices: watch::Sender<Option<PasteError>>,
+    cancel: oneshot::Receiver<()>,
+}
+
+impl Connection {
+    pub(crate) fn start_serial(viewport: Viewport, config: SerialConfig) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+        Self::spawn_serial(viewport, move |worker| worker.run(config))
+    }
+
+    fn spawn_serial(
+        viewport: Viewport,
+        run: impl FnOnce(&mut Worker) -> Result<(), String> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (input, keys) = mpsc::channel(64);
+        let (history, history_requests) = mpsc::channel(1);
+        let (sizes, size) = watch::channel(viewport);
+        let (frames_tx, frames) = watch::channel(None);
+        let (status_tx, status) = watch::channel(Status::Connecting);
+        let (notices_tx, notices) = watch::channel(None);
+        let (_, cwd) = watch::channel(RemoteDirectories::default());
+        let (cancel, cancelled) = oneshot::channel();
+        thread::Builder::new()
+            .name("nexaterm-local-serial".into())
+            .spawn(move || {
+                let mut worker = Worker {
+                    input: keys,
+                    history: history_requests,
+                    sizes: size,
+                    frames: frames_tx,
+                    status: status_tx,
+                    notices: notices_tx,
+                    cancel: cancelled,
+                };
+                let result = run(&mut worker);
+                worker.status.send_replace(match result {
+                    Ok(()) => Status::Closed(None),
+                    Err(error) => Status::Failed(error),
+                });
+            })?;
+        Ok(Self {
+            history,
+            input,
+            files: None,
+            sizes,
+            frames,
+            status,
+            notices,
+            cwd,
+            cancel: Some(cancel),
+        })
+    }
+}
+
+impl Worker {
+    fn cancelled(&mut self) -> bool {
+        !matches!(
+            self.cancel.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        )
+    }
+
+    fn run(&mut self, config: SerialConfig) -> Result<(), String> {
+        if self.cancelled() {
+            return Ok(());
+        }
+        // Only accept a current system-enumerated device ID. No arbitrary
+        // pathname, process startup, reconfiguration outside this port, or replay.
+        let current = list_ports()?;
+        let listed = current.iter().any(|name| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(&config.port)
+            } else {
+                name == &config.port
+            }
+        });
+        if !listed {
+            return Err("所选串口已不可用，请刷新串口列表。".into());
+        }
+        if self.cancelled() {
+            return Ok(());
+        }
+        self.open_and_pump(config)
+    }
+
+    fn open_and_pump(&mut self, config: SerialConfig) -> Result<(), String> {
+        let mut port = serialport::new(config.port, config.baud_rate)
+            .data_bits(config.data_bits)
+            .parity(config.parity)
+            .stop_bits(config.stop_bits)
+            .flow_control(config.flow_control)
+            .preserve_dtr_on_open()
+            .timeout(IO_TIMEOUT)
+            .open()
+            .map_err(|_| "无法打开串口，请检查设备、权限或占用情况。")?;
+        if self.cancelled() {
+            return Ok(());
+        }
+
+        let viewport = *self.sizes.borrow_and_update();
+        let mut terminal = Terminal::new(viewport);
+        self.status.send_replace(Status::Connected);
+        let result = self.pump(port.as_mut(), &mut terminal, config.backspace);
+        // Publish terminal status only after the handle has been released.
+        drop(port);
+        self.publish_frame(&terminal);
+        result
+    }
+
+    fn publish_frame(&self, terminal: &Terminal) {
+        let mut frame = terminal.frame();
+        frame.remote_mouse = false;
+        self.frames.send_replace(Some(Arc::new(frame)));
+    }
+
+    fn pump(
+        &mut self,
+        port: &mut (impl Read + Write + ?Sized),
+        terminal: &mut Terminal,
+        backspace: SerialBackspace,
+    ) -> Result<(), String> {
+        let mut pending = Vec::new();
+        let mut sent = 0usize;
+        let mut rx = [0u8; 8192];
+        let mut dirty = true;
+        loop {
+            if self.cancelled() {
+                return Ok(());
+            }
+            if self.sizes.has_changed().unwrap_or(false) {
+                let viewport = *self.sizes.borrow_and_update();
+                terminal.resize(viewport);
+                dirty = true;
+            }
+            if sent == pending.len() {
+                pending.clear();
+                sent = 0;
+                match self.input.try_recv() {
+                    Ok(input) => {
+                        match serial_input(input, terminal, *self.sizes.borrow(), backspace) {
+                            Ok((bytes, redraw)) => {
+                                pending = bytes;
+                                dirty |= redraw;
+                            }
+                            Err(error) => {
+                                self.notices.send_replace(Some(error));
+                            }
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                    Err(mpsc::error::TryRecvError::Disconnected) => return Ok(()),
+                }
+            }
+
+            if sent < pending.len() {
+                if self.cancelled() {
+                    return Ok(());
+                }
+                let end = (sent + WRITE_CHUNK).min(pending.len());
+                match port.write(&pending[sent..end]) {
+                    Ok(n) if n != 0 && n <= end - sent => sent += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    _ => return Err(WRITE_FAILED.into()),
+                }
+            }
+            match port.read(&mut rx) {
+                Ok(0) => thread::sleep(Duration::from_millis(2)),
+                Ok(n) => {
+                    // Serial output is display-only. In particular, a DSR/DA
+                    // request from a connected device cannot write to the wire.
+                    let _ = terminal.feed(&rx[..n]);
+                    dirty = true;
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err(READ_FAILED.into()),
+            }
+            let _ = terminal.finish_expired_sync(Instant::now());
+            if dirty && !terminal.synchronizing() {
+                self.publish_frame(terminal);
+                dirty = false;
+            }
+            if !terminal.synchronizing()
+                && let Ok(reply) = self.history.try_recv()
+            {
+                let _ = reply.send(terminal.history_text());
+            }
+        }
+    }
+}
+
+fn serial_input(
+    mut input: Input,
+    terminal: &mut Terminal,
+    viewport: Viewport,
+    backspace: SerialBackspace,
+) -> Result<(Vec<u8>, bool), PasteError> {
+    match &mut input {
+        Input::Bytes(bytes) if bytes.len() > INPUT_LIMIT => return Err(PasteError::TooLarge),
+        Input::Bytes(bytes)
+            if bytes.as_slice() == [0x7f] && backspace == SerialBackspace::Backspace =>
+        {
+            bytes[0] = 0x08;
+        }
+        // Mouse events are never sent to the serial peer; scroll remains local.
+        Input::Mouse(mouse) => mouse.local = true,
+        _ => {}
+    }
+    input.apply(terminal, viewport)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakePort {
+        written: Vec<u8>,
+        cancel: Option<oneshot::Sender<()>>,
+        reads: usize,
+    }
+
+    impl Read for FakePort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            if self.reads == 1 {
+                buf[..4].copy_from_slice(b"\x1b[6n");
+                return Ok(4);
+            }
+            self.cancel.take().unwrap().send(()).unwrap();
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    impl Write for FakePort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("serial worker must not flush")
+        }
+    }
+
+    #[test]
+    fn received_dsr_is_display_only_and_backspace_is_explicit() {
+        for (input_byte, expected) in [(None, Vec::new()), (Some(0x7f), vec![0x08])] {
+            let size = Viewport::new(20, 10);
+            let (input_tx, input) = mpsc::channel(64);
+            let (_, history) = mpsc::channel(1);
+            let (_, sizes) = watch::channel(size);
+            let (frames, _) = watch::channel(None);
+            let (status, _) = watch::channel(Status::Connecting);
+            let (notices, _) = watch::channel(None);
+            let (cancel_tx, cancel) = oneshot::channel();
+            let mut worker = Worker {
+                input,
+                history,
+                sizes,
+                frames,
+                status,
+                notices,
+                cancel,
+            };
+            let mut port = FakePort {
+                written: Vec::new(),
+                cancel: Some(cancel_tx),
+                reads: 0,
+            };
+            if let Some(byte) = input_byte {
+                input_tx.try_send(Input::Bytes(vec![byte])).unwrap();
+            }
+            let mut terminal = Terminal::new(size);
+            worker
+                .pump(&mut port, &mut terminal, SerialBackspace::Backspace)
+                .unwrap();
+            assert_eq!(port.written, expected);
+            assert_eq!(port.reads, 2);
+        }
+    }
+
+    #[test]
+    fn default_configuration_never_selects_a_device() {
+        assert!(SerialConfig::default().validate().is_err());
+    }
+
+    #[test]
+    fn device_path_is_platform_specific_and_baud_is_positive() {
+        #[cfg(windows)]
+        let (good, bad) = ("COM12", [r"\\.\PhysicalDrive1", "COM0", "COM12:"]);
+        #[cfg(unix)]
+        let (good, bad) = (
+            "/dev/ttyUSB0",
+            ["/dev/../tmp/x", "/dev//ttyUSB0", "/dev/ttyUSB0\u{7f}"],
+        );
+        assert!(valid_port_name(good));
+        assert!(bad.into_iter().all(|name| !valid_port_name(name)));
+        let mut settings = SerialConfig {
+            port: good.into(),
+            ..SerialConfig::default()
+        };
+        assert!(settings.validate().is_ok());
+        settings.baud_rate = 0;
+        assert!(settings.validate().is_err());
+    }
+
+    // PTYs are not enumerated serial hardware. Use the same product open/transport
+    // worker, injecting only the unique path supplied by this isolated fixture.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_loopback_releases_handle_and_reports_hangup() {
+        use serialport::{SerialPort, TTYPort};
+        fn wait(mut condition: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !condition() {
+                assert!(Instant::now() < deadline, "serial fixture timed out");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let (mut peer, slave) = TTYPort::pair().unwrap();
+        let name = slave.name().unwrap();
+        drop(slave);
+        peer.set_timeout(Duration::from_millis(300)).unwrap();
+        let settings = SerialConfig {
+            port: name,
+            backspace: SerialBackspace::Backspace,
+            ..SerialConfig::default()
+        };
+        let size = Viewport::new(24, 10);
+        let spawn = |config| {
+            Connection::spawn_serial(size, move |worker| worker.open_and_pump(config)).unwrap()
+        };
+
+        let mut connection = spawn(settings.clone());
+        wait(|| *connection.status.borrow() == Status::Connected);
+        assert!(connection.files.is_none());
+        // DSR is received and displayed/parsed without generating a serial write.
+        peer.write_all(b"serial-fixture\x1b[6n").unwrap();
+        wait(|| {
+            connection.frames.borrow().as_ref().is_some_and(|frame| {
+                frame.rows.iter().any(|row| {
+                    row.iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .contains("serial-fixture")
+                })
+            })
+        });
+        let mut byte = [0; 1];
+        assert_eq!(
+            peer.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(*connection.status.borrow(), Status::Connected);
+        connection.input(Input::Bytes(vec![0x7f])).unwrap();
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [0x08]);
+        connection.cancel();
+        wait(|| *connection.status.borrow() == Status::Closed(None));
+
+        let connection = spawn(settings);
+        wait(|| *connection.status.borrow() == Status::Connected);
+        drop(peer);
+        wait(|| matches!(&*connection.status.borrow(), Status::Failed(_)));
+    }
+}

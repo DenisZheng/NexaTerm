@@ -13,7 +13,7 @@
 
 ## 本地终端
 
-默认 Shell 的使用和测试见 [本地终端说明](docs/LOCAL-SHELL.md)。
+默认 Shell 与 WSL 的使用和测试见 [本地终端说明](docs/LOCAL-SHELL.md)，串口见 [串口终端](docs/SERIAL.md)。
 
 ## 实机验收：在远端新建空文件
 

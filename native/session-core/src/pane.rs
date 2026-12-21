@@ -59,6 +59,7 @@ impl PaneStatus {
 pub struct PaneSession {
     target: Option<Target>,
     local_program: crate::local::LocalProgram,
+    serial: Option<crate::serial::SerialConfig>,
     state: PaneStatus,
     connection: Option<Connection>,
     frame: Arc<Frame>,
@@ -85,6 +86,20 @@ impl PaneSession {
         pane
     }
 
+    pub fn new_serial(config: crate::serial::SerialConfig) -> Self {
+        let mut pane = Self::with_target(None);
+        pane.serial = Some(config);
+        pane
+    }
+
+    pub fn is_serial(&self) -> bool {
+        self.serial.is_some()
+    }
+
+    pub fn may_reconnect(&self) -> bool {
+        !self.is_serial() && self.state.can_reconnect()
+    }
+
     pub fn is_ssh(&self) -> bool {
         self.target.is_some()
     }
@@ -93,6 +108,7 @@ impl PaneSession {
         Self {
             target,
             local_program: crate::local::LocalProgram::default(),
+            serial: None,
             state: PaneStatus::WaitingForLayout,
             connection: None,
             frame: blank(Viewport::new(2, 2)),
@@ -236,7 +252,7 @@ impl PaneSession {
     }
 
     pub fn reconnect(&mut self) -> bool {
-        if !self.state.can_reconnect() {
+        if !self.may_reconnect() {
             return false;
         }
         self.next_attempt(None)
@@ -357,6 +373,8 @@ impl PaneSession {
                     size,
                     self.secret.take().map(|(_, secret)| secret),
                 )
+            } else if let Some(config) = self.serial.clone() {
+                Connection::start_serial(size, config)
             } else {
                 Connection::start_local(size, self.local_program.clone())
             };
@@ -456,6 +474,19 @@ fn blank(size: Viewport) -> Arc<Frame> {
 mod tests {
     use super::*;
     use crate::Fingerprint;
+
+    #[test]
+    fn closed_serial_pane_requires_explicit_new_port_selection() {
+        let mut pane = PaneSession::new_serial(crate::serial::SerialConfig::default());
+        assert!(pane.is_serial());
+        assert!(!pane.is_ssh());
+        assert!(pane.disconnect());
+        assert_eq!(pane.status(), &PaneStatus::Closed(None));
+        assert!(!pane.may_reconnect());
+        assert!(!pane.reconnect());
+        assert!(!pane.poll(Some(Viewport::new(24, 10))));
+        assert!(pane.connection.is_none());
+    }
 
     #[test]
     fn expired_phrase_waiting_for_layout_is_dropped_without_starting_ssh() {

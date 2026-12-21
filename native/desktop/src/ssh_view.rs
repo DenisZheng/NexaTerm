@@ -164,6 +164,21 @@ impl SshView {
         )
     }
 
+    pub(crate) fn new_serial(
+        config: session_core::serial::SerialConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            PaneSession::new_serial(config),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        )
+    }
+
     #[cfg(windows)]
     pub(crate) fn new_wsl(
         launch: session_core::wsl::WslLaunch,
@@ -612,7 +627,13 @@ impl Render for SshView {
         };
         let state = self.session.status();
         let local = !self.is_ssh();
+        let serial = self.session.is_serial();
         let status = match state {
+            PaneStatus::WaitingForLayout if serial => "串口：等待窗格布局…".into(),
+            PaneStatus::Connecting if serial => "串口：正在打开…".into(),
+            PaneStatus::Connected if serial => "串口：已连接".into(),
+            PaneStatus::Disconnecting if serial => "串口：正在关闭…".into(),
+            PaneStatus::Closed(_) if serial => "串口：已关闭；重新选择端口可连接。".into(),
             PaneStatus::WaitingForLayout if local => "本地终端：等待窗格布局…".into(),
             PaneStatus::Connecting if local => "本地终端：正在启动 Shell…".into(),
             PaneStatus::Connected if local => "本地终端：运行中".into(),
@@ -656,7 +677,7 @@ impl Render for SshView {
             )
         } else if state.awaits_secret() {
             None
-        } else if state.can_reconnect() {
+        } else if self.session.may_reconnect() {
             Some(
                 Button::new("ssh-reconnect")
                     .label(if local { "重启" } else { "重连" })
@@ -665,7 +686,11 @@ impl Render for SshView {
         } else if state.can_disconnect() {
             Some(
                 Button::new("ssh-disconnect")
-                    .label(if local { "停止" } else { "断开" })
+                    .label(if local && !self.session.is_serial() {
+                        "停止"
+                    } else {
+                        "断开"
+                    })
                     .on_click(cx.listener(Self::disconnect)),
             )
         } else {
