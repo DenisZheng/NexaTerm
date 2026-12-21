@@ -493,6 +493,14 @@ impl Client {
         Ok(task)
     }
 
+    pub fn create_empty(&self, directory: &str, name: &str) -> Reply<ChangeTask> {
+        let (job, task) = Change::create_empty(directory, name, self.stop.child_token())?;
+        self.writes
+            .try_send(WriteJob::Change(job))
+            .map_err(|_| "远端写入队列已满或连接已结束。")?;
+        Ok(task)
+    }
+
     pub fn change(&self, directory: &str, source: Option<&str>, name: &str) -> Reply<ChangeTask> {
         let (job, task) = Change::new(directory, source, name, self.stop.child_token())?;
         self.writes

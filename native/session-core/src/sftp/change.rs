@@ -1,7 +1,7 @@
 //! Same-directory SFTP namespace changes. Never use the overwriting POSIX extension.
 use super::{
-    Entry, Error, FileAttributes, Negotiated, Reply, StatusCode, canonical_path, canonicalize,
-    child_path, open_cancellable, valid_leaf,
+    Entry, Error, FileAttributes, Negotiated, OpenFlags, Reply, StatusCode, canonical_path,
+    canonicalize, child_path, open_cancellable, valid_leaf,
 };
 use russh::client;
 use tokio::sync::watch;
@@ -48,6 +48,9 @@ impl Drop for ChangeTask {
 }
 
 enum Operation {
+    CreateEmpty {
+        path: String,
+    },
     Mkdir {
         path: String,
     },
@@ -92,6 +95,26 @@ impl Change {
             None => Operation::Mkdir { path: target },
         };
         Ok(Self::with_operation(directory, operation, stop))
+    }
+
+    pub(super) fn create_empty(
+        directory: &str,
+        name: &str,
+        stop: CancellationToken,
+    ) -> Reply<(Self, ChangeTask)> {
+        if !canonical_path(directory)
+            || !valid_leaf(name)
+            || directory.len().saturating_add(name.len()).saturating_add(1) > 4096
+        {
+            return Err("请在当前目录内使用有效的单个文件名。".into());
+        }
+        Ok(Self::with_operation(
+            directory,
+            Operation::CreateEmpty {
+                path: child_path(directory, name),
+            },
+            stop,
+        ))
     }
 
     pub(super) fn delete(
@@ -189,6 +212,30 @@ impl Change {
         // RMDIR checks emptiness server-side; don't list or delete any children.
         // SFTP v3 can't atomically bind preflight LSTAT to a pathname operation.
         let result = match &self.operation {
+            Operation::CreateEmpty { path } => {
+                let opened = sftp
+                    .open(
+                        path,
+                        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                        FileAttributes {
+                            permissions: Some(0o600),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                // Once written to the wire, neither a generic OPEN error nor
+                // a failed CLOSE establishes that creation had no side effect.
+                return match opened {
+                    Ok(handle) => {
+                        if sftp.close(handle.handle).await.is_ok() {
+                            Complete
+                        } else {
+                            Unknown
+                        }
+                    }
+                    Err(_) => Unknown,
+                };
+            }
             Operation::Rename { source, target } => sftp.rename(source, target).await,
             Operation::Mkdir { path } => sftp.mkdir(path, FileAttributes::default()).await,
             Operation::Delete {
@@ -228,7 +275,7 @@ impl Change {
             return Err("远端目录已变化，请刷新后重试。".into());
         }
         let target = match &self.operation {
-            Operation::Mkdir { path } => path,
+            Operation::Mkdir { path } | Operation::CreateEmpty { path } => path,
             Operation::Rename { source, target } => {
                 let attrs = sftp
                     .lstat(source)

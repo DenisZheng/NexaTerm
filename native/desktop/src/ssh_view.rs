@@ -193,6 +193,14 @@ impl SshView {
         self.session.delete_remote(directory, confirmed)
     }
 
+    pub(crate) fn create_empty_remote(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<session_core::sftp::ChangeTask, String> {
+        self.session.create_empty_remote(directory, name)
+    }
+
     pub(crate) fn change_remote(
         &self,
         directory: &str,

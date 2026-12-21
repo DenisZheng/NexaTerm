@@ -120,6 +120,14 @@ impl PaneSession {
         self.files()?.delete(directory, confirmed)
     }
 
+    pub fn create_empty_remote(
+        &self,
+        directory: &str,
+        name: &str,
+    ) -> Result<crate::sftp::ChangeTask, String> {
+        self.files()?.create_empty(directory, name)
+    }
+
     pub fn change_remote(
         &self,
         directory: &str,

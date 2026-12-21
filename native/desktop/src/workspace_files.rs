@@ -108,13 +108,25 @@ fn apply_cwd_listing(
 struct ChangeDraft {
     ticket: FileTicket,
     directory: String,
-    source: Option<String>,
+    intent: ChangeIntent,
     input: Entity<InputState>,
+}
+
+enum ChangeIntent {
+    NewFolder,
+    NewFile,
+    Rename(String),
+}
+
+#[derive(Clone)]
+enum ChangeTarget {
+    Delete(String),
+    CreateFile(String),
 }
 
 struct PendingChange {
     directory: String,
-    delete_target: Option<String>,
+    target: Option<ChangeTarget>,
     task: ChangeTask,
 }
 
@@ -122,7 +134,7 @@ impl PendingChange {
     fn unknown_notice(&self) -> ChangeNotice {
         ChangeNotice::Unknown {
             directory: self.directory.clone(),
-            delete_target: self.delete_target.clone(),
+            target: self.target.clone(),
         }
     }
 }
@@ -137,7 +149,7 @@ enum ChangeNotice {
     Message(String),
     Unknown {
         directory: String,
-        delete_target: Option<String>,
+        target: Option<ChangeTarget>,
     },
 }
 
@@ -145,12 +157,12 @@ impl ChangeNotice {
     fn text(&self) -> String {
         match self {
             Self::Message(message) => message.clone(),
-            Self::Unknown {
-                directory,
-                delete_target,
-            } => {
-                let action = match delete_target {
-                    Some(path) => format!("删除{}", delete_path_label(path)),
+            Self::Unknown { directory, target } => {
+                let action = match target {
+                    Some(ChangeTarget::Delete(path)) => format!("删除{}", delete_path_label(path)),
+                    Some(ChangeTarget::CreateFile(path)) => {
+                        format!("创建{}", delete_path_label(path))
+                    }
                     None => "远端操作".into(),
                 };
                 format!(
@@ -913,7 +925,7 @@ impl Workspace {
     fn start_change(
         &mut self,
         ticket: FileTicket,
-        source: Option<String>,
+        intent: ChangeIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -929,18 +941,20 @@ impl Workspace {
         let Some(listing) = &files.listing else {
             return;
         };
-        if source
-            .as_ref()
-            .is_some_and(|name| !listing.entries.iter().any(|entry| &entry.name == name))
-        {
-            return;
-        }
-        let initial = source.clone().unwrap_or_default();
+        let initial = match &intent {
+            ChangeIntent::Rename(name) => {
+                if !listing.entries.iter().any(|entry| &entry.name == name) {
+                    return;
+                }
+                name.clone()
+            }
+            ChangeIntent::NewFolder | ChangeIntent::NewFile => String::new(),
+        };
         files.delete_prompt = None;
         files.change_draft = Some(ChangeDraft {
             ticket,
             directory: listing.path.clone(),
-            source,
+            intent,
             input: cx.new(|cx| InputState::new(window, cx).default_value(initial)),
         });
         files.change_notice = None;
@@ -971,14 +985,27 @@ impl Workspace {
             return;
         }
         let name = draft.input.read(cx).value();
-        match pane
-            .read(cx)
-            .change_remote(&draft.directory, draft.source.as_deref(), &name)
-        {
+        let view = pane.read(cx);
+        let (work, target) = match &draft.intent {
+            ChangeIntent::NewFolder => (view.change_remote(&draft.directory, None, &name), None),
+            ChangeIntent::Rename(source) => (
+                view.change_remote(&draft.directory, Some(source), &name),
+                None,
+            ),
+            ChangeIntent::NewFile => (
+                view.create_empty_remote(&draft.directory, &name),
+                Some(ChangeTarget::CreateFile(format!(
+                    "{}/{}",
+                    draft.directory.trim_end_matches('/'),
+                    name
+                ))),
+            ),
+        };
+        match work {
             Ok(task) => {
                 files.change = Some(PendingChange {
                     directory: draft.directory.clone(),
-                    delete_target: None,
+                    target,
                     task,
                 });
                 files.change_draft = None;
@@ -1000,9 +1027,10 @@ impl Workspace {
             .as_ref()
             .filter(|draft| draft.ticket == ticket)?;
         let identity = draft.input.entity_id();
-        let label = match &draft.source {
-            Some(name) => format!("重命名：{name}"),
-            None => "新建文件夹".into(),
+        let label = match &draft.intent {
+            ChangeIntent::Rename(name) => format!("重命名：{name}"),
+            ChangeIntent::NewFolder => "新建文件夹".into(),
+            ChangeIntent::NewFile => "新建空文件".into(),
         };
         Some(
             div()
@@ -1105,7 +1133,7 @@ impl Workspace {
             Ok(task) => {
                 files.change = Some(PendingChange {
                     directory: prompt.directory,
-                    delete_target: Some(prompt.entry.path),
+                    target: Some(ChangeTarget::Delete(prompt.entry.path)),
                     task,
                 });
             }
@@ -1603,7 +1631,12 @@ impl Workspace {
                         .disabled(change_blocked)
                         .on_click(move |_, window, cx| {
                             let _ = rename_owner.update(cx, |this, cx| {
-                                this.start_change(ticket, Some(rename_name.clone()), window, cx)
+                                this.start_change(
+                                    ticket,
+                                    ChangeIntent::Rename(rename_name.clone()),
+                                    window,
+                                    cx,
+                                )
                             });
                         }),
                 )
@@ -1846,7 +1879,20 @@ impl Workspace {
                                 || files.remote_change_barrier().is_some(),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_change(ticket, None, window, cx)
+                            this.start_change(ticket, ChangeIntent::NewFolder, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("remote-new-empty-file")
+                        .label("新建空文件…")
+                        .xsmall()
+                        .disabled(
+                            path.is_none()
+                                || files.pending.is_some()
+                                || files.remote_change_barrier().is_some(),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_change(ticket, ChangeIntent::NewFile, window, cx)
                         })),
                 )
                 .children(self.render_change(ticket, files, cx))

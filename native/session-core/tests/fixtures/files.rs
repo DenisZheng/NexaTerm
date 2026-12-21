@@ -55,6 +55,9 @@ pub(super) struct Remote {
     folders: Mutex<HashSet<String>>,
     sent_changes: AtomicUsize,
     delete_requests: Mutex<Vec<(bool, String)>>,
+    empty_requests: Mutex<Vec<(&'static str, String)>>,
+    empty_race: Barrier,
+    empty_reply: Barrier,
     list: Barrier,
     read: Barrier,
     open_download: Barrier,
@@ -292,6 +295,39 @@ impl russh_sftp::server::Handler for Backend {
                 handle: filename,
             });
         }
+        if filename.starts_with("/create-empty/") {
+            assert_eq!(
+                flags.bits(),
+                (OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE).bits()
+            );
+            assert_eq!(attrs.permissions, Some(0o600));
+            self.remote
+                .empty_requests
+                .lock()
+                .unwrap()
+                .push(("open", filename.clone()));
+            if filename.ends_with("/race") {
+                self.remote.empty_race.pause().await;
+            }
+            if self.remote.attrs(&filename).is_ok() {
+                return Err(StatusCode::Failure);
+            }
+            {
+                use std::collections::hash_map::Entry;
+                let mut files = self.remote.files.lock().unwrap();
+                let Entry::Vacant(entry) = files.entry(filename.clone()) else {
+                    return Err(StatusCode::Failure);
+                };
+                entry.insert(Vec::new());
+            }
+            if filename.ends_with("/open-lost") {
+                self.remote.empty_reply.pause().await;
+            }
+            return Ok(Handle {
+                id,
+                handle: filename,
+            });
+        }
         assert!(filename.contains("/.nexaterm-") && filename.ends_with(".part"));
         assert_eq!(
             flags.bits(),
@@ -341,6 +377,7 @@ impl russh_sftp::server::Handler for Backend {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        assert!(!handle.starts_with("/create-empty/"));
         if offset >= 32768 && handle.starts_with("/pause/") {
             self.remote.write.pause().await;
         }
@@ -355,6 +392,20 @@ impl russh_sftp::server::Handler for Backend {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        if handle.starts_with("/create-empty/") {
+            self.remote
+                .empty_requests
+                .lock()
+                .unwrap()
+                .push(("close", handle.clone()));
+            if handle.ends_with("/close-lost") {
+                self.remote.empty_reply.pause().await;
+            }
+            if handle.ends_with("/close-rejected") {
+                return Err(StatusCode::Failure);
+            }
+            return Ok(success(id));
+        }
         if handle == "/slow-download-close" {
             self.remote.close_download.pause().await;
         }
@@ -1716,4 +1767,100 @@ async fn lost_delete_reply_is_unknown_and_reconnect_does_not_replay_or_send_queu
         *fixture.remote.delete_requests.lock().unwrap(),
         [(false, "/delete/drop-reply".into())]
     );
+}
+
+#[tokio::test]
+async fn empty_file_create_is_exclusive_and_closes_without_writing() {
+    let (fixture, pane) = start(1).await;
+    let d = "/create-empty";
+    let remote = &fixture.remote;
+    remote.put("/create-empty/file", b"keep");
+    remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/create-empty/folder".into());
+    assert!(pane.create_empty_remote(d, "../escape").is_err());
+    for (parent, name) in [
+        (d, "file"),
+        (d, "folder"),
+        (d, "link"),
+        ("/moved", "fresh"),
+        ("/denied", "fresh"),
+    ] {
+        assert!(matches!(
+            changed(&pane.create_empty_remote(parent, name).unwrap()).await,
+            ChangeState::Rejected(_)
+        ));
+    }
+    assert!(remote.empty_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        changed(&pane.create_empty_remote(d, "new file").unwrap()).await,
+        ChangeState::Complete
+    );
+    assert!(remote.files.lock().unwrap()["/create-empty/new file"].is_empty());
+    let collision = pane.create_empty_remote(d, "race").unwrap();
+    remote.empty_race.wait().await;
+    remote.put("/create-empty/race", b"other writer");
+    remote.empty_race.release();
+    assert_eq!(changed(&collision).await, ChangeState::Unknown);
+    assert_eq!(
+        remote.files.lock().unwrap()["/create-empty/race"],
+        b"other writer"
+    );
+    assert_eq!(remote.files.lock().unwrap()["/create-empty/file"], b"keep");
+    assert_eq!(
+        *remote.empty_requests.lock().unwrap(),
+        [
+            ("open", "/create-empty/new file".into()),
+            ("close", "/create-empty/new file".into()),
+            ("open", "/create-empty/race".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn empty_file_create_does_not_undo_a_failed_close() {
+    let (fixture, pane) = start(1).await;
+    let task = pane
+        .create_empty_remote("/create-empty", "close-rejected")
+        .unwrap();
+    assert_eq!(changed(&task).await, ChangeState::Unknown);
+    assert!(fixture.remote.files.lock().unwrap()["/create-empty/close-rejected"].is_empty());
+    assert_eq!(
+        *fixture.remote.empty_requests.lock().unwrap(),
+        [
+            ("open", "/create-empty/close-rejected".into()),
+            ("close", "/create-empty/close-rejected".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn empty_file_lost_open_or_close_does_not_replay_after_reconnect() {
+    for stalled in ["open-lost", "close-lost"] {
+        let (mut fixture, mut pane) = start(2).await;
+        let dir = "/create-empty";
+        let path = format!("{dir}/{stalled}");
+        let job = pane.create_empty_remote(dir, stalled).unwrap();
+        fixture.remote.empty_reply.wait().await;
+        assert_eq!(job.state(), ChangeState::Publishing);
+        let queued = pane.create_empty_remote(dir, "queued").unwrap();
+        assert!(pane.disconnect());
+        let grid = Viewport::new(45, 13);
+        wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+        assert_eq!(fixture.event().await, Seen::Closed);
+        assert_eq!(changed(&job).await, ChangeState::Unknown);
+        assert_eq!(changed(&queued).await, ChangeState::Cancelled);
+        fixture.remote.empty_reply.release();
+        assert!(pane.reconnect());
+        wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+        assert!(fixture.remote.files.lock().unwrap()[&path].is_empty());
+        assert!(fixture.remote.attrs("/create-empty/queued").is_err());
+        let mut expected = vec![("open", path.clone())];
+        if stalled == "close-lost" {
+            expected.push(("close", path));
+        }
+        assert_eq!(*fixture.remote.empty_requests.lock().unwrap(), expected);
+    }
 }
