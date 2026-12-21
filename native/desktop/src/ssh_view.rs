@@ -202,6 +202,10 @@ impl SshView {
         self.session.change_remote(directory, source, name)
     }
 
+    pub(crate) fn reported_directories(&self) -> session_core::RemoteDirectories {
+        self.session.reported_directories()
+    }
+
     pub(crate) fn list_files(&self, path: &str) -> Result<session_core::sftp::ListTask, String> {
         self.session.list(path)
     }

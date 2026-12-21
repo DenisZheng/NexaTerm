@@ -39,6 +39,7 @@ enum PasswordReply {
 struct Peer {
     user_key: PublicKey,
     password_reply: Option<PasswordReply>,
+    cwd_reports: Option<bool>,
     seen: mpsc::UnboundedSender<Seen>,
     reject_pty: bool,
     generation: usize,
@@ -159,7 +160,22 @@ impl server::Handler for Peer {
         id: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.cwd_reports.is_some() {
+            session.data(id, b"\x1b]7;file:///before-shell\x07".as_slice())?;
+        }
         session.channel_success(id)?;
+        if let Some(at_login) = self.cwd_reports {
+            session.extended_data(id, 1, b"\x1b]7;file:///extended\x07".as_slice())?;
+            if at_login && self.generation == 0 {
+                session.data(
+                    id,
+                    b"\x1b]7;file://fixture/mnt/localhome/Snow%20".as_slice(),
+                )?;
+                session.data(id, b"%E9%9B%AA\x1b\\".as_slice())?;
+            } else if at_login {
+                session.data(id, b"\x1b]7;file:///reconnected\x07".as_slice())?;
+            }
+        }
         if self.generation == 0 {
             session.data(id, b"fixture $ \x1b[6".as_slice())?;
             session.data(id, b"n\x1b[?1h".as_slice())
@@ -203,6 +219,9 @@ impl server::Handler for Peer {
         }
         if data == b"old-frame" {
             session.data(id, b"\r\nold-frame".as_slice())?;
+        }
+        if data == b"report-directory" && self.cwd_reports.is_some() {
+            session.data(id, b"\x1b]7;file:///later\x07".as_slice())?;
         }
         if data == b"exit\r" {
             session.data(id, b"\r\nbye".as_slice())?;
@@ -258,6 +277,25 @@ impl Fixture {
         passphrase: Option<&str>,
         password_reply: Option<PasswordReply>,
     ) -> Self {
+        Self::start(
+            reject_pty,
+            attempts,
+            rotate_host_key,
+            passphrase,
+            password_reply,
+            None,
+        )
+        .await
+    }
+
+    async fn start(
+        reject_pty: bool,
+        attempts: usize,
+        rotate_host_key: bool,
+        passphrase: Option<&str>,
+        password_reply: Option<PasswordReply>,
+        cwd_reports: Option<bool>,
+    ) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -311,6 +349,7 @@ impl Fixture {
                     Peer {
                         user_key: user_key.clone(),
                         password_reply,
+                        cwd_reports,
                         seen: seen.clone(),
                         reject_pty,
                         generation,
@@ -378,6 +417,67 @@ async fn wait_status(conn: &mut Connection, done: impl Fn(&Status) -> bool) -> S
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn cwd_is_connection_scoped_and_only_initial_before_user_input() {
+    let (left, right) = tokio::join!(
+        Fixture::start(false, 2, false, None, None, Some(true)),
+        Fixture::start(false, 1, false, None, None, Some(false)),
+    );
+    let viewport = Viewport::new(80, 24);
+    let mut a = Connection::start(left.target.clone(), viewport).unwrap();
+    let mut b = Connection::start(right.target.clone(), viewport).unwrap();
+    for conn in [&mut a, &mut b] {
+        assert_eq!(
+            wait_status(conn, |s| *s != Status::Connecting).await,
+            Status::Connected
+        );
+    }
+    timeout(Duration::from_secs(5), async {
+        while a.reported_directories().latest.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let start = "/mnt/localhome/Snow 雪";
+    assert_eq!(a.reported_directories().initial.as_deref(), Some(start));
+    assert_eq!(a.reported_directories().latest.as_deref(), Some(start));
+    for conn in [&a, &b] {
+        conn.input(Input::Bytes(b"report-directory".to_vec()))
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if conn.reported_directories().latest.as_deref() == Some("/later") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(a.reported_directories().initial.as_deref(), Some(start));
+    assert!(b.reported_directories().initial.is_none());
+    drop(a);
+    let mut a = Connection::start(left.target.clone(), viewport).unwrap();
+    assert_eq!(
+        wait_status(&mut a, |s| *s != Status::Connecting).await,
+        Status::Connected
+    );
+    timeout(Duration::from_secs(5), async {
+        while a.reported_directories().initial.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        a.reported_directories().latest.as_deref(),
+        Some("/reconnected")
+    );
+    assert_eq!(b.reported_directories().latest.as_deref(), Some("/later"));
 }
 
 #[tokio::test]

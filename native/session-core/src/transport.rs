@@ -19,11 +19,13 @@ use tokio::{
 };
 
 use crate::{
-    AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, Status, Target, TargetAuth,
+    AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, RemoteDirectories, Status,
+    Target, TargetAuth, remote_cwd::Observer,
 };
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
+const INITIAL_CWD_LIMIT: Duration = Duration::from_millis(3400);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 struct Pin {
@@ -197,6 +199,7 @@ async fn connect(
     target: Target,
     secret: Option<AttemptSecret>,
     sizes: &mut watch::Receiver<Viewport>,
+    cwd_observer: &mut Observer,
 ) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
@@ -247,7 +250,11 @@ async fn connect(
         match channel.wait().await {
             Some(ChannelMsg::Success) => break,
             Some(ChannelMsg::Failure) => return Err("服务器拒绝 PTY 请求。".into()),
-            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+            Some(ChannelMsg::Data { data }) => {
+                cwd_observer.before_shell(&data);
+                feed(&channel, &mut terminal, &data).await?;
+            }
+            Some(ChannelMsg::ExtendedData { data, .. }) => {
                 feed(&channel, &mut terminal, &data).await?;
             }
             Some(ChannelMsg::Close) | None => return Err("SSH 在 PTY 确认前关闭。".into()),
@@ -267,6 +274,7 @@ pub(super) struct Inputs {
     pub keys: mpsc::Receiver<Input>,
     pub requests: crate::sftp::Worker,
     pub history: mpsc::Receiver<HistoryReply>,
+    pub cwd: watch::Sender<RemoteDirectories>,
 }
 
 pub(super) async fn run(
@@ -279,10 +287,11 @@ pub(super) async fn run(
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
     let (target, secret) = attempt;
+    let mut cwd_observer = Observer::default();
     let started = tokio::select! {
         biased;
         _ = &mut cancelled => return Status::Closed(None),
-        result = timeout(START_LIMIT, connect(target, secret, &mut sizes)) => result,
+        result = timeout(START_LIMIT, connect(target, secret, &mut sizes, &mut cwd_observer)) => result,
     };
     let (connection, mut channel, mut terminal) = match started {
         Ok(Ok(open)) => open,
@@ -300,8 +309,14 @@ pub(super) async fn run(
         keys,
         requests,
         history,
+        cwd,
     } = inputs;
-    let mut interactive = Interactive { keys, history };
+    let mut interactive = Interactive {
+        keys,
+        history,
+        cwd,
+        cwd_observer,
+    };
     let stop = requests.stop.clone();
     let files = requests.run(&connection);
     tokio::pin!(files);
@@ -345,6 +360,8 @@ async fn feed(channel: &SshChannel, terminal: &mut Terminal, data: &[u8]) -> Res
 struct Interactive {
     keys: mpsc::Receiver<Input>,
     history: mpsc::Receiver<HistoryReply>,
+    cwd: watch::Sender<RemoteDirectories>,
+    cwd_observer: Observer,
 }
 
 async fn pump(
@@ -360,6 +377,7 @@ async fn pump(
     frames_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut shell_ack = Box::pin(tokio::time::sleep(START_LIMIT));
     let mut ready = false;
+    let mut initial_cwd_deadline = None;
     let mut dirty = true;
     let mut code = None;
     loop {
@@ -368,10 +386,25 @@ async fn pump(
             incoming = channel.wait() => match incoming {
                 Some(ChannelMsg::Success) if !ready => {
                     ready = true;
+                    initial_cwd_deadline = Some(Instant::now() + INITIAL_CWD_LIMIT);
                     status.send_replace(Status::Connected);
                 }
                 Some(ChannelMsg::Failure) if !ready => return Err("服务器拒绝启动 shell。".into()),
-                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                Some(ChannelMsg::Data { data }) if ready => {
+                    let startup = initial_cwd_deadline.is_some_and(|deadline| Instant::now() < deadline);
+                    let Interactive {cwd_observer, cwd, ..} = interactive;
+                    cwd_observer.feed(&data, |path| {
+                        cwd.send_if_modified(|reports| reports.record(path, startup));
+                    });
+                    feed(channel, terminal, &data).await?;
+                    dirty = true;
+                }
+                Some(ChannelMsg::Data { data }) => {
+                    interactive.cwd_observer.before_shell(&data);
+                    feed(channel, terminal, &data).await?;
+                    dirty = true;
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
                     feed(channel, terminal, &data).await?;
                     dirty = true;
                 }
@@ -388,6 +421,9 @@ async fn pump(
             }
             input = interactive.keys.recv(), if ready => match input {
                 Some(input) => {
+                    if matches!(&input, Input::Bytes(_) | Input::Cursor(_) | Input::Paste(_)) {
+                        initial_cwd_deadline = None;
+                    }
                     let latest_size = *sizes.borrow();
                     match input.apply(terminal, latest_size) {
                         Ok((bytes, redraw)) => {

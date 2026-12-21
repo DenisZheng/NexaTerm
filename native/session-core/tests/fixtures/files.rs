@@ -182,6 +182,9 @@ impl russh_sftp::server::Handler for Backend {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        if path == "/later" {
+            return Err(StatusCode::NoSuchFile);
+        }
         Ok(Handle { id, handle: path })
     }
 
@@ -536,6 +539,37 @@ async fn listing(mut task: ListTask) -> Result<Listing, String> {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn pty_cwd_and_sftp_start_are_distinct_and_later_hint_can_be_missing() {
+    let fixture = Fixture::start(false, 1, false, None, None, Some(true)).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    wait_pane(&mut pane, size, |p| {
+        p.reported_directories().initial.is_some()
+    })
+    .await;
+    let initial = pane.reported_directories().initial.unwrap();
+    assert_eq!(
+        listing(pane.list(".").unwrap()).await.unwrap().path,
+        "/mnt/localhome/test-0"
+    );
+    assert_eq!(
+        listing(pane.list(&initial).unwrap()).await.unwrap().path,
+        "/mnt/localhome/Snow 雪"
+    );
+    assert!(pane.input(Input::Bytes(b"report-directory".to_vec())));
+    wait_pane(&mut pane, size, |p| {
+        p.reported_directories().latest.as_deref() == Some("/later")
+    })
+    .await;
+    let later = pane.reported_directories().latest.unwrap();
+    assert!(listing(pane.list(&later).unwrap()).await.is_err());
+    assert_eq!(
+        listing(pane.list(&initial).unwrap()).await.unwrap().path,
+        "/mnt/localhome/Snow 雪"
+    );
 }
 
 async fn finished(task: &UploadTask) -> UploadState {

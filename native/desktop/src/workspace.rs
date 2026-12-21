@@ -130,7 +130,7 @@ impl Workspace {
                 executor.timer(Duration::from_millis(100)).await;
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.poll_files(cx);
+                        this.poll_files(window, cx);
                         this.poll_editors(window, cx);
                     })
                     .is_err()

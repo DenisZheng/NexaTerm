@@ -2,6 +2,8 @@ use gpui_kit::prelude::FluentBuilder;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -23,6 +25,7 @@ use delete_prompt::{DeletePrompt, delete_path_label};
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
+const CWD_STARTUP_UI_LIMIT: Duration = Duration::from_secs(10);
 
 fn page_count(length: usize) -> usize {
     length.div_ceil(ROWS_PER_PAGE).max(1)
@@ -36,6 +39,10 @@ pub(crate) struct FileState {
     listing: Option<Listing>,
     page: usize,
     pending: Option<ListTask>,
+    cwd_report: Option<Arc<str>>,
+    cwd_startup_until: Option<Instant>,
+    cwd_probe: Option<CwdProbe>,
+    cwd_error: Option<String>,
     refresh_after: HashSet<String>,
     error: Option<String>,
     drop_notice: Option<String>,
@@ -53,6 +60,29 @@ struct FileTicket {
     context: u64,
     generation: u64,
     revision: u64,
+}
+
+struct CwdProbe {
+    ticket: FileTicket,
+    deadline: Option<Instant>,
+    work: ListTask,
+}
+
+fn apply_cwd_listing(
+    current: &mut Option<Listing>,
+    page: &mut usize,
+    revision: &mut u64,
+    listing: Listing,
+) -> bool {
+    // Inspect the canonical SFTP path only after REALPATH and complete listing.
+    // Refresh remains an explicit Files action, not a side effect of a CWD hint.
+    if current.as_ref().is_some_and(|old| old.path == listing.path) {
+        return false;
+    }
+    *current = Some(listing);
+    *page = 0;
+    *revision += 1;
+    true
 }
 
 struct ChangeDraft {
@@ -128,6 +158,10 @@ impl FileState {
             listing: None,
             page: 0,
             pending: None,
+            cwd_report: None,
+            cwd_startup_until: None,
+            cwd_probe: None,
+            cwd_error: None,
             refresh_after: HashSet::new(),
             error: None,
             drop_notice: None,
@@ -160,6 +194,11 @@ impl FileState {
 
     fn reset(&mut self, generation: Option<u64>) {
         self.generation = generation;
+        self.cwd_report = None;
+        self.cwd_startup_until = (generation.is_some() && self.initial.is_none())
+            .then(|| Instant::now() + CWD_STARTUP_UI_LIMIT);
+        self.cwd_probe = None;
+        self.cwd_error = None;
         self.change_draft = None;
         self.delete_prompt = None;
         if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
@@ -181,6 +220,75 @@ impl FileState {
         self.error = None;
         self.drop_notice = None;
         self.editor_notice = None;
+    }
+
+    fn cwd_idle(&self) -> bool {
+        self.pending.is_none()
+            && self.refresh_after.is_empty()
+            && self.change_draft.is_none()
+            && self.delete_prompt.is_none()
+            && self.remote_change_barrier().is_none()
+    }
+
+    fn begin_cwd(
+        &mut self,
+        ticket: FileTicket,
+        path: &str,
+        deadline: Option<Instant>,
+        list: impl FnOnce(&str) -> Result<ListTask, String>,
+    ) {
+        self.cwd_error = None;
+        if self.listing.as_ref().is_some_and(|old| old.path == path) {
+            return;
+        }
+        match list(path) {
+            Ok(work) => {
+                self.cwd_probe = Some(CwdProbe {
+                    ticket,
+                    deadline,
+                    work,
+                })
+            }
+            Err(error) => self.cwd_failed(error),
+        }
+    }
+
+    fn cwd_failed(&mut self, error: String) {
+        self.cwd_error = Some(format!("无法定位终端报告的目录，保留原文件目录。{error}"));
+    }
+
+    fn poll_cwd(&mut self, context: u64, now: Instant, ready: bool) -> bool {
+        let Some(probe) = self.cwd_probe.as_ref() else {
+            return false;
+        };
+        if !self.matches(probe.ticket)
+            || probe.ticket.context != context
+            || probe.deadline.is_some_and(|deadline| now >= deadline)
+        {
+            self.cwd_probe = None;
+            return true;
+        }
+        if !ready || !self.cwd_idle() {
+            return false;
+        }
+        let Some(result) = self.cwd_probe.as_mut().and_then(|probe| probe.work.poll()) else {
+            return false;
+        };
+        self.cwd_probe = None;
+        match result {
+            Ok(listing) => {
+                if apply_cwd_listing(
+                    &mut self.listing,
+                    &mut self.page,
+                    &mut self.revision,
+                    listing,
+                ) {
+                    self.error = None;
+                }
+            }
+            Err(error) => self.cwd_failed(error),
+        }
+        true
     }
 
     fn request(&mut self, work: Result<ListTask, String>) {
@@ -285,7 +393,7 @@ fn shell_path(path: &str) -> Option<String> {
 }
 
 impl Workspace {
-    pub(crate) fn poll_files(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn poll_files(&mut self, window: &Window, cx: &mut Context<Self>) {
         let active = self.active_pane().map(Entity::entity_id);
         let panes = self.panes();
         let mut changed = false;
@@ -348,7 +456,7 @@ impl Workspace {
             transfer.state = state;
             changed = true;
         }
-        for pane in panes {
+        for pane in &panes {
             if let Some(files) = self.files.get_mut(&pane.entity_id())
                 && files.pending.is_none()
                 && !files.refresh_after.is_empty()
@@ -362,9 +470,59 @@ impl Workspace {
                 }
             }
         }
+        changed |= self.poll_terminal_directories(&panes, active, window, cx);
         if changed {
             cx.notify();
         }
+    }
+
+    fn poll_terminal_directories(
+        &mut self,
+        panes: &[Entity<SshView>],
+        active: Option<EntityId>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> bool {
+        let active = active.filter(|owner| {
+            self.allows_file_action()
+                && !self.choosing_download
+                && self.pending_editor.is_none()
+                && !panes.iter().any(|other| {
+                    other.entity_id() != *owner && other.read(cx).focus_handle().is_focused(window)
+                })
+        });
+        let now = Instant::now();
+        let mut changed = false;
+        for pane in panes {
+            let owner = pane.entity_id();
+            let view = pane.read(cx);
+            let Some(files) = self.files.get_mut(&owner) else {
+                continue;
+            };
+            let reported = view.reported_directories();
+            if files.cwd_report != reported.latest {
+                files.cwd_report = reported.latest;
+                changed = true;
+            }
+            let ready =
+                active == Some(owner) && !files.jump.read(cx).focus_handle(cx).is_focused(window);
+            changed |= files.poll_cwd(self.files_context, now, ready);
+            if let Some(deadline) = files.cwd_startup_until {
+                if now >= deadline {
+                    files.cwd_startup_until = None;
+                } else if ready
+                    && files.cwd_idle()
+                    && files.cwd_probe.is_none()
+                    && let Some(path) = reported.initial
+                    && let Some(ticket) = files.ticket(owner, self.files_context)
+                {
+                    files.cwd_startup_until = None;
+                    files.begin_cwd(ticket, &path, Some(deadline), |path| view.list_files(path));
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn ticket_pane(
@@ -493,8 +651,30 @@ impl Workspace {
         if let Some(pane) = self.ticket_pane(ticket, window, cx) {
             let work = pane.read(cx).list_files(path);
             if let Some(files) = self.files.get_mut(&ticket.owner) {
+                files.cwd_startup_until = None;
+                files.cwd_probe = None;
+                files.cwd_error = None;
                 files.request(work);
             }
+            cx.notify();
+        }
+    }
+
+    fn locate_reported_cwd(&mut self, ticket: FileTicket, window: &Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        if self.choosing_download || self.pending_editor.is_some() {
+            return;
+        }
+        let view = pane.read(cx);
+        if let Some(files) = self.files.get_mut(&ticket.owner)
+            && files.cwd_idle()
+            && files.cwd_probe.is_none()
+            && let Some(path) = view.reported_directories().latest
+        {
+            files.cwd_startup_until = None;
+            files.begin_cwd(ticket, &path, None, |path| view.list_files(path));
             cx.notify();
         }
     }
@@ -1252,6 +1432,24 @@ impl Workspace {
                         )),
                 )
                 .child(
+                    Button::new("remote-locate-cwd")
+                        .label("定位到终端报告的目录")
+                        .xsmall()
+                        .disabled(
+                            files.cwd_report.is_none()
+                                || files.cwd_probe.is_some()
+                                || !files.cwd_idle()
+                                || self.choosing_download
+                                || self.pending_editor.is_some(),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.locate_reported_cwd(ticket, window, cx)
+                        })),
+                )
+                .when(files.cwd_probe.is_some(), |frame| {
+                    frame.child(div().text_xs().child("正在核对终端报告目录…"))
+                })
+                .child(
                     Button::new("remote-new-folder")
                         .label("新建文件夹…")
                         .xsmall()
@@ -1292,6 +1490,7 @@ impl Workspace {
                     files
                         .error
                         .iter()
+                        .chain(files.cwd_error.iter())
                         .chain(files.drop_notice.iter())
                         .chain(files.editor_notice.iter())
                         .cloned()
@@ -1418,7 +1617,50 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{page_count, remote_parent, shell_path};
+    use super::{Listing, apply_cwd_listing, page_count, remote_parent, shell_path};
+
+    #[test]
+    fn equivalent_cwd_leaves_listing_and_all_ticket_components_unchanged() {
+        let old = Listing {
+            path: "/remote/kept".into(),
+            entries: vec![],
+            skipped: 1,
+        };
+        let mut shown = Some(old.clone());
+        let (mut page, mut revision) = (2, 77);
+        assert!(!apply_cwd_listing(
+            &mut shown,
+            &mut page,
+            &mut revision,
+            Listing {
+                skipped: 0,
+                ..old.clone()
+            },
+        ));
+        assert_eq!((shown, page, revision), (Some(old), 2, 77));
+    }
+
+    #[test]
+    fn successful_non_equivalent_cwd_replaces_listing_with_new_revision() {
+        let old = Listing {
+            path: "/remote/kept".into(),
+            entries: vec![],
+            skipped: 0,
+        };
+        let new = Listing {
+            path: "/mnt/localhome/测试".into(),
+            ..old.clone()
+        };
+        let mut shown = Some(old);
+        let (mut page, mut revision) = (2, 77);
+        assert!(apply_cwd_listing(
+            &mut shown,
+            &mut page,
+            &mut revision,
+            new.clone()
+        ));
+        assert_eq!((shown, page, revision), (Some(new), 0, 78));
+    }
 
     #[test]
     fn large_directories_have_reachable_last_page() {

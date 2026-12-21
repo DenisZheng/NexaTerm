@@ -7,8 +7,8 @@ use std::{
 use terminal_runtime::{Frame, MouseInput, MouseKind, Terminal, Viewport};
 
 use crate::{
-    AttemptSecret, Connection, Input, KeyPassphrase, PasteError, SendError, SshPassword, Status,
-    Target, TargetAuth,
+    AttemptSecret, Connection, Input, KeyPassphrase, PasteError, RemoteDirectories, SendError,
+    SshPassword, Status, Target, TargetAuth,
 };
 
 const SECRET_LAYOUT_TTL: Duration = Duration::from_secs(20);
@@ -95,6 +95,13 @@ impl PaneSession {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn reported_directories(&self) -> RemoteDirectories {
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection)) => connection.reported_directories(),
+            _ => RemoteDirectories::default(),
+        }
     }
 
     fn files(&self) -> Result<&crate::sftp::Client, String> {

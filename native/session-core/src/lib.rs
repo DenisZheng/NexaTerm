@@ -3,6 +3,7 @@ pub mod migration;
 mod pane;
 mod paste;
 pub mod profiles;
+mod remote_cwd;
 pub mod sftp;
 mod transport;
 
@@ -119,6 +120,27 @@ pub enum SendError {
 
 pub type HistoryRequest = oneshot::Receiver<Option<terminal_runtime::HistoryText>>;
 
+/// Hints from the authenticated interactive shell, never from replay or SFTP.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RemoteDirectories {
+    pub initial: Option<Arc<str>>,
+    pub latest: Option<Arc<str>>,
+}
+
+impl RemoteDirectories {
+    fn record(&mut self, path: String, startup: bool) -> bool {
+        if self.latest.as_deref() == Some(path.as_str()) {
+            return false;
+        }
+        let path = Arc::<str>::from(path);
+        if startup && self.initial.is_none() {
+            self.initial = Some(path.clone());
+        }
+        self.latest = Some(path);
+        true
+    }
+}
+
 pub struct Connection {
     history: mpsc::Sender<transport::HistoryReply>,
     input: mpsc::Sender<Input>,
@@ -127,6 +149,7 @@ pub struct Connection {
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
     notices: watch::Receiver<Option<PasteError>>,
+    cwd: watch::Receiver<RemoteDirectories>,
     // 视图销毁也会撤销连接；无需等 SSH 网络读取返回。
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -148,6 +171,7 @@ impl Connection {
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
         let (notices_tx, notices) = watch::channel(None);
+        let (cwd_tx, cwd) = watch::channel(RemoteDirectories::default());
         let (cancel, cancelled) = oneshot::channel();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -161,6 +185,7 @@ impl Connection {
                         keys,
                         requests,
                         history: history_requests,
+                        cwd: cwd_tx,
                     },
                     size,
                     frames_tx,
@@ -178,6 +203,7 @@ impl Connection {
             frames,
             status,
             notices,
+            cwd,
             cancel: Some(cancel),
         })
     }
@@ -241,6 +267,13 @@ impl Connection {
         } else {
             None
         }
+    }
+
+    pub fn reported_directories(&self) -> RemoteDirectories {
+        if *self.status.borrow() != Status::Connected {
+            return RemoteDirectories::default();
+        }
+        self.cwd.borrow().clone()
     }
 
     pub fn take_status(&mut self) -> Option<Status> {
