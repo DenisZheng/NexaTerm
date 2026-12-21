@@ -20,12 +20,15 @@ use session_core::sftp::{
 };
 
 mod delete_prompt;
+mod follow_policy;
 use delete_prompt::{DeletePrompt, delete_path_label};
+use follow_policy::{FollowPolicy, FollowTarget};
 
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
 const CWD_STARTUP_UI_LIMIT: Duration = Duration::from_secs(10);
+const FOLLOW_MIN_INTERVAL: Duration = Duration::from_millis(300);
 
 fn page_count(length: usize) -> usize {
     length.div_ceil(ROWS_PER_PAGE).max(1)
@@ -43,6 +46,8 @@ pub(crate) struct FileState {
     cwd_startup_until: Option<Instant>,
     cwd_probe: Option<CwdProbe>,
     cwd_error: Option<String>,
+    follow: FollowPolicy,
+    next_follow: Option<Instant>,
     refresh_after: HashSet<String>,
     error: Option<String>,
     drop_notice: Option<String>,
@@ -64,8 +69,14 @@ struct FileTicket {
 
 struct CwdProbe {
     ticket: FileTicket,
-    deadline: Option<Instant>,
+    reason: CwdReason,
     work: ListTask,
+}
+
+enum CwdReason {
+    Startup(Instant),
+    Manual,
+    Follow(FollowTarget),
 }
 
 fn apply_cwd_listing(
@@ -162,6 +173,8 @@ impl FileState {
             cwd_startup_until: None,
             cwd_probe: None,
             cwd_error: None,
+            follow: FollowPolicy::default(),
+            next_follow: None,
             refresh_after: HashSet::new(),
             error: None,
             drop_notice: None,
@@ -199,6 +212,8 @@ impl FileState {
             .then(|| Instant::now() + CWD_STARTUP_UI_LIMIT);
         self.cwd_probe = None;
         self.cwd_error = None;
+        self.follow.reset(generation);
+        self.next_follow = None;
         self.change_draft = None;
         self.delete_prompt = None;
         if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
@@ -234,22 +249,26 @@ impl FileState {
         &mut self,
         ticket: FileTicket,
         path: &str,
-        deadline: Option<Instant>,
+        reason: CwdReason,
         list: impl FnOnce(&str) -> Result<ListTask, String>,
-    ) {
+    ) -> bool {
         self.cwd_error = None;
         if self.listing.as_ref().is_some_and(|old| old.path == path) {
-            return;
+            return false;
         }
         match list(path) {
             Ok(work) => {
                 self.cwd_probe = Some(CwdProbe {
                     ticket,
-                    deadline,
+                    reason,
                     work,
-                })
+                });
+                true
             }
-            Err(error) => self.cwd_failed(error),
+            Err(error) => {
+                self.cwd_failed(error);
+                false
+            }
         }
     }
 
@@ -263,7 +282,11 @@ impl FileState {
         };
         if !self.matches(probe.ticket)
             || probe.ticket.context != context
-            || probe.deadline.is_some_and(|deadline| now >= deadline)
+            || match &probe.reason {
+                CwdReason::Startup(deadline) => now >= *deadline,
+                CwdReason::Follow(target) => !self.follow.matches(target),
+                CwdReason::Manual => false,
+            }
         {
             self.cwd_probe = None;
             return true;
@@ -274,7 +297,13 @@ impl FileState {
         let Some(result) = self.cwd_probe.as_mut().and_then(|probe| probe.work.poll()) else {
             return false;
         };
-        self.cwd_probe = None;
+        if let Some(CwdProbe {
+            reason: CwdReason::Follow(target),
+            ..
+        }) = self.cwd_probe.take()
+        {
+            self.follow.complete(&target);
+        }
         match result {
             Ok(listing) => {
                 if apply_cwd_listing(
@@ -500,6 +529,9 @@ impl Workspace {
                 continue;
             };
             let reported = view.reported_directories();
+            if let Some(generation) = files.generation {
+                files.follow.observe(generation, reported.latest.clone());
+            }
             if files.cwd_report != reported.latest {
                 files.cwd_report = reported.latest;
                 changed = true;
@@ -517,9 +549,29 @@ impl Workspace {
                     && let Some(ticket) = files.ticket(owner, self.files_context)
                 {
                     files.cwd_startup_until = None;
-                    files.begin_cwd(ticket, &path, Some(deadline), |path| view.list_files(path));
+                    files.begin_cwd(ticket, &path, CwdReason::Startup(deadline), |path| {
+                        view.list_files(path)
+                    });
                     changed = true;
                 }
+            }
+            if ready
+                && files.cwd_idle()
+                && files.cwd_probe.is_none()
+                && files.next_follow.is_none_or(|due| now >= due)
+                && let Some(ticket) = files.ticket(owner, self.files_context)
+                && let Some(target) = files.follow.target(ticket.generation).cloned()
+            {
+                files.next_follow = Some(now + FOLLOW_MIN_INTERVAL);
+                if !files.begin_cwd(
+                    ticket,
+                    target.path(),
+                    CwdReason::Follow(target.clone()),
+                    |path| view.list_files(path),
+                ) {
+                    files.follow.complete(&target);
+                }
+                changed = true;
             }
         }
         changed
@@ -649,8 +701,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(pane) = self.ticket_pane(ticket, window, cx) {
-            let work = pane.read(cx).list_files(path);
+            let view = pane.read(cx);
+            let work = view.list_files(path);
             if let Some(files) = self.files.get_mut(&ticket.owner) {
+                files
+                    .follow
+                    .manual_navigation(ticket.generation, view.reported_directories().latest);
                 files.cwd_startup_until = None;
                 files.cwd_probe = None;
                 files.cwd_error = None;
@@ -674,9 +730,46 @@ impl Workspace {
             && let Some(path) = view.reported_directories().latest
         {
             files.cwd_startup_until = None;
-            files.begin_cwd(ticket, &path, None, |path| view.list_files(path));
+            files
+                .follow
+                .manual_navigation(ticket.generation, Some(path.clone()));
+            files.begin_cwd(ticket, &path, CwdReason::Manual, |path| {
+                view.list_files(path)
+            });
             cx.notify();
         }
+    }
+
+    fn toggle_cwd_follow(&mut self, ticket: FileTicket, window: &Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        let enabling = !files.follow.enabled(ticket.generation);
+        files.follow.set_enabled(
+            ticket.generation,
+            enabling,
+            pane.read(cx).reported_directories().latest,
+        );
+        if enabling {
+            files.cwd_startup_until = None;
+            files.next_follow = None;
+        }
+        if files
+            .cwd_probe
+            .as_ref()
+            .is_some_and(|probe| match probe.reason {
+                CwdReason::Startup(_) => enabling,
+                CwdReason::Follow(_) => !enabling,
+                CwdReason::Manual => false,
+            })
+        {
+            files.cwd_probe = None;
+        }
+        files.cwd_error = None;
+        cx.notify();
     }
 
     fn file_page(
@@ -1444,6 +1537,18 @@ impl Workspace {
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.locate_reported_cwd(ticket, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("remote-toggle-cwd-follow")
+                        .label(if files.follow.enabled(ticket.generation) {
+                            "持续跟随终端目录：开"
+                        } else {
+                            "持续跟随终端目录：关"
+                        })
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_cwd_follow(ticket, window, cx)
                         })),
                 )
                 .when(files.cwd_probe.is_some(), |frame| {
