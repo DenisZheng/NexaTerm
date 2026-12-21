@@ -6644,6 +6644,7 @@ name = "session-core"
 version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
+ "log",
  "rand 0.10.5",
  "russh",
  "russh-sftp",

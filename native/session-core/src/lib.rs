@@ -25,11 +25,37 @@ impl KeyPassphrase {
     }
 }
 
+/// SSH 登录密码；仅由本次连接尝试持有，不进入配置或诊断。
+pub struct SshPassword(zeroize::Zeroizing<String>);
+
+impl SshPassword {
+    pub fn new(value: String) -> Option<Self> {
+        let value = zeroize::Zeroizing::new(value);
+        (1..=4096).contains(&value.len()).then_some(Self(value))
+    }
+
+    // russh 的密码接口取得 String 所有权；转移原分配，不再复制。
+    fn into_protocol_secret(mut self) -> String {
+        std::mem::take(&mut *self.0)
+    }
+}
+
+pub(crate) enum AttemptSecret {
+    KeyPassphrase(KeyPassphrase),
+    Password(SshPassword),
+}
+
+#[derive(Clone)]
+pub enum TargetAuth {
+    PrivateKey(PathBuf),
+    Password,
+}
+
 #[derive(Clone)]
 pub struct Target {
     pub address: String,
     pub user: String,
-    pub identity: PathBuf,
+    pub auth: TargetAuth,
     pub host_key: Fingerprint,
 }
 
@@ -39,6 +65,8 @@ pub enum Status {
     Connected,
     PassphraseRequired,
     PassphraseRejected,
+    PasswordRequired,
+    PasswordRejected,
     Closed(Option<u32>),
     Failed(String),
 }
@@ -111,7 +139,7 @@ impl Connection {
     pub(crate) fn start_attempt(
         target: Target,
         viewport: Viewport,
-        passphrase: Option<KeyPassphrase>,
+        secret: Option<AttemptSecret>,
     ) -> std::io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
@@ -128,7 +156,7 @@ impl Connection {
             .name("nexaterm-ssh".into())
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
-                    (target, passphrase),
+                    (target, secret),
                     transport::Inputs {
                         keys,
                         requests,

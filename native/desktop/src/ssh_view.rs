@@ -14,7 +14,7 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target};
+use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target, TargetAuth};
 use terminal_runtime::{CellPoint, Viewport};
 
 #[path = "ssh_passphrase.rs"]
@@ -106,7 +106,7 @@ fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'s
     Ok(Target {
         address,
         user,
-        identity: PathBuf::from(key),
+        auth: TargetAuth::PrivateKey(PathBuf::from(key)),
         host_key,
     })
 }
@@ -130,7 +130,7 @@ pub struct SshView {
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
     history_loading: bool,
-    passphrase_prompt: Option<ssh_passphrase::PassphrasePrompt>,
+    auth_prompt: Option<ssh_passphrase::AuthPrompt>,
     focus: FocusHandle,
 }
 
@@ -170,7 +170,7 @@ impl SshView {
             notice: None,
             polling: None,
             history_loading: false,
-            passphrase_prompt: None,
+            auth_prompt: None,
             focus,
         };
         view.start_polling(window, cx);
@@ -314,12 +314,11 @@ impl SshView {
             }
             cx.notify();
         }
-        !self.session.status().can_reconnect()
-            && !ssh_passphrase::awaits_passphrase(self.session.status())
+        !self.session.status().can_reconnect() && !self.session.status().awaits_secret()
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_passphrase(window, cx);
+        self.clear_auth_prompt(window, cx);
         if self.session.reconnect() {
             self.selection = None;
             self.notice = None;
@@ -331,7 +330,7 @@ impl SshView {
     }
 
     fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_passphrase(window, cx);
+        self.clear_auth_prompt(window, cx);
         if self.session.disconnect() {
             self.abandon_ime();
             self.reset_pointer();
@@ -531,6 +530,8 @@ impl Render for SshView {
             PaneStatus::Closed(None) => "SSH：已断开".into(),
             PaneStatus::PassphraseRequired => "SSH：加密私钥需要口令。".into(),
             PaneStatus::PassphraseRejected => "SSH：无法解锁私钥，请核对口令后再试。".into(),
+            PaneStatus::PasswordRequired => "SSH：主机指纹已核验，等待单次密码。".into(),
+            PaneStatus::PasswordRejected => "SSH：服务器拒绝密码，可手动重新输入。".into(),
             PaneStatus::Failed(error) => error.clone(),
         };
         let control_style = ButtonCustomVariant::new(cx)
@@ -538,34 +539,42 @@ impl Render for SshView {
             .foreground(rgb(TEXT).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action =
-            if ssh_passphrase::awaits_passphrase(state) && self.passphrase_prompt.is_none() {
-                let generation = self.session.generation();
-                Some(
-                    Button::new("ssh-request-passphrase")
-                        .label("输入口令…")
-                        .on_click(cx.listener(move |pane, _, window, cx| {
-                            pane.open_passphrase(generation, window, cx)
-                        })),
-                )
-            } else if ssh_passphrase::awaits_passphrase(state) {
-                None
-            } else if state.can_reconnect() {
-                Some(
-                    Button::new("ssh-reconnect")
-                        .label("重连")
-                        .on_click(cx.listener(Self::reconnect)),
-                )
-            } else if state.can_disconnect() {
-                Some(
-                    Button::new("ssh-disconnect")
-                        .label("断开")
-                        .on_click(cx.listener(Self::disconnect)),
-                )
-            } else {
-                None
-            }
-            .map(|button| button.custom(control_style).xsmall().compact().flex_none());
+        let action = if state.awaits_secret() && self.auth_prompt.is_none() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("ssh-request-passphrase")
+                    .label(
+                        if matches!(
+                            state,
+                            PaneStatus::PasswordRequired | PaneStatus::PasswordRejected
+                        ) {
+                            "输入密码…"
+                        } else {
+                            "输入口令…"
+                        },
+                    )
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.open_auth_prompt(generation, window, cx)
+                    })),
+            )
+        } else if state.awaits_secret() {
+            None
+        } else if state.can_reconnect() {
+            Some(
+                Button::new("ssh-reconnect")
+                    .label("重连")
+                    .on_click(cx.listener(Self::reconnect)),
+            )
+        } else if state.can_disconnect() {
+            Some(
+                Button::new("ssh-disconnect")
+                    .label("断开")
+                    .on_click(cx.listener(Self::disconnect)),
+            )
+        } else {
+            None
+        }
+        .map(|button| button.custom(control_style).xsmall().compact().flex_none());
         let status = if self.history_loading {
             format!("{status} · 正在读取历史…")
         } else if let Some(notice) = self.notice {
@@ -620,7 +629,7 @@ impl Render for SshView {
                     )
                     .children(action),
             )
-            .children(self.render_passphrase(cx))
+            .children(self.render_auth_prompt(cx))
             .child(
                 div()
                     .id(("ssh-grid", cx.entity_id()))

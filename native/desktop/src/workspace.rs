@@ -145,7 +145,7 @@ impl Workspace {
             workspace
                 .update(cx, |this, cx| {
                     for pane in this.panes() {
-                        pane.update(cx, |pane, cx| pane.clear_passphrase(window, cx));
+                        pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
                     }
                     if this.closing.is_some() {
                         return false;
@@ -300,7 +300,7 @@ impl Workspace {
         };
         let tab = self.tabs.remove(index);
         for pane in &tab.panes {
-            pane.update(cx, |pane, cx| pane.clear_passphrase(window, cx));
+            pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
             let owner = pane.entity_id();
             self.files.remove(&owner);
             self.documents.remove(&owner);

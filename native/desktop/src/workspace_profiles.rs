@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use session_core::{
     migration::Migration,
-    profiles::{PreviewTheme, Profile, ProfileStore},
+    profiles::{PreviewTheme, Profile, ProfileAuth, ProfileStore},
 };
 
 use crate::workspace::Workspace;
@@ -31,6 +31,7 @@ pub(crate) struct Profiles {
 struct Form {
     fields: [Entity<InputState>; 6],
     editing: bool,
+    auth: ProfileAuth,
 }
 
 const FIELDS: [&str; 6] = [
@@ -98,12 +99,17 @@ impl Workspace {
                 profile.label.clone(),
                 profile.address.clone(),
                 profile.user.clone(),
-                profile.identity.to_string_lossy().into_owned(),
+                profile
+                    .identity
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
                 profile.host_key.clone(),
                 profile.initial_dir.clone().unwrap_or_default(),
             ]
         });
         let editing = values.is_some();
+        let auth = profile.map(|p| p.auth).unwrap_or_default();
         let fields = values
             .unwrap_or_default()
             .into_iter()
@@ -111,10 +117,22 @@ impl Workspace {
             .collect::<Vec<_>>()
             .try_into()
             .expect("固定六个表单字段");
-        self.profiles.form = Some(Form { fields, editing });
+        self.profiles.form = Some(Form {
+            fields,
+            editing,
+            auth,
+        });
         self.profiles.pending_delete = None;
         self.profiles.message = None;
         cx.notify();
+    }
+
+    fn set_profile_auth(&mut self, auth: ProfileAuth, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.profiles.form {
+            form.auth = auth;
+            self.profiles.message = None;
+            cx.notify();
+        }
     }
 
     fn save_profile(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -133,7 +151,8 @@ impl Workspace {
             label,
             address: address.trim().into(),
             user: user.trim().into(),
-            identity: PathBuf::from(identity),
+            auth: form.auth,
+            identity: (form.auth == ProfileAuth::PrivateKey).then(|| PathBuf::from(identity)),
             host_key: host_key.trim().into(),
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         };
@@ -314,7 +333,7 @@ impl Workspace {
                 div().text_xs()
                     .child(div().child(format!("{} · {}@{}", profile.label, profile.user, profile.address)))
                     .child(div().child(profile.host_key.clone()))
-                    .child(div().child(format!("本地私钥路径：{}", profile.identity.display())))
+                    .children(profile.identity.iter().map(|path| div().child(format!("本地私钥路径：{}", path.display()))))
             }))
     }
 
@@ -379,13 +398,31 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .children(form.fields.iter().enumerate().map(|(i, field)| {
+                .child(div().text_xs().child("SSH 认证方式"))
+                .child(
+                    div().flex().gap_1()
+                        .child(Button::new("profile-auth-key").small().label("私钥")
+                            .when(form.auth == ProfileAuth::PrivateKey, Button::primary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_profile_auth(ProfileAuth::PrivateKey, cx);
+                            })))
+                        .child(Button::new("profile-auth-password").small().label("单次密码")
+                            .when(form.auth == ProfileAuth::Password, Button::primary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_profile_auth(ProfileAuth::Password, cx);
+                            }))),
+                )
+                .children(form.fields.iter().enumerate().filter(|(i, _)| *i != 3 || form.auth == ProfileAuth::PrivateKey).map(|(i, field)| {
                     div()
                         .child(div().text_xs().child(FIELDS[i]))
                         .child(Input::new(field).small().disabled(i == 0 && form.editing))
                 }))
                 .child(div().text_xs().child(
-                    "从可信渠道取得主机指纹。预览仅保存私钥路径，终端仍由登录 shell 决定起始目录。",
+                    if form.auth == ProfileAuth::Password {
+                        "从可信渠道取得主机指纹。仅保存认证方式；每次连接均需输入密码，当前不支持键盘交互或额外验证。"
+                    } else {
+                        "从可信渠道取得主机指纹。预览仅保存私钥路径，终端仍由登录 shell 决定起始目录。"
+                    },
                 ))
                 .child(
                     div()
@@ -465,6 +502,9 @@ impl Workspace {
                                 .truncate()
                                 .child(format!("{}@{}", profile.user, profile.address)),
                         )
+                        .when(profile.auth == ProfileAuth::Password, |row| {
+                            row.child(div().text_xs().child("单次密码"))
+                        })
                         .child(
                             div()
                                 .flex()

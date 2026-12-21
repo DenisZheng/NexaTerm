@@ -1,5 +1,5 @@
 //! 将用户明确选中的旧版备份迁移 JSON 转为可审核的原生连接。
-use crate::profiles::{MAX_BYTES, PreviewTheme, Profile, ProfileStore, ordinary_path};
+use crate::profiles::{MAX_BYTES, PreviewTheme, Profile, ProfileAuth, ProfileStore, ordinary_path};
 use russh::keys::{HashAlg, ssh_key::PublicKey};
 use serde::Deserialize;
 use std::{
@@ -153,7 +153,8 @@ impl LegacyConnection {
             label: self.label,
             address,
             user: self.user,
-            identity: self.identity,
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(self.identity),
             host_key: self.key.fingerprint,
             initial_dir: None,
         };
@@ -211,6 +212,10 @@ mod tests {
         assert_eq!(plan.profiles().len(), 1);
         assert_eq!(plan.skipped(), 7);
         assert_eq!(plan.profiles()[0].address, "[fd00::12]:2222");
+        assert!(matches!(
+            plan.profiles()[0].target().unwrap().auth,
+            crate::TargetAuth::PrivateKey(_)
+        ));
         assert!(matches!(plan.theme(), Some(PreviewTheme::Dark)));
     }
 
@@ -244,6 +249,9 @@ mod tests {
         let mut unknown = doc(vec![entry("one")]);
         unknown["connections"][0]["password"] = json!("synthetic");
         assert!(parse(unknown).is_err());
+        let mut password_mode = doc(vec![entry("one")]);
+        password_mode["connections"][0]["auth"] = json!("password");
+        assert!(parse(password_mode).is_err());
         let mut wrong = doc(vec![]);
         wrong["version"] = json!(2);
         assert!(parse(wrong).is_err());
@@ -353,9 +361,12 @@ finally:
         store.apply_migration(plan).unwrap();
         assert!(matches!(store.theme(), Some(PreviewTheme::System)));
         let saved = store.get("saved").unwrap();
-        assert_eq!(saved.identity, target.path().join("saved-test-key"));
+        assert_eq!(
+            saved.identity.as_deref(),
+            Some(target.path().join("saved-test-key").as_path())
+        );
         assert_eq!(saved.address, "host.example:2222");
-        assert!(!saved.identity.exists());
+        assert!(!saved.identity.as_ref().unwrap().exists());
     }
 
     #[cfg(unix)]

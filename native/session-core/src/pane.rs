@@ -6,9 +6,12 @@ use std::{
 };
 use terminal_runtime::{Frame, MouseInput, MouseKind, Terminal, Viewport};
 
-use crate::{Connection, Input, KeyPassphrase, PasteError, SendError, Status, Target};
+use crate::{
+    AttemptSecret, Connection, Input, KeyPassphrase, PasteError, SendError, SshPassword, Status,
+    Target, TargetAuth,
+};
 
-const PASSPHRASE_LAYOUT_TTL: Duration = Duration::from_secs(20);
+const SECRET_LAYOUT_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PaneStatus {
@@ -17,6 +20,8 @@ pub enum PaneStatus {
     Connected,
     PassphraseRequired,
     PassphraseRejected,
+    PasswordRequired,
+    PasswordRejected,
     Disconnecting,
     Closed(Option<u32>),
     Failed(String),
@@ -31,6 +36,18 @@ impl PaneStatus {
                 | Self::Connected
                 | Self::PassphraseRequired
                 | Self::PassphraseRejected
+                | Self::PasswordRequired
+                | Self::PasswordRejected
+        )
+    }
+
+    pub fn awaits_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::PassphraseRequired
+                | Self::PassphraseRejected
+                | Self::PasswordRequired
+                | Self::PasswordRejected
         )
     }
 
@@ -47,7 +64,7 @@ pub struct PaneSession {
     stop_error: Option<&'static str>,
     notice: Option<PasteError>,
     generation: u64,
-    passphrase: Option<(Instant, KeyPassphrase)>,
+    secret: Option<(Instant, AttemptSecret)>,
 }
 
 impl PaneSession {
@@ -60,7 +77,7 @@ impl PaneSession {
             stop_error: None,
             notice: None,
             generation: 0,
-            passphrase: None,
+            secret: None,
         }
     }
 
@@ -173,17 +190,29 @@ impl PaneSession {
         {
             return false;
         }
-        self.next_attempt(Some(passphrase))
+        self.next_attempt(Some(AttemptSecret::KeyPassphrase(passphrase)))
     }
 
-    fn next_attempt(&mut self, passphrase: Option<KeyPassphrase>) -> bool {
+    pub fn retry_with_password(&mut self, expected_generation: u64, password: SshPassword) -> bool {
+        if self.generation != expected_generation
+            || !matches!(
+                self.state,
+                PaneStatus::PasswordRequired | PaneStatus::PasswordRejected
+            )
+        {
+            return false;
+        }
+        self.next_attempt(Some(AttemptSecret::Password(password)))
+    }
+
+    fn next_attempt(&mut self, secret: Option<AttemptSecret>) -> bool {
         let Some(generation) = self.generation.checked_add(1) else {
             return false;
         };
         self.generation = generation;
         self.notice = None;
         self.frame = blank(Viewport::new(2, 2));
-        self.passphrase = passphrase.map(|phrase| (Instant::now() + PASSPHRASE_LAYOUT_TTL, phrase));
+        self.secret = secret.map(|secret| (Instant::now() + SECRET_LAYOUT_TTL, secret));
         self.state = PaneStatus::WaitingForLayout;
         true
     }
@@ -192,8 +221,10 @@ impl PaneSession {
         match self.state {
             PaneStatus::WaitingForLayout
             | PaneStatus::PassphraseRequired
-            | PaneStatus::PassphraseRejected => {
-                self.passphrase = None;
+            | PaneStatus::PassphraseRejected
+            | PaneStatus::PasswordRequired
+            | PaneStatus::PasswordRejected => {
+                self.secret = None;
                 self.state = PaneStatus::Closed(None);
             }
             PaneStatus::Connecting | PaneStatus::Connected => self.begin_stop(None),
@@ -239,12 +270,15 @@ impl PaneSession {
     pub fn poll(&mut self, viewport: Option<Viewport>) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
             if self
-                .passphrase
+                .secret
                 .as_ref()
                 .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
             {
-                self.passphrase = None;
-                self.state = PaneStatus::PassphraseRequired;
+                self.secret = None;
+                self.state = match self.target.auth {
+                    TargetAuth::Password => PaneStatus::PasswordRequired,
+                    TargetAuth::PrivateKey(_) => PaneStatus::PassphraseRequired,
+                };
                 return true;
             }
             let Some(size) = viewport else {
@@ -253,7 +287,7 @@ impl PaneSession {
             match Connection::start_attempt(
                 self.target.clone(),
                 size,
-                self.passphrase.take().map(|(_, phrase)| phrase),
+                self.secret.take().map(|(_, secret)| secret),
             ) {
                 Ok(connection) => {
                     self.connection = Some(connection);
@@ -283,6 +317,8 @@ impl PaneSession {
                         | Status::Failed(_)
                         | Status::PassphraseRequired
                         | Status::PassphraseRejected
+                        | Status::PasswordRequired
+                        | Status::PasswordRejected
                 )
             ) {
                 return false;
@@ -308,6 +344,8 @@ impl PaneSession {
                 Status::Connected => PaneStatus::Connected,
                 Status::PassphraseRequired => PaneStatus::PassphraseRequired,
                 Status::PassphraseRejected => PaneStatus::PassphraseRejected,
+                Status::PasswordRequired => PaneStatus::PasswordRequired,
+                Status::PasswordRejected => PaneStatus::PasswordRejected,
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
@@ -318,12 +356,7 @@ impl PaneSession {
             self.frame = frame;
             changed = true;
         }
-        if self.state.can_reconnect()
-            || matches!(
-                self.state,
-                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected
-            )
-        {
+        if self.state.can_reconnect() || self.state.awaits_secret() {
             self.connection = None;
         }
         changed
@@ -344,15 +377,15 @@ mod tests {
         let mut pane = PaneSession::new(Target {
             address: "never-used.invalid:22".into(),
             user: "fixture".into(),
-            identity: "never-opened".into(),
+            auth: TargetAuth::PrivateKey("never-opened".into()),
             host_key: Fingerprint::Sha256([0; 32]),
         });
-        pane.passphrase = Some((
+        pane.secret = Some((
             Instant::now(),
-            KeyPassphrase::new("synthetic".into()).unwrap(),
+            AttemptSecret::KeyPassphrase(KeyPassphrase::new("synthetic".into()).unwrap()),
         ));
         assert!(pane.poll(None));
-        assert!(pane.passphrase.is_none());
+        assert!(pane.secret.is_none());
         assert!(pane.connection.is_none());
         assert_eq!(pane.status(), &PaneStatus::PassphraseRequired);
     }

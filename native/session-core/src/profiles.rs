@@ -1,5 +1,5 @@
-//! 原生预览的 SSH 配置。配置与已打开的实例相互独立，文件里只保留私钥路径。
-use crate::{Fingerprint, Target};
+//! 原生预览的 SSH 配置。只保存认证方式或私钥路径，不保存认证材料。
+use crate::{Fingerprint, Target, TargetAuth};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File},
@@ -11,7 +11,22 @@ use tempfile::NamedTempFile;
 
 const VERSION: u32 = 1;
 const THEME_VERSION: u32 = 2;
+const AUTH_VERSION: u32 = 3;
 pub(crate) const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileAuth {
+    #[default]
+    PrivateKey,
+    Password,
+}
+
+impl ProfileAuth {
+    fn is_private_key(&self) -> bool {
+        *self == Self::PrivateKey
+    }
+}
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +34,10 @@ pub struct Profile {
     pub label: String,
     pub address: String,
     pub user: String,
-    pub identity: PathBuf,
+    #[serde(default, skip_serializing_if = "ProfileAuth::is_private_key")]
+    pub auth: ProfileAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<PathBuf>,
     pub host_key: String,
     /// 仅用于 SFTP 首次定位；None 由服务器解析 "."，不向交互终端发送命令。
     pub initial_dir: Option<String>,
@@ -94,8 +112,15 @@ impl Profile {
         {
             return Err(invalid("请单独填写 SSH 用户名，不要附带密码或空白字符。"));
         }
-        if !valid_identity(&self.identity) {
-            return Err(invalid("请填写本地私钥文件的绝对路径，不要粘贴私钥正文。"));
+        match (self.auth, &self.identity) {
+            (ProfileAuth::PrivateKey, Some(path)) if valid_identity(path) => {}
+            (ProfileAuth::Password, None) => {}
+            (ProfileAuth::PrivateKey, _) => {
+                return Err(invalid("请填写本地私钥文件的绝对路径，不要粘贴私钥正文。"));
+            }
+            (ProfileAuth::Password, Some(_)) => {
+                return Err(invalid("密码模式不能指定私钥。"));
+            }
         }
         if let Some(dir) = &self.initial_dir
             && (!dir.starts_with('/')
@@ -122,7 +147,14 @@ impl Profile {
             host_key: self.checked_pin()?,
             address: self.address.clone(),
             user: self.user.clone(),
-            identity: self.identity.clone(),
+            auth: match self.auth {
+                ProfileAuth::PrivateKey => TargetAuth::PrivateKey(
+                    self.identity
+                        .clone()
+                        .ok_or_else(|| invalid("缺少私钥路径。"))?,
+                ),
+                ProfileAuth::Password => TargetAuth::Password,
+            },
         })
     }
 }
@@ -164,8 +196,11 @@ fn read_profiles(path: &Path) -> io::Result<Document> {
     let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
     if !matches!(
         (doc.version, doc.theme),
-        (VERSION, None) | (THEME_VERSION, Some(_))
-    ) || doc.profiles.iter().any(|p| p.validate().is_err())
+        (VERSION, None) | (THEME_VERSION, Some(_)) | (AUTH_VERSION, _)
+    ) || doc
+        .profiles
+        .iter()
+        .any(|p| p.validate().is_err() || (doc.version < AUTH_VERSION && !p.auth.is_private_key()))
     {
         return Err(bad_data());
     }
@@ -233,6 +268,9 @@ impl ProfileStore {
     pub fn apply_migration(&mut self, migration: crate::migration::Migration) -> io::Result<()> {
         let mut next = self.profiles.clone();
         for profile in migration.profiles {
+            if !profile.auth.is_private_key() {
+                return Err(invalid("旧配置迁移只接受私钥路径模式。"));
+            }
             profile.validate()?;
             match next.binary_search_by(|entry| entry.label.cmp(&profile.label)) {
                 Ok(_) => {
@@ -329,7 +367,9 @@ impl ProfileStore {
             ));
         }
         let doc = Document {
-            version: if theme.is_some() {
+            version: if profiles.iter().any(|p| !p.auth.is_private_key()) {
+                AUTH_VERSION
+            } else if theme.is_some() {
                 THEME_VERSION
             } else {
                 VERSION
@@ -362,10 +402,57 @@ mod tests {
             label: label.into(),
             address: "dev.example.invalid:2222".into(),
             user: "Tester".into(),
-            identity: std::env::temp_dir().join("虚拟测试密钥"),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(std::env::temp_dir().join("虚拟测试密钥")),
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             initial_dir: None,
         }
+    }
+
+    #[test]
+    fn existing_key_profile_keeps_old_file_shape_and_password_mode_contains_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let key = profile("existing");
+        let old = serde_json::to_vec(&serde_json::json!({
+            "version": VERSION,
+            "profiles": [key]
+        }))
+        .unwrap();
+        fs::write(&path, old).unwrap();
+
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        assert!(matches!(
+            store.get("existing").unwrap().target().unwrap().auth,
+            TargetAuth::PrivateKey(_)
+        ));
+        let mut password_profile = profile("password");
+        password_profile.auth = ProfileAuth::Password;
+        assert!(password_profile.validate().is_err()); // password plus key disallowed
+        password_profile.identity = None;
+        store.insert(password_profile).unwrap();
+
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["version"], AUTH_VERSION);
+        assert_eq!(wire["profiles"][0]["label"], "existing");
+        assert!(wire["profiles"][0].get("auth").is_none());
+        let password_row = wire["profiles"][1].as_object().unwrap();
+        assert_eq!(password_row["auth"], "password");
+        assert!(!password_row.contains_key("identity") && !password_row.contains_key("password"));
+        let recovered = ProfileStore::at(path.clone()).unwrap();
+        assert!(matches!(
+            recovered.get("password").unwrap().target().unwrap().auth,
+            TargetAuth::Password
+        ));
+
+        wire["version"] = VERSION.into();
+        fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert!(ProfileStore::at(path.clone()).is_err());
+        wire["version"] = AUTH_VERSION.into();
+        wire["profiles"][1]["password"] = serde_json::Value::String("invented".into());
+        fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert!(ProfileStore::at(path).is_err());
     }
 
     #[test]
@@ -375,8 +462,9 @@ mod tests {
         let mut store = ProfileStore::at(path.clone()).unwrap();
         assert!(!path.exists());
         let mut saved = profile("研发");
-        saved.identity = dir.path().join("测试密钥");
-        fs::write(&saved.identity, "key-content-marker").unwrap();
+        let key = dir.path().join("测试密钥");
+        fs::write(&key, "key-content-marker").unwrap();
+        saved.identity = Some(key);
         saved.initial_dir = Some("/mnt/localhome/工作 目录".into());
         store.insert(saved.clone()).unwrap();
         assert_eq!(
@@ -448,7 +536,7 @@ mod tests {
                 ..p.clone()
             },
             Profile {
-                identity: PathBuf::from("relative"),
+                identity: Some(PathBuf::from("relative")),
                 ..p.clone()
             },
             Profile {

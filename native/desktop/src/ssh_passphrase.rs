@@ -1,4 +1,4 @@
-//! 单个窗格的临时私钥口令编辑框。连接目标、配置与日志均不持有口令。
+//! 单个窗格的临时认证输入框。配置与日志均不持有口令或密码。
 
 use gpui_kit::{
     component::{
@@ -8,7 +8,7 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::{KeyPassphrase, PaneStatus};
+use session_core::{KeyPassphrase, PaneStatus, SshPassword};
 
 use super::SshView;
 
@@ -18,17 +18,17 @@ struct PromptTicket {
     input: u64,
 }
 
-pub(super) struct PassphrasePrompt {
+pub(super) struct AuthPrompt {
     field: Entity<InputState>,
     scope: FocusHandle,
     ticket: PromptTicket,
     _lifecycle: [Subscription; 3],
 }
 
-pub(super) fn awaits_passphrase(state: &PaneStatus) -> bool {
+fn is_password(state: &PaneStatus) -> bool {
     matches!(
         state,
-        PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected
+        PaneStatus::PasswordRequired | PaneStatus::PasswordRejected
     )
 }
 
@@ -37,21 +37,26 @@ fn keeps_prompt(open: PromptTicket, event: PromptTicket, generation: u64, waitin
 }
 
 impl SshView {
-    pub(super) fn open_passphrase(
+    pub(super) fn open_auth_prompt(
         &mut self,
         generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !awaits_passphrase(self.session.status())
+        if !self.session.status().awaits_secret()
             || generation != self.session.generation()
-            || self.passphrase_prompt.is_some()
+            || self.auth_prompt.is_some()
         {
             return;
         }
+        let password = is_password(self.session.status());
         let field = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("本地私钥口令")
+                .placeholder(if password {
+                    "本次 SSH 登录密码"
+                } else {
+                    "本地私钥口令"
+                })
                 .masked(true)
                 .context_menu(false)
         });
@@ -71,7 +76,7 @@ impl SshView {
         let edits = cx.subscribe(&field, move |pane, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && pane
-                    .passphrase_prompt
+                    .auth_prompt
                     .as_ref()
                     .is_some_and(|p| p.ticket == ticket)
             {
@@ -79,7 +84,7 @@ impl SshView {
             }
         });
         self.notice = None;
-        self.passphrase_prompt = Some(PassphrasePrompt {
+        self.auth_prompt = Some(AuthPrompt {
             field: field.clone(),
             scope,
             ticket,
@@ -89,8 +94,8 @@ impl SshView {
         cx.notify();
     }
 
-    pub(crate) fn clear_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.passphrase_prompt.take() {
+    pub(crate) fn clear_auth_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.auth_prompt.take() {
             // set_value 重置撤销历史和输入法暂存；replace_all 会保留历史。
             prompt
                 .field
@@ -106,47 +111,58 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         if self
-            .passphrase_prompt
+            .auth_prompt
             .as_ref()
             .is_some_and(|prompt| prompt.ticket == ticket)
         {
-            self.clear_passphrase(window, cx);
+            self.clear_auth_prompt(window, cx);
         }
     }
 
-    fn submit_passphrase(
+    fn submit_auth_prompt(
         &mut self,
         ticket: PromptTicket,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(prompt) = self.passphrase_prompt.as_ref() else {
+        let Some(prompt) = self.auth_prompt.as_ref() else {
             return;
         };
         if !keeps_prompt(
             prompt.ticket,
             ticket,
             self.session.generation(),
-            awaits_passphrase(self.session.status()),
+            self.session.status().awaits_secret(),
         ) || !window.is_window_active()
             || !prompt.scope.contains_focused(window, cx)
         {
             self.dismiss_matching_prompt(ticket, window, cx);
             return;
         }
-        // Rope 直接生成一份 String，不再经过另一个级别的 SharedString。
-        let passphrase = KeyPassphrase::new(prompt.field.read(cx).text().to_string());
-        self.clear_passphrase(window, cx);
-        let Some(passphrase) = passphrase else {
-            self.notice = Some("口令不能为空或超过 4096 字节，请重新输入。");
+        // Rope 直接生成一份 String，不另建 SharedString 或修剪空格。
+        let value = prompt.field.read(cx).text().to_string();
+        let started = if is_password(self.session.status()) {
+            let password = SshPassword::new(value);
+            self.clear_auth_prompt(window, cx);
+            password.map(|password| {
+                self.session
+                    .retry_with_password(ticket.generation, password)
+            })
+        } else {
+            let phrase = KeyPassphrase::new(value);
+            self.clear_auth_prompt(window, cx);
+            phrase.map(|phrase| {
+                self.session
+                    .retry_with_passphrase(ticket.generation, phrase)
+            })
+        };
+        let Some(started) = started else {
+            self.notice = Some("输入不能为空或超过 4096 字节，请重新输入。");
             self.focus.focus(window, cx);
             cx.notify();
             return;
         };
-        if self
-            .session
-            .retry_with_passphrase(ticket.generation, passphrase)
-        {
+        if started {
             self.selection = None;
             self.notice = None;
             self.reset_pointer();
@@ -156,33 +172,40 @@ impl SshView {
         cx.notify();
     }
 
-    pub(super) fn render_passphrase(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let prompt = self.passphrase_prompt.as_ref()?;
+    pub(super) fn render_auth_prompt(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let prompt = self.auth_prompt.as_ref()?;
         if !keeps_prompt(
             prompt.ticket,
             prompt.ticket,
             self.session.generation(),
-            awaits_passphrase(self.session.status()),
+            self.session.status().awaits_secret(),
         ) {
             return None;
         }
         let ticket = prompt.ticket;
+        let password = is_password(self.session.status());
         let empty = prompt.field.read(cx).text().len() == 0;
         Some(
             div()
-                .id(("ssh-key-passphrase", cx.entity_id()))
+                .id((
+                    if password {
+                        "ssh-password"
+                    } else {
+                        "ssh-key-passphrase"
+                    },
+                    cx.entity_id(),
+                ))
                 .track_focus(&prompt.scope)
                 .flex()
                 .flex_col()
                 .flex_none()
                 .gap_1()
                 .py_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .whitespace_normal()
-                        .child("口令仅用于这次本地解锁。切离输入区将清空。"),
-                )
+                .child(div().text_xs().whitespace_normal().child(if password {
+                    "密码仅用于本次 SSH 登录，重连重新核验主机指纹。切离输入区将清空。"
+                } else {
+                    "口令仅用于这次本地解锁。切离输入区将清空。"
+                }))
                 .child(Input::new(&prompt.field).small())
                 .child(
                     div()
@@ -190,35 +213,51 @@ impl SshView {
                         .flex_wrap()
                         .gap_1()
                         .child(
-                            Button::new("ssh-unlock-key")
-                                .label("解锁并连接")
-                                .small()
-                                .primary()
-                                .disabled(empty)
-                                .on_click(cx.listener(move |pane, _, window, cx| {
-                                    pane.submit_passphrase(ticket, window, cx)
-                                })),
+                            Button::new(if password {
+                                "ssh-connect-password"
+                            } else {
+                                "ssh-unlock-key"
+                            })
+                            .label(if password {
+                                "使用密码连接"
+                            } else {
+                                "解锁并连接"
+                            })
+                            .small()
+                            .primary()
+                            .disabled(empty)
+                            .on_click(cx.listener(
+                                move |pane, _, window, cx| {
+                                    pane.submit_auth_prompt(ticket, window, cx)
+                                },
+                            )),
                         )
                         .child(
-                            Button::new("ssh-cancel-unlock")
-                                .label("取消")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(move |pane, _, window, cx| {
-                                    if pane.passphrase_prompt.as_ref().is_some_and(|p| {
+                            Button::new(if password {
+                                "ssh-cancel-password"
+                            } else {
+                                "ssh-cancel-unlock"
+                            })
+                            .label("取消")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(
+                                move |pane, _, window, cx| {
+                                    if pane.auth_prompt.as_ref().is_some_and(|p| {
                                         keeps_prompt(
                                             p.ticket,
                                             ticket,
                                             pane.session.generation(),
-                                            awaits_passphrase(pane.session.status()),
+                                            pane.session.status().awaits_secret(),
                                         )
                                     }) {
-                                        pane.clear_passphrase(window, cx);
+                                        pane.clear_auth_prompt(window, cx);
                                         pane.session.disconnect();
                                         pane.focus.focus(window, cx);
                                         cx.notify();
                                     }
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .into_any_element(),

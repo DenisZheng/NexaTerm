@@ -4,7 +4,8 @@ use std::{
 };
 
 use russh::{
-    Channel, ChannelMsg, Disconnect, client,
+    Channel, ChannelMsg, Disconnect, MethodKind,
+    client::{self, AuthResult},
     keys::{
         HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key,
         ssh_key::{Kdf, PublicKey},
@@ -17,7 +18,9 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 
-use crate::{Fingerprint, Input, KeyPassphrase, PasteError, Status, Target};
+use crate::{
+    AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, Status, Target, TargetAuth,
+};
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
@@ -52,6 +55,8 @@ type Result<T> = std::result::Result<T, String>;
 enum StartError {
     PassphraseRequired,
     PassphraseRejected,
+    PasswordRequired,
+    PasswordRejected,
     Failed(String),
 }
 
@@ -126,9 +131,71 @@ async fn load_key(
         .map_err(|_| StartError::from("无法读取私钥。仅 OpenSSH 格式的加密私钥支持单次口令。"))
 }
 
+async fn authenticate(
+    connection: &mut SshClient,
+    user: String,
+    auth: TargetAuth,
+    secret: Option<AttemptSecret>,
+) -> std::result::Result<(), StartError> {
+    match (auth, secret) {
+        (TargetAuth::PrivateKey(identity), phrase) => {
+            let phrase = match phrase {
+                Some(AttemptSecret::KeyPassphrase(phrase)) => Some(phrase),
+                None => None,
+                _ => return Err("认证方式已变化，请重新打开连接。".into()),
+            };
+            let key = load_key(&identity, phrase).await?;
+            // 解密是同步计算；让期间到达的取消先于认证请求。
+            tokio::task::yield_now().await;
+            let hash = connection
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|_| "无法确定 RSA 认证算法。")?
+                .flatten();
+            let result = connection
+                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .await
+                .map_err(|_| "SSH 公钥认证失败。")?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err("SSH 公钥认证被服务器拒绝。".into())
+            }
+        }
+        (TargetAuth::Password, None) => Err(StartError::PasswordRequired),
+        (TargetAuth::Password, Some(AttemptSecret::Password(password))) => {
+            // 只尝试选择的 SSH password 方法，不尝试 none、键盘交互或密钥。
+            let result = connection
+                .authenticate_password(user, password.into_protocol_secret())
+                .await
+                .map_err(|_| "SSH 密码认证未完成。")?;
+            password_result(result)
+        }
+        (TargetAuth::Password, Some(AttemptSecret::KeyPassphrase(_))) => {
+            Err("认证方式已变化，请重新打开连接。".into())
+        }
+    }
+}
+
+fn password_result(result: AuthResult) -> std::result::Result<(), StartError> {
+    match result {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure {
+            partial_success: true,
+            ..
+        } => Err("服务器需要额外的认证步骤，当前原生版不支持。".into()),
+        AuthResult::Failure {
+            remaining_methods, ..
+        } if !remaining_methods.contains(&MethodKind::Password) => {
+            Err("服务器未提供可继续使用的 SSH 密码认证；不自动尝试其他方式。".into())
+        }
+        AuthResult::Failure { .. } => Err(StartError::PasswordRejected),
+    }
+}
+
 async fn connect(
     target: Target,
-    passphrase: Option<KeyPassphrase>,
+    secret: Option<AttemptSecret>,
     sizes: &mut watch::Receiver<Viewport>,
 ) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
     let config = client::Config {
@@ -148,31 +215,14 @@ async fn connect(
             None => "SSH 握手失败，请核对地址、端口和服务器算法。".into(),
         })?;
 
-    // 握手和可信指纹通过之后才读取私钥，更不会在拒绝分支发认证请求。
-    let key = match load_key(&target.identity, passphrase).await {
-        Ok(key) => key,
-        Err(error) => {
-            let _ = timeout(
-                CLOSE_LIMIT,
-                connection.disconnect(Disconnect::ByApplication, "", ""),
-            )
-            .await;
-            return Err(error);
-        }
-    };
-    // 解密是同步计算；交还一次调度，让期间到达的取消先于认证请求。
-    tokio::task::yield_now().await;
-    let hash = connection
-        .best_supported_rsa_hash()
-        .await
-        .map_err(|_| "无法确定 RSA 认证算法。")?
-        .flatten();
-    let auth = connection
-        .authenticate_publickey(target.user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-        .await
-        .map_err(|_| "SSH 公钥认证失败。")?;
-    if !auth.success() {
-        return Err("SSH 公钥认证被服务器拒绝。".into());
+    // 每次握手的可信指纹核验均先于读取私钥或消费密码。
+    if let Err(error) = authenticate(&mut connection, target.user, target.auth, secret).await {
+        let _ = timeout(
+            CLOSE_LIMIT,
+            connection.disconnect(Disconnect::ByApplication, "", ""),
+        )
+        .await;
+        return Err(error);
     }
 
     let mut channel = connection
@@ -220,7 +270,7 @@ pub(super) struct Inputs {
 }
 
 pub(super) async fn run(
-    attempt: (Target, Option<KeyPassphrase>),
+    attempt: (Target, Option<AttemptSecret>),
     inputs: Inputs,
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -228,16 +278,18 @@ pub(super) async fn run(
     notices: &watch::Sender<Option<PasteError>>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
-    let (target, passphrase) = attempt;
+    let (target, secret) = attempt;
     let started = tokio::select! {
         biased;
         _ = &mut cancelled => return Status::Closed(None),
-        result = timeout(START_LIMIT, connect(target, passphrase, &mut sizes)) => result,
+        result = timeout(START_LIMIT, connect(target, secret, &mut sizes)) => result,
     };
     let (connection, mut channel, mut terminal) = match started {
         Ok(Ok(open)) => open,
         Ok(Err(StartError::PassphraseRequired)) => return Status::PassphraseRequired,
         Ok(Err(StartError::PassphraseRejected)) => return Status::PassphraseRejected,
+        Ok(Err(StartError::PasswordRequired)) => return Status::PasswordRequired,
+        Ok(Err(StartError::PasswordRejected)) => return Status::PasswordRejected,
         Ok(Err(StartError::Failed(error))) => return Status::Failed(error),
         Err(_) => return Status::Failed("连接、认证或 PTY 请求超时。".into()),
     };
@@ -369,5 +421,23 @@ async fn pump(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn password_partial_success_never_grants_access_or_requests_next_factor() {
+        // russh 0.61.1 server's password handler overwrites the partial-success
+        // byte with false, so exercise the actual client's parsed result here.
+        let remaining_methods =
+            russh::MethodSet::from(&[MethodKind::Password, MethodKind::KeyboardInteractive][..]);
+        let result = password_result(AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        });
+        assert!(matches!(result, Err(StartError::Failed(reason)) if reason.contains("额外")));
     }
 }

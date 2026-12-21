@@ -17,3 +17,6 @@ dirs = "6"
 rand = "0.10"
 tempfile = "3"
 zeroize = "=1.9.2"
+# russh 0.61.1 Debug can print the encoded USERAUTH_REQUEST.
+# Keep Debug/Trace compiled out for the native workspace in both profiles.
+log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }

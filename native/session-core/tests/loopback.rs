@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use russh::{
-    Channel, ChannelId, Pty,
+    Channel, ChannelId, MethodKind, MethodSet, Pty,
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey, ssh_key::LineEnding},
     server::{self, Auth, Msg, Session},
 };
 use session_core::{
-    Connection, Input, KeyPassphrase, PaneSession, PaneStatus, Paste, PasteError, Status, Target,
+    Connection, Input, KeyPassphrase, PaneSession, PaneStatus, Paste, PasteError, SshPassword,
+    Status, Target, TargetAuth,
 };
 use terminal_runtime::{CellPoint, MouseInput, MouseKind, Viewport};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
@@ -19,14 +20,25 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
     Auth,
+    PasswordAttempt,
+    OtherAuth,
     Pty(u32, u32),
     Bytes(Vec<u8>),
     Resize(u32, u32),
     Closed,
 }
 
+const PASSWORD_SENTINEL: &str = "  synthetic authentication fixture 雪  ";
+
+#[derive(Clone, Copy)]
+enum PasswordReply {
+    Password,
+    OtherMethods,
+}
+
 struct Peer {
     user_key: PublicKey,
+    password_reply: Option<PasswordReply>,
     seen: mpsc::UnboundedSender<Seen>,
     reject_pty: bool,
     generation: usize,
@@ -37,6 +49,42 @@ struct Peer {
 
 impl server::Handler for Peer {
     type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        let _ = self.seen.send(Seen::PasswordAttempt);
+        Ok(match self.password_reply {
+            Some(PasswordReply::Password) if user == "fixture" && password == PASSWORD_SENTINEL => {
+                Auth::Accept
+            }
+            Some(PasswordReply::Password) => Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(
+                    &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: false,
+            },
+            _ => Auth::Reject {
+                proceed_with_methods: Some(MethodSet::from(
+                    &[MethodKind::KeyboardInteractive, MethodKind::PublicKey][..],
+                )),
+                partial_success: false,
+            },
+        })
+    }
+
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+        let _ = self.seen.send(Seen::OtherAuth);
+        Ok(Auth::reject())
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        _: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let _ = self.seen.send(Seen::OtherAuth);
+        Ok(Auth::reject())
+    }
 
     async fn auth_publickey_offered(
         &mut self,
@@ -189,6 +237,27 @@ impl Fixture {
         rotate_host_key: bool,
         passphrase: Option<&str>,
     ) -> Self {
+        Self::with_auth(reject_pty, attempts, rotate_host_key, passphrase, None).await
+    }
+
+    async fn with_password(attempts: usize, rotate_host_key: bool, reply: PasswordReply) -> Self {
+        Self::with_auth(false, attempts, rotate_host_key, None, Some(reply)).await
+    }
+
+    fn identity(&self) -> &std::path::Path {
+        match &self.target.auth {
+            TargetAuth::PrivateKey(path) => path,
+            TargetAuth::Password => panic!("key fixture required"),
+        }
+    }
+
+    async fn with_auth(
+        reject_pty: bool,
+        attempts: usize,
+        rotate_host_key: bool,
+        passphrase: Option<&str>,
+        password_reply: Option<PasswordReply>,
+    ) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -209,7 +278,11 @@ impl Fixture {
         let target = Target {
             address: listener.local_addr().unwrap().to_string(),
             user: "fixture".into(),
-            identity,
+            auth: if password_reply.is_some() {
+                TargetAuth::Password
+            } else {
+                TargetAuth::PrivateKey(identity)
+            },
             host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
         };
         let cfg = Arc::new(server::Config {
@@ -237,6 +310,7 @@ impl Fixture {
                     stream,
                     Peer {
                         user_key: user_key.clone(),
+                        password_reply,
                         seen: seen.clone(),
                         reject_pty,
                         generation,
@@ -259,6 +333,17 @@ impl Fixture {
             task,
             remote,
         }
+    }
+
+    async fn done_with_all_events_drained(mut self) {
+        timeout(Duration::from_secs(5), &mut self.task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            self.events.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 
     async fn event(&mut self) -> Seen {
@@ -349,7 +434,7 @@ async fn wrong_fingerprint_rejected_before_auth_or_reading_identity() {
         .unwrap()
         .public_key()
         .fingerprint(HashAlg::Sha256);
-    target.identity = target.identity.with_file_name("does-not-exist");
+    target.auth = TargetAuth::PrivateKey(fixture.identity().with_file_name("does-not-exist"));
     let mut conn = Connection::start(target, Viewport::new(80, 24)).unwrap();
     let status = wait_status(&mut conn, |s| *s != Status::Connecting).await;
     assert!(matches!(status, Status::Failed(error) if error.contains("指纹不匹配")));
@@ -682,7 +767,7 @@ async fn retried_pin_is_checked_before_reading_identity_or_authenticating() {
     assert_eq!(fixture.event().await, Seen::Closed);
 
     // 第二次如果先读取私钥，会报文件缺失，而不是可信指纹不匹配。
-    std::fs::remove_file(&fixture.target.identity).unwrap();
+    std::fs::remove_file(fixture.identity()).unwrap();
     assert!(pane.retry_with_passphrase(pane.generation(), phrase(SYNTHETIC_PASSPHRASE)));
     wait_pane(
         &mut pane,
@@ -706,7 +791,7 @@ async fn retry_never_uses_an_unencrypted_replacement_identity() {
 
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .unwrap()
-        .write_openssh_file(&fixture.target.identity, LineEnding::LF)
+        .write_openssh_file(fixture.identity(), LineEnding::LF)
         .unwrap();
     assert!(pane.retry_with_passphrase(pane.generation(), phrase(SYNTHETIC_PASSPHRASE)));
     wait_pane(
@@ -762,4 +847,189 @@ async fn prompt_and_queued_retry_can_be_cancelled_ignoring_stale_submissions() {
     assert!(!pane.poll(Some(size)));
     assert_eq!(pane.status(), &PaneStatus::Closed(None));
     fixture.done().await;
+}
+
+fn password(value: &str) -> SshPassword {
+    SshPassword::new(value.into()).unwrap()
+}
+
+async fn password_prompt(pane: &mut PaneSession) {
+    wait_pane(pane, Viewport::new(80, 24), |p| {
+        p.status() == &PaneStatus::PasswordRequired
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_password_success_is_single_attempt_and_reconnect_requires_fresh_input() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Probe {
+        saw_info: AtomicBool,
+        leaked: AtomicBool,
+        raw: String,
+    }
+    impl log::Log for Probe {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            let message = record.args().to_string();
+            if message.contains(PASSWORD_SENTINEL.trim()) || message.contains(&self.raw) {
+                self.leaked.store(true, Ordering::Relaxed);
+            }
+            if record.target() == "native-auth-log-probe" {
+                self.saw_info.store(true, Ordering::Relaxed);
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    // Enable all runtime verbosity and inspect only a boolean; never print log contents.
+    let raw = PASSWORD_SENTINEL
+        .as_bytes()
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe = Box::leak(Box::new(Probe {
+        saw_info: false.into(),
+        leaked: false.into(),
+        raw,
+    }));
+    log::set_logger(probe).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    log::info!(target: "native-auth-log-probe", "receipt");
+    assert!(probe.saw_info.load(Ordering::Relaxed));
+    assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Info);
+
+    let mut fixture = Fixture::with_password(3, false, PasswordReply::Password).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let first = pane.generation();
+    assert!(pane.retry_with_password(first, password(PASSWORD_SENTINEL)));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+
+    let mut list = pane.list(".").unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(result) = list.poll() {
+                assert!(result.is_ok());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.reconnect());
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.generation() > first);
+    assert!(!pane.retry_with_password(first, password(PASSWORD_SENTINEL)));
+    assert!(!pane.retry_with_passphrase(pane.generation(), phrase("unrelated")));
+    fixture.done_with_all_events_drained().await;
+    assert!(!probe.leaked.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn rejected_password_does_not_try_again_or_switch_authentication_method() {
+    let mut fixture = Fixture::with_password(2, false, PasswordReply::Password).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.retry_with_password(pane.generation(), password("synthetic mismatch")));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PasswordRejected
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.list(".").is_err());
+    assert!(!pane.reconnect());
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn password_mode_refuses_other_server_methods_without_fallback() {
+    let mut fixture = Fixture::with_password(2, false, PasswordReply::OtherMethods).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
+    wait_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(), PaneStatus::Failed(reason) if reason.contains("不自动尝试")),
+    )
+    .await;
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.list(".").is_err());
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn password_mode_wrong_and_rotated_pins_send_no_credentials() {
+    let size = Viewport::new(80, 24);
+    let mut fixture = Fixture::with_password(1, false, PasswordReply::Password).await;
+    let mut target = fixture.target.clone();
+    target.host_key = session_core::Fingerprint::Sha256([0; 32]);
+    let mut pane = PaneSession::new(target);
+    wait_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(), PaneStatus::Failed(reason) if reason.contains("指纹不匹配")),
+    )
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
+    fixture.done_with_all_events_drained().await;
+
+    let mut fixture = Fixture::with_password(2, true, PasswordReply::Password).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
+    wait_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(), PaneStatus::Failed(reason) if reason.contains("指纹不匹配")),
+    )
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn password_mode_cancel_drops_queued_secret_without_authenticating() {
+    let mut fixture = Fixture::with_password(2, false, PasswordReply::Password).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let closed = pane.generation();
+    assert!(pane.disconnect());
+    assert!(!pane.retry_with_password(closed, password(PASSWORD_SENTINEL)));
+    assert!(pane.reconnect());
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.retry_with_password(closed, password(PASSWORD_SENTINEL)));
+    assert!(pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
+    assert!(!pane.poll(None));
+    assert!(pane.disconnect());
+    assert!(matches!(pane.status(), PaneStatus::Closed(None)));
+    assert!(!pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
+    fixture.done_with_all_events_drained().await;
 }
