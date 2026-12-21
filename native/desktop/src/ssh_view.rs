@@ -143,6 +143,35 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(
+            PaneSession::new(target),
+            label,
+            initially_focused,
+            ime,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn new_local(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(
+            PaneSession::new_local(),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        )
+    }
+
+    fn build(
+        session: PaneSession,
+        label: &'static str,
+        initially_focused: bool,
+        ime: SharedIme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         if initially_focused {
             focus.focus(window, cx);
@@ -160,7 +189,7 @@ impl SshView {
             focus_epoch: 0,
             #[cfg(windows)]
             last_ime_caret: Rc::new(Cell::new(None)),
-            session: PaneSession::new(target),
+            session,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -181,8 +210,16 @@ impl SshView {
         self.focus.clone()
     }
 
-    pub(crate) fn file_generation(&self) -> Option<u64> {
+    pub(crate) fn is_ssh(&self) -> bool {
+        self.session.is_ssh()
+    }
+
+    fn connected_generation(&self) -> Option<u64> {
         (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
+    }
+
+    pub(crate) fn file_generation(&self) -> Option<u64> {
+        self.is_ssh().then(|| self.connected_generation()).flatten()
     }
 
     pub(crate) fn delete_remote(
@@ -273,7 +310,7 @@ impl SshView {
     }
 
     fn open_history(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_generation() != Some(generation) || self.history_loading {
+        if self.connected_generation() != Some(generation) || self.history_loading {
             return;
         }
         let Ok(mut history) = self.session.request_history() else {
@@ -300,7 +337,7 @@ impl SshView {
             let _ = cx.update(|window, app| {
                 let _ = view.update(app, |pane, cx| {
                     pane.history_loading = false;
-                    if pane.file_generation() == Some(generation)
+                    if pane.connected_generation() == Some(generation)
                         && pane.focus.is_rendered(window)
                         && pane.focus.is_focused(window)
                     {
@@ -558,7 +595,14 @@ impl Render for SshView {
             "○ "
         };
         let state = self.session.status();
+        let local = !self.is_ssh();
         let status = match state {
+            PaneStatus::WaitingForLayout if local => "本地终端：等待窗格布局…".into(),
+            PaneStatus::Connecting if local => "本地终端：正在启动 Shell…".into(),
+            PaneStatus::Connected if local => "本地终端：运行中".into(),
+            PaneStatus::Disconnecting if local => "本地终端：正在关闭…".into(),
+            PaneStatus::Closed(Some(code)) if local => format!("本地终端：已退出（退出码 {code}）"),
+            PaneStatus::Closed(None) if local => "本地终端：已关闭".into(),
             PaneStatus::WaitingForLayout => "SSH：等待窗格布局…".into(),
             PaneStatus::Connecting => "SSH：正在连接、校验指纹并登录…".into(),
             PaneStatus::Connected => "SSH：已连接".into(),
@@ -599,13 +643,13 @@ impl Render for SshView {
         } else if state.can_reconnect() {
             Some(
                 Button::new("ssh-reconnect")
-                    .label("重连")
+                    .label(if local { "重启" } else { "重连" })
                     .on_click(cx.listener(Self::reconnect)),
             )
         } else if state.can_disconnect() {
             Some(
                 Button::new("ssh-disconnect")
-                    .label("断开")
+                    .label(if local { "停止" } else { "断开" })
                     .on_click(cx.listener(Self::disconnect)),
             )
         } else {

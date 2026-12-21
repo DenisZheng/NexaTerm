@@ -65,6 +65,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --target "$NATIVE_TARGET" --workspace --all-targets -- -D warnings
       - run: cargo test --locked --target "$NATIVE_TARGET" --workspace
+      - name: Test local Shell and PTY teardown
+        env:
+          SHELL: /bin/sh
+        run: |
+          receipt="$(mktemp)"
+          trap 'rm -f "$receipt"' EXIT
+          for test in local_shell_uses_pty_without_ssh_and_exits local_shell_stops_under_output_load_without_growing_windows_handles; do
+            cargo test --locked --target "$NATIVE_TARGET" -p session-core "pane::tests::$test" -- --ignored --exact | tee "$receipt"
+            grep -F "test pane::tests::$test ... ok" "$receipt"
+          done
       - name: Test SQLite through native profile import
         env:
           NEXATERM_TEST_PYTHON: python3

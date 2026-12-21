@@ -1,4 +1,5 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
+mod local;
 pub mod migration;
 mod pane;
 mod paste;
@@ -144,7 +145,7 @@ impl RemoteDirectories {
 pub struct Connection {
     history: mpsc::Sender<transport::HistoryReply>,
     input: mpsc::Sender<Input>,
-    files: sftp::Client,
+    files: Option<sftp::Client>,
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
@@ -198,7 +199,7 @@ impl Connection {
         Ok(Self {
             history,
             input,
-            files,
+            files: Some(files),
             sizes,
             frames,
             status,
@@ -210,7 +211,9 @@ impl Connection {
 
     // 触发停止，但保留状态接收端以等待该连接的终态。
     pub(crate) fn cancel(&mut self) {
-        self.files.stop();
+        if let Some(files) = &self.files {
+            files.stop();
+        }
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
@@ -228,6 +231,9 @@ impl Connection {
     }
 
     pub fn input(&self, input: Input) -> Result<(), SendError> {
+        if self.files.is_none() && !local::allows_input(&input) {
+            return Err(SendError::Full);
+        }
         self.input.try_send(input).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => SendError::Full,
             mpsc::error::TrySendError::Closed(_) => SendError::Closed,
@@ -277,10 +283,19 @@ impl Connection {
     }
 
     pub fn take_status(&mut self) -> Option<Status> {
-        if self.status.has_changed().unwrap_or(true) {
-            Some(self.status.borrow_and_update().clone())
+        let changed = self.status.has_changed();
+        let closed = changed.is_err();
+        if !changed.unwrap_or(true) {
+            return None;
+        }
+        let value = self.status.borrow_and_update().clone();
+        if self.files.is_none() && closed && matches!(value, Status::Connecting | Status::Connected)
+        {
+            Some(Status::Failed(
+                "本地终端后台任务中断，未收到退出确认。".into(),
+            ))
         } else {
-            None
+            Some(value)
         }
     }
 }

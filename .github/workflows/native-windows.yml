@@ -48,6 +48,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Test local PowerShell and ConPTY teardown
+        run: |
+          foreach ($test in @('local_shell_uses_pty_without_ssh_and_exits', 'local_shell_stops_under_output_load_without_growing_windows_handles')) {
+            $receipt = cargo test --locked -p session-core "pane::tests::$test" -- --ignored --exact
+            $status = $LASTEXITCODE
+            $receipt
+            if ($status -ne 0 -or -not ($receipt -match ("^test pane::tests::" + $test + " \.\.\. ok$"))) {
+              throw "Native PTY test did not pass: $test"
+            }
+          }
       - name: Test legacy SQLite through native profile import
         if: github.ref_name == 'feat/native-gpui' || github.base_ref == 'feat/native-gpui' || github.ref_name == 'feat/native-gpui-p4-migration' || github.ref_name == 'feat/native-gpui-p6-passphrase'
         env:

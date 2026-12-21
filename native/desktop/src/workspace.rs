@@ -3,7 +3,7 @@ use std::{collections::HashMap, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme, Selectable, Sizable,
+        ActiveTheme, Disableable, Selectable, Sizable,
         button::{Button, ButtonVariants},
         input::InputState,
     },
@@ -183,6 +183,28 @@ impl Workspace {
         );
     }
 
+    fn open_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allows_open_connection() {
+            return;
+        }
+        let ordinal = self.ordinals.entry("本地终端".to_owned()).or_default();
+        *ordinal += 1;
+        let title = format!("本地终端 {}", ordinal);
+        let pane = cx.new(|cx| SshView::new_local(window, cx));
+        self.add(
+            Tab {
+                title,
+                panes: vec![pane.clone()],
+                active: 0,
+                view: TerminalTab::One(pane),
+                focus_hooks: Vec::new(),
+            },
+            None,
+            window,
+            cx,
+        );
+    }
+
     fn add(
         &mut self,
         mut tab: Tab,
@@ -203,9 +225,11 @@ impl Workspace {
                         cx.notify();
                     }
                 }));
-            let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
-            self.files
-                .insert(pane.entity_id(), FileState::new(initial_dir.clone(), jump));
+            if pane.read(cx).is_ssh() {
+                let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
+                self.files
+                    .insert(pane.entity_id(), FileState::new(initial_dir.clone(), jump));
+            }
         }
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
@@ -249,6 +273,12 @@ impl Workspace {
             self.shown_editor = None;
         }
         self.active_tab = Some(id);
+        if !self
+            .active_pane()
+            .is_some_and(|pane| pane.read(cx).is_ssh())
+        {
+            self.show_files = false;
+        }
         if let Some(editor) = self
             .shown_editor
             .and_then(|owner| self.documents.get(&owner))
@@ -516,6 +546,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_remote_files = self
+            .active_pane()
+            .is_some_and(|pane| pane.read(cx).is_ssh());
         let sidebar = div()
             .flex()
             .flex_col()
@@ -549,14 +582,28 @@ impl Render for Workspace {
                             .label("远程文件")
                             .small()
                             .ghost()
+                            .disabled(!has_remote_files)
                             .selected(self.show_files)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.show_files {
+                                if !this.show_files
+                                    && this
+                                        .active_pane()
+                                        .is_some_and(|pane| pane.read(cx).is_ssh())
+                                {
                                     this.show_files = true;
                                     this.files_context += 1;
                                     cx.notify();
                                 }
                             })),
+                    )
+                    .child(
+                        Button::new("new-local-terminal")
+                            .label("本地终端")
+                            .small()
+                            .disabled(!self.allows_open_connection())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_local(window, cx)),
+                            ),
                     ),
             )
             .child(if self.show_files {

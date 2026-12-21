@@ -57,7 +57,7 @@ impl PaneStatus {
 }
 
 pub struct PaneSession {
-    target: Target,
+    target: Option<Target>,
     state: PaneStatus,
     connection: Option<Connection>,
     frame: Arc<Frame>,
@@ -69,6 +69,19 @@ pub struct PaneSession {
 
 impl PaneSession {
     pub fn new(target: Target) -> Self {
+        Self::with_target(Some(target))
+    }
+
+    /// A shell is started only after a UI action creates and lays out this pane.
+    pub fn new_local() -> Self {
+        Self::with_target(None)
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        self.target.is_some()
+    }
+
+    fn with_target(target: Option<Target>) -> Self {
         Self {
             target,
             state: PaneStatus::WaitingForLayout,
@@ -106,7 +119,10 @@ impl PaneSession {
 
     fn files(&self) -> Result<&crate::sftp::Client, String> {
         match (&self.state, &self.connection) {
-            (PaneStatus::Connected, Some(connection)) => Ok(&connection.files),
+            (PaneStatus::Connected, Some(connection)) => connection
+                .files
+                .as_ref()
+                .ok_or_else(|| "本地终端不使用远程文件面板。".into()),
             _ => Err("SSH 尚未连接，无法使用远程文件。".into()),
         }
     }
@@ -316,30 +332,44 @@ impl PaneSession {
                 .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
             {
                 self.secret = None;
-                self.state = match self.target.auth {
-                    TargetAuth::Password => PaneStatus::PasswordRequired,
-                    TargetAuth::PrivateKey(_) => PaneStatus::PassphraseRequired,
+                self.state = match self.target.as_ref().map(|target| &target.auth) {
+                    Some(TargetAuth::Password) => PaneStatus::PasswordRequired,
+                    Some(TargetAuth::PrivateKey(_)) => PaneStatus::PassphraseRequired,
+                    None => PaneStatus::Failed("本地终端没有 SSH 认证输入。".into()),
                 };
                 return true;
             }
             let Some(size) = viewport else {
                 return false;
             };
-            match Connection::start_attempt(
-                self.target.clone(),
-                size,
-                self.secret.take().map(|(_, secret)| secret),
-            ) {
+            let start = if let Some(target) = self.target.clone() {
+                Connection::start_attempt(
+                    target,
+                    size,
+                    self.secret.take().map(|(_, secret)| secret),
+                )
+            } else {
+                Connection::start_local(size)
+            };
+            match start {
                 Ok(connection) => {
                     self.connection = Some(connection);
                     self.frame = blank(size);
                     self.state = PaneStatus::Connecting;
                 }
-                Err(_) => self.state = PaneStatus::Failed("无法启动 SSH 后台任务。".into()),
+                Err(_) => {
+                    let message = if self.is_ssh() {
+                        "无法启动 SSH 后台任务。"
+                    } else {
+                        "无法启动本地终端后台任务。"
+                    };
+                    self.state = PaneStatus::Failed(message.into());
+                }
             }
             return true;
         }
 
+        let local = !self.is_ssh();
         let Some(connection) = self.connection.as_mut() else {
             return false;
         };
@@ -365,6 +395,11 @@ impl PaneSession {
                 return false;
             }
             self.connection = None;
+            if local && let Some(Status::Failed(reason)) = status {
+                self.stop_error = None;
+                self.state = PaneStatus::Failed(reason);
+                return true;
+            }
             self.state = self
                 .stop_error
                 .take()
@@ -429,5 +464,134 @@ mod tests {
         assert!(pane.secret.is_none());
         assert!(pane.connection.is_none());
         assert_eq!(pane.status(), &PaneStatus::PassphraseRequired);
+    }
+
+    // Add to pane.rs's existing #[cfg(test)] module.
+    #[test]
+    #[ignore = "requires native PTY/ConPTY and the platform default shell"]
+    fn local_shell_uses_pty_without_ssh_and_exits() {
+        let mut pane = PaneSession::new_local();
+        assert!(!pane.is_ssh());
+        assert!(!pane.poll(None));
+        assert_eq!(pane.status(), &PaneStatus::WaitingForLayout);
+        assert!(pane.list(".").is_err());
+
+        let size = Viewport::new(80, 22);
+        let wait = |pane: &mut PaneSession, size, done: &dyn Fn(&PaneSession) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                pane.poll(Some(size));
+                if done(pane) {
+                    return;
+                }
+                if pane.status().can_reconnect() {
+                    panic!("local shell closed early: {:?}", pane.status());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!(
+                "local shell did not reach expected state: {:?}",
+                pane.status()
+            );
+        };
+        wait(&mut pane, size, &|pane| {
+            *pane.status() == PaneStatus::Connected
+        });
+        assert!(pane.list(".").is_err());
+
+        let changed = Viewport::new(73, 28);
+        // Echoed command omits the literal marker; only its executed output has it.
+        #[cfg(unix)]
+        let command = b"printf '\\116EXATERM-LOCAL\\n'\r";
+        #[cfg(windows)]
+        let command = b"Write-Output ([string][char]78 + 'EXATERM-LOCAL')\r";
+        assert!(pane.input(Input::Bytes(command.to_vec())));
+        wait(&mut pane, changed, &|pane| {
+            pane.frame().rows.len() == usize::from(changed.rows())
+                && pane.frame().rows.iter().any(|row| {
+                    row.iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .contains("NEXATERM-LOCAL")
+                })
+        });
+        assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+        wait(&mut pane, changed, &|pane| {
+            *pane.status() == PaneStatus::Closed(Some(0))
+        });
+        assert!(pane.reconnect());
+        wait(&mut pane, changed, &|pane| {
+            *pane.status() == PaneStatus::Connected
+        });
+        assert!(pane.disconnect());
+        wait(&mut pane, changed, &|pane| {
+            *pane.status() == PaneStatus::Closed(None)
+        });
+    }
+
+    #[test]
+    #[ignore = "requires the supported native PTY and shell"]
+    fn local_shell_stops_under_output_load_without_growing_windows_handles() {
+        #[cfg(windows)]
+        fn handle_count() -> u32 {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+            let mut count = 0;
+            // The current-process pseudo-handle stays valid for the call.
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+                0
+            );
+            count
+        }
+
+        let cycle = || {
+            let mut pane = PaneSession::new_local();
+            let size = Viewport::new(80, 24);
+            let wait = |pane: &mut PaneSession, done: &dyn Fn(&PaneSession) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(12);
+                while Instant::now() < deadline {
+                    pane.poll(Some(size));
+                    if done(pane) {
+                        return;
+                    }
+                    if pane.status().can_reconnect() {
+                        panic!("local PTY stopped early: {:?}", pane.status());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                panic!("local PTY close or startup stalled: {:?}", pane.status());
+            };
+            wait(&mut pane, &|pane| pane.status() == &PaneStatus::Connected);
+            #[cfg(unix)]
+            let output: &[u8] = b"while :; do printf '\\116XT-PTY-LOAD\\n'; done\r";
+            #[cfg(windows)]
+            let output: &[u8] =
+                b"while ($true) { [Console]::WriteLine([string][char]78 + 'XT-PTY-LOAD') }\r";
+            assert!(pane.input(Input::Bytes(output.to_vec())));
+            wait(&mut pane, &|pane| {
+                pane.frame().rows.iter().any(|row| {
+                    row.iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .contains("NXT-PTY-LOAD")
+                })
+            });
+            assert!(pane.disconnect());
+            wait(&mut pane, &|pane| {
+                pane.status() == &PaneStatus::Closed(None)
+            });
+        };
+
+        cycle(); // warm platform libraries before sampling handle counts
+        #[cfg(windows)]
+        let baseline = handle_count();
+        for _ in 0..8 {
+            cycle();
+        }
+        #[cfg(windows)]
+        assert!(
+            handle_count() <= baseline + 4,
+            "local shell cycles leaked Windows handles"
+        );
     }
 }
