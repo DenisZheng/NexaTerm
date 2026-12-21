@@ -123,6 +123,14 @@ impl PaneSession {
         self.files()?.upload(local, directory)
     }
 
+    pub fn download(
+        &self,
+        remote: &str,
+        local: std::path::PathBuf,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.download(remote, local)
+    }
+
     /// 只从已连接的这一代窗格读取，调用方按代次校验迟到的结果。
     pub fn request_history(&self) -> Result<crate::HistoryRequest, SendError> {
         match (&self.state, &self.connection) {

@@ -28,6 +28,7 @@ pub(crate) struct Workspace {
     pub(crate) files: HashMap<EntityId, FileState>,
     pub(crate) transfers: Vec<Transfer>,
     pub(crate) next_transfer: usize,
+    pub(crate) choosing_download: bool,
     pub(crate) files_context: u64,
     pub(crate) documents: HashMap<EntityId, Entity<Document>>,
     pub(crate) shown_editor: Option<EntityId>,
@@ -84,6 +85,7 @@ impl Workspace {
             files: HashMap::new(),
             transfers: Vec::new(),
             next_transfer: 0,
+            choosing_download: false,
             files_context: 0,
             documents: HashMap::new(),
             shown_editor: None,
@@ -562,12 +564,12 @@ impl Render for Workspace {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(if self.closing_wait {
-                    format!("{destination}：正在收尾上传…")
+                    format!("{destination}：正在收尾传输…")
                 } else {
                     let affected = match (dirty, uploads) {
-                        (true, true) => "有未保存修改和未结束上传",
+                        (true, true) => "有未保存修改和未结束传输",
                         (true, false) => "有未保存修改",
-                        (false, true) => "有未结束上传",
+                        (false, true) => "有未结束传输",
                         _ => "仍待确认关闭",
                     };
                     format!("{destination}：{affected}。")
@@ -576,9 +578,9 @@ impl Render for Workspace {
                     row.child(
                         Button::new("close-confirm")
                             .label(match (dirty, uploads) {
-                                (true, true) => "放弃修改、取消上传并关闭",
+                                (true, true) => "放弃修改、取消传输并关闭",
                                 (true, false) => "放弃修改并关闭",
-                                (false, true) => "取消上传并关闭",
+                                (false, true) => "取消传输并关闭",
                                 _ => "关闭",
                             })
                             .small()

@@ -2,7 +2,7 @@ name: Native platform build checks
 
 on:
   push:
-    branches: [feat/native-gpui-p5-platform-checks]
+    branches: [feat/native-gpui, feat/native-gpui-p5-platform-checks]
     paths:
       - 'native/**'
       - 'src-tauri/src/storage_sqlite.rs'

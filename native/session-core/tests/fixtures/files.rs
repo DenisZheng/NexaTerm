@@ -51,6 +51,8 @@ pub(super) struct Remote {
     files: Mutex<HashMap<String, Vec<u8>>>,
     list: Barrier,
     read: Barrier,
+    open_download: Barrier,
+    close_download: Barrier,
     opened_reads: AtomicUsize,
     closed_reads: AtomicUsize,
     write: Barrier,
@@ -232,6 +234,9 @@ impl russh_sftp::server::Handler for Backend {
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         if flags.bits() == OpenFlags::READ.bits() {
+            if filename == "/slow-download-open" {
+                self.remote.open_download.pause().await;
+            }
             assert!(attrs.permissions.is_none());
             assert!(self.remote.attrs(&filename)?.file_type().is_file());
             self.remote.opened_reads.fetch_add(1, Ordering::SeqCst);
@@ -303,6 +308,9 @@ impl russh_sftp::server::Handler for Backend {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+        if handle == "/slow-download-close" {
+            self.remote.close_download.pause().await;
+        }
         if handle.starts_with("/bad-close/") {
             return Err(StatusCode::Failure);
         }
@@ -454,6 +462,139 @@ async fn read_result(mut task: TextTask) -> Result<String, String> {
     })
     .await
     .unwrap()
+}
+
+fn no_download_temp(fixture: &Fixture) -> bool {
+    std::fs::read_dir(fixture._tmp.path())
+        .unwrap()
+        .all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nexaterm-download-")
+        })
+}
+
+#[tokio::test]
+async fn download_streams_binary_and_empty_files_and_refuses_special_sources() {
+    let (fixture, pane) = start(1).await;
+    let data: Vec<u8> = (0..100_000).map(|i| (i % 256) as u8).collect();
+    fixture.remote.put("/binary", data.clone());
+    fixture.remote.put("/empty", Vec::new());
+    fixture.remote.put("/unknown.nosize", b"no length");
+    for (remote, file, expected) in [
+        ("/binary", "binary-local.bin", data.as_slice()),
+        ("/empty", "empty-local.bin", &[]),
+    ] {
+        let path = fixture._tmp.path().join(file);
+        let task = pane.download(remote, path.clone()).unwrap();
+        assert_eq!(finished(&task).await, UploadState::Complete);
+        assert_eq!(std::fs::read(path).unwrap(), expected);
+        task.cancel();
+        assert_eq!(task.state(), UploadState::Complete);
+    }
+    for remote in ["/a/link", "/a/socket", "/a/dir", "/unknown.nosize"] {
+        let path = fixture._tmp.path().join("must-not-create");
+        let task = pane.download(remote, path.clone()).unwrap();
+        assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+        assert!(!path.exists());
+    }
+    assert!(pane.download("/binary", PathBuf::from("relative")).is_err());
+    assert!(no_download_temp(&fixture));
+}
+
+#[tokio::test]
+async fn download_late_collision_and_cancellation_do_not_publish_or_leave_temp() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/slow-read", vec![0xbd; 64_000]);
+    let path = fixture._tmp.path().join("out");
+    let task = pane.download("/slow-read", path.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    assert!(!path.exists());
+    std::fs::write(&path, b"existing").unwrap();
+    fixture.remote.read.release();
+    assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    assert!(no_download_temp(&fixture));
+
+    let task = pane.download("/slow-read", path.clone()).unwrap();
+    assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    let second = fixture._tmp.path().join("cancelled");
+    let task = pane.download("/slow-read", second.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    task.cancel();
+    fixture.remote.read.release();
+    assert_eq!(finished(&task).await, UploadState::Cancelled);
+    assert!(!second.exists());
+    assert!(no_download_temp(&fixture));
+}
+
+#[tokio::test]
+async fn download_rejects_growing_file_and_remote_close_failure() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/slow-read", b"short");
+    let path = fixture._tmp.path().join("must-not-publish");
+    let task = pane.download("/slow-read", path.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    fixture.remote.put("/slow-read", b"much larger");
+    fixture.remote.read.release();
+    assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    assert!(!path.exists());
+    fixture.remote.put("/bad-close/binary", b"content");
+    let task = pane.download("/bad-close/binary", path.clone()).unwrap();
+    assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    assert!(!path.exists());
+    assert!(no_download_temp(&fixture));
+}
+
+#[tokio::test]
+async fn cancel_does_not_wait_for_stalled_remote_file_open_or_close() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/fast-download", b"next");
+    for (remote, barrier) in [
+        ("/slow-download-open", &fixture.remote.open_download),
+        ("/slow-download-close", &fixture.remote.close_download),
+    ] {
+        fixture.remote.put(remote, b"cancel");
+        let output = fixture._tmp.path().join("cancelled");
+        let first = pane.download(remote, output.clone()).unwrap();
+        barrier.wait().await;
+        first.cancel();
+        assert_eq!(finished(&first).await, UploadState::Cancelled);
+        assert!(!output.exists());
+        assert!(no_download_temp(&fixture));
+        let next = pane.download("/fast-download", output.clone()).unwrap();
+        assert_eq!(finished(&next).await, UploadState::Complete);
+        assert_eq!(std::fs::read(&output).unwrap(), b"next");
+        std::fs::remove_file(output).unwrap();
+        barrier.release();
+    }
+}
+
+#[tokio::test]
+async fn reconnect_does_not_publish_download_from_old_pane_generation() {
+    let (mut fixture, mut pane) = start(2).await;
+    fixture.remote.put("/slow-read", b"old");
+    fixture.remote.put("/fast", b"new");
+    let output = fixture._tmp.path().join("old-generation");
+    let stale = pane.download("/slow-read", output.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    assert!(pane.disconnect());
+    assert!(pane.download("/fast", output.clone()).is_err());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.remote.read.release();
+    assert_ne!(finished(&stale).await, UploadState::Complete);
+    assert!(!output.exists());
+    assert!(no_download_temp(&fixture));
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    let fresh = pane.download("/fast", output.clone()).unwrap();
+    assert_eq!(finished(&fresh).await, UploadState::Complete);
+    assert_eq!(std::fs::read(output).unwrap(), b"new");
 }
 
 #[tokio::test]

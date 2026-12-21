@@ -1,6 +1,10 @@
-# NexaTerm Native · P6 私钥口令预览
+# NexaTerm Native · 原生预览
 
 未签名 Windows x64 ZIP。解压到独立目录，启动 `nexaterm-native.exe`。它不安装、不使用 Tauri 更新通道，启动时不会扫描旧版数据。预览使用独立应用标识 `com.nexaterm.native.preview` 和已有的 `%LOCALAPPDATA%\NexaTermNativePreview`；不使用旧版凭据库。
+
+## P7-A 实机验收：SFTP 下载到本地
+
+远程 Files 中右键普通文件，选「下载到本地…」。可在传输队列看进度或取消；不覆盖已有本地文件、不下载目录或符号链接。用空文件和大于 64 KiB 的二进制比较 SHA-256；再测同名拒绝、选择路径期间切换窗格／重连和取消清理。已开始发布时不能取消。完整边界及计划见 [原生功能对齐](docs/FEATURE-PARITY.md)。
 
 ## P6 实机验收：加密 OpenSSH 私钥
 

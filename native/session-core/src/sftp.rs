@@ -1,4 +1,4 @@
-//! 每一代 SSH 连接独立持有 Files 队列。目录查询、文本读取和串行上传
+//! 每一代 SSH 连接独立持有 Files 队列。目录查询、文本读取以及分别串行的上传、下载
 //! 与 PTY 共用已认证的连接，各用独立子通道，不执行 shell 命令。
 use std::{
     ops::Deref,
@@ -19,6 +19,9 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+
+mod download;
+use download::Download;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Entry {
@@ -166,6 +169,7 @@ const UNKNOWN: &str = "未收到发布确认，请刷新远端目录核对结果
 
 pub struct UploadTask {
     state: watch::Receiver<UploadState>,
+    download: bool,
     stop: CancellationToken,
 }
 
@@ -175,15 +179,27 @@ impl UploadTask {
         let state = self.state.borrow().clone();
         match state {
             UploadState::Queued if self.stop.is_cancelled() || closed => UploadState::Cancelled,
-            UploadState::Running { .. } if closed => {
-                UploadState::Failed("上传中断，远端可能留有临时文件。".into())
-            }
-            UploadState::Publishing if closed => UploadState::Failed(UNKNOWN.into()),
+            UploadState::Running { .. } if closed => UploadState::Failed(
+                if self.download {
+                    "下载中断，未发布目标文件。"
+                } else {
+                    "上传中断，远端可能留有临时文件。"
+                }
+                .into(),
+            ),
+            UploadState::Publishing if closed => UploadState::Failed(
+                if self.download {
+                    "未收到下载提交结果，请核对本地目标。"
+                } else {
+                    UNKNOWN
+                }
+                .into(),
+            ),
             other => other,
         }
     }
 
-    /// 与开始发布共用同一状态锁。已经发起的 RENAME 只能等待结果，不能承诺撤销。
+    /// 与开始发布共用同一状态锁。已经发起的发布只能等待结果，不能承诺撤销。
     pub fn cancel(&self) {
         let state = self.state.borrow();
         if matches!(*state, UploadState::Queued | UploadState::Running { .. }) {
@@ -222,6 +238,7 @@ pub(crate) struct Client {
     lists: mpsc::Sender<ReadRequest<Listing>>,
     texts: mpsc::Sender<ReadRequest<TextImage>>,
     uploads: mpsc::Sender<Upload>,
+    downloads: mpsc::Sender<Download>,
     stop: CancellationToken,
 }
 
@@ -229,6 +246,7 @@ pub(crate) struct Worker {
     lists: mpsc::Receiver<ReadRequest<Listing>>,
     texts: mpsc::Receiver<ReadRequest<TextImage>>,
     uploads: mpsc::Receiver<Upload>,
+    downloads: mpsc::Receiver<Download>,
     pub stop: CancellationToken,
 }
 
@@ -236,6 +254,7 @@ pub(crate) fn pair() -> (Client, Worker) {
     let (list_tx, lists) = mpsc::channel(8);
     let (text_tx, texts) = mpsc::channel(2);
     let (upload_tx, uploads) = mpsc::channel(32);
+    let (download_tx, downloads) = mpsc::channel(32);
     let stop = CancellationToken::new();
     (
         Client {
@@ -243,12 +262,14 @@ pub(crate) fn pair() -> (Client, Worker) {
             lists: list_tx,
             texts: text_tx,
             uploads: upload_tx,
+            downloads: download_tx,
             stop: stop.clone(),
         },
         Worker {
             lists,
             texts,
             uploads,
+            downloads,
             stop,
         },
     )
@@ -305,6 +326,28 @@ impl Client {
         self.enqueue(UploadSource::Local(local), directory, destination, None)
     }
 
+    pub fn download(&self, remote: &str, local: PathBuf) -> Result<UploadTask, String> {
+        remote_file_path(remote).ok_or("请使用有效的远端绝对文件路径。")?;
+        if !local.is_absolute() || local.file_name().is_none() {
+            return Err("请选择本地绝对文件路径。".into());
+        }
+        let stop = self.stop.child_token();
+        let (state, events) = watch::channel(UploadState::Queued);
+        self.downloads
+            .try_send(Download {
+                remote: remote.into(),
+                local,
+                state,
+                stop: stop.clone(),
+            })
+            .map_err(|_| "下载队列已满或连接已结束。")?;
+        Ok(UploadTask {
+            state: events,
+            download: true,
+            stop,
+        })
+    }
+
     pub fn save_text_as(&self, path: &str, text: String) -> Result<UploadTask, String> {
         let directory = remote_file_path(path).ok_or("请使用有效的远端绝对文件路径。")?;
         validate_text_bytes(text.as_bytes())?;
@@ -351,6 +394,7 @@ impl Client {
             .map_err(|_| "上传队列已满或连接已结束。")?;
         Ok(UploadTask {
             state: events,
+            download: false,
             stop,
         })
     }
@@ -368,6 +412,7 @@ impl Worker {
             lists,
             texts,
             mut uploads,
+            mut downloads,
             stop,
         } = self;
         let list_loop = read_loop(ssh, &stop, lists, read_directory, "读取目录超时，请重试。");
@@ -384,8 +429,35 @@ impl Worker {
                 job.state.send_replace(result);
             }
         };
-        tokio::join!(list_loop, text_loop, upload_loop);
+        let download_loop = async {
+            loop {
+                let Some(job) = (tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => None,
+                    request = downloads.recv() => request,
+                }) else {
+                    break;
+                };
+                let result = job.run(ssh).await;
+                job.state.send_replace(result);
+            }
+        };
+        tokio::join!(list_loop, text_loop, upload_loop, download_loop);
     }
+}
+
+fn set_transfer_state(
+    state: &watch::Sender<UploadState>,
+    stop: &CancellationToken,
+    next: UploadState,
+) -> bool {
+    state.send_if_modified(|state| {
+        if stop.is_cancelled() {
+            return false;
+        }
+        *state = next;
+        true
+    })
 }
 
 async fn read_loop<H: client::Handler, T>(
@@ -468,6 +540,21 @@ impl Deref for Negotiated {
 }
 
 async fn open<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Negotiated, String> {
+    open_cancellable(ssh, None).await
+}
+
+async fn sftp_stop_requested(stop: Option<&CancellationToken>) {
+    match stop {
+        Some(stop) => stop.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn open_cancellable<H: client::Handler>(
+    ssh: &client::Handle<H>,
+    stop: Option<&CancellationToken>,
+) -> Result<Negotiated, String> {
+    // 收完开通应答再竞争取消，避免遗留还没转为可关闭 stream 的 russh 通道。
     let mut channel = timeout(Duration::from_secs(10), ssh.channel_open_session())
         .await
         .map_err(|_| "打开 SFTP 通道超时。")?
@@ -487,11 +574,20 @@ async fn open<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Negotiated,
             }
         }
     };
-    let result = timeout(Duration::from_secs(10), request).await;
+    let result = tokio::select! {
+        biased;
+        _ = sftp_stop_requested(stop) => Err("SFTP 已取消。"),
+        result = timeout(Duration::from_secs(10), request) =>
+            result.unwrap_or(Err("请求 SFTP 超时。")),
+    };
     let stream = channel.into_stream();
-    result.map_err(|_| "请求 SFTP 超时。")??;
+    result?;
     let sftp = Sftp::new(bounded_stream(stream));
-    let version = sftp.init().await.map_err(|_| "SFTP 初始化失败。")?;
+    let version = tokio::select! {
+        biased;
+        _ = sftp_stop_requested(stop) => return Err("SFTP 已取消。".into()),
+        result = sftp.init() => result.map_err(|_| "SFTP 初始化失败。")?,
+    };
     if version.version != 3 {
         return Err("服务器未协商 SFTP v3。".into());
     }
@@ -962,13 +1058,7 @@ impl Upload {
     }
 
     fn enter(&self, next: UploadState) -> bool {
-        self.state.send_if_modified(|state| {
-            if self.stop.is_cancelled() {
-                return false;
-            }
-            *state = next;
-            true
-        })
+        set_transfer_state(&self.state, &self.stop, next)
     }
 
     async fn publish(

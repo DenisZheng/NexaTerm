@@ -1,5 +1,8 @@
 use gpui_kit::prelude::FluentBuilder;
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use gpui_kit::{
     component::{
@@ -130,6 +133,7 @@ pub(crate) struct Transfer {
     generation: u64,
     id: usize,
     directory: String,
+    download: bool,
     owner_name: String,
     local_name: String,
     task: UploadTask,
@@ -145,10 +149,13 @@ impl Transfer {
     }
 }
 
-fn transfer_caption(state: &UploadState) -> String {
+fn transfer_caption(state: &UploadState, download: bool) -> String {
     match state {
         UploadState::Queued => "排队".into(),
-        UploadState::Running { bytes, total } => format!("上传中 {bytes}/{total} B"),
+        UploadState::Running { bytes, total } => format!(
+            "{}中 {bytes}/{total} B",
+            if download { "下载" } else { "上传" }
+        ),
         UploadState::Publishing => "提交到目标目录".into(),
         UploadState::Complete => "已完成".into(),
         UploadState::Cancelled => "已取消".into(),
@@ -202,7 +209,8 @@ impl Workspace {
             if state == transfer.state {
                 continue;
             }
-            if matches!(state, UploadState::Complete)
+            if !transfer.download
+                && matches!(state, UploadState::Complete)
                 && let Some(files) = self.files.get_mut(&transfer.owner)
                 && files.generation == Some(transfer.generation)
                 && (files.pending.is_some()
@@ -442,6 +450,7 @@ impl Workspace {
                         generation: ticket.generation,
                         id,
                         directory: directory.to_owned(),
+                        download: false,
                         owner_name: owner_name.clone(),
                         local_name: name,
                         task,
@@ -461,6 +470,88 @@ impl Workspace {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn choose_download(
+        &mut self,
+        ticket: FileTicket,
+        remote: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        let folder = std::env::home_dir().or_else(|| std::env::current_dir().ok());
+        let name = if name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+            || name.ends_with(['.', ' '])
+        {
+            "nexaterm-download"
+        } else {
+            &name
+        };
+        let chosen = cx.prompt_for_new_path(folder.as_deref().unwrap_or(Path::new("")), Some(name));
+        self.choosing_download = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = chosen.await;
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.choosing_download = false;
+                    let Some(pane) = this.ticket_pane(ticket, window, cx) else {
+                        return;
+                    };
+                    let local = match result {
+                        Ok(Ok(Some(path))) => path,
+                        Ok(Ok(None)) => return,
+                        _ => {
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                                Some("无法打开系统保存对话框。".into());
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if this.transfers.len() >= 128 {
+                        if let Some(old) = this.transfers.iter().position(Transfer::finished) {
+                            this.transfers.remove(old);
+                        } else {
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                                Some("传输队列已满，请稍后再试。".into());
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    let result = pane.read(cx).download_file(&remote, local.clone());
+                    let owner_name = this.active_title().unwrap_or_default();
+                    let files = this.files.get_mut(&ticket.owner).unwrap();
+                    files.drop_notice = None;
+                    match result {
+                        Ok(task) => {
+                            let id = this.next_transfer;
+                            this.next_transfer += 1;
+                            this.transfers.push(Transfer {
+                                owner: ticket.owner,
+                                generation: ticket.generation,
+                                id,
+                                directory: remote,
+                                download: true,
+                                owner_name,
+                                local_name: local
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                task,
+                                state: UploadState::Queued,
+                            });
+                        }
+                        Err(error) => files.drop_notice = Some(error),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
     }
 
     fn insert_file_path(
@@ -488,6 +579,7 @@ impl Workspace {
         let path = entry.path.clone();
         let drop_path = path.clone();
         let menu_path = path.clone();
+        let menu_name = entry.name.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
         let terminal_visible = self.shown_editor.is_none();
@@ -519,6 +611,9 @@ impl Workspace {
             .context_menu(move |menu, _, _| {
                 let insert_owner = owner.clone();
                 let insert_path = menu_path.clone();
+                let download_owner = owner.clone();
+                let download_path = menu_path.clone();
+                let download_name = menu_name.clone();
                 let edit_owner = owner.clone();
                 let edit_path = menu_path.clone();
                 let copy_owner = owner.clone();
@@ -529,6 +624,19 @@ impl Workspace {
                     move |_, window, cx| {
                         let _ = open_owner
                             .update(cx, |this, cx| this.navigate(ticket, &open_path, window, cx));
+                    },
+                ))
+                .item(PopupMenuItem::new("下载到本地…").disabled(is_dir).on_click(
+                    move |_, window, cx| {
+                        let _ = download_owner.update(cx, |this, cx| {
+                            this.choose_download(
+                                ticket,
+                                download_path.clone(),
+                                download_name.clone(),
+                                window,
+                                cx,
+                            )
+                        });
                     },
                 ))
                 .item(
@@ -585,13 +693,15 @@ impl Workspace {
             .flex_none()
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(div().px_1().text_xs().child("上传队列（全部会话）"))
+            .child(div().px_1().text_xs().child("传输队列（全部会话）"))
             .children(self.transfers.iter().rev().map(|transfer| {
                 let id = transfer.id;
-                let description = format!(
-                    "{} → {} ({})",
-                    transfer.local_name, transfer.directory, transfer.owner_name
-                );
+                let (from, to) = if transfer.download {
+                    (&transfer.directory, &transfer.local_name)
+                } else {
+                    (&transfer.local_name, &transfer.directory)
+                };
+                let description = format!("{from} → {to} ({})", transfer.owner_name);
                 div()
                     .flex()
                     .items_center()
@@ -602,7 +712,11 @@ impl Workspace {
                             .flex_1()
                             .min_w(px(0.))
                             .child(div().text_xs().truncate().child(description))
-                            .child(div().text_xs().child(transfer_caption(&transfer.state))),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child(transfer_caption(&transfer.state, transfer.download)),
+                            ),
                     )
                     .when(
                         matches!(
@@ -611,7 +725,7 @@ impl Workspace {
                         ),
                         |row| {
                             row.child(
-                                Button::new(("native-cancel-upload", id))
+                                Button::new(("native-cancel-transfer", id))
                                     .label("取消")
                                     .xsmall()
                                     .ghost()
