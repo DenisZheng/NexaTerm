@@ -17,6 +17,9 @@ use session_core::sftp::{
     ChangeState, ChangeTask, Entry, ListTask, Listing, TextTask, UploadState, UploadTask,
 };
 
+mod delete_prompt;
+use delete_prompt::{DeletePrompt, delete_path_label};
+
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
@@ -38,6 +41,8 @@ pub(crate) struct FileState {
     drop_notice: Option<String>,
     editor_notice: Option<String>,
     change_draft: Option<ChangeDraft>,
+    delete_prompt: Option<DeletePrompt<FileTicket>>,
+    next_delete_id: u64,
     change: Option<PendingChange>,
     change_notice: Option<ChangeNotice>,
 }
@@ -59,7 +64,17 @@ struct ChangeDraft {
 
 struct PendingChange {
     directory: String,
+    delete_target: Option<String>,
     task: ChangeTask,
+}
+
+impl PendingChange {
+    fn unknown_notice(&self) -> ChangeNotice {
+        ChangeNotice::Unknown {
+            directory: self.directory.clone(),
+            delete_target: self.delete_target.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,15 +85,28 @@ pub(crate) enum RemoteChangeBarrier {
 
 enum ChangeNotice {
     Message(String),
-    Unknown(String),
+    Unknown {
+        directory: String,
+        delete_target: Option<String>,
+    },
 }
 
 impl ChangeNotice {
     fn text(&self) -> String {
         match self {
             Self::Message(message) => message.clone(),
-            Self::Unknown(directory) => {
-                format!("先前未收到远端操作确认，请刷新 {directory} 核对；不会自动重试。")
+            Self::Unknown {
+                directory,
+                delete_target,
+            } => {
+                let action = match delete_target {
+                    Some(path) => format!("删除{}", delete_path_label(path)),
+                    None => "远端操作".into(),
+                };
+                format!(
+                    "先前未收到{action}确认，请刷新 {} 核对；不会自动重试。",
+                    delete_path_label(directory)
+                )
             }
         }
     }
@@ -105,6 +133,8 @@ impl FileState {
             drop_notice: None,
             editor_notice: None,
             change_draft: None,
+            delete_prompt: None,
+            next_delete_id: 0,
             change: None,
             change_notice: None,
         }
@@ -115,7 +145,7 @@ impl FileState {
         // outcome; auto-close must not race ahead and drop an unknown result.
         if self.change.is_some() {
             Some(RemoteChangeBarrier::Pending)
-        } else if matches!(self.change_notice, Some(ChangeNotice::Unknown(_))) {
+        } else if matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
             Some(RemoteChangeBarrier::Unknown)
         } else {
             None
@@ -131,7 +161,8 @@ impl FileState {
     fn reset(&mut self, generation: Option<u64>) {
         self.generation = generation;
         self.change_draft = None;
-        if !matches!(self.change_notice, Some(ChangeNotice::Unknown(_))) {
+        self.delete_prompt = None;
+        if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
             self.change_notice = None;
         }
         if let Some(change) = self.change.take()
@@ -140,7 +171,7 @@ impl FileState {
                 ChangeState::Publishing | ChangeState::Unknown
             )
         {
-            self.change_notice = Some(ChangeNotice::Unknown(change.directory.clone()));
+            self.change_notice = Some(change.unknown_notice());
         }
         self.revision += 1;
         self.pending = None;
@@ -154,6 +185,7 @@ impl FileState {
 
     fn request(&mut self, work: Result<ListTask, String>) {
         self.change_draft = None;
+        self.delete_prompt = None;
         self.revision += 1;
         self.error = None;
         self.pending = None;
@@ -287,7 +319,7 @@ impl Workspace {
                         Some(ChangeNotice::Message("远端操作已取消。".into()))
                     }
                     ChangeState::Rejected(error) => Some(ChangeNotice::Message(error)),
-                    ChangeState::Unknown => Some(ChangeNotice::Unknown(change.directory.clone())),
+                    ChangeState::Unknown => Some(change.unknown_notice()),
                 };
                 if let Some(notice) = outcome {
                     files.change = None;
@@ -590,6 +622,7 @@ impl Workspace {
             return;
         }
         let initial = source.clone().unwrap_or_default();
+        files.delete_prompt = None;
         files.change_draft = Some(ChangeDraft {
             ticket,
             directory: listing.path.clone(),
@@ -631,6 +664,7 @@ impl Workspace {
             Ok(task) => {
                 files.change = Some(PendingChange {
                     directory: draft.directory.clone(),
+                    delete_target: None,
                     task,
                 });
                 files.change_draft = None;
@@ -687,6 +721,145 @@ impl Workspace {
                                         })
                                     {
                                         files.change_draft = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn request_delete(
+        &mut self,
+        ticket: FileTicket,
+        entry: &Entry,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        if files.pending.is_some() || files.remote_change_barrier().is_some() {
+            return;
+        }
+        let Some(listing) = &files.listing else {
+            return;
+        };
+        let Some(prompt) = DeletePrompt::new(ticket, files.next_delete_id, listing, entry) else {
+            return;
+        };
+        files.next_delete_id = files.next_delete_id.wrapping_add(1);
+        files.change_draft = None;
+        files.delete_prompt = Some(prompt);
+        files.change_notice = None;
+        cx.notify();
+    }
+
+    fn confirm_delete(
+        &mut self,
+        ticket: FileTicket,
+        id: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        if files.pending.is_some() || files.remote_change_barrier().is_some() {
+            return;
+        }
+        let Some(listing) = &files.listing else {
+            return;
+        };
+        let Some(prompt) =
+            DeletePrompt::take_confirmed(&mut files.delete_prompt, ticket, id, listing)
+        else {
+            return;
+        };
+        // Only this explicit, one-shot confirmation dispatches a delete.
+        match pane
+            .read(cx)
+            .delete_remote(&prompt.directory, &prompt.entry)
+        {
+            Ok(task) => {
+                files.change = Some(PendingChange {
+                    directory: prompt.directory,
+                    delete_target: Some(prompt.entry.path),
+                    task,
+                });
+            }
+            Err(error) => files.change_notice = Some(ChangeNotice::Message(error)),
+        }
+        cx.notify();
+    }
+
+    fn render_delete(
+        &self,
+        ticket: FileTicket,
+        files: &FileState,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = files
+            .delete_prompt
+            .as_ref()
+            .filter(|prompt| prompt.ticket == ticket)?;
+        let id = prompt.id;
+        let path = delete_path_label(&prompt.entry.path);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().child(if prompt.entry.is_dir {
+                    "仅删除空文件夹，不会删除任何子项。应用不提供撤销："
+                } else {
+                    "删除此远端文件。应用不提供撤销："
+                }))
+                .child(
+                    div()
+                        .id("remote-delete-exact-path")
+                        .w_full()
+                        .flex()
+                        .overflow_x_scroll()
+                        .child(div().flex_none().whitespace_nowrap().text_xs().child(path)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .child("不可见格式字符和名称边缘空格会转义显示。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("remote-delete-confirm")
+                                .label("确认删除")
+                                .danger()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_delete(ticket, id, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-delete-cancel")
+                                .label("取消")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(files) = this.files.get_mut(&ticket.owner)
+                                        && DeletePrompt::cancel(
+                                            &mut files.delete_prompt,
+                                            ticket,
+                                            id,
+                                        )
+                                    {
                                         cx.notify();
                                     }
                                 })),
@@ -806,6 +979,8 @@ impl Workspace {
         let menu_name = entry.name.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
+        let delete_entry = entry.clone();
+        let can_delete = entry.allows_delete();
         let change_blocked = self
             .files
             .get(&ticket.owner)
@@ -844,6 +1019,8 @@ impl Workspace {
                 let download_name = menu_name.clone();
                 let rename_name = menu_name.clone();
                 let rename_owner = owner.clone();
+                let delete_owner = owner.clone();
+                let delete_entry = delete_entry.clone();
                 let edit_owner = owner.clone();
                 let edit_path = menu_path.clone();
                 let copy_owner = owner.clone();
@@ -902,6 +1079,15 @@ impl Workspace {
                         .on_click(move |_, window, cx| {
                             let _ = insert_owner.update(cx, |this, cx| {
                                 this.insert_file_path(ticket, &insert_path, window, cx)
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("删除…")
+                        .disabled(change_blocked || !can_delete)
+                        .on_click(move |_, window, cx| {
+                            let _ = delete_owner.update(cx, |this, cx| {
+                                this.request_delete(ticket, &delete_entry, window, cx)
                             });
                         }),
                 )
@@ -1079,6 +1265,7 @@ impl Workspace {
                         })),
                 )
                 .children(self.render_change(ticket, files, cx))
+                .children(self.render_delete(ticket, files, cx))
                 .when(
                     files.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown),
                     |frame| {
@@ -1200,7 +1387,7 @@ impl Workspace {
                 .active_pane()
                 .and_then(|pane| self.files.get(&pane.entity_id()))
                 .and_then(|files| match &files.change_notice {
-                    Some(notice @ ChangeNotice::Unknown(_)) => Some(notice.text()),
+                    Some(notice @ ChangeNotice::Unknown { .. }) => Some(notice.text()),
                     _ => None,
                 });
             frame

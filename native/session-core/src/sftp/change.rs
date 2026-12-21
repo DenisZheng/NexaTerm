@@ -1,7 +1,7 @@
 //! Same-directory SFTP namespace changes. Never use the overwriting POSIX extension.
 use super::{
-    Error, FileAttributes, Negotiated, Reply, StatusCode, canonical_path, canonicalize, child_path,
-    open_cancellable, valid_leaf,
+    Entry, Error, FileAttributes, Negotiated, Reply, StatusCode, canonical_path, canonicalize,
+    child_path, open_cancellable, valid_leaf,
 };
 use russh::client;
 use tokio::sync::watch;
@@ -47,10 +47,25 @@ impl Drop for ChangeTask {
     }
 }
 
+enum Operation {
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        source: String,
+        target: String,
+    },
+    Delete {
+        path: String,
+        is_dir: bool,
+        listed_size: Option<u64>,
+        listed_modified: Option<u32>,
+    },
+}
+
 pub(super) struct Change {
     directory: String,
-    source: Option<String>,
-    target: String,
+    operation: Operation,
     state: watch::Sender<ChangeState>,
     stop: CancellationToken,
 }
@@ -68,12 +83,51 @@ impl Change {
         {
             return Err("请在当前目录内使用有效、不同的单个名称。".into());
         }
+        let target = child_path(directory, name);
+        let operation = match source {
+            Some(name) => Operation::Rename {
+                source: child_path(directory, name),
+                target,
+            },
+            None => Operation::Mkdir { path: target },
+        };
+        Ok(Self::with_operation(directory, operation, stop))
+    }
+
+    pub(super) fn delete(
+        directory: &str,
+        confirmed: &Entry,
+        stop: CancellationToken,
+    ) -> Reply<(Self, ChangeTask)> {
+        if !canonical_path(directory)
+            || !valid_leaf(&confirmed.name)
+            || !confirmed.allows_delete()
+            || confirmed.path != child_path(directory, &confirmed.name)
+        {
+            return Err("只能删除当前目录中已确认的单个普通文件或空目录。".into());
+        }
+        Ok(Self::with_operation(
+            directory,
+            Operation::Delete {
+                path: confirmed.path.clone(),
+                is_dir: confirmed.is_dir,
+                listed_size: confirmed.size,
+                listed_modified: confirmed.modified,
+            },
+            stop,
+        ))
+    }
+
+    fn with_operation(
+        directory: &str,
+        operation: Operation,
+        stop: CancellationToken,
+    ) -> (Self, ChangeTask) {
         let (state, events) = watch::channel(ChangeState::Queued);
-        Ok((
+        (
             Self {
                 directory: directory.to_owned(),
-                source: source.map(|name| child_path(directory, name)),
-                target: child_path(directory, name),
+                operation,
                 state,
                 stop: stop.clone(),
             },
@@ -81,7 +135,7 @@ impl Change {
                 state: events,
                 stop,
             },
-        ))
+        )
     }
 
     pub(super) async fn run<H: client::Handler>(self, ssh: &client::Handle<H>) {
@@ -132,10 +186,19 @@ impl Change {
         }
 
         // Standard SFTP v3 RENAME refuses an existing destination on a conforming server.
-        // The preflight LSTAT catches links and permission errors, but can't close the race.
-        let result = match &self.source {
-            Some(source) => sftp.rename(source, &self.target).await,
-            None => sftp.mkdir(&self.target, FileAttributes::default()).await,
+        // RMDIR checks emptiness server-side; don't list or delete any children.
+        // SFTP v3 can't atomically bind preflight LSTAT to a pathname operation.
+        let result = match &self.operation {
+            Operation::Rename { source, target } => sftp.rename(source, target).await,
+            Operation::Mkdir { path } => sftp.mkdir(path, FileAttributes::default()).await,
+            Operation::Delete {
+                path, is_dir: true, ..
+            } => sftp.rmdir(path).await,
+            Operation::Delete {
+                path,
+                is_dir: false,
+                ..
+            } => sftp.remove(path).await,
         };
         match result {
             Ok(_) => Complete,
@@ -148,7 +211,11 @@ impl Change {
                         | StatusCode::NoSuchFile
                 ) =>
             {
-                Rejected("服务器拒绝操作，请刷新并核对名称及权限。".into())
+                Rejected(if matches!(self.operation, Operation::Delete { .. }) {
+                    "服务器拒绝删除，请刷新并核对权限；文件夹必须为空。".into()
+                } else {
+                    "服务器拒绝操作，请刷新并核对名称及权限。".into()
+                })
             }
             // No conclusive protocol result: an error or disconnect may follow a successful
             // mutation. Don't retry or try to reverse it with a second mutating operation.
@@ -160,18 +227,44 @@ impl Change {
         if canonicalize(sftp, &self.directory).await? != self.directory {
             return Err("远端目录已变化，请刷新后重试。".into());
         }
-        if let Some(source) = &self.source {
-            let attrs = sftp
-                .lstat(source)
-                .await
-                .map_err(|_| "无法核对原文件或目录，请刷新后重试。")?
-                .attrs;
-            let kind = attrs.file_type();
-            if !kind.is_file() && !kind.is_dir() {
-                return Err("只能重命名普通文件或目录。".into());
+        let target = match &self.operation {
+            Operation::Mkdir { path } => path,
+            Operation::Rename { source, target } => {
+                let attrs = sftp
+                    .lstat(source)
+                    .await
+                    .map_err(|_| "无法核对原文件或目录，请刷新后重试。")?
+                    .attrs;
+                let kind = attrs.file_type();
+                if !kind.is_file() && !kind.is_dir() {
+                    return Err("只能重命名普通文件或目录。".into());
+                }
+                target
             }
-        }
-        match sftp.lstat(&self.target).await {
+            Operation::Delete {
+                path,
+                is_dir,
+                listed_size,
+                listed_modified,
+            } => {
+                let attrs = sftp
+                    .lstat(path)
+                    .await
+                    .map_err(|_| "无法核对删除目标，请刷新；未发出删除请求。")?
+                    .attrs;
+                let kind = attrs.file_type();
+                if (*is_dir && !kind.is_dir()) || (!*is_dir && !kind.is_file()) {
+                    return Err("目标类型已变化，或为符号链接、特殊文件；未发出删除请求。".into());
+                }
+                if (!*is_dir && listed_size.is_some() && attrs.size != *listed_size)
+                    || (listed_modified.is_some() && attrs.mtime != *listed_modified)
+                {
+                    return Err("目标属性与列表不符，请刷新后重新确认；未发出删除请求。".into());
+                }
+                return Ok(());
+            }
+        };
+        match sftp.lstat(target).await {
             Ok(_) => Err("远端存在同名文件、目录或链接，未覆盖。".into()),
             Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),
             Err(_) => Err("无法确认目标不存在，操作未发出。".into()),

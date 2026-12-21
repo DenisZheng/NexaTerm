@@ -105,6 +105,14 @@ impl PaneSession {
     }
 
     /// 首次打开用 "."，后续使用本窗格实际列出的绝对路径。
+    pub fn delete_remote(
+        &self,
+        directory: &str,
+        confirmed: &crate::sftp::Entry,
+    ) -> Result<crate::sftp::ChangeTask, String> {
+        self.files()?.delete(directory, confirmed)
+    }
+
     pub fn change_remote(
         &self,
         directory: &str,

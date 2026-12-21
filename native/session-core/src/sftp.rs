@@ -31,7 +31,18 @@ pub struct Entry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    pub is_regular: bool,
     pub size: Option<u64>,
+    pub modified: Option<u32>,
+}
+
+impl Entry {
+    pub fn allows_delete(&self) -> bool {
+        (self.is_dir ^ self.is_regular)
+            && self.path.len() <= 4096
+            && canonical_path(&self.path)
+            && valid_leaf(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -381,6 +392,14 @@ impl Client {
         )
     }
 
+    pub fn delete(&self, directory: &str, confirmed: &Entry) -> Reply<ChangeTask> {
+        let (job, task) = Change::delete(directory, confirmed, self.stop.child_token())?;
+        self.writes
+            .try_send(WriteJob::Change(job))
+            .map_err(|_| "远端写入队列已满或连接已结束。")?;
+        Ok(task)
+    }
+
     pub fn change(&self, directory: &str, source: Option<&str>, name: &str) -> Reply<ChangeTask> {
         let (job, task) = Change::new(directory, source, name, self.stop.child_token())?;
         self.writes
@@ -693,7 +712,9 @@ async fn read_directory(sftp: &Negotiated, directory: &str) -> Reply<Listing> {
                 name,
                 // 不跟随链接，不将特殊文件误判为可拖放的目录。
                 is_dir: file.attrs.file_type().is_dir(),
+                is_regular: file.attrs.file_type().is_file(),
                 size: file.attrs.size,
+                modified: file.attrs.mtime,
             });
         }
     }

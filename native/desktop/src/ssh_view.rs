@@ -185,6 +185,14 @@ impl SshView {
         (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
     }
 
+    pub(crate) fn delete_remote(
+        &self,
+        directory: &str,
+        confirmed: &session_core::sftp::Entry,
+    ) -> Result<session_core::sftp::ChangeTask, String> {
+        self.session.delete_remote(directory, confirmed)
+    }
+
     pub(crate) fn change_remote(
         &self,
         directory: &str,

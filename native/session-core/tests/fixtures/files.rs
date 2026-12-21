@@ -6,7 +6,7 @@ use russh_sftp::protocol::{
 use session_core::{
     Input, PaneSession, PaneStatus,
     sftp::{
-        ChangeState, ChangeTask, ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask,
+        ChangeState, ChangeTask, Entry, ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask,
         UploadState, UploadTask,
     },
 };
@@ -54,6 +54,7 @@ pub(super) struct Remote {
     files: Mutex<HashMap<String, Vec<u8>>>,
     folders: Mutex<HashSet<String>>,
     sent_changes: AtomicUsize,
+    delete_requests: Mutex<Vec<(bool, String)>>,
     list: Barrier,
     read: Barrier,
     open_download: Barrier,
@@ -192,6 +193,25 @@ impl russh_sftp::server::Handler for Backend {
             self.remote.list.pause().await;
         }
         self.listed = true;
+        if handle == "/delete" {
+            let mut paths = {
+                let files = self.remote.files.lock().unwrap();
+                files.keys().cloned().collect::<Vec<_>>()
+            };
+            paths.extend(self.remote.folders.lock().unwrap().iter().cloned());
+            paths.extend(["/delete/link".into(), "/delete/socket".into()]);
+            let files = paths
+                .into_iter()
+                .filter_map(|path| {
+                    let leaf = path.strip_prefix("/delete/")?;
+                    if leaf.contains('/') {
+                        return None;
+                    }
+                    Some(File::new(leaf.to_owned(), self.remote.attrs(&path).ok()?))
+                })
+                .collect();
+            return Ok(Name { id, files });
+        }
         let entry = |name, mode| {
             File::new(
                 name,
@@ -430,7 +450,19 @@ impl russh_sftp::server::Handler for Backend {
     }
 
     async fn remove(&mut self, id: u32, name: String) -> Result<Status, Self::Error> {
-        assert!(name.contains("/.nexaterm-") && name.ends_with(".part"));
+        if !name.contains("/.nexaterm-") {
+            assert!(name.starts_with("/delete/"), "unexpected delete: {name}");
+            self.remote
+                .delete_requests
+                .lock()
+                .unwrap()
+                .push((false, name.clone()));
+            if !self.remote.attrs(&name)?.file_type().is_file() {
+                return Err(StatusCode::Failure);
+            }
+        } else {
+            assert!(name.ends_with(".part"));
+        }
         self.remote
             .files
             .lock()
@@ -438,6 +470,36 @@ impl russh_sftp::server::Handler for Backend {
             .remove(&name)
             .ok_or(StatusCode::NoSuchFile)?;
         self.remote.permissions.lock().unwrap().remove(&name);
+        if name == "/delete/drop-reply" {
+            self.remote.publish.pause().await;
+        }
+        Ok(success(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        assert!(path.starts_with("/delete/"), "unexpected rmdir: {path}");
+        self.remote
+            .delete_requests
+            .lock()
+            .unwrap()
+            .push((true, path.clone()));
+        let prefix = format!("{path}/");
+        let mut folders = self.remote.folders.lock().unwrap();
+        if !folders.contains(&path)
+            || folders
+                .iter()
+                .any(|candidate| candidate.starts_with(&prefix))
+            || self
+                .remote
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|candidate| candidate.starts_with(&prefix))
+        {
+            return Err(StatusCode::Failure);
+        }
+        folders.remove(&path);
         Ok(success(id))
     }
 }
@@ -1255,4 +1317,177 @@ async fn replaced_but_lost_ack_reports_unknown_without_resubmitting() {
     let files = remote.files.lock().unwrap();
     assert_eq!(files[path], b"submitted");
     assert_eq!(files.len(), 1);
+}
+
+async fn delete_listing(pane: &PaneSession) -> Listing {
+    listing(pane.list("/delete").unwrap()).await.unwrap()
+}
+
+fn by_name<'a>(listing: &'a Listing, name: &str) -> &'a Entry {
+    listing
+        .entries
+        .iter()
+        .find(|entry| entry.name == name)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn delete_dispatches_only_the_confirmed_file_or_empty_directory() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .put("/delete/ 资料\u{200B} 文件 ", b"selected");
+    fixture.remote.put("/delete/keep", b"keep me");
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/delete/empty".into());
+    let listed = delete_listing(&pane).await;
+    let file = by_name(&listed, " 资料\u{200B} 文件 ");
+    let empty = by_name(&listed, "empty");
+    assert!(fixture.remote.delete_requests.lock().unwrap().is_empty());
+    assert!(file.is_regular && !file.is_dir);
+    assert!(empty.is_dir && !empty.is_regular);
+    assert_eq!(
+        changed(&pane.delete_remote(&listed.path, file).unwrap()).await,
+        ChangeState::Complete
+    );
+    assert_eq!(
+        changed(&pane.delete_remote(&listed.path, empty).unwrap()).await,
+        ChangeState::Complete
+    );
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [
+            (false, "/delete/ 资料\u{200B} 文件 ".into()),
+            (true, "/delete/empty".into()),
+        ]
+    );
+    let after = delete_listing(&pane).await;
+    assert!(
+        after
+            .entries
+            .iter()
+            .all(|entry| entry.name != " 资料\u{200B} 文件 " && entry.name != "empty")
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/keep"],
+        b"keep me"
+    );
+}
+
+#[tokio::test]
+async fn nonempty_directory_is_refused_and_its_children_are_never_touched() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/delete/nonempty".into());
+    fixture
+        .remote
+        .put("/delete/nonempty/keep", b"do not remove");
+    let listed = delete_listing(&pane).await;
+    let directory = by_name(&listed, "nonempty");
+    assert!(matches!(
+        changed(&pane.delete_remote(&listed.path, directory).unwrap()).await,
+        ChangeState::Rejected(_)
+    ));
+    assert!(
+        fixture
+            .remote
+            .attrs("/delete/nonempty")
+            .unwrap()
+            .file_type()
+            .is_dir()
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/nonempty/keep"],
+        b"do not remove"
+    );
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [(true, "/delete/nonempty".into())]
+    );
+}
+
+#[tokio::test]
+async fn delete_rejects_unconfirmed_paths_links_special_and_changed_entries_before_sending() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/delete/listed", b"before");
+    let listed = delete_listing(&pane).await;
+    for name in ["link", "socket"] {
+        let entry = by_name(&listed, name);
+        assert!(!entry.allows_delete());
+        assert!(pane.delete_remote("/delete", entry).is_err());
+        // Even a stale/custom UI snapshot that calls this a regular file is rechecked.
+        let mut claimed_file = entry.clone();
+        claimed_file.is_regular = true;
+        assert!(matches!(
+            changed(&pane.delete_remote("/delete", &claimed_file).unwrap()).await,
+            ChangeState::Rejected(_)
+        ));
+    }
+    let mut forged = by_name(&listed, "listed").clone();
+    forged.path = "/another/listed".into();
+    assert!(pane.delete_remote("/delete", &forged).is_err());
+    forged.path = "/delete/nonmatching\u{202e}".into();
+    assert!(pane.delete_remote("/delete", &forged).is_err());
+    fixture.remote.put("/delete/listed", b"changed length");
+    assert!(matches!(
+        changed(
+            &pane
+                .delete_remote("/delete", by_name(&listed, "listed"))
+                .unwrap()
+        )
+        .await,
+        ChangeState::Rejected(_)
+    ));
+    assert!(fixture.remote.delete_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/listed"],
+        b"changed length"
+    );
+}
+
+#[tokio::test]
+async fn lost_delete_reply_is_unknown_and_reconnect_does_not_replay_or_send_queued_delete() {
+    let (mut fixture, mut pane) = start(2).await;
+    fixture
+        .remote
+        .put("/delete/drop-reply", b"deleted before reply");
+    fixture.remote.put("/delete/queued", b"not sent");
+    let listed = delete_listing(&pane).await;
+    let first = pane
+        .delete_remote("/delete", by_name(&listed, "drop-reply"))
+        .unwrap();
+    fixture.remote.publish.wait().await;
+    assert_eq!(first.state(), ChangeState::Publishing);
+    let queued = pane
+        .delete_remote("/delete", by_name(&listed, "queued"))
+        .unwrap();
+    assert!(pane.disconnect());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(changed(&first).await, ChangeState::Unknown);
+    assert_eq!(changed(&queued).await, ChangeState::Cancelled);
+    fixture.remote.publish.release();
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    let current = delete_listing(&pane).await;
+    assert!(
+        current
+            .entries
+            .iter()
+            .all(|entry| entry.name != "drop-reply")
+    );
+    assert!(by_name(&current, "queued").is_regular);
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [(false, "/delete/drop-reply".into())]
+    );
 }
