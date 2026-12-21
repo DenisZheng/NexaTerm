@@ -255,6 +255,15 @@ impl SshView {
         self.session.download_tree(remote, local)
     }
 
+    pub(crate) fn download_batch(
+        &self,
+        directory: &str,
+        entries: &[session_core::sftp::Entry],
+        parent: &std::path::Path,
+    ) -> Result<Vec<session_core::sftp::UploadTask>, String> {
+        self.session.download_batch(directory, entries, parent)
+    }
+
     fn open_history(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_generation() != Some(generation) || self.history_loading {
             return;

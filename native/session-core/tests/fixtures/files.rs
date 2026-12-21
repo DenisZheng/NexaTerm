@@ -604,6 +604,55 @@ async fn finished(task: &UploadTask) -> UploadState {
 }
 
 #[tokio::test]
+async fn batch_download_preserves_order_and_continues_after_per_file_conflict() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/batch".into());
+    fixture.remote.put("/trees/batch/first", [1, 2, 3]);
+    fixture.remote.put("/trees/batch/existing", b"do not use");
+    fixture.remote.put("/trees/batch/末 尾.bin", [4, 0, 255]);
+    let listing = listing(pane.list("/trees/batch").unwrap()).await.unwrap();
+    let chosen: Vec<_> = ["first", "existing", "末 尾.bin"]
+        .into_iter()
+        .map(|name| {
+            listing
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let destination = tempfile::tempdir().unwrap();
+    let marker = destination.path().join("existing");
+    std::fs::write(&marker, b"sentinel").unwrap();
+    let tasks = pane
+        .download_batch(&listing.path, &chosen, destination.path())
+        .unwrap();
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(finished(&tasks[0]).await, UploadState::Complete);
+    assert!(
+        matches!(finished(&tasks[1]).await, UploadState::Failed(reason) if reason.contains("未覆盖"))
+    );
+    assert_eq!(finished(&tasks[2]).await, UploadState::Complete);
+    assert_eq!(
+        std::fs::read(destination.path().join("first")).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(std::fs::read(marker).unwrap(), b"sentinel");
+    assert_eq!(
+        std::fs::read(destination.path().join("末 尾.bin")).unwrap(),
+        [4, 0, 255]
+    );
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 3);
+    assert_eq!(fixture.remote.opened_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn bounded_tree_download_preserves_topology_and_bytes() {
     let (fixture, pane) = start(1).await;
     fixture.remote.folders.lock().unwrap().extend(

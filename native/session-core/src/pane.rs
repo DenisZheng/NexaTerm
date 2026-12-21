@@ -180,6 +180,16 @@ impl PaneSession {
         self.files()?.download_tree(remote, local)
     }
 
+    pub fn download_batch(
+        &self,
+        directory: &str,
+        entries: &[crate::sftp::Entry],
+        local_parent: &std::path::Path,
+    ) -> Result<Vec<crate::sftp::UploadTask>, String> {
+        self.files()?
+            .download_batch(directory, entries, local_parent)
+    }
+
     /// 只从已连接的这一代窗格读取，调用方按代次校验迟到的结果。
     pub fn request_history(&self) -> Result<crate::HistoryRequest, SendError> {
         match (&self.state, &self.connection) {

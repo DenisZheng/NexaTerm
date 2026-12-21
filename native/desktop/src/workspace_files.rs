@@ -10,13 +10,15 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         input::{Input, InputState},
         menu::{ContextMenuExt, PopupMenuItem},
     },
     *,
 };
 use session_core::sftp::{
-    ChangeState, ChangeTask, Entry, ListTask, Listing, TextTask, UploadState, UploadTask,
+    ChangeState, ChangeTask, DOWNLOAD_BATCH_MAX, Entry, ListTask, Listing, TextTask, UploadState,
+    UploadTask,
 };
 
 mod delete_prompt;
@@ -27,6 +29,7 @@ use follow_policy::{FollowPolicy, FollowTarget};
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
+const MAX_TRANSFER_ROWS: usize = 128;
 const CWD_STARTUP_UI_LIMIT: Duration = Duration::from_secs(10);
 const FOLLOW_MIN_INTERVAL: Duration = Duration::from_millis(300);
 
@@ -48,6 +51,7 @@ pub(crate) struct FileState {
     cwd_error: Option<String>,
     follow: FollowPolicy,
     next_follow: Option<Instant>,
+    batch: Option<BatchSelection>,
     refresh_after: HashSet<String>,
     error: Option<String>,
     drop_notice: Option<String>,
@@ -65,6 +69,11 @@ struct FileTicket {
     context: u64,
     generation: u64,
     revision: u64,
+}
+
+struct BatchSelection {
+    ticket: FileTicket,
+    paths: HashSet<String>,
 }
 
 struct CwdProbe {
@@ -175,6 +184,7 @@ impl FileState {
             cwd_error: None,
             follow: FollowPolicy::default(),
             next_follow: None,
+            batch: None,
             refresh_after: HashSet::new(),
             error: None,
             drop_notice: None,
@@ -214,6 +224,7 @@ impl FileState {
         self.cwd_error = None;
         self.follow.reset(generation);
         self.next_follow = None;
+        self.batch = None;
         self.change_draft = None;
         self.delete_prompt = None;
         if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
@@ -367,6 +378,27 @@ impl FileState {
 
     fn matches(&self, ticket: FileTicket) -> bool {
         self.generation == Some(ticket.generation) && self.revision == ticket.revision
+    }
+
+    fn current_batch(&self, ticket: FileTicket) -> Option<&BatchSelection> {
+        self.batch
+            .as_ref()
+            .filter(|batch| batch.ticket == ticket && self.pending.is_none())
+    }
+
+    fn batch_snapshot(&self, ticket: FileTicket) -> Option<(String, Vec<Entry>)> {
+        let batch = self.current_batch(ticket)?;
+        let listing = self.listing.as_ref()?;
+        let entries: Vec<_> = listing
+            .entries
+            .iter()
+            .skip(self.page * ROWS_PER_PAGE)
+            .take(ROWS_PER_PAGE)
+            .filter(|entry| entry.is_regular && !entry.is_dir && batch.paths.contains(&entry.path))
+            .cloned()
+            .collect();
+        ((2..=DOWNLOAD_BATCH_MAX).contains(&entries.len()) && entries.len() == batch.paths.len())
+            .then(|| (listing.path.clone(), entries))
     }
 }
 
@@ -828,13 +860,13 @@ impl Workspace {
             return;
         }
         // 保留当前操作结果；过多已结束记录优先从最早记录清理。
-        while self.transfers.len() + paths.len() > 128 {
+        while self.transfers.len() + paths.len() > MAX_TRANSFER_ROWS {
             let Some(old) = self.transfers.iter().position(Transfer::finished) else {
                 break;
             };
             self.transfers.remove(old);
         }
-        if self.transfers.len() + paths.len() > 128 {
+        if self.transfers.len() + paths.len() > MAX_TRANSFER_ROWS {
             files.drop_notice = Some("上传队列已满，部分上传结束后再试。".into());
             cx.notify();
             return;
@@ -1183,6 +1215,7 @@ impl Workspace {
             })
         });
         self.choosing_download = true;
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = if let Some(chosen) = chosen_parent {
                 match chosen.await {
@@ -1201,6 +1234,7 @@ impl Workspace {
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_download = false;
+                    cx.notify();
                     let Some(pane) = this.ticket_pane(ticket, window, cx) else {
                         return;
                     };
@@ -1214,7 +1248,7 @@ impl Workspace {
                             return;
                         }
                     };
-                    if this.transfers.len() >= 128 {
+                    if this.transfers.len() >= MAX_TRANSFER_ROWS {
                         if let Some(old) = this.transfers.iter().position(Transfer::finished) {
                             this.transfers.remove(old);
                         } else {
@@ -1262,6 +1296,180 @@ impl Workspace {
         .detach();
     }
 
+    fn toggle_batch_mode(&mut self, ticket: FileTicket, window: &Window, cx: &mut Context<Self>) {
+        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        if let Some(files) = self.files.get_mut(&ticket.owner)
+            && files.listing.is_some()
+            && files.pending.is_none()
+        {
+            files.batch = if files.current_batch(ticket).is_some() {
+                None
+            } else {
+                Some(BatchSelection {
+                    ticket,
+                    paths: HashSet::new(),
+                })
+            };
+            cx.notify();
+        }
+    }
+
+    fn select_batch_file(
+        &mut self,
+        ticket: FileTicket,
+        path: &str,
+        checked: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        if let Some(files) = self.files.get_mut(&ticket.owner)
+            && files.pending.is_none()
+            && let Some(listing) = &files.listing
+            && listing
+                .entries
+                .iter()
+                .skip(files.page * ROWS_PER_PAGE)
+                .take(ROWS_PER_PAGE)
+                .any(|entry| entry.path == path && entry.is_regular && !entry.is_dir)
+            && let Some(batch) = &mut files.batch
+            && batch.ticket == ticket
+        {
+            let changed = if checked {
+                batch.paths.len() < DOWNLOAD_BATCH_MAX && batch.paths.insert(path.into())
+            } else {
+                batch.paths.remove(path)
+            };
+            if changed {
+                cx.notify();
+            }
+        }
+    }
+
+    fn choose_download_batch(
+        &mut self,
+        ticket: FileTicket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        let Some((directory, entries)) = self
+            .files
+            .get(&ticket.owner)
+            .and_then(|files| files.batch_snapshot(ticket))
+        else {
+            return;
+        };
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("为选中的普通文件选择一个本地目录".into()),
+        });
+        let executor = cx.background_executor().clone();
+        self.choosing_download = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    let parent = paths.remove(0);
+                    executor
+                        .spawn(async move {
+                            let path = parent
+                                .canonicalize()
+                                .map_err(|_| "本地目录不可用，整批未入队。")?;
+                            if !path.is_dir() {
+                                return Err("请选择文件夹，整批未入队。");
+                            }
+                            Ok(Some(path))
+                        })
+                        .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err("无法打开本地文件夹选择器，整批未入队。"),
+            };
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.choosing_download = false;
+                    cx.notify();
+                    let Some(pane) = this.ticket_pane(ticket, window, cx) else {
+                        return;
+                    };
+                    if !this
+                        .files
+                        .get(&ticket.owner)
+                        .and_then(|files| files.batch_snapshot(ticket))
+                        .is_some_and(|live| live.0 == directory && live.1 == entries)
+                    {
+                        return;
+                    }
+                    let parent = match result {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return,
+                        Err(error) => {
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                                Some(error.into());
+                            return;
+                        }
+                    };
+                    let active = this
+                        .transfers
+                        .iter()
+                        .filter(|transfer| !transfer.finished())
+                        .count();
+                    if active + entries.len() > MAX_TRANSFER_ROWS {
+                        this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                            Some("传输列表空位不足，整批未入队。".into());
+                        return;
+                    }
+                    let tasks = match pane.read(cx).download_batch(&directory, &entries, &parent) {
+                        Ok(tasks) => tasks,
+                        Err(error) => {
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice = Some(error);
+                            return;
+                        }
+                    };
+                    let mut discard =
+                        (this.transfers.len() + tasks.len()).saturating_sub(MAX_TRANSFER_ROWS);
+                    this.transfers.retain(|transfer| {
+                        if discard > 0 && transfer.finished() {
+                            discard -= 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let owner_name = this.active_title().unwrap_or_default();
+                    let files = this.files.get_mut(&ticket.owner).unwrap();
+                    files.batch = None;
+                    files.drop_notice = None;
+                    for (entry, task) in entries.into_iter().zip(tasks) {
+                        let id = this.next_transfer;
+                        this.next_transfer += 1;
+                        this.transfers.push(Transfer {
+                            owner: ticket.owner,
+                            generation: ticket.generation,
+                            id,
+                            directory: entry.path,
+                            download: true,
+                            owner_name: owner_name.clone(),
+                            local_name: entry.name,
+                            task,
+                            state: UploadState::Queued,
+                        });
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     fn insert_file_path(
         &mut self,
         ticket: FileTicket,
@@ -1293,6 +1501,12 @@ impl Workspace {
         let can_download = entry.is_dir || entry.is_regular;
         let delete_entry = entry.clone();
         let can_delete = entry.allows_delete();
+        let selection_path = entry.path.clone();
+        let batch = self
+            .files
+            .get(&ticket.owner)
+            .and_then(|files| files.current_batch(ticket));
+        let checked = batch.is_some_and(|batch| batch.paths.contains(&selection_path));
         let change_blocked = self
             .files
             .get(&ticket.owner)
@@ -1311,6 +1525,25 @@ impl Workspace {
             .gap_1()
             .px_1()
             .hover(|row| row.bg(style))
+            .when(batch.is_some() && entry.is_regular && !is_dir, |row| {
+                row.child(
+                    Checkbox::new(("native-file-batch-check", index))
+                        .small()
+                        .accessibility_label(format!(
+                            "选择 {} 下载",
+                            delete_path_label(&entry.name)
+                        ))
+                        .checked(checked)
+                        .disabled(
+                            self.choosing_download
+                                || (!checked
+                                    && batch.is_some_and(|b| b.paths.len() >= DOWNLOAD_BATCH_MAX)),
+                        )
+                        .on_change(cx.listener(move |this, checked, window, cx| {
+                            this.select_batch_file(ticket, &selection_path, *checked, window, cx);
+                        })),
+                )
+            })
             .when(is_dir, |row| {
                 row.cursor_pointer()
                     .drag_over::<ExternalPaths>(move |row, _, _, _| row.bg(style))
@@ -1669,7 +1902,38 @@ impl Workspace {
                     }));
                 let page = files.page;
                 let total_pages = page_count(listing.entries.len());
+                let batch = files.current_batch(ticket);
                 frame = frame
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("files-batch-mode")
+                                    .label(if batch.is_none() {
+                                        "多选下载"
+                                    } else {
+                                        "退出多选"
+                                    })
+                                    .xsmall()
+                                    .disabled(files.pending.is_some() || self.choosing_download)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_batch_mode(ticket, window, cx);
+                                    })),
+                            )
+                            .when_some(batch, |row, batch| {
+                                row.child(
+                                    Button::new("files-batch-download")
+                                        .label(format!("下载所选 ({})", batch.paths.len()))
+                                        .xsmall()
+                                        .disabled(self.choosing_download || batch.paths.len() < 2)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.choose_download_batch(ticket, window, cx);
+                                        })),
+                                )
+                            }),
+                    )
                     .when(total_pages > 1, |frame| {
                         frame.child(
                             div()
