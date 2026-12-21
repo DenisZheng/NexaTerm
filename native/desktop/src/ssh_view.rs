@@ -185,6 +185,15 @@ impl SshView {
         (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
     }
 
+    pub(crate) fn change_remote(
+        &self,
+        directory: &str,
+        source: Option<&str>,
+        name: &str,
+    ) -> Result<session_core::sftp::ChangeTask, String> {
+        self.session.change_remote(directory, source, name)
+    }
+
     pub(crate) fn list_files(&self, path: &str) -> Result<session_core::sftp::ListTask, String> {
         self.session.list(path)
     }

@@ -20,7 +20,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod change;
 mod download;
+use change::Change;
+pub use change::{ChangeState, ChangeTask};
 use download::Download;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -233,11 +236,16 @@ struct Upload {
     stop: CancellationToken,
 }
 
+enum WriteJob {
+    Upload(Upload),
+    Change(Change),
+}
+
 pub(crate) struct Client {
     owner: Arc<()>,
     lists: mpsc::Sender<ReadRequest<Listing>>,
     texts: mpsc::Sender<ReadRequest<TextImage>>,
-    uploads: mpsc::Sender<Upload>,
+    writes: mpsc::Sender<WriteJob>,
     downloads: mpsc::Sender<Download>,
     stop: CancellationToken,
 }
@@ -245,7 +253,7 @@ pub(crate) struct Client {
 pub(crate) struct Worker {
     lists: mpsc::Receiver<ReadRequest<Listing>>,
     texts: mpsc::Receiver<ReadRequest<TextImage>>,
-    uploads: mpsc::Receiver<Upload>,
+    writes: mpsc::Receiver<WriteJob>,
     downloads: mpsc::Receiver<Download>,
     pub stop: CancellationToken,
 }
@@ -253,7 +261,7 @@ pub(crate) struct Worker {
 pub(crate) fn pair() -> (Client, Worker) {
     let (list_tx, lists) = mpsc::channel(8);
     let (text_tx, texts) = mpsc::channel(2);
-    let (upload_tx, uploads) = mpsc::channel(32);
+    let (write_tx, writes) = mpsc::channel(32);
     let (download_tx, downloads) = mpsc::channel(32);
     let stop = CancellationToken::new();
     (
@@ -261,14 +269,14 @@ pub(crate) fn pair() -> (Client, Worker) {
             owner: Arc::new(()),
             lists: list_tx,
             texts: text_tx,
-            uploads: upload_tx,
+            writes: write_tx,
             downloads: download_tx,
             stop: stop.clone(),
         },
         Worker {
             lists,
             texts,
-            uploads,
+            writes,
             downloads,
             stop,
         },
@@ -373,6 +381,14 @@ impl Client {
         )
     }
 
+    pub fn change(&self, directory: &str, source: Option<&str>, name: &str) -> Reply<ChangeTask> {
+        let (job, task) = Change::new(directory, source, name, self.stop.child_token())?;
+        self.writes
+            .try_send(WriteJob::Change(job))
+            .map_err(|_| "远端写入队列已满或连接已结束。")?;
+        Ok(task)
+    }
+
     fn enqueue(
         &self,
         source: UploadSource,
@@ -382,15 +398,15 @@ impl Client {
     ) -> Result<UploadTask, String> {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
-        self.uploads
-            .try_send(Upload {
+        self.writes
+            .try_send(WriteJob::Upload(Upload {
                 source,
                 directory: directory.into(),
                 destination,
                 replacement,
                 state,
                 stop: stop.clone(),
-            })
+            }))
             .map_err(|_| "上传队列已满或连接已结束。")?;
         Ok(UploadTask {
             state: events,
@@ -411,22 +427,27 @@ impl Worker {
         let Self {
             lists,
             texts,
-            mut uploads,
+            mut writes,
             mut downloads,
             stop,
         } = self;
         let list_loop = read_loop(ssh, &stop, lists, read_directory, "读取目录超时，请重试。");
         let text_loop = read_loop(ssh, &stop, texts, read_text, "读取文本超时，请重试。");
-        let upload_loop = async {
+        let write_loop = async {
             loop {
                 let Some(job) = (tokio::select! {
                     _ = stop.cancelled() => None,
-                    request = uploads.recv() => request,
+                    request = writes.recv() => request,
                 }) else {
                     break;
                 };
-                let result = job.run(ssh).await;
-                job.state.send_replace(result);
+                match job {
+                    WriteJob::Upload(job) => {
+                        let result = job.run(ssh).await;
+                        job.state.send_replace(result);
+                    }
+                    WriteJob::Change(job) => job.run(ssh).await,
+                }
             }
         };
         let download_loop = async {
@@ -442,7 +463,7 @@ impl Worker {
                 job.state.send_replace(result);
             }
         };
-        tokio::join!(list_loop, text_loop, upload_loop, download_loop);
+        tokio::join!(list_loop, text_loop, write_loop, download_loop);
     }
 }
 

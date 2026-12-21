@@ -13,7 +13,9 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::sftp::{Entry, ListTask, Listing, TextTask, UploadState, UploadTask};
+use session_core::sftp::{
+    ChangeState, ChangeTask, Entry, ListTask, Listing, TextTask, UploadState, UploadTask,
+};
 
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
@@ -35,14 +37,51 @@ pub(crate) struct FileState {
     error: Option<String>,
     drop_notice: Option<String>,
     editor_notice: Option<String>,
+    change_draft: Option<ChangeDraft>,
+    change: Option<PendingChange>,
+    change_notice: Option<ChangeNotice>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FileTicket {
     owner: EntityId,
     context: u64,
     generation: u64,
     revision: u64,
+}
+
+struct ChangeDraft {
+    ticket: FileTicket,
+    directory: String,
+    source: Option<String>,
+    input: Entity<InputState>,
+}
+
+struct PendingChange {
+    directory: String,
+    task: ChangeTask,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteChangeBarrier {
+    Pending,
+    Unknown,
+}
+
+enum ChangeNotice {
+    Message(String),
+    Unknown(String),
+}
+
+impl ChangeNotice {
+    fn text(&self) -> String {
+        match self {
+            Self::Message(message) => message.clone(),
+            Self::Unknown(directory) => {
+                format!("先前未收到远端操作确认，请刷新 {directory} 核对；不会自动重试。")
+            }
+        }
+    }
 }
 
 pub(crate) struct PendingEditor {
@@ -65,11 +104,44 @@ impl FileState {
             error: None,
             drop_notice: None,
             editor_notice: None,
+            change_draft: None,
+            change: None,
+            change_notice: None,
+        }
+    }
+
+    pub(crate) fn remote_change_barrier(&self) -> Option<RemoteChangeBarrier> {
+        // Keep guarding even a terminal task until poll_files has recorded its
+        // outcome; auto-close must not race ahead and drop an unknown result.
+        if self.change.is_some() {
+            Some(RemoteChangeBarrier::Pending)
+        } else if matches!(self.change_notice, Some(ChangeNotice::Unknown(_))) {
+            Some(RemoteChangeBarrier::Unknown)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn acknowledge_remote_change(&mut self) {
+        if self.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown) {
+            self.change_notice = None;
         }
     }
 
     fn reset(&mut self, generation: Option<u64>) {
         self.generation = generation;
+        self.change_draft = None;
+        if !matches!(self.change_notice, Some(ChangeNotice::Unknown(_))) {
+            self.change_notice = None;
+        }
+        if let Some(change) = self.change.take()
+            && matches!(
+                change.task.state(),
+                ChangeState::Publishing | ChangeState::Unknown
+            )
+        {
+            self.change_notice = Some(ChangeNotice::Unknown(change.directory.clone()));
+        }
         self.revision += 1;
         self.pending = None;
         self.refresh_after.clear();
@@ -81,6 +153,7 @@ impl FileState {
     }
 
     fn request(&mut self, work: Result<ListTask, String>) {
+        self.change_draft = None;
         self.revision += 1;
         self.error = None;
         self.pending = None;
@@ -203,6 +276,25 @@ impl Workspace {
                 changed = true;
             }
             changed |= files.poll();
+            if let Some(change) = &files.change {
+                let outcome = match change.task.state() {
+                    ChangeState::Queued | ChangeState::Publishing => None,
+                    ChangeState::Complete => {
+                        files.refresh_after.insert(change.directory.clone());
+                        Some(ChangeNotice::Message("远端操作完成。".into()))
+                    }
+                    ChangeState::Cancelled => {
+                        Some(ChangeNotice::Message("远端操作已取消。".into()))
+                    }
+                    ChangeState::Rejected(error) => Some(ChangeNotice::Message(error)),
+                    ChangeState::Unknown => Some(ChangeNotice::Unknown(change.directory.clone())),
+                };
+                if let Some(notice) = outcome {
+                    files.change = None;
+                    files.change_notice = Some(notice);
+                    changed = true;
+                }
+            }
         }
         for transfer in &mut self.transfers {
             let state = transfer.task.state();
@@ -472,6 +564,138 @@ impl Workspace {
         cx.notify();
     }
 
+    fn start_change(
+        &mut self,
+        ticket: FileTicket,
+        source: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        if files.pending.is_some() || files.remote_change_barrier().is_some() {
+            return;
+        }
+        let Some(listing) = &files.listing else {
+            return;
+        };
+        if source
+            .as_ref()
+            .is_some_and(|name| !listing.entries.iter().any(|entry| &entry.name == name))
+        {
+            return;
+        }
+        let initial = source.clone().unwrap_or_default();
+        files.change_draft = Some(ChangeDraft {
+            ticket,
+            directory: listing.path.clone(),
+            source,
+            input: cx.new(|cx| InputState::new(window, cx).default_value(initial)),
+        });
+        files.change_notice = None;
+        cx.notify();
+    }
+
+    fn submit_change(
+        &mut self,
+        ticket: FileTicket,
+        identity: EntityId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        let Some(draft) = &files.change_draft else {
+            return;
+        };
+        if draft.ticket != ticket
+            || draft.input.entity_id() != identity
+            || files.pending.is_some()
+            || files.remote_change_barrier().is_some()
+        {
+            return;
+        }
+        let name = draft.input.read(cx).value();
+        match pane
+            .read(cx)
+            .change_remote(&draft.directory, draft.source.as_deref(), &name)
+        {
+            Ok(task) => {
+                files.change = Some(PendingChange {
+                    directory: draft.directory.clone(),
+                    task,
+                });
+                files.change_draft = None;
+                files.change_notice = None;
+            }
+            Err(error) => files.change_notice = Some(ChangeNotice::Message(error)),
+        }
+        cx.notify();
+    }
+
+    fn render_change(
+        &self,
+        ticket: FileTicket,
+        files: &FileState,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let draft = files
+            .change_draft
+            .as_ref()
+            .filter(|draft| draft.ticket == ticket)?;
+        let identity = draft.input.entity_id();
+        let label = match &draft.source {
+            Some(name) => format!("重命名：{name}"),
+            None => "新建文件夹".into(),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().truncate().child(label))
+                .child(Input::new(&draft.input).small())
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("remote-confirm-change")
+                                .label("确定")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.submit_change(ticket, identity, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-cancel-change")
+                                .label("取消")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(files) = this.files.get_mut(&ticket.owner)
+                                        && files.change_draft.as_ref().is_some_and(|draft| {
+                                            draft.ticket == ticket
+                                                && draft.input.entity_id() == identity
+                                        })
+                                    {
+                                        files.change_draft = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn choose_download(
         &mut self,
         ticket: FileTicket,
@@ -582,6 +806,10 @@ impl Workspace {
         let menu_name = entry.name.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
+        let change_blocked = self
+            .files
+            .get(&ticket.owner)
+            .is_none_or(|files| files.remote_change_barrier().is_some());
         let terminal_visible = self.shown_editor.is_none();
         let style = cx.theme().muted;
         div()
@@ -614,6 +842,8 @@ impl Workspace {
                 let download_owner = owner.clone();
                 let download_path = menu_path.clone();
                 let download_name = menu_name.clone();
+                let rename_name = menu_name.clone();
+                let rename_owner = owner.clone();
                 let edit_owner = owner.clone();
                 let edit_path = menu_path.clone();
                 let copy_owner = owner.clone();
@@ -639,6 +869,15 @@ impl Workspace {
                         });
                     },
                 ))
+                .item(
+                    PopupMenuItem::new("重命名…")
+                        .disabled(change_blocked)
+                        .on_click(move |_, window, cx| {
+                            let _ = rename_owner.update(cx, |this, cx| {
+                                this.start_change(ticket, Some(rename_name.clone()), window, cx)
+                            });
+                        }),
+                )
                 .item(
                     PopupMenuItem::new("编辑 UTF-8 文本…")
                         .disabled(is_dir)
@@ -826,6 +1065,41 @@ impl Workspace {
                             }),
                         )),
                 )
+                .child(
+                    Button::new("remote-new-folder")
+                        .label("新建文件夹…")
+                        .xsmall()
+                        .disabled(
+                            path.is_none()
+                                || files.pending.is_some()
+                                || files.remote_change_barrier().is_some(),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_change(ticket, None, window, cx)
+                        })),
+                )
+                .children(self.render_change(ticket, files, cx))
+                .when(
+                    files.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown),
+                    |frame| {
+                        frame.child(
+                            Button::new("remote-acknowledge-change")
+                                .label("已知悉结果未确认")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.ticket_pane(ticket, window, cx).is_some()
+                                        && let Some(files) = this.files.get_mut(&ticket.owner)
+                                    {
+                                        files.acknowledge_remote_change();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    },
+                )
+                .when(files.change.is_some(), |frame| {
+                    frame.child(div().text_xs().child("正在处理远端操作…"))
+                })
                 .children(path.map(|path| div().truncate().text_xs().py_1().child(path.to_owned())))
                 .children(
                     files
@@ -834,6 +1108,7 @@ impl Workspace {
                         .chain(files.drop_notice.iter())
                         .chain(files.editor_notice.iter())
                         .cloned()
+                        .chain(files.change_notice.iter().map(ChangeNotice::text))
                         .map(|error| div().text_xs().child(error)),
                 );
             if files.pending.is_some() {
@@ -921,7 +1196,16 @@ impl Workspace {
             }
             frame
         } else {
-            frame.child(div().text_sm().child("连接 SSH 后可查看远程文件。"))
+            let unknown = self
+                .active_pane()
+                .and_then(|pane| self.files.get(&pane.entity_id()))
+                .and_then(|files| match &files.change_notice {
+                    Some(notice @ ChangeNotice::Unknown(_)) => Some(notice.text()),
+                    _ => None,
+                });
+            frame
+                .child(div().text_sm().child("连接 SSH 后可查看远程文件。"))
+                .children(unknown.map(|notice| div().text_xs().child(notice)))
         };
         let open_editor = self.active_pane().map(Entity::entity_id).filter(|owner| {
             self.documents.contains_key(owner) && self.shown_editor != Some(*owner)

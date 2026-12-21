@@ -5,10 +5,13 @@ use russh_sftp::protocol::{
 };
 use session_core::{
     Input, PaneSession, PaneStatus,
-    sftp::{ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask, UploadState, UploadTask},
+    sftp::{
+        ChangeState, ChangeTask, ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask,
+        UploadState, UploadTask,
+    },
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -49,6 +52,8 @@ pub(super) struct Remote {
     permissions: Mutex<HashMap<String, u32>>,
     replacements: AtomicUsize,
     files: Mutex<HashMap<String, Vec<u8>>>,
+    folders: Mutex<HashSet<String>>,
+    sent_changes: AtomicUsize,
     list: Barrier,
     read: Barrier,
     open_download: Barrier,
@@ -71,6 +76,8 @@ impl Remote {
     fn attrs(&self, path: &str) -> Result<FileAttributes, StatusCode> {
         let (mode, size) = if path.ends_with("/link") {
             (0o120777, None)
+        } else if self.folders.lock().unwrap().contains(path) {
+            (0o040755, None)
         } else if matches!(path, "/owned" | "/pause" | "/drop-replace") {
             (0o040700, None)
         } else if path.ends_with("/dir") || path == "/public-read" {
@@ -322,20 +329,53 @@ impl russh_sftp::server::Handler for Backend {
         Ok(success(id))
     }
 
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        self.remote.sent_changes.fetch_add(1, Ordering::SeqCst);
+        assert!(attrs.permissions.is_none());
+        if path.starts_with("/delayed/") {
+            self.remote.publish.pause().await;
+        }
+        if self.remote.attrs(&path).is_ok() {
+            return Err(StatusCode::Failure);
+        }
+        self.remote.folders.lock().unwrap().insert(path);
+        Ok(success(id))
+    }
+
     async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, Self::Error> {
+        if !old.contains("/.nexaterm-") {
+            self.remote.sent_changes.fetch_add(1, Ordering::SeqCst);
+        }
         if new.starts_with("/delayed/") {
             self.remote.publish.pause().await;
         }
-        let mut files = self.remote.files.lock().unwrap();
-        if files.contains_key(&new) {
+        if self.remote.attrs(&new).is_ok() {
             return Err(StatusCode::Failure);
         }
-        let data = files.remove(&old).unwrap();
-        let mut permissions = self.remote.permissions.lock().unwrap();
-        if let Some(mode) = permissions.remove(&old) {
-            permissions.insert(new.clone(), mode);
+        {
+            let mut folders = self.remote.folders.lock().unwrap();
+            if folders.remove(&old) {
+                folders.insert(new);
+                return Ok(success(id));
+            }
         }
-        files.insert(new, data);
+        {
+            let mut files = self.remote.files.lock().unwrap();
+            let data = files.remove(&old).ok_or(StatusCode::NoSuchFile)?;
+            let mut permissions = self.remote.permissions.lock().unwrap();
+            if let Some(mode) = permissions.remove(&old) {
+                permissions.insert(new.clone(), mode);
+            }
+            files.insert(new.clone(), data);
+        }
+        if new == "/unknown/applied" {
+            self.remote.publish.pause().await;
+        }
         Ok(success(id))
     }
 
@@ -462,6 +502,150 @@ async fn read_result(mut task: TextTask) -> Result<String, String> {
     })
     .await
     .unwrap()
+}
+
+async fn changed(task: &ChangeTask) -> ChangeState {
+    timeout(LIMIT, async {
+        loop {
+            let state = task.state();
+            if !matches!(state, ChangeState::Queued | ChangeState::Publishing) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn new_directory_and_file_or_folder_rename_use_same_directory_without_posix_extension() {
+    let (fixture, pane) = start(1).await;
+    assert_eq!(
+        changed(&pane.change_remote("/", None, "资料 A").unwrap()).await,
+        ChangeState::Complete
+    );
+    assert!(
+        fixture
+            .remote
+            .attrs("/资料 A")
+            .unwrap()
+            .file_type()
+            .is_dir()
+    );
+    assert_eq!(
+        changed(&pane.change_remote("/", Some("资料 A"), "资料 B").unwrap()).await,
+        ChangeState::Complete
+    );
+    assert!(fixture.remote.attrs("/资料 A").is_err());
+    assert!(
+        fixture
+            .remote
+            .attrs("/资料 B")
+            .unwrap()
+            .file_type()
+            .is_dir()
+    );
+    fixture.remote.put("/test/from", b"content");
+    assert_eq!(
+        changed(&pane.change_remote("/test", Some("from"), "to").unwrap()).await,
+        ChangeState::Complete
+    );
+    assert!(
+        !fixture
+            .remote
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/test/from")
+    );
+    assert_eq!(fixture.remote.files.lock().unwrap()["/test/to"], b"content");
+    assert_eq!(fixture.remote.sent_changes.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.remote.replacements.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn remote_change_rejects_bad_paths_existing_links_and_unverifiable_destinations() {
+    let (fixture, pane) = start(1).await;
+    for name in [
+        "", ".", "..", "a/b", "a\\b", "a
+", "bad�",
+    ] {
+        assert!(pane.change_remote("/", None, name).is_err());
+    }
+    assert!(pane.change_remote("relative", None, "new").is_err());
+    assert!(pane.change_remote("/test", Some("same"), "same").is_err());
+    assert!(pane.change_remote("/test", Some("../out"), "new").is_err());
+    fixture.remote.put("/from", b"old");
+    fixture.remote.put("/existing", b"existing");
+    for (directory, source, name) in [
+        ("/moved", None, "a"),
+        ("/", None, "existing"),
+        ("/", None, "link"),
+        ("/", Some("from"), "link"),
+        ("/", Some("link"), "a"),
+        ("/denied", None, "absent"),
+    ] {
+        let outcome = changed(&pane.change_remote(directory, source, name).unwrap()).await;
+        assert!(matches!(outcome, ChangeState::Rejected(_)), "{outcome:?}");
+    }
+    assert_eq!(fixture.remote.sent_changes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.remote.files.lock().unwrap()["/from"], b"old");
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/existing"],
+        b"existing"
+    );
+}
+
+#[tokio::test]
+async fn standard_rename_and_mkdir_never_overwrite_destinations_that_appear_after_preflight() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/delayed/from", b"source");
+    for (source, target) in [(None, "new-folder"), (Some("from"), "new-file")] {
+        let job = pane.change_remote("/delayed", source, target).unwrap();
+        fixture.remote.publish.wait().await;
+        assert_eq!(job.state(), ChangeState::Publishing);
+        let path = format!("/delayed/{target}");
+        fixture.remote.put(&path, b"racing destination");
+        fixture.remote.publish.release();
+        assert!(matches!(changed(&job).await, ChangeState::Rejected(_)));
+        assert_eq!(
+            fixture.remote.files.lock().unwrap()[&path],
+            b"racing destination"
+        );
+    }
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delayed/from"],
+        b"source"
+    );
+    assert_eq!(fixture.remote.replacements.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn reconnect_keeps_an_unacknowledged_published_change_unknown_and_cancels_the_queue() {
+    let (mut fixture, mut pane) = start(2).await;
+    fixture.remote.put("/unknown/from", b"committed");
+    let sent = pane
+        .change_remote("/unknown", Some("from"), "applied")
+        .unwrap();
+    fixture.remote.publish.wait().await;
+    assert_eq!(sent.state(), ChangeState::Publishing);
+    let queued = pane.change_remote("/unknown", None, "not-sent").unwrap();
+    assert!(pane.disconnect());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(changed(&sent).await, ChangeState::Unknown);
+    assert_eq!(changed(&queued).await, ChangeState::Cancelled);
+    fixture.remote.publish.release();
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/unknown/applied"],
+        b"committed"
+    );
+    assert!(fixture.remote.attrs("/unknown/not-sent").is_err());
+    assert_eq!(fixture.remote.sent_changes.load(Ordering::SeqCst), 1);
 }
 
 fn no_download_temp(fixture: &Fixture) -> bool {

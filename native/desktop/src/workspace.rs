@@ -15,7 +15,7 @@ use crate::{
     split_view::SplitView,
     ssh_view::{Launch, SshView},
     workspace_editor::Document,
-    workspace_files::{FileState, PendingEditor, Transfer},
+    workspace_files::{FileState, PendingEditor, RemoteChangeBarrier, Transfer},
     workspace_profiles::Profiles,
 };
 
@@ -43,6 +43,13 @@ enum Close {
     Tab(EntityId),
     Editor(EntityId),
     Window,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseBlock {
+    EditorSave,
+    RemotePending,
+    RemoteUnknown,
 }
 
 struct Tab {
@@ -332,7 +339,7 @@ impl Workspace {
         }
     }
 
-    fn close_state(&self, target: Close, cx: &App) -> (bool, bool, bool) {
+    fn close_state(&self, target: Close, cx: &App) -> (Option<CloseBlock>, bool, bool) {
         let owners = self.close_owners(target);
         let mut saving = false;
         let mut dirty = false;
@@ -345,21 +352,34 @@ impl Workspace {
                 .transfers
                 .iter()
                 .any(|t| owners.contains(&t.owner) && !t.finished());
-        (saving, dirty, uploads)
+        let mut blocked = saving.then_some(CloseBlock::EditorSave);
+        if blocked.is_none() && !matches!(target, Close::Editor(_)) {
+            for files in owners.iter().filter_map(|owner| self.files.get(owner)) {
+                match files.remote_change_barrier() {
+                    Some(RemoteChangeBarrier::Pending) => {
+                        blocked = Some(CloseBlock::RemotePending);
+                        break;
+                    }
+                    Some(RemoteChangeBarrier::Unknown) => blocked = Some(CloseBlock::RemoteUnknown),
+                    None => {}
+                }
+            }
+        }
+        (blocked, dirty, uploads)
     }
 
     fn guard_close(&mut self, target: Close, cx: &mut Context<Self>) -> bool {
         if self.closing.is_some() {
             return false;
         }
-        let (saving, dirty, uploads) = self.close_state(target, cx);
-        self.close_notice = saving.then_some(target);
-        if !saving && (dirty || uploads) {
+        let (blocked, dirty, uploads) = self.close_state(target, cx);
+        self.close_notice = blocked.map(|_| target);
+        if blocked.is_none() && (dirty || uploads) {
             self.closing = Some(target);
             self.files_context += 1;
         }
         cx.notify();
-        !(saving || dirty || uploads)
+        !(blocked.is_some() || dirty || uploads)
     }
 
     fn request_close(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
@@ -375,7 +395,7 @@ impl Workspace {
         if self.closing_wait {
             return;
         }
-        if self.close_state(target, cx).0 {
+        if self.close_state(target, cx).0.is_some() {
             self.close_notice = Some(target);
             self.closing = None;
             cx.notify();
@@ -412,7 +432,7 @@ impl Workspace {
                         if this.closing != Some(target) {
                             return true;
                         }
-                        if this.close_state(target, cx).0 {
+                        if this.close_state(target, cx).0.is_some() {
                             this.closing = None;
                             this.closing_wait = false;
                             this.close_notice = Some(target);
@@ -598,9 +618,11 @@ impl Render for Workspace {
                     )
                 })
         });
-        let saving_notice = self
-            .close_notice
-            .is_some_and(|target| self.close_state(target, cx).0);
+        let close_block = self.close_notice.and_then(|target| {
+            self.close_state(target, cx)
+                .0
+                .map(|reason| (target, reason))
+        });
         let content = self
             .shown_editor
             .and_then(|owner| self.documents.get(&owner).map(|view| (owner, view)))
@@ -665,14 +687,44 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .children(confirm)
-            .when(saving_notice, |frame| {
-                frame.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .child("等待另存为结果后再关闭，以免丢失写入状态。"),
-                )
-            })
+            .children(close_block.map(|(target, reason)| {
+                let message = match reason {
+                    CloseBlock::EditorSave => "等待另存为结果后再关闭，以免丢失写入状态。",
+                    CloseBlock::RemotePending => "正在等待远端文件操作，请等待结果后再关闭。",
+                    CloseBlock::RemoteUnknown => {
+                        "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
+                    }
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .child(message)
+                    .when(reason == CloseBlock::RemoteUnknown, |row| {
+                        row.child(
+                            Button::new("close-acknowledge-remote-change")
+                                .label("已知悉结果未确认")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.close_notice != Some(target)
+                                        || this.close_state(target, cx).0
+                                            != Some(CloseBlock::RemoteUnknown)
+                                    {
+                                        return;
+                                    }
+                                    for owner in this.close_owners(target) {
+                                        if let Some(files) = this.files.get_mut(&owner) {
+                                            files.acknowledge_remote_change();
+                                        }
+                                    }
+                                    this.close_notice = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            }))
             .child(
                 div()
                     .flex_1()

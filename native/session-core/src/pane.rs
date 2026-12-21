@@ -88,6 +88,15 @@ impl PaneSession {
     }
 
     /// 首次打开用 "."，后续使用本窗格实际列出的绝对路径。
+    pub fn change_remote(
+        &self,
+        directory: &str,
+        source: Option<&str>,
+        name: &str,
+    ) -> Result<crate::sftp::ChangeTask, String> {
+        self.files()?.change(directory, source, name)
+    }
+
     pub fn list(&self, path: &str) -> Result<crate::sftp::ListTask, String> {
         self.files()?.list(path)
     }
