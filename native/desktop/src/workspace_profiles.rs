@@ -92,6 +92,29 @@ impl Profiles {
         self.split = None;
     }
 
+    pub(crate) fn available_for_grow(&self) -> bool {
+        self.store.is_some()
+            && self.form.is_none()
+            && self.migration.is_none()
+            && !self.choosing_migration
+            && self.split.is_none()
+    }
+
+    pub(crate) fn grow_search(&self) -> &Entity<InputState> {
+        &self.search
+    }
+
+    pub(crate) fn grow_profiles(&self, cx: &App) -> Vec<&Profile> {
+        self.store
+            .as_ref()
+            .map(|store| store.search(&self.search.read(cx).value()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn current_profile(&self, label: &str) -> Option<&Profile> {
+        self.store.as_ref()?.get(label)
+    }
+
     pub(crate) fn editing(&self) -> bool {
         self.form.is_some()
     }

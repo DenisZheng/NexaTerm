@@ -37,9 +37,15 @@ impl SplitView {
 
     pub fn new([left, right]: [Target; 2], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ime = crate::ssh_view::SharedIme::default();
+        let left = cx.new(|cx| SshView::new(left, "窗格 A · ", true, ime.clone(), window, cx));
+        let right = cx.new(|cx| SshView::new(right, "窗格 B · ", false, ime, window, cx));
+        Self::from_panes(left, right)
+    }
+
+    pub(crate) fn from_panes(left: Entity<SshView>, right: Entity<SshView>) -> Self {
         Self {
-            left: cx.new(|cx| SshView::new(left, "窗格 A · ", true, ime.clone(), window, cx)),
-            right: cx.new(|cx| SshView::new(right, "窗格 B · ", false, ime, window, cx)),
+            left,
+            right,
             ratio: 0.5,
             stacked: false,
             layout_epoch: 0,

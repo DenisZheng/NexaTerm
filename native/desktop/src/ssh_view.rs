@@ -241,6 +241,15 @@ impl SshView {
         self.focus.clone()
     }
 
+    pub(crate) fn shared_ime(&self) -> SharedIme {
+        self.ime.clone()
+    }
+
+    pub(crate) fn mark_split_left(&mut self, cx: &mut Context<Self>) {
+        self.label = "窗格 A · ";
+        cx.notify();
+    }
+
     pub(crate) fn is_ssh(&self) -> bool {
         self.session.is_ssh()
     }

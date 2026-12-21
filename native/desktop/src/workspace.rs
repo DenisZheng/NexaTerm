@@ -19,6 +19,7 @@ use crate::{
     workspace_profiles::Profiles,
 };
 
+mod grow_split;
 mod serial_terminal;
 #[cfg(windows)]
 mod windows_subsystem;
@@ -26,6 +27,7 @@ mod windows_subsystem;
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     tabs: Vec<Tab>,
+    grow: Option<grow_split::GrowDraft>,
     serial: Option<serial_terminal::SerialPanel>,
     #[cfg(windows)]
     wsl: Option<windows_subsystem::WslPanel>,
@@ -105,6 +107,7 @@ impl Workspace {
         let mut this = Self {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             tabs: Vec::new(),
+            grow: None,
             serial: None,
             #[cfg(windows)]
             wsl: None,
@@ -254,27 +257,8 @@ impl Workspace {
             focus_hooks: Vec::new(),
         };
         for (pane, initial_dir) in tab.panes.iter().zip(initial_dirs) {
-            let focus = pane.read(cx).focus_handle();
-            let owner = pane.entity_id();
             tab.focus_hooks
-                .push(cx.on_focus(&focus, window, move |this, _, cx| {
-                    if this.active_tab == Some(tab_id)
-                        && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id)
-                        && update_pane_focus(
-                            &mut tab.active,
-                            owner,
-                            tab.panes.iter().map(Entity::entity_id),
-                        )
-                    {
-                        this.files_context += 1;
-                        cx.notify();
-                    }
-                }));
-            if pane.read(cx).is_ssh() {
-                let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
-                self.files
-                    .insert(pane.entity_id(), FileState::new(initial_dir, jump));
-            }
+                .push(self.register_pane(tab_id, pane, initial_dir, window, cx));
         }
         #[cfg(windows)]
         {
@@ -282,12 +266,42 @@ impl Workspace {
         }
         self.serial = None;
         self.profiles.clear_split_selection();
+        self.grow = None;
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
         self.shown_editor = None;
         self.files_context += 1;
         self.show_files = false;
         cx.notify();
+    }
+
+    fn register_pane(
+        &mut self,
+        tab_id: TabId,
+        pane: &Entity<SshView>,
+        initial_dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let focus = pane.read(cx).focus_handle();
+        let owner = pane.entity_id();
+        if pane.read(cx).is_ssh() {
+            let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
+            self.files.insert(owner, FileState::new(initial_dir, jump));
+        }
+        cx.on_focus(&focus, window, move |this, _, cx| {
+            if this.active_tab == Some(tab_id)
+                && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                && update_pane_focus(
+                    &mut tab.active,
+                    owner,
+                    tab.panes.iter().map(Entity::entity_id),
+                )
+            {
+                this.files_context += 1;
+                cx.notify();
+            }
+        })
     }
 
     fn active(&self) -> Option<&Tab> {
@@ -330,6 +344,7 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
+            self.grow = None;
             self.files_context += 1;
             self.shown_editor = None;
         }
@@ -463,6 +478,7 @@ impl Workspace {
         if self.closing.is_some() {
             return false;
         }
+        self.grow = None;
         let (blocked, dirty, uploads) = self.close_state(target, cx);
         self.close_notice = blocked.map(|_| target);
         if blocked.is_none() && (dirty || uploads) {
@@ -687,6 +703,9 @@ impl Render for Workspace {
                                 !self.show_files && !self.wsl_selecting() && self.serial.is_none(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.grow.take().is_some() {
+                                    cx.notify();
+                                }
                                 if this.serial.take().is_some() {
                                     cx.notify();
                                 }
@@ -709,6 +728,9 @@ impl Render for Workspace {
                             .disabled(!has_remote_files)
                             .selected(self.show_files)
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.grow.take().is_some() {
+                                    cx.notify();
+                                }
                                 if !this.show_files
                                     && this
                                         .active_pane()
@@ -741,6 +763,8 @@ impl Render for Workspace {
                 panel
             } else if let Some(panel) = self.wsl_panel(cx) {
                 panel
+            } else if let Some(draft) = &self.grow {
+                self.render_grow_panel(draft, cx)
             } else if self.show_files {
                 self.render_files(cx)
             } else {
@@ -926,6 +950,7 @@ impl Render for Workspace {
                                     .items_center()
                                     .min_w(px(0.0))
                                     .child(div().flex_1().min_w(px(0.0)).child(self.tab_strip(cx)))
+                                    .children(self.grow_button(cx))
                                     .children(self.split_layout_button(cx)),
                             )
                             .child(
