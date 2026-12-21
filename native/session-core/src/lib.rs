@@ -7,6 +7,8 @@ pub mod profiles;
 mod remote_cwd;
 pub mod sftp;
 mod transport;
+#[cfg(any(windows, test))]
+pub mod wsl;
 
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};

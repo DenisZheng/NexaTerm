@@ -26,6 +26,30 @@ const IO_CLOSED: &str = "本地终端 I/O 已关闭。";
 type SizeReceiver = watch::Receiver<Viewport>;
 type FrameSender = watch::Sender<Option<Arc<Frame>>>;
 
+#[derive(Clone, Default)]
+pub(crate) enum LocalProgram {
+    #[default]
+    Default,
+    #[cfg(windows)]
+    Wsl(crate::wsl::WslLaunch),
+}
+
+impl LocalProgram {
+    fn command(&self) -> Result<CommandBuilder, String> {
+        match self {
+            Self::Default => default_command(),
+            #[cfg(windows)]
+            Self::Wsl(launch) => {
+                let mut command = launch.command().map_err(|error| error.to_string())?;
+                if let Some(home) = std::env::home_dir().filter(|path| path.is_dir()) {
+                    command.cwd(home);
+                }
+                Ok(command)
+            }
+        }
+    }
+}
+
 struct Worker {
     input: mpsc::Receiver<Input>,
     history: mpsc::Receiver<HistoryReply>,
@@ -37,7 +61,7 @@ struct Worker {
 }
 
 impl Connection {
-    pub(crate) fn start_local(viewport: Viewport) -> io::Result<Self> {
+    pub(crate) fn start_local(viewport: Viewport, program: LocalProgram) -> io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (sizes, size) = watch::channel(viewport);
@@ -58,7 +82,7 @@ impl Connection {
                     notices: notices_tx,
                     cancel: cancelled,
                 };
-                let result = worker.run();
+                let result = worker.run(&program);
                 worker.status.send_replace(match result {
                     Ok(code) => Status::Closed(code),
                     Err(error) => Status::Failed(error),
@@ -250,11 +274,11 @@ impl Worker {
         )
     }
 
-    fn run(&mut self) -> Result<Option<u32>, String> {
+    fn run(&mut self, program: &LocalProgram) -> Result<Option<u32>, String> {
         if self.cancelled() {
             return Ok(None);
         }
-        let command = default_command()?;
+        let command = program.command()?;
         let size = *self.sizes.borrow_and_update();
         let pair = native_pty_system()
             .openpty(pty_size(size))

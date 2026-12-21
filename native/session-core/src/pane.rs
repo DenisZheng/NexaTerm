@@ -58,6 +58,7 @@ impl PaneStatus {
 
 pub struct PaneSession {
     target: Option<Target>,
+    local_program: crate::local::LocalProgram,
     state: PaneStatus,
     connection: Option<Connection>,
     frame: Arc<Frame>,
@@ -77,6 +78,13 @@ impl PaneSession {
         Self::with_target(None)
     }
 
+    #[cfg(windows)]
+    pub fn new_wsl(launch: crate::wsl::WslLaunch) -> Self {
+        let mut pane = Self::new_local();
+        pane.local_program = crate::local::LocalProgram::Wsl(launch);
+        pane
+    }
+
     pub fn is_ssh(&self) -> bool {
         self.target.is_some()
     }
@@ -84,6 +92,7 @@ impl PaneSession {
     fn with_target(target: Option<Target>) -> Self {
         Self {
             target,
+            local_program: crate::local::LocalProgram::default(),
             state: PaneStatus::WaitingForLayout,
             connection: None,
             frame: blank(Viewport::new(2, 2)),
@@ -349,7 +358,7 @@ impl PaneSession {
                     self.secret.take().map(|(_, secret)| secret),
                 )
             } else {
-                Connection::start_local(size)
+                Connection::start_local(size, self.local_program.clone())
             };
             match start {
                 Ok(connection) => {
@@ -593,5 +602,39 @@ mod tests {
             handle_count() <= baseline + 4,
             "local shell cycles leaked Windows handles"
         );
+    }
+
+    #[test]
+    #[ignore = "requires native PTY/ConPTY and the platform default shell"]
+    fn local_shell_reports_tail_and_nonzero_status_after_same_command() {
+        let mut pane = PaneSession::new_local();
+        let size = Viewport::new(80, 24);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while pane.status() != &PaneStatus::Connected {
+            pane.poll(Some(size));
+            assert!(!pane.status().can_reconnect(), "{:?}", pane.status());
+            assert!(Instant::now() < deadline, "local shell startup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Generate across multiple PTY read chunks, then emit the marker
+        // from the same command that exits. Its literal is absent from echo.
+        #[cfg(unix)]
+        let command = b"i=0; while [ $i -lt 700 ]; do printf 'bounded-tail-fixture-data\\n'; i=$((i+1)); done; printf '\\116EXATERM-TAIL\\n'; exit 23\r";
+        #[cfg(windows)]
+        let command = b"for ($i=0; $i -lt 700; $i++) { [Console]::WriteLine('bounded-tail-fixture-data') }; [Console]::WriteLine([string][char]78 + 'EXATERM-TAIL'); exit 23\r";
+        assert!(pane.input(Input::Bytes(command.to_vec())));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !pane.status().can_reconnect() {
+            pane.poll(Some(size));
+            assert!(Instant::now() < deadline, "local shell exit timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pane.status(), &PaneStatus::Closed(Some(23)));
+        assert!(pane.frame().rows.iter().any(|row| {
+            row.iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+                .contains("NEXATERM-TAIL")
+        }));
     }
 }

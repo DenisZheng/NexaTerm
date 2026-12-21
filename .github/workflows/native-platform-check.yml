@@ -71,7 +71,7 @@ jobs:
         run: |
           receipt="$(mktemp)"
           trap 'rm -f "$receipt"' EXIT
-          for test in local_shell_uses_pty_without_ssh_and_exits local_shell_stops_under_output_load_without_growing_windows_handles; do
+          for test in local_shell_uses_pty_without_ssh_and_exits local_shell_stops_under_output_load_without_growing_windows_handles local_shell_reports_tail_and_nonzero_status_after_same_command; do
             cargo test --locked --target "$NATIVE_TARGET" -p session-core "pane::tests::$test" -- --ignored --exact | tee "$receipt"
             grep -F "test pane::tests::$test ... ok" "$receipt"
           done

@@ -19,9 +19,14 @@ use crate::{
     workspace_profiles::Profiles,
 };
 
+#[cfg(windows)]
+mod windows_subsystem;
+
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     tabs: Vec<Tab>,
+    #[cfg(windows)]
+    wsl: Option<windows_subsystem::WslPanel>,
     ordinals: HashMap<String, usize>,
     active_tab: Option<EntityId>,
     pub(crate) show_files: bool,
@@ -86,6 +91,8 @@ impl Workspace {
         let mut this = Self {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             tabs: Vec::new(),
+            #[cfg(windows)]
+            wsl: None,
             ordinals: HashMap::new(),
             active_tab: None,
             show_files: false,
@@ -230,6 +237,10 @@ impl Workspace {
                 self.files
                     .insert(pane.entity_id(), FileState::new(initial_dir.clone(), jump));
             }
+        }
+        #[cfg(windows)]
+        {
+            self.wsl = None;
         }
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
@@ -507,6 +518,21 @@ impl Workspace {
         self.show_files && self.closing.is_none()
     }
 
+    #[cfg(not(windows))]
+    fn wsl_selecting(&self) -> bool {
+        false
+    }
+
+    #[cfg(not(windows))]
+    fn wsl_button(&self, _cx: &Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(not(windows))]
+    fn wsl_panel(&self, _cx: &Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
     fn tab_strip(&self, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("native-tabs")
@@ -561,6 +587,7 @@ impl Render for Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .p_2()
                     .child(
@@ -568,8 +595,12 @@ impl Render for Workspace {
                             .label("会话")
                             .small()
                             .ghost()
-                            .selected(!self.show_files)
+                            .selected(!self.show_files && !self.wsl_selecting())
                             .on_click(cx.listener(|this, _, _, cx| {
+                                #[cfg(windows)]
+                                if this.wsl.take().is_some() {
+                                    cx.notify();
+                                }
                                 if this.show_files {
                                     this.show_files = false;
                                     this.files_context += 1;
@@ -590,6 +621,10 @@ impl Render for Workspace {
                                         .active_pane()
                                         .is_some_and(|pane| pane.read(cx).is_ssh())
                                 {
+                                    #[cfg(windows)]
+                                    {
+                                        this.wsl = None;
+                                    }
                                     this.show_files = true;
                                     this.files_context += 1;
                                     cx.notify();
@@ -604,9 +639,12 @@ impl Render for Workspace {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_local(window, cx)),
                             ),
-                    ),
+                    )
+                    .children(self.wsl_button(cx)),
             )
-            .child(if self.show_files {
+            .child(if let Some(panel) = self.wsl_panel(cx) {
+                panel
+            } else if self.show_files {
                 self.render_files(cx)
             } else {
                 self.render_profiles(cx)

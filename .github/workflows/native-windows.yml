@@ -50,7 +50,8 @@ jobs:
       - run: cargo test --locked --workspace
       - name: Test local PowerShell and ConPTY teardown
         run: |
-          foreach ($test in @('local_shell_uses_pty_without_ssh_and_exits', 'local_shell_stops_under_output_load_without_growing_windows_handles')) {
+          Write-Output "Windows build: $([System.Environment]::OSVersion.Version)"
+          foreach ($test in @('local_shell_uses_pty_without_ssh_and_exits', 'local_shell_stops_under_output_load_without_growing_windows_handles', 'local_shell_reports_tail_and_nonzero_status_after_same_command')) {
             $receipt = cargo test --locked -p session-core "pane::tests::$test" -- --ignored --exact
             $status = $LASTEXITCODE
             $receipt

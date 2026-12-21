@@ -164,6 +164,22 @@ impl SshView {
         )
     }
 
+    #[cfg(windows)]
+    pub(crate) fn new_wsl(
+        launch: session_core::wsl::WslLaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            PaneSession::new_wsl(launch),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        )
+    }
+
     fn build(
         session: PaneSession,
         label: &'static str,
