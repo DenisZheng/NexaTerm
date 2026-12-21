@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use session_core::wsl::WslInventory;
 
-use super::{Tab, TerminalTab, Workspace};
+use super::{TerminalTab, Workspace};
 use crate::ssh_view::SshView;
 
 pub(super) enum WslPanel {
@@ -130,17 +130,6 @@ impl Workspace {
         *ordinal += 1;
         let title = format!("{base} {}", ordinal);
         let pane = cx.new(|cx| SshView::new_wsl(launch, window, cx));
-        self.add(
-            Tab {
-                title,
-                panes: vec![pane.clone()],
-                active: 0,
-                view: TerminalTab::One(pane),
-                focus_hooks: Vec::new(),
-            },
-            None,
-            window,
-            cx,
-        );
+        self.add(title, TerminalTab::One(pane), None, window, cx);
     }
 }

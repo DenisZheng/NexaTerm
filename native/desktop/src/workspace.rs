@@ -30,7 +30,8 @@ pub(crate) struct Workspace {
     #[cfg(windows)]
     wsl: Option<windows_subsystem::WslPanel>,
     ordinals: HashMap<String, usize>,
-    active_tab: Option<EntityId>,
+    next_tab: u64,
+    active_tab: Option<TabId>,
     pub(crate) show_files: bool,
     pub(crate) files: HashMap<EntityId, FileState>,
     pub(crate) transfers: Vec<Transfer>,
@@ -45,9 +46,13 @@ pub(crate) struct Workspace {
     closing_wait: bool,
 }
 
+// 运行期标签身份不随分屏容器替换，也不写入恢复文件。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TabId(u64);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Close {
-    Tab(EntityId),
+    Tab(TabId),
     Editor(EntityId),
     Window,
 }
@@ -60,11 +65,25 @@ enum CloseBlock {
 }
 
 struct Tab {
+    id: TabId,
     title: String,
     panes: Vec<Entity<SshView>>,
-    active: usize,
+    active: EntityId,
     view: TerminalTab,
     focus_hooks: Vec<Subscription>,
+}
+
+// 旧焦点回调只认仍在原标签内的实体，不能命中同一位置的新窗格。
+fn update_pane_focus(
+    active: &mut EntityId,
+    owner: EntityId,
+    members: impl IntoIterator<Item = EntityId>,
+) -> bool {
+    if *active == owner || !members.into_iter().any(|member| member == owner) {
+        return false;
+    }
+    *active = owner;
+    true
 }
 
 enum TerminalTab {
@@ -73,13 +92,6 @@ enum TerminalTab {
 }
 
 impl Tab {
-    fn id(&self) -> EntityId {
-        match &self.view {
-            TerminalTab::One(view) => view.entity_id(),
-            TerminalTab::Split(view) => view.entity_id(),
-        }
-    }
-
     fn view(&self) -> AnyElement {
         match &self.view {
             TerminalTab::One(view) => view.clone().into_any_element(),
@@ -97,6 +109,7 @@ impl Workspace {
             #[cfg(windows)]
             wsl: None,
             ordinals: HashMap::new(),
+            next_tab: 0,
             active_tab: None,
             show_files: false,
             files: HashMap::new(),
@@ -166,18 +179,7 @@ impl Workspace {
         *ordinal += 1;
         let title = format!("{title} · 终端 {ordinal}");
         let pane = cx.new(|cx| SshView::new(target, "", true, Default::default(), window, cx));
-        self.add(
-            Tab {
-                title,
-                panes: vec![pane.clone()],
-                active: 0,
-                view: TerminalTab::One(pane),
-                focus_hooks: Vec::new(),
-            },
-            initial_dir,
-            window,
-            cx,
-        );
+        self.add(title, TerminalTab::One(pane), initial_dir, window, cx);
     }
 
     fn open_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,18 +190,7 @@ impl Workspace {
         *ordinal += 1;
         let title = format!("本地终端 {}", ordinal);
         let pane = cx.new(|cx| SshView::new_local(window, cx));
-        self.add(
-            Tab {
-                title,
-                panes: vec![pane.clone()],
-                active: 0,
-                view: TerminalTab::One(pane),
-                focus_hooks: Vec::new(),
-            },
-            None,
-            window,
-            cx,
-        );
+        self.add(title, TerminalTab::One(pane), None, window, cx);
     }
 
     pub(crate) fn open_split(
@@ -212,15 +203,9 @@ impl Workspace {
             return;
         }
         let view = cx.new(|cx| SplitView::new([a, b], window, cx));
-        let panes = view.read(cx).panes().to_vec();
         self.add_with_dirs(
-            Tab {
-                title: "双窗格 SSH".into(),
-                panes,
-                active: 0,
-                view: TerminalTab::Split(view),
-                focus_hooks: Vec::new(),
-            },
+            "双窗格 SSH".into(),
+            TerminalTab::Split(view),
             [dir_a, dir_b],
             window,
             cx,
@@ -233,32 +218,54 @@ impl Workspace {
 
     fn add(
         &mut self,
-        tab: Tab,
+        title: String,
+        view: TerminalTab,
         initial_dir: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        debug_assert_eq!(tab.panes.len(), 1);
-        self.add_with_dirs(tab, [initial_dir], window, cx);
+        self.add_with_dirs(title, view, [initial_dir], window, cx);
     }
 
     fn add_with_dirs<const N: usize>(
         &mut self,
-        mut tab: Tab,
+        title: String,
+        view: TerminalTab,
         initial_dirs: [Option<String>; N],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        assert_eq!(tab.panes.len(), N);
-        let tab_id = tab.id();
-        for (index, (pane, initial_dir)) in tab.panes.iter().zip(initial_dirs).enumerate() {
+        let panes = match &view {
+            TerminalTab::One(pane) => vec![pane.clone()],
+            TerminalTab::Split(split) => split.read(cx).panes().to_vec(),
+        };
+        assert_eq!(panes.len(), N);
+        let tab_id = TabId(self.next_tab);
+        self.next_tab = self
+            .next_tab
+            .checked_add(1)
+            .expect("workspace tab ID exhausted");
+        let mut tab = Tab {
+            id: tab_id,
+            title,
+            active: panes[0].entity_id(),
+            panes,
+            view,
+            focus_hooks: Vec::new(),
+        };
+        for (pane, initial_dir) in tab.panes.iter().zip(initial_dirs) {
             let focus = pane.read(cx).focus_handle();
+            let owner = pane.entity_id();
             tab.focus_hooks
                 .push(cx.on_focus(&focus, window, move |this, _, cx| {
-                    if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id() == tab_id)
-                        && tab.active != index
+                    if this.active_tab == Some(tab_id)
+                        && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id)
+                        && update_pane_focus(
+                            &mut tab.active,
+                            owner,
+                            tab.panes.iter().map(Entity::entity_id),
+                        )
                     {
-                        tab.active = index;
                         this.files_context += 1;
                         cx.notify();
                     }
@@ -284,9 +291,7 @@ impl Workspace {
     }
 
     fn active(&self) -> Option<&Tab> {
-        self.tabs
-            .iter()
-            .find(|tab| Some(tab.id()) == self.active_tab)
+        self.tabs.iter().find(|tab| Some(tab.id) == self.active_tab)
     }
 
     pub(crate) fn active_title(&self) -> Option<String> {
@@ -295,7 +300,11 @@ impl Workspace {
             TerminalTab::Split(_) => format!(
                 "{} · {}",
                 tab.title,
-                if tab.active == 0 {
+                if tab
+                    .panes
+                    .first()
+                    .is_some_and(|pane| pane.entity_id() == tab.active)
+                {
                     "窗格 A"
                 } else {
                     "窗格 B"
@@ -305,7 +314,8 @@ impl Workspace {
     }
 
     pub(crate) fn active_pane(&self) -> Option<&Entity<SshView>> {
-        self.active().map(|tab| &tab.panes[tab.active])
+        let tab = self.active()?;
+        tab.panes.iter().find(|pane| pane.entity_id() == tab.active)
     }
 
     pub(crate) fn panes(&self) -> Vec<Entity<SshView>> {
@@ -315,7 +325,10 @@ impl Workspace {
             .collect()
     }
 
-    fn switch(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|tab| tab.id == id) {
+            return;
+        }
         if self.active_tab != Some(id) {
             self.files_context += 1;
             self.shown_editor = None;
@@ -372,8 +385,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn close_tab(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|tab| tab.id() == id) else {
+    fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
         let tab = self.tabs.remove(index);
@@ -396,7 +409,7 @@ impl Workspace {
         if self.active_tab == Some(id) {
             self.active_tab = None;
             if let Some(tab) = self.tabs.get(index.min(self.tabs.len().saturating_sub(1))) {
-                self.switch(tab.id(), window, cx);
+                self.switch(tab.id, window, cx);
             } else {
                 self.show_files = false;
             }
@@ -409,7 +422,7 @@ impl Workspace {
             Close::Tab(id) => self
                 .tabs
                 .iter()
-                .find(|tab| tab.id() == id)
+                .find(|tab| tab.id == id)
                 .map(|tab| tab.panes.iter().map(Entity::entity_id).collect())
                 .unwrap_or_default(),
             Close::Editor(owner) => vec![owner],
@@ -460,7 +473,10 @@ impl Workspace {
         !(blocked.is_some() || dirty || uploads)
     }
 
-    fn request_close(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    fn request_close(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|tab| tab.id == id) {
+            return;
+        }
         if self.guard_close(Close::Tab(id), cx) {
             self.close_tab(id, window, cx);
         }
@@ -575,7 +591,8 @@ impl Workspace {
         let TerminalTab::Split(view) = &tab.view else {
             return None;
         };
-        let tab_id = tab.id();
+        let tab_id = tab.id;
+        let split_id = view.entity_id();
         let label = if view.read(cx).stacked() {
             "切换为左右"
         } else {
@@ -591,10 +608,12 @@ impl Workspace {
                     if this.closing.is_some() || this.shown_editor.is_some() {
                         return;
                     }
-                    let Some(tab) = this.active().filter(|tab| tab.id() == tab_id) else {
+                    let Some(tab) = this.active().filter(|tab| tab.id == tab_id) else {
                         return;
                     };
-                    if let TerminalTab::Split(view) = &tab.view {
+                    if let TerminalTab::Split(view) = &tab.view
+                        && view.entity_id() == split_id
+                    {
                         view.update(cx, |view, cx| view.toggle_layout(cx));
                         cx.notify();
                     }
@@ -612,12 +631,12 @@ impl Workspace {
             .border_color(cx.theme().border)
             .overflow_x_scroll()
             .children(self.tabs.iter().map(|tab| {
-                let id = tab.id();
+                let id = tab.id;
                 div()
                     .flex()
                     .flex_none()
                     .child(
-                        Button::new(("native-tab", id.as_u64()))
+                        Button::new(("native-tab", id.0))
                             .xsmall()
                             .ghost()
                             .selected(self.active_tab == Some(id))
@@ -627,7 +646,7 @@ impl Workspace {
                             ),
                     )
                     .child(
-                        Button::new(("native-close-tab", id.as_u64()))
+                        Button::new(("native-close-tab", id.0))
                             .xsmall()
                             .ghost()
                             .label("×")
@@ -734,7 +753,7 @@ impl Render for Workspace {
                 Close::Tab(id) => self
                     .tabs
                     .iter()
-                    .find(|tab| tab.id() == id)
+                    .find(|tab| tab.id == id)
                     .map(|tab| tab.title.clone())
                     .unwrap_or_else(|| "指定标签".into()),
             };
@@ -918,5 +937,28 @@ impl Render for Workspace {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn pane_focus_tracks_member_identity_without_accepting_removed_panes() {
+        let [a, b, replacement] = [1_u64, 2, 3].map(EntityId::from);
+        let mut active = a;
+        assert!(update_pane_focus(&mut active, b, [b, a]));
+        assert_eq!(active, b);
+        assert!(!update_pane_focus(&mut active, b, [a, b]));
+        assert!(update_pane_focus(&mut active, a, [a, replacement]));
+        assert!(!update_pane_focus(&mut active, b, [a, replacement]));
+        assert_eq!(active, a);
+        assert!(update_pane_focus(
+            &mut active,
+            replacement,
+            [a, replacement]
+        ));
+        assert_eq!(active, replacement);
     }
 }
