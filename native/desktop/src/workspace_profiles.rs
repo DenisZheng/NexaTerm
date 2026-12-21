@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use session_core::{
     migration::Migration,
-    profiles::{PreviewTheme, Profile, ProfileAuth, ProfileStore},
+    profiles::{PreviewTheme, Profile, ProfileAuth, ProfileStore, split_targets},
 };
 
 use crate::workspace::Workspace;
@@ -26,6 +26,7 @@ pub(crate) struct Profiles {
     migration: Option<Migration>,
     choosing_migration: bool,
     migration_page: usize,
+    split: Option<Vec<Profile>>,
 }
 
 struct Form {
@@ -83,7 +84,12 @@ impl Profiles {
             migration: None,
             choosing_migration: false,
             migration_page: 0,
+            split: None,
         }
+    }
+
+    pub(crate) fn clear_split_selection(&mut self) {
+        self.split = None;
     }
 
     pub(crate) fn editing(&self) -> bool {
@@ -93,6 +99,9 @@ impl Profiles {
 
 impl Workspace {
     fn edit_profile(&mut self, label: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profiles.split.is_some() {
+            return;
+        }
         let profile = label.and_then(|label| self.profiles.store.as_ref()?.get(label));
         let values = profile.map(|profile| {
             [
@@ -177,8 +186,64 @@ impl Workspace {
         cx.notify();
     }
 
+    fn can_choose_split(&self) -> bool {
+        self.profiles_visible()
+            && self.allows_open_connection()
+            && self.profiles.form.is_none()
+            && self.profiles.migration.is_none()
+            && !self.profiles.choosing_migration
+    }
+
+    fn choose_split_profile(&mut self, selected: &Profile, cx: &mut Context<Self>) {
+        if !self.can_choose_split() {
+            return;
+        }
+        if !self
+            .profiles
+            .store
+            .as_ref()
+            .and_then(|store| store.get(&selected.label))
+            .is_some_and(|current| current == selected)
+        {
+            self.profiles.split = Some(Vec::new());
+            self.profiles.message = Some("配置已变化，请重新选择。".into());
+        } else if let Some(draft) = &mut self.profiles.split {
+            if let Some(index) = draft.iter().position(|item| item.label == selected.label) {
+                draft.remove(index);
+            } else if draft.len() < 2 {
+                draft.push(selected.clone());
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_profile_split(
+        &mut self,
+        expected: &[Profile],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_choose_split() || self.profiles.split.as_deref() != Some(expected) {
+            return;
+        }
+        let Some(store) = &self.profiles.store else {
+            return;
+        };
+        match split_targets(expected, |label| store.get(label)) {
+            Ok(targets) => {
+                self.profiles.message = None;
+                self.open_split(targets, window, cx);
+            }
+            Err(message) => {
+                self.profiles.split = Some(Vec::new());
+                self.profiles.message = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
     fn open_profile(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allows_open_connection() {
+        if !self.allows_open_connection() || self.profiles.split.is_some() {
             return;
         }
         let Some(profile) = self
@@ -206,6 +271,9 @@ impl Workspace {
     }
 
     fn delete_profile(&mut self, label: &str, cx: &mut Context<Self>) {
+        if self.profiles.split.is_some() {
+            return;
+        }
         if self.profiles.pending_delete.as_deref() == Some(label) {
             if let Some(store) = &mut self.profiles.store {
                 self.profiles.message = Some(match store.remove(label) {
@@ -222,6 +290,7 @@ impl Workspace {
 
     fn choose_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.profiles.store.is_none()
+            || self.profiles.split.is_some()
             || self.profiles.form.is_some()
             || self.profiles.choosing_migration
             || self.profiles.migration.is_some()
@@ -368,7 +437,11 @@ impl Workspace {
                         Button::new("profile-create")
                             .label("新建")
                             .small()
-                            .disabled(self.profiles.store.is_none() || self.profiles.form.is_some())
+                            .disabled(
+                                self.profiles.store.is_none()
+                                    || self.profiles.form.is_some()
+                                    || self.profiles.split.is_some(),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit_profile(None, window, cx)
                             })),
@@ -377,7 +450,11 @@ impl Workspace {
                         Button::new("profile-import")
                             .label("导入…")
                             .small()
-                            .disabled(self.profiles.store.is_none() || self.profiles.form.is_some())
+                            .disabled(
+                                self.profiles.store.is_none()
+                                    || self.profiles.form.is_some()
+                                    || self.profiles.split.is_some(),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.choose_migration(window, cx)
@@ -472,6 +549,59 @@ impl Workspace {
             .as_ref()
             .map(|store| store.search(&query))
             .unwrap_or_default();
+        let base = if let Some(draft) = &self.profiles.split {
+            let expected = draft.clone();
+            base.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child("依次选择窗格 A、B 的连接配置。")
+                    .child(div().text_sm().truncate().child(format!(
+                        "A：{}",
+                        draft.first().map_or("未选择", |p| p.label.as_str())
+                    )))
+                    .child(div().text_sm().truncate().child(format!(
+                        "B：{}",
+                        draft.get(1).map_or("未选择", |p| p.label.as_str())
+                    )))
+                    .child(
+                        Button::new("profile-split-confirm")
+                            .small()
+                            .label("连接双窗格")
+                            .disabled(draft.len() != 2 || !self.can_choose_split())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_profile_split(&expected, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("profile-split-cancel")
+                            .small()
+                            .ghost()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.profiles.clear_split_selection();
+                                cx.notify();
+                            })),
+                    ),
+            )
+        } else {
+            base.child(
+                Button::new("profile-split-start")
+                    .small()
+                    .ghost()
+                    .label("双窗格…")
+                    .disabled(!self.can_choose_split() || self.profiles.store.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.can_choose_split() && this.profiles.split.is_none() {
+                            this.profiles.pending_delete = None;
+                            this.profiles.message = None;
+                            this.profiles.split = Some(Vec::new());
+                            cx.notify();
+                        }
+                    })),
+            )
+        };
         let empty = if query.is_empty() {
             "还没有保存的连接。"
         } else {
@@ -487,6 +617,27 @@ impl Workspace {
                     this.child(div().text_sm().child(empty))
                 })
                 .children(rows.iter().enumerate().map(|(index, profile)| {
+                    if let Some(draft) = &self.profiles.split {
+                        let selected = (*profile).clone();
+                        let flag = draft.iter().position(|item| item.label == profile.label);
+                        let label = match flag {
+                            Some(0) => format!("A · {}", profile.label),
+                            Some(_) => format!("B · {}", profile.label),
+                            None => profile.label.clone(),
+                        };
+                        return div().child(
+                            Button::new(("profile-split-choice", index))
+                                .small()
+                                .label(label)
+                                .disabled(
+                                    (flag.is_none() && draft.len() == 2)
+                                        || !self.can_choose_split(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.choose_split_profile(&selected, cx)
+                                })),
+                        );
+                    }
                     let name = profile.label.clone();
                     let edit = name.clone();
                     let delete = name.clone();

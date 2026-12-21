@@ -392,6 +392,29 @@ impl ProfileStore {
     }
 }
 
+pub type SplitTargets = [(Target, Option<String>); 2];
+
+/// Resolve a dual-pane draft against the current store before opening either pane.
+pub fn split_targets<'a>(
+    expected: &[Profile],
+    lookup: impl Fn(&str) -> Option<&'a Profile>,
+) -> Result<SplitTargets, String> {
+    let [a, b] = expected else {
+        return Err("请选择两份连接配置。".into());
+    };
+    if a.label == b.label {
+        return Err("请选择两份不同的连接配置。".into());
+    }
+    let resolve = |selected: &Profile| {
+        let current = lookup(&selected.label)
+            .filter(|current| *current == selected)
+            .ok_or_else(|| "连接配置已更改或移除，请重新选择。".to_owned())?;
+        let target = current.target().map_err(|error| error.to_string())?;
+        Ok::<_, String>((target, current.initial_dir.clone()))
+    };
+    Ok([resolve(a)?, resolve(b)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +656,64 @@ mod tests {
             assert!(store.get("A").is_none());
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn profile(label: &str, port: u16, dir: &str) -> Profile {
+        Profile {
+            label: label.into(),
+            address: format!("127.0.0.1:{port}"),
+            user: "fixture".into(),
+            auth: ProfileAuth::Password,
+            identity: None,
+            host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            initial_dir: Some(dir.into()),
+        }
+    }
+
+    #[test]
+    fn split_plan_keeps_each_files_start_with_its_target() {
+        let current = [profile("one", 2221, "/a"), profile("two", 2222, "/b")];
+        let lookup = |label: &str| current.iter().find(|p| p.label == label);
+        let expected = [current[1].clone(), current[0].clone()];
+        let [(a, da), (b, db)] = split_targets(&expected, lookup).unwrap();
+        assert_eq!(
+            (a.address.as_str(), da.as_deref()),
+            ("127.0.0.1:2222", Some("/b"))
+        );
+        assert_eq!(
+            (b.address.as_str(), db.as_deref()),
+            ("127.0.0.1:2221", Some("/a"))
+        );
+    }
+
+    #[test]
+    fn split_plan_refuses_changed_deleted_invalid_or_duplicate_profile() {
+        let expected = [profile("one", 2221, "/a"), profile("two", 2222, "/b")];
+        let mut current = expected.clone();
+        current[1].initial_dir = Some("/changed".into());
+        assert!(
+            split_targets(&expected, |label| current.iter().find(|p| p.label == label)).is_err()
+        );
+        assert!(
+            split_targets(&expected, |label| expected
+                .first()
+                .filter(|p| p.label == label))
+            .is_err()
+        );
+        current[1].host_key = "bad pin".into();
+        assert!(
+            split_targets(&current, |label| current.iter().find(|p| p.label == label)).is_err()
+        );
+        assert!(
+            split_targets(&[expected[0].clone(), expected[0].clone()], |label| {
+                expected.iter().find(|p| p.label == label)
+            })
+            .is_err()
+        );
     }
 }

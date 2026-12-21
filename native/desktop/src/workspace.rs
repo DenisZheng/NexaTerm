@@ -116,21 +116,8 @@ impl Workspace {
                 let title = target.address.clone();
                 this.open(target, title, None, window, cx);
             }
-            Launch::Split(targets) => {
-                let view = cx.new(|cx| SplitView::new(targets, window, cx));
-                let panes = view.read(cx).panes().to_vec();
-                this.add(
-                    Tab {
-                        title: "双窗格 SSH".into(),
-                        panes,
-                        active: 0,
-                        view: TerminalTab::Split(view),
-                        focus_hooks: Vec::new(),
-                    },
-                    None,
-                    window,
-                    cx,
-                );
+            Launch::Split([a, b]) => {
+                this.open_split([(a, None), (b, None)], window, cx);
             }
             _ => {}
         }
@@ -215,15 +202,56 @@ impl Workspace {
         );
     }
 
+    pub(crate) fn open_split(
+        &mut self,
+        [(a, dir_a), (b, dir_b)]: [(Target, Option<String>); 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.allows_open_connection() {
+            return;
+        }
+        let view = cx.new(|cx| SplitView::new([a, b], window, cx));
+        let panes = view.read(cx).panes().to_vec();
+        self.add_with_dirs(
+            Tab {
+                title: "双窗格 SSH".into(),
+                panes,
+                active: 0,
+                view: TerminalTab::Split(view),
+                focus_hooks: Vec::new(),
+            },
+            [dir_a, dir_b],
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn profiles_visible(&self) -> bool {
+        !self.show_files && self.serial.is_none() && !self.wsl_selecting()
+    }
+
     fn add(
         &mut self,
-        mut tab: Tab,
+        tab: Tab,
         initial_dir: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        debug_assert_eq!(tab.panes.len(), 1);
+        self.add_with_dirs(tab, [initial_dir], window, cx);
+    }
+
+    fn add_with_dirs<const N: usize>(
+        &mut self,
+        mut tab: Tab,
+        initial_dirs: [Option<String>; N],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        assert_eq!(tab.panes.len(), N);
         let tab_id = tab.id();
-        for (index, pane) in tab.panes.iter().enumerate() {
+        for (index, (pane, initial_dir)) in tab.panes.iter().zip(initial_dirs).enumerate() {
             let focus = pane.read(cx).focus_handle();
             tab.focus_hooks
                 .push(cx.on_focus(&focus, window, move |this, _, cx| {
@@ -238,7 +266,7 @@ impl Workspace {
             if pane.read(cx).is_ssh() {
                 let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
                 self.files
-                    .insert(pane.entity_id(), FileState::new(initial_dir.clone(), jump));
+                    .insert(pane.entity_id(), FileState::new(initial_dir, jump));
             }
         }
         #[cfg(windows)]
@@ -246,6 +274,7 @@ impl Workspace {
             self.wsl = None;
         }
         self.serial = None;
+        self.profiles.clear_split_selection();
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
         self.shown_editor = None;
