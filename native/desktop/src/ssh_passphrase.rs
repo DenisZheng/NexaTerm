@@ -37,6 +37,14 @@ fn keeps_prompt(open: PromptTicket, event: PromptTicket, generation: u64, waitin
 }
 
 impl SshView {
+    pub(crate) fn owns_keyboard_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self
+                .auth_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.scope.contains_focused(window, cx))
+    }
+
     pub(super) fn open_auth_prompt(
         &mut self,
         generation: u64,

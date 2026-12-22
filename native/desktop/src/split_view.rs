@@ -36,10 +36,13 @@ fn dual_fits([width, height]: [f32; 2], stacked: bool, ratio: f32) -> bool {
     }
 }
 
-fn quad_fits([width, height]: [f32; 2], [root, left, right]: [f32; 3]) -> bool {
+fn quad_fits([width, height]: [f32; 2], [root, left, right]: [f32; 3], columns: [bool; 2]) -> bool {
     fits_pair(split_extents(width, root), 220.0)
-        && fits_pair(split_extents(height, left), 150.0)
-        && fits_pair(split_extents(height, right), 150.0)
+        && height.is_finite()
+        && height >= 150.0
+        && [(left, columns[0]), (right, columns[1])]
+            .into_iter()
+            .all(|(ratio, split)| !split || fits_pair(split_extents(height, ratio), 150.0))
 }
 
 fn bounded_ratio(current: f32, requested: f32, fits: impl Fn(f32) -> bool) -> f32 {
@@ -294,7 +297,7 @@ fn split_surface(
 }
 
 pub(crate) struct QuadView {
-    panes: [Entity<SshView>; 4],
+    panes: [Option<Entity<SshView>>; 4],
     ratios: [f32; 3],
     layout_epoch: u64,
     divider_focus: [FocusHandle; 3],
@@ -314,7 +317,7 @@ impl QuadView {
             cx.new(|cx| SshView::new(d, "窗格 D · ", false, ime, window, cx)),
         ];
         Self {
-            panes,
+            panes: panes.map(Some),
             ratios: [0.5; 3],
             layout_epoch: 0,
             divider_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -327,9 +330,57 @@ impl QuadView {
         cx.notify();
     }
 
-    pub(crate) fn panes(&self) -> &[Entity<SshView>; 4] {
-        &self.panes
+    pub(crate) fn panes(&self) -> impl Iterator<Item = &Entity<SshView>> {
+        self.panes.iter().flatten()
     }
+
+    pub(crate) fn prune(
+        &mut self,
+        slot: usize,
+        owner: EntityId,
+        active: EntityId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(EntityId, bool)> {
+        let plan = quad_prune_plan(
+            self.panes
+                .each_ref()
+                .map(|pane| pane.as_ref().map(Entity::entity_id)),
+            owner,
+            active,
+        )?;
+        let (planned_slot, next) = plan;
+        if planned_slot != slot {
+            return None;
+        }
+        let focused_removed_divider = self.divider_focus[1 + slot % 2].is_focused(window);
+        self.panes[slot] = None;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        cx.notify();
+        Some((next, focused_removed_divider))
+    }
+
+    fn split_columns(&self) -> [bool; 2] {
+        COLUMN_INDICES.map(|[a, b]| self.panes[a].is_some() && self.panes[b].is_some())
+    }
+}
+
+// One removal per original quad in this slice. Keep the opposite branch and
+// stable slot labels. The first survivor at the top is the left column's leaf.
+fn quad_prune_plan<T: Copy + Eq>(panes: [Option<T>; 4], owner: T, active: T) -> Option<(usize, T)> {
+    let [Some(a), Some(b), Some(c), Some(d)] = panes else {
+        return None;
+    };
+    let current = [a, b, c, d];
+    let index = current.iter().position(|member| *member == owner)?;
+    let next = if active != owner && current.contains(&active) {
+        active
+    } else if index == 0 {
+        c
+    } else {
+        a
+    };
+    Some((index, next))
 }
 
 impl Render for QuadView {
@@ -344,7 +395,9 @@ impl Render for QuadView {
                 DividerDrag(owner, epoch, index),
                 self.divider_focus[index].clone(),
                 cx.listener(move |this, action, _, cx| {
-                    if this.layout_epoch != epoch {
+                    if this.layout_epoch != epoch
+                        || (index != 0 && !this.split_columns()[index - 1])
+                    {
                         return;
                     }
                     match action {
@@ -356,8 +409,13 @@ impl Render for QuadView {
                         DividerAction::Step(delta) => {
                             if let Some(size) = size.get() {
                                 let requested = keyboard_ratio(this.ratios[index], *delta);
-                                this.ratios[index] =
-                                    quad_drag_ratio(size, this.ratios, index, requested);
+                                this.ratios[index] = quad_drag_ratio(
+                                    size,
+                                    this.ratios,
+                                    index,
+                                    requested,
+                                    this.split_columns(),
+                                );
                                 cx.notify();
                             }
                         }
@@ -367,21 +425,28 @@ impl Render for QuadView {
         };
         let [left, right] = COLUMN_INDICES.map(|[i, j]| {
             let index = if i == 0 { 1 } else { 2 };
-            split_surface(
-                true,
-                self.ratios[index],
-                divider(index),
-                self.panes[i].clone().into_any_element(),
-                self.panes[j].clone().into_any_element(),
-            )
-            .into_any_element()
+            match (&self.panes[i], &self.panes[j]) {
+                (Some(top), Some(bottom)) => split_surface(
+                    true,
+                    self.ratios[index],
+                    divider(index),
+                    top.clone().into_any_element(),
+                    bottom.clone().into_any_element(),
+                )
+                .into_any_element(),
+                (Some(pane), None) | (None, Some(pane)) => pane.clone().into_any_element(),
+                (None, None) => unreachable!("a three-pane layout never removes an entire column"),
+            }
         });
         split_surface(false, self.ratios[0], divider(0), left, right)
             .child(measure_surface(size))
             .on_drag_move::<DividerDrag>(cx.listener(
                 move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
                     let drag = event.drag(cx);
-                    if drag.0 != owner || drag.1 != this.layout_epoch || drag.2 >= this.ratios.len()
+                    if drag.0 != owner
+                        || drag.1 != this.layout_epoch
+                        || drag.2 >= this.ratios.len()
+                        || (drag.2 != 0 && !this.split_columns()[drag.2 - 1])
                     {
                         return;
                     }
@@ -396,7 +461,13 @@ impl Render for QuadView {
                         [f32::from(offset.x), f32::from(offset.y)],
                         size,
                     ) {
-                        let ratio = quad_drag_ratio(size, this.ratios, index, requested);
+                        let ratio = quad_drag_ratio(
+                            size,
+                            this.ratios,
+                            index,
+                            requested,
+                            this.split_columns(),
+                        );
                         if ratio != this.ratios[index] {
                             this.ratios[index] = ratio;
                             cx.notify();
@@ -407,16 +478,53 @@ impl Render for QuadView {
     }
 }
 
-fn quad_drag_ratio(size: [f32; 2], ratios: [f32; 3], index: usize, requested: f32) -> f32 {
+fn quad_drag_ratio(
+    size: [f32; 2],
+    ratios: [f32; 3],
+    index: usize,
+    requested: f32,
+    columns: [bool; 2],
+) -> f32 {
     bounded_ratio(ratios[index], requested, |ratio| {
         let mut candidate = ratios;
         candidate[index] = ratio;
-        quad_fits(size, candidate)
+        quad_fits(size, candidate, columns)
     })
 }
 
 #[cfg(test)]
 mod tests {
+    fn full_quad_drag_ratio(size: [f32; 2], ratios: [f32; 3], index: usize, requested: f32) -> f32 {
+        super::quad_drag_ratio(size, ratios, index, requested, [true; 2])
+    }
+
+    fn full_quad_fits(size: [f32; 2], ratios: [f32; 3]) -> bool {
+        super::quad_fits(size, ratios, [true; 2])
+    }
+
+    #[test]
+    fn quad_prune_retains_focus_or_selects_first_visible_leaf() {
+        use super::quad_prune_plan;
+        let panes = [Some(10), Some(20), Some(30), Some(40)];
+        assert_eq!(quad_prune_plan(panes, 10, 40), Some((0, 40)));
+        assert_eq!(quad_prune_plan(panes, 10, 10), Some((0, 30)));
+        assert_eq!(quad_prune_plan(panes, 20, 20), Some((1, 10)));
+        assert_eq!(quad_prune_plan(panes, 30, 30), Some((2, 10)));
+        assert_eq!(quad_prune_plan(panes, 40, 40), Some((3, 10)));
+        assert_eq!(quad_prune_plan(panes, 99, 10), None);
+        assert_eq!(
+            quad_prune_plan([None, Some(20), Some(30), Some(40)], 20, 30),
+            None
+        );
+        let ratios = [0.5, 0.8, 0.5];
+        assert!(!super::quad_fits([600.0, 400.0], ratios, [true, true]));
+        assert!(super::quad_fits([600.0, 400.0], ratios, [false, true]));
+        assert_eq!(
+            super::quad_drag_ratio([600.0, 400.0], ratios, 2, 0.55, [false, true]),
+            0.55
+        );
+    }
+
     #[test]
     fn drag_axis_follows_layout_only() {
         let offset = [160.0, 360.0];
@@ -441,26 +549,26 @@ mod tests {
         let limits = [(0.366_667, 0.623_333), (0.375, 0.61), (0.375, 0.61)];
         for (i, (min, max)) in limits.into_iter().enumerate() {
             for (target, bound) in [(0.2, min), (0.8, max)] {
-                let result = quad_drag_ratio(size, equal, i, target);
+                let result = full_quad_drag_ratio(size, equal, i, target);
                 assert!((result - bound).abs() < 0.000_03);
                 let mut candidate = equal;
                 candidate[i] = result;
-                assert!(quad_fits(size, candidate));
+                assert!(full_quad_fits(size, candidate));
             }
         }
-        assert_eq!(quad_drag_ratio([445.0, 400.0], equal, 0, 0.2), 0.5);
-        assert_eq!(quad_drag_ratio([600.0, 305.0], equal, 1, 0.8), 0.5);
-        assert_eq!(quad_drag_ratio([f32::NAN, 400.0], equal, 0, 0.6), 0.5);
+        assert_eq!(full_quad_drag_ratio([445.0, 400.0], equal, 0, 0.2), 0.5);
+        assert_eq!(full_quad_drag_ratio([600.0, 305.0], equal, 1, 0.8), 0.5);
+        assert_eq!(full_quad_drag_ratio([f32::NAN, 400.0], equal, 0, 0.6), 0.5);
         let undersized = [0.5, 0.5, 0.75];
-        assert_eq!(quad_drag_ratio(size, undersized, 0, 0.55), 0.5);
-        assert_eq!(quad_drag_ratio(size, undersized, 1, 0.55), 0.5);
-        assert_eq!(quad_drag_ratio(size, undersized, 2, 0.55), 0.55);
-        assert_eq!(quad_drag_ratio(size, undersized, 2, 0.7), 0.75);
+        assert_eq!(full_quad_drag_ratio(size, undersized, 0, 0.55), 0.5);
+        assert_eq!(full_quad_drag_ratio(size, undersized, 1, 0.55), 0.5);
+        assert_eq!(full_quad_drag_ratio(size, undersized, 2, 0.55), 0.55);
+        assert_eq!(full_quad_drag_ratio(size, undersized, 2, 0.7), 0.75);
         let both_undersized = [0.5, 0.75, 0.75];
-        assert_eq!(quad_drag_ratio(size, both_undersized, 1, 0.5), 0.75);
-        assert_eq!(quad_drag_ratio(size, both_undersized, 2, 0.5), 0.75);
+        assert_eq!(full_quad_drag_ratio(size, both_undersized, 1, 0.5), 0.75);
+        assert_eq!(full_quad_drag_ratio(size, both_undersized, 2, 0.5), 0.75);
         assert_eq!(
-            quad_drag_ratio([600.0, 640.0], both_undersized, 2, 0.5),
+            full_quad_drag_ratio([600.0, 640.0], both_undersized, 2, 0.5),
             0.5
         );
         assert!(dual_fits([446.0, 150.0], false, 220.0 / 446.0));
@@ -480,10 +588,10 @@ mod tests {
         assert_eq!(keyboard_ratio(0.79, 0.05), 0.8);
         let current = [0.5, 0.49, 0.49];
         let size = [600.0, 309.0];
-        let ratio = quad_drag_ratio(size, current, 1, keyboard_ratio(current[1], 0.05));
+        let ratio = full_quad_drag_ratio(size, current, 1, keyboard_ratio(current[1], 0.05));
         assert!(ratio > 0.49 && ratio < 0.5);
-        assert!(quad_fits(size, [current[0], ratio, current[2]]));
-        assert!(!quad_fits(size, [current[0], 0.5, current[2]]));
+        assert!(full_quad_fits(size, [current[0], ratio, current[2]]));
+        assert!(!full_quad_fits(size, [current[0], 0.5, current[2]]));
     }
     #[test]
     fn quad_columns_keep_tauri_row_major_labels() {

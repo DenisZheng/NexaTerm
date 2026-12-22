@@ -74,6 +74,7 @@ struct Tab {
     id: TabId,
     title: String,
     split_titles: Option<[String; 2]>,
+    quad_closed_slot: Option<usize>,
     panes: Vec<Entity<SshView>>,
     active: EntityId,
     view: TerminalTab,
@@ -98,8 +99,9 @@ fn close_pane_index(
     current_split: EntityId,
     panes: &[EntityId],
     owner: EntityId,
+    required: usize,
 ) -> Option<usize> {
-    if expected_split != current_split || panes.len() != 2 {
+    if expected_split != current_split || panes.len() != required {
         return None;
     }
     panes.iter().position(|member| *member == owner)
@@ -288,7 +290,7 @@ impl Workspace {
         let panes = match &view {
             TerminalTab::One(pane) => vec![pane.clone()],
             TerminalTab::Split(split) => split.read(cx).panes().to_vec(),
-            TerminalTab::Quad(quad) => quad.read(cx).panes().to_vec(),
+            TerminalTab::Quad(quad) => quad.read(cx).panes().cloned().collect(),
         };
         assert_eq!(panes.len(), N);
         let tab_id = TabId(self.next_tab);
@@ -300,6 +302,7 @@ impl Workspace {
             id: tab_id,
             title,
             split_titles: None,
+            quad_closed_slot: None,
             active: panes[0].entity_id(),
             panes,
             view,
@@ -377,6 +380,7 @@ impl Workspace {
                     .panes
                     .iter()
                     .position(|pane| pane.entity_id() == tab.active)
+                    .map(|i| i + usize::from(tab.quad_closed_slot.is_some_and(|slot| i >= slot)))
                     .and_then(|i| LABELS.get(i))
                     .copied()
                     .unwrap_or("窗格");
@@ -515,11 +519,13 @@ impl Workspace {
     ) -> Option<(usize, usize)> {
         let tab_index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
         let tab = &self.tabs[tab_index];
-        let TerminalTab::Split(split) = &tab.view else {
-            return None;
+        let (view, required) = match &tab.view {
+            TerminalTab::Split(view) => (view.entity_id(), 2),
+            TerminalTab::Quad(view) if tab.quad_closed_slot.is_none() => (view.entity_id(), 4),
+            _ => return None,
         };
         let panes = tab.panes.iter().map(Entity::entity_id).collect::<Vec<_>>();
-        close_pane_index(split_id, split.entity_id(), &panes, owner).map(|index| (tab_index, index))
+        close_pane_index(split_id, view, &panes, owner, required).map(|index| (tab_index, index))
     }
 
     fn close_pane(
@@ -527,6 +533,7 @@ impl Workspace {
         id: TabId,
         split: EntityId,
         owner: EntityId,
+        restore_control_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -535,6 +542,43 @@ impl Workspace {
         };
         let tab = &mut self.tabs[tab_index];
         let previous = tab.active;
+        if let TerminalTab::Quad(quad) = &tab.view {
+            // Re-check exact ownership in the layout before releasing any resources.
+            let plan = quad.update(cx, |view, cx| {
+                view.prune(index, owner, previous, window, cx)
+            });
+            let Some((next, removed_divider_focused)) = plan else {
+                return;
+            };
+            let departing = tab.panes.remove(index);
+            let restore_focus = departing.read(cx).owns_keyboard_focus(window, cx)
+                || removed_divider_focused
+                || restore_control_focus
+                || (previous != next && window.focused(cx).is_none());
+            drop(tab.focus_hooks.remove(index));
+            tab.quad_closed_slot = Some(index);
+            tab.title = "三窗格 SSH".into();
+            tab.active = next;
+            let survivor = tab
+                .panes
+                .iter()
+                .find(|pane| pane.entity_id() == next)
+                .cloned();
+            self.release_pane(&departing, window, cx);
+            if self.active_tab == Some(id) {
+                if previous != next {
+                    self.files_context += 1;
+                }
+                if restore_focus
+                    && self.shown_editor.is_none()
+                    && let Some(survivor) = survivor
+                {
+                    survivor.read(cx).focus_handle().focus(window, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
         let departing = tab.panes.remove(index);
         drop(tab.focus_hooks.remove(index));
         let survivor = tab.panes[0].clone();
@@ -559,11 +603,12 @@ impl Workspace {
         let Some(tab) = self.active() else {
             return Vec::new();
         };
-        let TerminalTab::Split(split) = &tab.view else {
-            return Vec::new();
+        let split = match &tab.view {
+            TerminalTab::Split(view) => view.entity_id(),
+            TerminalTab::Quad(view) if tab.quad_closed_slot.is_none() => view.entity_id(),
+            _ => return Vec::new(),
         };
         let id = tab.id;
-        let split = split.entity_id();
         tab.panes
             .iter()
             .enumerate()
@@ -572,18 +617,14 @@ impl Workspace {
                 Button::new(("close-split-pane", owner.as_u64()))
                     .xsmall()
                     .ghost()
-                    .label(if index == 0 {
-                        "关闭窗格 A"
-                    } else {
-                        "关闭窗格 B"
-                    })
+                    .label(["关闭窗格 A", "关闭窗格 B", "关闭窗格 C", "关闭窗格 D"][index])
                     .disabled(self.closing.is_some())
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if this.active_tab == Some(id)
                             && this.pane_close_slot(id, split, owner).is_some()
                             && this.guard_close(Close::Pane(id, split, owner), cx)
                         {
-                            this.close_pane(id, split, owner, window, cx);
+                            this.close_pane(id, split, owner, event.is_keyboard(), window, cx);
                         }
                     }))
             })
@@ -661,7 +702,13 @@ impl Workspace {
         }
     }
 
-    fn confirm_close(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_close(
+        &mut self,
+        epoch: u64,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target) = self.closing else {
             return;
         };
@@ -696,6 +743,7 @@ impl Workspace {
             transfer.cancel();
         }
         self.closing_wait = true;
+        let confirm_focus = keyboard.then(|| window.focused(cx)).flatten();
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -729,7 +777,12 @@ impl Workspace {
                         match target {
                             Close::Tab(id) => this.close_tab(id, window, cx),
                             Close::Pane(id, split, owner) => {
-                                this.close_pane(id, split, owner, window, cx)
+                                let restore = confirm_focus.as_ref().is_some_and(|original| {
+                                    window
+                                        .focused(cx)
+                                        .is_none_or(|current| current == *original)
+                                });
+                                this.close_pane(id, split, owner, restore, window, cx)
                             }
                             Close::Window => window.remove_window(),
                             Close::Editor(_) => unreachable!(),
@@ -981,7 +1034,7 @@ impl Render for Workspace {
                 Close::Pane(id, split, owner) => self
                     .pane_close_slot(id, split, owner)
                     .map_or("指定窗格", |(_, index)| {
-                        if index == 0 { "窗格 A" } else { "窗格 B" }
+                        ["窗格 A", "窗格 B", "窗格 C", "窗格 D"][index]
                     })
                     .into(),
                 Close::Tab(id) => self
@@ -1020,8 +1073,8 @@ impl Render for Workspace {
                                 _ => "关闭",
                             })
                             .small()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_close(close_epoch, window, cx)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.confirm_close(close_epoch, event.is_keyboard(), window, cx)
                             })),
                     )
                     .child(
@@ -1207,10 +1260,17 @@ mod tab_tests {
     #[::core::prelude::v1::test]
     fn close_pane_slot_is_exact_and_never_selects_the_sibling() {
         let [split, old_split, a, b, stale] = [1_u64, 2, 3, 4, 5].map(EntityId::from);
-        assert_eq!(close_pane_index(split, split, &[a, b], b), Some(1));
-        assert_eq!(close_pane_index(split, split, &[a, b], a), Some(0));
-        assert_eq!(close_pane_index(old_split, split, &[a, b], b), None);
-        assert_eq!(close_pane_index(split, split, &[a, b], stale), None);
-        assert_eq!(close_pane_index(split, split, &[b], b), None);
+        assert_eq!(close_pane_index(split, split, &[a, b], b, 2), Some(1));
+        assert_eq!(close_pane_index(split, split, &[a, b], a, 2), Some(0));
+        assert_eq!(close_pane_index(old_split, split, &[a, b], b, 2), None);
+        assert_eq!(close_pane_index(split, split, &[a, b], stale, 2), None);
+        assert_eq!(close_pane_index(split, split, &[b], b, 2), None);
+        let [c, d] = [6_u64, 7].map(EntityId::from);
+        assert_eq!(close_pane_index(split, split, &[a, b, c, d], d, 4), Some(3));
+        assert_eq!(
+            close_pane_index(old_split, split, &[a, b, c, d], a, 4),
+            None
+        );
+        assert_eq!(close_pane_index(split, split, &[b, c, d], b, 4), None);
     }
 }
