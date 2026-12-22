@@ -87,6 +87,7 @@ impl Workspace {
         }
         self.serial = None;
         self.grow = None;
+        self.moving = None;
         self.show_files = false;
         self.files_context += 1;
         let stop = Arc::new(AtomicBool::new(false));

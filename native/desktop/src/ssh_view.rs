@@ -250,6 +250,14 @@ impl SshView {
         cx.notify();
     }
 
+    pub(crate) fn join_split_right(&mut self, shared: SharedIme, cx: &mut Context<Self>) {
+        self.abandon_ime();
+        self.ime.borrow_mut().retire_pane(self.pane_id);
+        self.ime = shared;
+        self.label = "窗格 B · ";
+        cx.notify();
+    }
+
     pub(crate) fn mark_single(&mut self, cx: &mut Context<Self>) {
         self.label = "";
         cx.notify();

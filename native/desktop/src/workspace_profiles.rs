@@ -93,8 +93,11 @@ impl Profiles {
     }
 
     pub(crate) fn available_for_grow(&self) -> bool {
-        self.store.is_some()
-            && self.form.is_none()
+        self.store.is_some() && self.selection_idle()
+    }
+
+    pub(crate) fn selection_idle(&self) -> bool {
+        self.form.is_none()
             && self.migration.is_none()
             && !self.choosing_migration
             && self.split.is_none()

@@ -36,6 +36,7 @@ impl GrowDraft {
 impl Workspace {
     fn grow_origin(&self, cx: &App) -> Option<Origin> {
         if !self.allows_open_connection()
+            || self.moving.is_some()
             || self.shown_editor.is_some()
             || self.serial.is_some()
             || self.wsl_selecting()
