@@ -85,6 +85,10 @@ impl SplitView {
         cx.notify();
     }
 
+    pub(crate) fn divider_is_focused(&self, window: &Window) -> bool {
+        self.divider_focus.is_focused(window)
+    }
+
     pub(crate) fn stacked(&self) -> bool {
         self.stacked
     }
@@ -107,11 +111,20 @@ impl SplitView {
         right: Entity<SshView>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_layout([left, right], false, 0.5, cx)
+    }
+
+    pub(crate) fn with_layout(
+        [left, right]: [Entity<SshView>; 2],
+        stacked: bool,
+        ratio: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             left,
             right,
-            ratio: 0.5,
-            stacked: false,
+            ratio,
+            stacked,
             layout_epoch: 0,
             divider_focus: cx.focus_handle().tab_stop(true),
         }
@@ -360,12 +373,64 @@ impl QuadView {
         Some((next, focused_removed_divider))
     }
 
+    pub(crate) fn promotion(&self, owner: EntityId, window: &Window) -> Option<QuadPromotion> {
+        let removed = self
+            .panes
+            .iter()
+            .position(|pane| pane.as_ref().is_some_and(|pane| pane.entity_id() == owner))?;
+        let (slots, stacked, ratio) = quad_promotion_plan(
+            self.panes.each_ref().map(Option::is_some),
+            removed,
+            self.ratios,
+        )?;
+        let [first, second] = slots;
+        Some(QuadPromotion {
+            panes: [self.panes[first].clone()?, self.panes[second].clone()?],
+            slots,
+            stacked,
+            ratio,
+            divider_focused: self
+                .divider_focus
+                .iter()
+                .any(|focus| focus.is_focused(window)),
+        })
+    }
+
     fn split_columns(&self) -> [bool; 2] {
         COLUMN_INDICES.map(|[a, b]| self.panes[a].is_some() && self.panes[b].is_some())
     }
 }
 
-// One removal per original quad in this slice. Keep the opposite branch and
+pub(crate) struct QuadPromotion {
+    pub(crate) panes: [Entity<SshView>; 2],
+    pub(crate) slots: [usize; 2],
+    pub(crate) stacked: bool,
+    pub(crate) ratio: f32,
+    pub(crate) divider_focused: bool,
+}
+
+fn quad_promotion_plan(
+    live: [bool; 4],
+    departing: usize,
+    ratios: [f32; 3],
+) -> Option<([usize; 2], bool, f32)> {
+    if live.into_iter().filter(|present| *present).count() != 3
+        || !live.get(departing).copied().unwrap_or(false)
+    {
+        return None;
+    }
+    // Left to right by column, top to bottom within a column.
+    let mut survivors = COLUMN_INDICES
+        .into_iter()
+        .flatten()
+        .filter(|slot| *slot != departing && live[*slot]);
+    let slots = [survivors.next()?, survivors.next()?];
+    let same_column = slots[0] % 2 == slots[1] % 2;
+    let divider = if same_column { 1 + slots[0] % 2 } else { 0 };
+    Some((slots, same_column, ratios[divider]))
+}
+
+// The first reduction needs a different plan from promoting a two-pane branch. Keep the opposite branch and
 // stable slot labels. The first survivor at the top is the left column's leaf.
 fn quad_prune_plan<T: Copy + Eq>(panes: [Option<T>; 4], owner: T, active: T) -> Option<(usize, T)> {
     let [Some(a), Some(b), Some(c), Some(d)] = panes else {
@@ -500,6 +565,21 @@ mod tests {
 
     fn full_quad_fits(size: [f32; 2], ratios: [f32; 3]) -> bool {
         super::quad_fits(size, ratios, [true; 2])
+    }
+
+    #[test]
+    fn three_panes_promote_the_correct_surviving_axis_and_ratio() {
+        use super::quad_promotion_plan as plan;
+        let ratios = [0.43, 0.37, 0.62];
+        let after_a = [false, true, true, true];
+        assert_eq!(plan(after_a, 2, ratios), Some(([1, 3], true, 0.62)));
+        assert_eq!(plan(after_a, 1, ratios), Some(([2, 3], false, 0.43)));
+        assert_eq!(plan(after_a, 3, ratios), Some(([2, 1], false, 0.43)));
+        let after_b = [true, false, true, true];
+        assert_eq!(plan(after_b, 3, ratios), Some(([0, 2], true, 0.37)));
+        assert_eq!(plan(after_a, 0, ratios), None);
+        assert_eq!(plan(after_a, 4, ratios), None);
+        assert_eq!(plan([true; 4], 0, ratios), None);
     }
 
     #[test]
