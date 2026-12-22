@@ -1,5 +1,5 @@
 use gpui_kit::prelude::FluentBuilder;
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     component::{
@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use session_core::{
     migration::Migration,
-    profiles::{PreviewTheme, Profile, ProfileAuth, ProfileStore, split_targets},
+    profiles::{PreviewTheme, Profile, ProfileAuth, ProfileStore, quad_targets, split_targets},
 };
 
 use crate::workspace::Workspace;
@@ -26,7 +26,38 @@ pub(crate) struct Profiles {
     migration: Option<Migration>,
     choosing_migration: bool,
     migration_page: usize,
-    split: Option<Vec<Profile>>,
+    split: Option<SplitDraft>,
+}
+
+#[derive(Clone, Copy)]
+enum SplitMode {
+    Pair,
+    Quad,
+}
+
+const PANE_LABELS: [&str; 4] = ["A", "B", "C", "D"];
+
+impl SplitMode {
+    fn count(self) -> usize {
+        match self {
+            Self::Pair => 2,
+            Self::Quad => 4,
+        }
+    }
+}
+
+struct SplitDraft {
+    mode: SplitMode,
+    ticket: Rc<()>,
+    selected: Vec<Profile>,
+}
+
+impl SplitDraft {
+    fn matches(&self, ticket: &Rc<()>, expected: &[Profile]) -> bool {
+        Rc::ptr_eq(&self.ticket, ticket)
+            && expected.len() == self.mode.count()
+            && self.selected.as_slice() == expected
+    }
 }
 
 struct Form {
@@ -220,48 +251,75 @@ impl Workspace {
             && !self.profiles.choosing_migration
     }
 
-    fn choose_split_profile(&mut self, selected: &Profile, cx: &mut Context<Self>) {
+    fn choose_split_profile(
+        &mut self,
+        ticket: &Rc<()>,
+        selected: &Profile,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_choose_split() {
             return;
         }
-        if !self
+        let valid = self.profiles.current_profile(&selected.label) == Some(selected);
+        let Some(draft) = self
             .profiles
-            .store
-            .as_ref()
-            .and_then(|store| store.get(&selected.label))
-            .is_some_and(|current| current == selected)
-        {
-            self.profiles.split = Some(Vec::new());
+            .split
+            .as_mut()
+            .filter(|draft| Rc::ptr_eq(&draft.ticket, ticket))
+        else {
+            return;
+        };
+        if !valid {
+            draft.selected.clear();
             self.profiles.message = Some("配置已变化，请重新选择。".into());
-        } else if let Some(draft) = &mut self.profiles.split {
-            if let Some(index) = draft.iter().position(|item| item.label == selected.label) {
-                draft.remove(index);
-            } else if draft.len() < 2 {
-                draft.push(selected.clone());
-            }
+        } else if let Some(index) = draft
+            .selected
+            .iter()
+            .position(|item| item.label == selected.label)
+        {
+            draft.selected.remove(index);
+        } else if draft.selected.len() < draft.mode.count() {
+            draft.selected.push(selected.clone());
         }
         cx.notify();
     }
 
     fn open_profile_split(
         &mut self,
+        ticket: &Rc<()>,
         expected: &[Profile],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_choose_split() || self.profiles.split.as_deref() != Some(expected) {
+        if !self.can_choose_split() {
             return;
         }
+        let Some(draft) = self
+            .profiles
+            .split
+            .as_ref()
+            .filter(|draft| draft.matches(ticket, expected))
+        else {
+            return;
+        };
         let Some(store) = &self.profiles.store else {
             return;
         };
-        match split_targets(expected, |label| store.get(label)) {
-            Ok(targets) => {
-                self.profiles.message = None;
-                self.open_split(targets, window, cx);
+        let lookup = |label: &str| store.get(label);
+        let result = match draft.mode {
+            SplitMode::Pair => {
+                split_targets(expected, lookup).map(|plan| self.open_split(plan, window, cx))
             }
+            SplitMode::Quad => {
+                quad_targets(expected, lookup).map(|plan| self.open_quad(plan, window, cx))
+            }
+        };
+        match result {
+            Ok(()) => self.profiles.message = None,
             Err(message) => {
-                self.profiles.split = Some(Vec::new());
+                if let Some(draft) = &mut self.profiles.split {
+                    draft.selected.clear();
+                }
                 self.profiles.message = Some(message);
                 cx.notify();
             }
@@ -575,59 +633,87 @@ impl Workspace {
             .as_ref()
             .map(|store| store.search(&query))
             .unwrap_or_default();
-        let base = if let Some(draft) = &self.profiles.split {
-            let expected = draft.clone();
-            base.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child("依次选择窗格 A、B 的连接配置。")
-                    .child(div().text_sm().truncate().child(format!(
-                        "A：{}",
-                        draft.first().map_or("未选择", |p| p.label.as_str())
-                    )))
-                    .child(div().text_sm().truncate().child(format!(
-                        "B：{}",
-                        draft.get(1).map_or("未选择", |p| p.label.as_str())
-                    )))
-                    .child(
-                        Button::new("profile-split-confirm")
-                            .small()
-                            .label("连接双窗格")
-                            .disabled(draft.len() != 2 || !self.can_choose_split())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_profile_split(&expected, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("profile-split-cancel")
-                            .small()
-                            .ghost()
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.profiles.clear_split_selection();
-                                cx.notify();
-                            })),
+        let base =
+            if let Some(draft) = &self.profiles.split {
+                let expected = draft.selected.clone();
+                let confirm_ticket = draft.ticket.clone();
+                let cancel_ticket = draft.ticket.clone();
+                let count = draft.mode.count();
+                base.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(match draft.mode {
+                            SplitMode::Pair => "依次选择窗格 A、B 的连接配置。",
+                            SplitMode::Quad => "依次选择左上 A、右上 B、左下 C、右下 D。",
+                        })
+                        .children(PANE_LABELS[..count].iter().enumerate().map(|(i, label)| {
+                            div().text_sm().truncate().child(format!(
+                                "{label}：{}",
+                                draft.selected.get(i).map_or("未选择", |p| p.label.as_str())
+                            ))
+                        }))
+                        .child(
+                            Button::new("profile-split-confirm")
+                                .small()
+                                .label(match draft.mode {
+                                    SplitMode::Pair => "连接双窗格",
+                                    SplitMode::Quad => "连接四窗格",
+                                })
+                                .disabled(expected.len() != count || !self.can_choose_split())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_profile_split(&confirm_ticket, &expected, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("profile-split-cancel")
+                                .small()
+                                .ghost()
+                                .label("取消")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.profiles.split.as_ref().is_some_and(|draft| {
+                                        Rc::ptr_eq(&draft.ticket, &cancel_ticket)
+                                    }) {
+                                        this.profiles.clear_split_selection();
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+            } else {
+                base.child(
+                    div().flex().gap_1().children(
+                        [
+                            (SplitMode::Pair, "profile-split-start", "双窗格…"),
+                            (SplitMode::Quad, "profile-quad-start", "四窗格…"),
+                        ]
+                        .into_iter()
+                        .map(|(mode, id, label)| {
+                            Button::new(id)
+                                .small()
+                                .ghost()
+                                .label(label)
+                                .disabled(!self.can_choose_split() || self.profiles.store.is_none())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.can_choose_split()
+                                        && this.profiles.split.is_none()
+                                        && this.profiles.store.is_some()
+                                    {
+                                        this.profiles.pending_delete = None;
+                                        this.profiles.message = None;
+                                        this.profiles.split = Some(SplitDraft {
+                                            mode,
+                                            ticket: Rc::new(()),
+                                            selected: Vec::new(),
+                                        });
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
                     ),
-            )
-        } else {
-            base.child(
-                Button::new("profile-split-start")
-                    .small()
-                    .ghost()
-                    .label("双窗格…")
-                    .disabled(!self.can_choose_split() || self.profiles.store.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.can_choose_split() && this.profiles.split.is_none() {
-                            this.profiles.pending_delete = None;
-                            this.profiles.message = None;
-                            this.profiles.split = Some(Vec::new());
-                            cx.notify();
-                        }
-                    })),
-            )
-        };
+                )
+            };
         let empty = if query.is_empty() {
             "还没有保存的连接。"
         } else {
@@ -645,10 +731,13 @@ impl Workspace {
                 .children(rows.iter().enumerate().map(|(index, profile)| {
                     if let Some(draft) = &self.profiles.split {
                         let selected = (*profile).clone();
-                        let flag = draft.iter().position(|item| item.label == profile.label);
+                        let ticket = draft.ticket.clone();
+                        let flag = draft
+                            .selected
+                            .iter()
+                            .position(|item| item.label == profile.label);
                         let label = match flag {
-                            Some(0) => format!("A · {}", profile.label),
-                            Some(_) => format!("B · {}", profile.label),
+                            Some(i) => format!("{} · {}", PANE_LABELS[i], profile.label),
                             None => profile.label.clone(),
                         };
                         return div().child(
@@ -656,11 +745,11 @@ impl Workspace {
                                 .small()
                                 .label(label)
                                 .disabled(
-                                    (flag.is_none() && draft.len() == 2)
+                                    (flag.is_none() && draft.selected.len() == draft.mode.count())
                                         || !self.can_choose_split(),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.choose_split_profile(&selected, cx)
+                                    this.choose_split_profile(&ticket, &selected, cx)
                                 })),
                         );
                     }
@@ -717,5 +806,35 @@ impl Workspace {
                 })),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod split_draft_tests {
+    use super::{Profile, ProfileAuth, Rc, SplitDraft, SplitMode};
+
+    #[test]
+    fn split_confirmation_rejects_stale_mode_order_and_reopened_picker() {
+        let rows = ["a", "b", "c", "d"].map(|label| Profile {
+            label: label.into(),
+            address: "fixture.invalid:22".into(),
+            user: "fixture".into(),
+            auth: ProfileAuth::Password,
+            identity: None,
+            host_key: String::new(),
+            initial_dir: None,
+        });
+        let ticket = Rc::new(());
+        let draft = SplitDraft {
+            mode: SplitMode::Quad,
+            ticket: ticket.clone(),
+            selected: rows.to_vec(),
+        };
+        assert!(draft.matches(&ticket, &rows));
+        assert!(!draft.matches(&ticket, &rows[..2]));
+        assert!(!draft.matches(&Rc::new(()), &rows));
+        let mut swapped = rows;
+        swapped.swap(2, 3);
+        assert!(!draft.matches(&ticket, &swapped));
     }
 }

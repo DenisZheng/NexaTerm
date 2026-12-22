@@ -399,20 +399,40 @@ pub fn split_targets<'a>(
     expected: &[Profile],
     lookup: impl Fn(&str) -> Option<&'a Profile>,
 ) -> Result<SplitTargets, String> {
-    let [a, b] = expected else {
-        return Err("请选择两份连接配置。".into());
-    };
-    if a.label == b.label {
-        return Err("请选择两份不同的连接配置。".into());
+    resolve_split(expected, lookup, "请选择两份不同的连接配置。")
+}
+
+pub type QuadTargets = [(Target, Option<String>); 4];
+
+pub fn quad_targets<'a>(
+    expected: &[Profile],
+    lookup: impl Fn(&str) -> Option<&'a Profile>,
+) -> Result<QuadTargets, String> {
+    resolve_split(expected, lookup, "请选择四份不同的连接配置。")
+}
+
+fn resolve_split<'a, const N: usize>(
+    expected: &[Profile],
+    lookup: impl Fn(&str) -> Option<&'a Profile>,
+    count_error: &str,
+) -> Result<[(Target, Option<String>); N], String> {
+    if expected.len() != N
+        || expected
+            .iter()
+            .enumerate()
+            .any(|(i, p)| expected[..i].iter().any(|q| q.label == p.label))
+    {
+        return Err(count_error.to_owned());
     }
-    let resolve = |selected: &Profile| {
+    let mut targets = Vec::with_capacity(N);
+    for selected in expected {
         let current = lookup(&selected.label)
             .filter(|current| *current == selected)
             .ok_or_else(|| "连接配置已更改或移除，请重新选择。".to_owned())?;
         let target = current.target().map_err(|error| error.to_string())?;
-        Ok::<_, String>((target, current.initial_dir.clone()))
-    };
-    Ok([resolve(a)?, resolve(b)?])
+        targets.push((target, current.initial_dir.clone()));
+    }
+    targets.try_into().map_err(|_| count_error.to_owned())
 }
 
 #[cfg(test)]
@@ -713,6 +733,40 @@ mod split_tests {
             split_targets(&[expected[0].clone(), expected[0].clone()], |label| {
                 expected.iter().find(|p| p.label == label)
             })
+            .is_err()
+        );
+    }
+    #[test]
+    fn quad_plan_is_atomic_and_preserves_each_target_directory() {
+        let a = profile("a", 2221, "/a");
+        let b = profile("b", 2222, "/b");
+        let c = profile("c", 2223, "/c");
+        let d = profile("d", 2224, "/d");
+        let wanted = [d, b, a, c];
+        let plan = quad_targets(&wanted, |label| wanted.iter().find(|p| p.label == label)).unwrap();
+        for (out, expected) in plan.iter().zip(&wanted) {
+            assert_eq!(out.0.address, expected.address);
+            assert_eq!(out.1, expected.initial_dir);
+        }
+        assert!(
+            quad_targets(&wanted, |label| wanted[..3]
+                .iter()
+                .find(|p| p.label == label))
+            .is_err()
+        );
+        let mut changed = wanted.clone();
+        changed[3].initial_dir = Some("/different".into());
+        assert!(quad_targets(&wanted, |label| changed.iter().find(|p| p.label == label)).is_err());
+        let duplicated = [
+            wanted[0].clone(),
+            wanted[1].clone(),
+            wanted[2].clone(),
+            wanted[0].clone(),
+        ];
+        assert!(
+            quad_targets(&duplicated, |label| wanted
+                .iter()
+                .find(|p| p.label == label))
             .is_err()
         );
     }

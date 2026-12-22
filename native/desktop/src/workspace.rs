@@ -12,7 +12,7 @@ use gpui_kit::{
 use session_core::{Target, profiles::ProfileStore};
 
 use crate::{
-    split_view::SplitView,
+    split_view::{QuadView, SplitView},
     ssh_view::{Launch, SshView},
     workspace_editor::Document,
     workspace_files::{FileState, PendingEditor, RemoteChangeBarrier, Transfer},
@@ -108,6 +108,7 @@ fn close_pane_index(
 enum TerminalTab {
     One(Entity<SshView>),
     Split(Entity<SplitView>),
+    Quad(Entity<QuadView>),
 }
 
 impl Tab {
@@ -115,6 +116,7 @@ impl Tab {
         match &self.view {
             TerminalTab::One(view) => view.clone().into_any_element(),
             TerminalTab::Split(view) => view.clone().into_any_element(),
+            TerminalTab::Quad(view) => view.clone().into_any_element(),
         }
     }
 }
@@ -236,8 +238,32 @@ impl Workspace {
         self.tabs.last_mut().expect("刚打开的标签").split_titles = Some(titles);
     }
 
+    pub(crate) fn open_quad(
+        &mut self,
+        plan: session_core::profiles::QuadTargets,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.allows_open_connection() {
+            return;
+        }
+        let [(a, da), (b, db), (c, dc), (d, dd)] = plan;
+        let quad = cx.new(|cx| QuadView::new([a, b, c, d], window, cx));
+        self.add_with_dirs(
+            "四窗格 SSH".into(),
+            TerminalTab::Quad(quad),
+            [da, db, dc, dd],
+            window,
+            cx,
+        );
+    }
+
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.show_files && self.serial.is_none() && !self.wsl_selecting()
+        !self.show_files
+            && self.serial.is_none()
+            && !self.wsl_selecting()
+            && self.grow.is_none()
+            && self.moving.is_none()
     }
 
     fn add(
@@ -262,6 +288,7 @@ impl Workspace {
         let panes = match &view {
             TerminalTab::One(pane) => vec![pane.clone()],
             TerminalTab::Split(split) => split.read(cx).panes().to_vec(),
+            TerminalTab::Quad(quad) => quad.read(cx).panes().to_vec(),
         };
         assert_eq!(panes.len(), N);
         let tab_id = TabId(self.next_tab);
@@ -344,19 +371,17 @@ impl Workspace {
     pub(crate) fn active_title(&self) -> Option<String> {
         self.active().map(|tab| match tab.view {
             TerminalTab::One(_) => tab.title.clone(),
-            TerminalTab::Split(_) => format!(
-                "{} · {}",
-                tab.title,
-                if tab
+            TerminalTab::Split(_) | TerminalTab::Quad(_) => {
+                const LABELS: [&str; 4] = ["窗格 A", "窗格 B", "窗格 C", "窗格 D"];
+                let label = tab
                     .panes
-                    .first()
-                    .is_some_and(|pane| pane.entity_id() == tab.active)
-                {
-                    "窗格 A"
-                } else {
-                    "窗格 B"
-                }
-            ),
+                    .iter()
+                    .position(|pane| pane.entity_id() == tab.active)
+                    .and_then(|i| LABELS.get(i))
+                    .copied()
+                    .unwrap_or("窗格");
+                format!("{} · {label}", tab.title)
+            }
         })
     }
 
