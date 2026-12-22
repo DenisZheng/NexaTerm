@@ -11,7 +11,55 @@ pub struct SplitView {
     layout_epoch: u64,
 }
 
-struct DividerDrag(EntityId, u64);
+const DIVIDER: f32 = 6.0;
+
+// Second pane gets the remainder after the fixed-width divider.
+fn split_extents(extent: f32, ratio: f32) -> [f32; 2] {
+    let first = extent * ratio;
+    [first, extent - first - DIVIDER]
+}
+
+fn fits_pair(extents: [f32; 2], minimum: f32) -> bool {
+    extents
+        .into_iter()
+        .all(|extent| extent.is_finite() && extent >= minimum)
+}
+
+fn dual_fits([width, height]: [f32; 2], stacked: bool, ratio: f32) -> bool {
+    if stacked {
+        width.is_finite() && width >= 220.0 && fits_pair(split_extents(height, ratio), 150.0)
+    } else {
+        height.is_finite() && height >= 150.0 && fits_pair(split_extents(width, ratio), 220.0)
+    }
+}
+
+fn quad_fits([width, height]: [f32; 2], [root, left, right]: [f32; 3]) -> bool {
+    fits_pair(split_extents(width, root), 220.0)
+        && fits_pair(split_extents(height, left), 150.0)
+        && fits_pair(split_extents(height, right), 150.0)
+}
+
+fn bounded_ratio(current: f32, requested: f32, fits: impl Fn(f32) -> bool) -> f32 {
+    if fits(requested) {
+        return requested;
+    }
+    if !fits(current) {
+        return current;
+    }
+    let mut valid = current;
+    let mut invalid = requested;
+    for _ in 0..14 {
+        let middle = (valid + invalid) * 0.5;
+        if fits(middle) {
+            valid = middle;
+        } else {
+            invalid = middle;
+        }
+    }
+    valid
+}
+
+struct DividerDrag(EntityId, u64, usize);
 
 struct DragPreview;
 impl Render for DragPreview {
@@ -70,26 +118,32 @@ impl Render for SplitView {
         split_surface(
             self.stacked,
             self.ratio,
-            DividerDrag(owner, epoch),
+            DividerDrag(owner, epoch, 0),
             self.left.clone().into_any_element(),
             self.right.clone().into_any_element(),
         )
         .on_drag_move::<DividerDrag>(cx.listener(
             move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
                 let drag = event.drag(cx);
-                if drag.0 != owner || drag.1 != this.layout_epoch {
+                if drag.0 != owner || drag.1 != this.layout_epoch || drag.2 != 0 {
                     return;
                 }
                 let offset = event.event.position - event.bounds.origin;
-                let size = event.bounds.size;
-                if let Some(ratio) = layout_drag_ratio(
+                let size = [
+                    f32::from(event.bounds.size.width),
+                    f32::from(event.bounds.size.height),
+                ];
+                if let Some(requested) = layout_drag_ratio(
                     this.stacked,
                     [f32::from(offset.x), f32::from(offset.y)],
-                    [f32::from(size.width), f32::from(size.height)],
-                ) && ratio != this.ratio
-                {
-                    this.ratio = ratio;
-                    cx.notify();
+                    size,
+                ) {
+                    let ratio =
+                        bounded_ratio(this.ratio, requested, |r| dual_fits(size, this.stacked, r));
+                    if ratio != this.ratio {
+                        this.ratio = ratio;
+                        cx.notify();
+                    }
                 }
             },
         ))
@@ -106,7 +160,10 @@ fn split_surface(
     let first = div().flex_none().min_w(px(0.0)).min_h(px(0.0));
     let second = div().flex_1().min_w(px(0.0)).min_h(px(0.0));
     let divider = div()
-        .id(("ssh-divider", drag.0.as_u64()))
+        .id((
+            ["ssh-divider", "ssh-divider-left", "ssh-divider-right"][drag.2],
+            drag.0.as_u64(),
+        ))
         .flex_none()
         .bg(rgb(TERMINAL_LINE));
     let bounds = div().size_full().flex().overflow_hidden();
@@ -114,14 +171,14 @@ fn split_surface(
         (
             first.w_full().h(relative(ratio)),
             second.w_full(),
-            divider.w_full().h(px(6.0)).cursor_row_resize(),
+            divider.w_full().h(px(DIVIDER)).cursor_row_resize(),
             bounds.flex_col(),
         )
     } else {
         (
             first.h_full().w(relative(ratio)),
             second.h_full(),
-            divider.h_full().w(px(6.0)).cursor_col_resize(),
+            divider.h_full().w(px(DIVIDER)).cursor_col_resize(),
             bounds,
         )
     };
@@ -133,8 +190,7 @@ fn split_surface(
 
 pub(crate) struct QuadView {
     panes: [Entity<SshView>; 4],
-    columns: [Entity<SplitView>; 2],
-    ratio: f32,
+    ratios: [f32; 3],
 }
 
 // 与主线一致的显示顺序：A/B 在上，C/D 在下。
@@ -150,17 +206,9 @@ impl QuadView {
             cx.new(|cx| SshView::new(c, "窗格 C · ", false, ime.clone(), window, cx)),
             cx.new(|cx| SshView::new(d, "窗格 D · ", false, ime, window, cx)),
         ];
-        let columns = COLUMN_INDICES.map(|[i, j]| {
-            cx.new(|_| {
-                let mut column = SplitView::from_panes(panes[i].clone(), panes[j].clone());
-                column.stacked = true;
-                column
-            })
-        });
         Self {
             panes,
-            columns,
-            ratio: 0.5,
+            ratios: [0.5; 3],
         }
     }
 
@@ -172,31 +220,52 @@ impl QuadView {
 impl Render for QuadView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.entity_id();
-        split_surface(
-            false,
-            self.ratio,
-            DividerDrag(owner, 0),
-            self.columns[0].clone().into_any_element(),
-            self.columns[1].clone().into_any_element(),
-        )
-        .on_drag_move::<DividerDrag>(cx.listener(
-            move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
-                let drag = event.drag(cx);
-                // 子列各有不同的 EntityId，不会更新根分隔条。
-                if drag.0 != owner || drag.1 != 0 {
-                    return;
-                }
-                let offset = event.event.position - event.bounds.origin;
-                if let Some(ratio) =
-                    drag_ratio(f32::from(offset.x), f32::from(event.bounds.size.width))
-                    && ratio != this.ratio
-                {
-                    this.ratio = ratio;
-                    cx.notify();
-                }
-            },
-        ))
+        let [left, right] = COLUMN_INDICES.map(|[i, j]| {
+            let index = if i == 0 { 1 } else { 2 };
+            split_surface(
+                true,
+                self.ratios[index],
+                DividerDrag(owner, 0, index),
+                self.panes[i].clone().into_any_element(),
+                self.panes[j].clone().into_any_element(),
+            )
+            .into_any_element()
+        });
+        split_surface(false, self.ratios[0], DividerDrag(owner, 0, 0), left, right)
+            .on_drag_move::<DividerDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    if drag.0 != owner || drag.1 != 0 || drag.2 >= this.ratios.len() {
+                        return;
+                    }
+                    let index = drag.2;
+                    let offset = event.event.position - event.bounds.origin;
+                    let size = [
+                        f32::from(event.bounds.size.width),
+                        f32::from(event.bounds.size.height),
+                    ];
+                    if let Some(requested) = layout_drag_ratio(
+                        index != 0,
+                        [f32::from(offset.x), f32::from(offset.y)],
+                        size,
+                    ) {
+                        let ratio = quad_drag_ratio(size, this.ratios, index, requested);
+                        if ratio != this.ratios[index] {
+                            this.ratios[index] = ratio;
+                            cx.notify();
+                        }
+                    }
+                },
+            ))
     }
+}
+
+fn quad_drag_ratio(size: [f32; 2], ratios: [f32; 3], index: usize, requested: f32) -> f32 {
+    bounded_ratio(ratios[index], requested, |ratio| {
+        let mut candidate = ratios;
+        candidate[index] = ratio;
+        quad_fits(size, candidate)
+    })
 }
 
 #[cfg(test)]
@@ -216,6 +285,41 @@ mod tests {
         assert_eq!(super::drag_ratio(-10.0, 600.0), Some(0.2));
         assert_eq!(super::drag_ratio(650.0, 600.0), Some(0.8));
         assert_eq!(super::drag_ratio(0.0, 0.0), None);
+    }
+    #[test]
+    fn split_drag_clamps_all_leaf_frames_and_recovers_after_resize() {
+        use super::*;
+        let size = [600.0, 400.0];
+        let equal = [0.5; 3];
+        let limits = [(0.366_667, 0.623_333), (0.375, 0.61), (0.375, 0.61)];
+        for (i, (min, max)) in limits.into_iter().enumerate() {
+            for (target, bound) in [(0.2, min), (0.8, max)] {
+                let result = quad_drag_ratio(size, equal, i, target);
+                assert!((result - bound).abs() < 0.000_03);
+                let mut candidate = equal;
+                candidate[i] = result;
+                assert!(quad_fits(size, candidate));
+            }
+        }
+        assert_eq!(quad_drag_ratio([445.0, 400.0], equal, 0, 0.2), 0.5);
+        assert_eq!(quad_drag_ratio([600.0, 305.0], equal, 1, 0.8), 0.5);
+        assert_eq!(quad_drag_ratio([f32::NAN, 400.0], equal, 0, 0.6), 0.5);
+        let undersized = [0.5, 0.5, 0.75];
+        assert_eq!(quad_drag_ratio(size, undersized, 0, 0.55), 0.5);
+        assert_eq!(quad_drag_ratio(size, undersized, 1, 0.55), 0.5);
+        assert_eq!(quad_drag_ratio(size, undersized, 2, 0.55), 0.55);
+        assert_eq!(quad_drag_ratio(size, undersized, 2, 0.7), 0.75);
+        let both_undersized = [0.5, 0.75, 0.75];
+        assert_eq!(quad_drag_ratio(size, both_undersized, 1, 0.5), 0.75);
+        assert_eq!(quad_drag_ratio(size, both_undersized, 2, 0.5), 0.75);
+        assert_eq!(
+            quad_drag_ratio([600.0, 640.0], both_undersized, 2, 0.5),
+            0.5
+        );
+        assert!(dual_fits([446.0, 150.0], false, 220.0 / 446.0));
+        assert!(dual_fits([220.0, 306.0], true, 150.0 / 306.0));
+        assert!(!dual_fits([600.0, 149.0], false, 0.5));
+        assert!(!dual_fits([219.0, 400.0], true, 0.5));
     }
     #[test]
     fn quad_columns_keep_tauri_row_major_labels() {
