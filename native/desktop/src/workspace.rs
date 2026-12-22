@@ -803,6 +803,39 @@ impl Workspace {
         )
     }
 
+    fn split_equalize_button(&self, cx: &Context<Self>) -> Option<Button> {
+        let tab = self.active()?;
+        let view_id = match &tab.view {
+            TerminalTab::Split(view) => view.entity_id(),
+            TerminalTab::Quad(view) => view.entity_id(),
+            _ => return None,
+        };
+        let tab_id = tab.id;
+        Some(
+            Button::new("native-split-equalize")
+                .xsmall()
+                .ghost()
+                .label("均分窗格")
+                .disabled(self.closing.is_some() || self.shown_editor.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.closing.is_some() || this.shown_editor.is_some() {
+                        return;
+                    }
+                    if let Some(tab) = this.active().filter(|tab| tab.id == tab_id) {
+                        match &tab.view {
+                            TerminalTab::Split(view) if view.entity_id() == view_id => {
+                                view.update(cx, SplitView::equalize)
+                            }
+                            TerminalTab::Quad(view) if view.entity_id() == view_id => {
+                                view.update(cx, QuadView::equalize)
+                            }
+                            _ => (),
+                        }
+                    }
+                })),
+        )
+    }
+
     fn tab_strip(&self, cx: &Context<Self>) -> impl IntoElement {
         div()
             .id("native-tabs")
@@ -1135,6 +1168,7 @@ impl Render for Workspace {
                                     .children(self.grow_button(cx))
                                     .children(self.move_button(cx))
                                     .children(self.split_layout_button(cx))
+                                    .children(self.split_equalize_button(cx))
                                     .children(self.close_pane_buttons(cx)),
                             )
                             .child(

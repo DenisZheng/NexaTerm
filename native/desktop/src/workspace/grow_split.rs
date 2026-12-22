@@ -128,7 +128,7 @@ impl Workspace {
         let ime = left.read(cx).shared_ime();
         let right = cx.new(|cx| SshView::new(target, "窗格 B · ", false, ime, window, cx));
         let hook = self.register_pane(tab_id, &right, initial_dir, window, cx);
-        let split = cx.new(|_| SplitView::from_panes(left.clone(), right.clone()));
+        let split = cx.new(|cx| SplitView::from_panes(left.clone(), right.clone(), cx));
         let tab = self
             .tabs
             .iter_mut()

@@ -129,7 +129,7 @@ impl Workspace {
         let ime = left.read(cx).shared_ime();
         right.update(cx, |view, cx| view.join_split_right(ime, cx));
         let hook = Self::bind_pane_focus(anchor_id, &right, window, cx);
-        let split = cx.new(|_| SplitView::from_panes(left.clone(), right.clone()));
+        let split = cx.new(|cx| SplitView::from_panes(left.clone(), right.clone(), cx));
         let tab = self
             .tabs
             .iter_mut()

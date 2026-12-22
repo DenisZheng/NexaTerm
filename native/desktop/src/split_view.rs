@@ -1,3 +1,5 @@
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::*;
 use session_core::Target;
 
@@ -9,6 +11,7 @@ pub struct SplitView {
     ratio: f32,
     stacked: bool,
     layout_epoch: u64,
+    divider_focus: FocusHandle,
 }
 
 const DIVIDER: f32 = 6.0;
@@ -73,6 +76,12 @@ impl SplitView {
         [self.left.clone(), self.right.clone()]
     }
 
+    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) {
+        self.ratio = 0.5;
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
     pub(crate) fn stacked(&self) -> bool {
         self.stacked
     }
@@ -87,16 +96,21 @@ impl SplitView {
         let ime = crate::ssh_view::SharedIme::default();
         let left = cx.new(|cx| SshView::new(left, "窗格 A · ", true, ime.clone(), window, cx));
         let right = cx.new(|cx| SshView::new(right, "窗格 B · ", false, ime, window, cx));
-        Self::from_panes(left, right)
+        Self::from_panes(left, right, cx)
     }
 
-    pub(crate) fn from_panes(left: Entity<SshView>, right: Entity<SshView>) -> Self {
+    pub(crate) fn from_panes(
+        left: Entity<SshView>,
+        right: Entity<SshView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             left,
             right,
             ratio: 0.5,
             stacked: false,
             layout_epoch: 0,
+            divider_focus: cx.focus_handle().tab_stop(true),
         }
     }
 }
@@ -115,13 +129,38 @@ impl Render for SplitView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.entity_id();
         let epoch = self.layout_epoch;
+        let size = SurfaceSize::default();
+        let size_for_keys = size.clone();
+        let divider = render_divider(
+            self.stacked,
+            DividerDrag(owner, epoch, 0),
+            self.divider_focus.clone(),
+            cx.listener(move |this, action, _, cx| {
+                if this.layout_epoch != epoch {
+                    return;
+                }
+                match action {
+                    DividerAction::Reset => this.equalize(cx),
+                    DividerAction::Step(delta) => {
+                        if let Some(size) = size_for_keys.get() {
+                            let requested = keyboard_ratio(this.ratio, *delta);
+                            this.ratio = bounded_ratio(this.ratio, requested, |r| {
+                                dual_fits(size, this.stacked, r)
+                            });
+                            cx.notify();
+                        }
+                    }
+                }
+            }),
+        );
         split_surface(
             self.stacked,
             self.ratio,
-            DividerDrag(owner, epoch, 0),
+            divider,
             self.left.clone().into_any_element(),
             self.right.clone().into_any_element(),
         )
+        .child(measure_surface(size))
         .on_drag_move::<DividerDrag>(cx.listener(
             move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
                 let drag = event.drag(cx);
@@ -150,47 +189,115 @@ impl Render for SplitView {
     }
 }
 
+type SurfaceSize = Rc<Cell<Option<[f32; 2]>>>;
+
+fn measure_surface(size: SurfaceSize) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| size.set(Some([bounds.size.width.into(), bounds.size.height.into()])),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+enum DividerAction {
+    Reset,
+    Step(f32),
+}
+
+fn keyboard_ratio(current: f32, delta: f32) -> f32 {
+    (current + delta).clamp(0.2, 0.8)
+}
+
+fn arrow_delta(stacked: bool, key: &str) -> Option<f32> {
+    match (stacked, key) {
+        (false, "left") | (true, "up") => Some(-0.05),
+        (false, "right") | (true, "down") => Some(0.05),
+        _ => None,
+    }
+}
+
+fn render_divider(
+    stacked: bool,
+    drag: DividerDrag,
+    focus: FocusHandle,
+    action: impl Fn(&DividerAction, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let action = Rc::new(action);
+    let step = action.clone();
+    let divider = div()
+        // A pending press belongs to its rendered layout, just like a started drag.
+        .id(format!(
+            "ssh-divider-{}-{}-{}",
+            drag.0.as_u64(),
+            drag.1,
+            drag.2
+        ))
+        .track_focus(&focus)
+        .focus(|style| style.bg(rgb(0x388bfd)))
+        .flex_none()
+        .bg(rgb(TERMINAL_LINE))
+        .on_key_down(move |event, window, cx| {
+            let key = &event.keystroke;
+            let mods = key.modifiers;
+            if focus.is_focused(window)
+                && !mods.control
+                && !mods.alt
+                && !mods.shift
+                && !mods.platform
+                && let Some(delta) = arrow_delta(stacked, key.key.as_str())
+            {
+                cx.stop_propagation();
+                step(&DividerAction::Step(delta), window, cx);
+            }
+        })
+        .on_click(move |event, window, cx| {
+            if event.click_count() == 2 {
+                action(&DividerAction::Reset, window, cx);
+            }
+        });
+    let divider = if stacked {
+        divider.w_full().h(px(DIVIDER)).cursor_row_resize()
+    } else {
+        divider.h_full().w(px(DIVIDER)).cursor_col_resize()
+    };
+    divider
+        .on_drag(drag, |_, _, _, cx| cx.new(|_| DragPreview))
+        .into_any_element()
+}
+
 fn split_surface(
     stacked: bool,
     ratio: f32,
-    drag: DividerDrag,
+    divider: AnyElement,
     a: AnyElement,
     b: AnyElement,
 ) -> Div {
     let first = div().flex_none().min_w(px(0.0)).min_h(px(0.0));
     let second = div().flex_1().min_w(px(0.0)).min_h(px(0.0));
-    let divider = div()
-        .id((
-            ["ssh-divider", "ssh-divider-left", "ssh-divider-right"][drag.2],
-            drag.0.as_u64(),
-        ))
-        .flex_none()
-        .bg(rgb(TERMINAL_LINE));
-    let bounds = div().size_full().flex().overflow_hidden();
-    let (first, second, divider, bounds) = if stacked {
+    let bounds = div().relative().size_full().flex().overflow_hidden();
+    let (first, second, bounds) = if stacked {
         (
             first.w_full().h(relative(ratio)),
             second.w_full(),
-            divider.w_full().h(px(DIVIDER)).cursor_row_resize(),
             bounds.flex_col(),
         )
     } else {
-        (
-            first.h_full().w(relative(ratio)),
-            second.h_full(),
-            divider.h_full().w(px(DIVIDER)).cursor_col_resize(),
-            bounds,
-        )
+        (first.h_full().w(relative(ratio)), second.h_full(), bounds)
     };
     bounds
         .child(first.child(a))
-        .child(divider.on_drag(drag, |_, _, _, cx| cx.new(|_| DragPreview)))
+        .child(divider)
         .child(second.child(b))
 }
 
 pub(crate) struct QuadView {
     panes: [Entity<SshView>; 4],
     ratios: [f32; 3],
+    layout_epoch: u64,
+    divider_focus: [FocusHandle; 3],
 }
 
 // 与主线一致的显示顺序：A/B 在上，C/D 在下。
@@ -209,7 +316,15 @@ impl QuadView {
         Self {
             panes,
             ratios: [0.5; 3],
+            layout_epoch: 0,
+            divider_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
         }
+    }
+
+    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) {
+        self.ratios.fill(0.5);
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        cx.notify();
     }
 
     pub(crate) fn panes(&self) -> &[Entity<SshView>; 4] {
@@ -220,22 +335,54 @@ impl QuadView {
 impl Render for QuadView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.entity_id();
+        let epoch = self.layout_epoch;
+        let size = SurfaceSize::default();
+        let divider = |index: usize| {
+            let size = size.clone();
+            render_divider(
+                index != 0,
+                DividerDrag(owner, epoch, index),
+                self.divider_focus[index].clone(),
+                cx.listener(move |this, action, _, cx| {
+                    if this.layout_epoch != epoch {
+                        return;
+                    }
+                    match action {
+                        DividerAction::Reset => {
+                            this.ratios[index] = 0.5;
+                            this.layout_epoch = this.layout_epoch.wrapping_add(1);
+                            cx.notify();
+                        }
+                        DividerAction::Step(delta) => {
+                            if let Some(size) = size.get() {
+                                let requested = keyboard_ratio(this.ratios[index], *delta);
+                                this.ratios[index] =
+                                    quad_drag_ratio(size, this.ratios, index, requested);
+                                cx.notify();
+                            }
+                        }
+                    }
+                }),
+            )
+        };
         let [left, right] = COLUMN_INDICES.map(|[i, j]| {
             let index = if i == 0 { 1 } else { 2 };
             split_surface(
                 true,
                 self.ratios[index],
-                DividerDrag(owner, 0, index),
+                divider(index),
                 self.panes[i].clone().into_any_element(),
                 self.panes[j].clone().into_any_element(),
             )
             .into_any_element()
         });
-        split_surface(false, self.ratios[0], DividerDrag(owner, 0, 0), left, right)
+        split_surface(false, self.ratios[0], divider(0), left, right)
+            .child(measure_surface(size))
             .on_drag_move::<DividerDrag>(cx.listener(
                 move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
                     let drag = event.drag(cx);
-                    if drag.0 != owner || drag.1 != 0 || drag.2 >= this.ratios.len() {
+                    if drag.0 != owner || drag.1 != this.layout_epoch || drag.2 >= this.ratios.len()
+                    {
                         return;
                     }
                     let index = drag.2;
@@ -320,6 +467,23 @@ mod tests {
         assert!(dual_fits([220.0, 306.0], true, 150.0 / 306.0));
         assert!(!dual_fits([600.0, 149.0], false, 0.5));
         assert!(!dual_fits([219.0, 400.0], true, 0.5));
+    }
+    #[test]
+    fn divider_keys_follow_the_axis_and_share_minimum_limits() {
+        use super::*;
+        assert_eq!(arrow_delta(false, "left"), Some(-0.05));
+        assert_eq!(arrow_delta(false, "right"), Some(0.05));
+        assert_eq!(arrow_delta(false, "up"), None);
+        assert_eq!(arrow_delta(true, "left"), None);
+        assert_eq!(arrow_delta(true, "up"), Some(-0.05));
+        assert_eq!(arrow_delta(true, "down"), Some(0.05));
+        assert_eq!(keyboard_ratio(0.79, 0.05), 0.8);
+        let current = [0.5, 0.49, 0.49];
+        let size = [600.0, 309.0];
+        let ratio = quad_drag_ratio(size, current, 1, keyboard_ratio(current[1], 0.05));
+        assert!(ratio > 0.49 && ratio < 0.5);
+        assert!(quad_fits(size, [current[0], ratio, current[2]]));
+        assert!(!quad_fits(size, [current[0], 0.5, current[2]]));
     }
     #[test]
     fn quad_columns_keep_tauri_row_major_labels() {
