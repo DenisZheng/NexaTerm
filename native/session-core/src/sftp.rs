@@ -446,18 +446,26 @@ impl Client {
         Ok(task)
     }
 
-    /// Admission reserves one channel slot per file. Completion is independent
-    /// per file, with no overwrite, rollback or automatic retry.
+    /// Admission reserves one slot per selected ordinary file or directory.
+    /// Completion is independent per item, with no overwrite, merge, rollback
+    /// or automatic retry. The desktop queue uses the same pure plan but
+    /// dispatches one selected item at a time to preserve pausing.
     pub fn download_batch(
         &self,
         directory: &str,
         entries: &[Entry],
         local_parent: &Path,
     ) -> Reply<Vec<UploadTask>> {
-        let paths = batch_download_paths(directory, entries, local_parent)?;
-        let (jobs, tasks): (Vec<_>, Vec<_>) = paths
+        let specs = batch_download_specs(directory, entries, local_parent)?;
+        let (jobs, tasks): (Vec<_>, Vec<_>) = specs
             .into_iter()
-            .map(|(remote, local)| self.prepare_file_download(remote, local))
+            .map(|spec| {
+                if spec.tree {
+                    self.prepare_tree_download(spec.remote, spec.local)
+                } else {
+                    self.prepare_file_download(spec.remote, spec.local)
+                }
+            })
             .unzip();
         let permits = self
             .downloads
@@ -499,23 +507,31 @@ impl Client {
         {
             return Err("请选择有效的本地目录名。".into());
         }
+        let (job, task) = self.prepare_tree_download(remote.into(), local);
+        self.downloads
+            .try_send(job)
+            .map_err(|_| "下载队列已满或连接已结束。")?;
+        Ok(task)
+    }
+
+    fn prepare_tree_download(&self, remote: String, local: PathBuf) -> (DownloadJob, UploadTask) {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
-        self.downloads
-            .try_send(DownloadJob::Tree(TreeDownload {
-                remote: remote.into(),
+        (
+            DownloadJob::Tree(TreeDownload {
+                remote,
                 local,
                 state,
                 stop: stop.clone(),
-            }))
-            .map_err(|_| "下载队列已满或连接已结束。")?;
-        Ok(UploadTask {
-            state: events,
-            download: true,
-            tree: true,
-            remote_tree: None,
-            stop,
-        })
+            }),
+            UploadTask {
+                state: events,
+                download: true,
+                tree: true,
+                remote_tree: None,
+                stop,
+            },
+        )
     }
 
     pub fn save_text_as(&self, path: &str, text: String) -> Result<UploadTask, String> {
@@ -596,14 +612,27 @@ impl Client {
     }
 }
 
-/// Validate the complete selected batch without starting any network task.
-pub fn batch_download_paths(
+/// Captured per-item target for queue admission. The worker still performs
+/// real SFTP type/size validation and exclusive publication at dispatch.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct BatchDownloadSpec {
+    pub remote: String,
+    pub local: PathBuf,
+    pub tree: bool,
+}
+
+/// Validate an entire mixed selection without starting any network task.
+/// Names must be direct ordinary children of the same canonical directory.
+/// Each selected directory is downloaded as its own bounded new tree.
+pub fn batch_download_specs(
     directory: &str,
     entries: &[Entry],
     local_parent: &Path,
-) -> Reply<Vec<(String, PathBuf)>> {
+) -> Reply<Vec<BatchDownloadSpec>> {
     if !(2..=DOWNLOAD_BATCH_MAX).contains(&entries.len()) {
-        return Err(format!("请选择 2 至 {DOWNLOAD_BATCH_MAX} 个普通文件。"));
+        return Err(format!(
+            "请选择 2 至 {DOWNLOAD_BATCH_MAX} 个普通文件或目录。"
+        ));
     }
     if directory.len() > 4096 || !canonical_path(directory) || !local_parent.is_absolute() {
         return Err("请选择同一个有效远端目录和一个本地绝对目标目录。".into());
@@ -612,23 +641,42 @@ pub fn batch_download_paths(
     entries
         .iter()
         .map(|entry| {
-            if !entry.is_regular
-                || entry.is_dir
+            if !(entry.is_regular ^ entry.is_dir)
                 || !valid_leaf(&entry.name)
                 || !download::ordinary_windows_leaf(&entry.name)
                 || entry.path.len() > 4096
                 || entry.path != child_path(directory, &entry.name)
             {
-                return Err("批量下载只接受同一目录中名称有效的普通文件。".into());
+                return Err("批量下载只接受同一目录中名称有效的普通文件或目录。".into());
             }
-            // Portable early check for ASCII case aliases. The local filesystem
-            // remains authoritative for additional aliases during publication.
+            // Portable early check across file and directory names. Filesystem
+            // aliases beyond ASCII case are caught by exclusive publication.
             if !names.insert(entry.name.to_ascii_lowercase()) {
-                return Err("同批文件目标名称冲突（含大小写差异），整批未入队。".into());
+                return Err("同批目标名称冲突（含大小写差异），整批未入队。".into());
             }
-            Ok((entry.path.clone(), local_parent.join(&entry.name)))
+            Ok(BatchDownloadSpec {
+                remote: entry.path.clone(),
+                local: local_parent.join(&entry.name),
+                tree: entry.is_dir,
+            })
         })
         .collect()
+}
+
+/// Kept for ordinary-file clients needing the previous tuple-only plan.
+pub fn batch_download_paths(
+    directory: &str,
+    entries: &[Entry],
+    local_parent: &Path,
+) -> Reply<Vec<(String, PathBuf)>> {
+    let specs = batch_download_specs(directory, entries, local_parent)?;
+    if specs.iter().any(|spec| spec.tree) {
+        return Err("此接口只接受普通文件。".into());
+    }
+    Ok(specs
+        .into_iter()
+        .map(|spec| (spec.remote, spec.local))
+        .collect())
 }
 
 impl Drop for Client {
@@ -1467,6 +1515,68 @@ mod download_batch_tests {
         let valid = batch_download_paths("/remote", &[entry("空 格"), entry("a")], &local).unwrap();
         assert_eq!(valid[0], ("/remote/空 格".into(), local.join("空 格")));
         assert_eq!(valid[1], ("/remote/a".into(), local.join("a")));
+    }
+
+    #[test]
+    fn mixed_specs_preserve_exact_type_order_and_reject_cross_kind_aliases() {
+        let local = std::env::temp_dir();
+        let mut folder = entry("目录");
+        folder.is_dir = true;
+        folder.is_regular = false;
+        folder.size = None;
+        let chosen = [entry("first.bin"), folder.clone(), entry("尾.bin")];
+        let specs = batch_download_specs("/remote", &chosen, &local).unwrap();
+        assert_eq!(
+            specs.iter().map(|spec| spec.tree).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        for (entry, spec) in chosen.iter().zip(&specs) {
+            assert_eq!(spec.remote, entry.path);
+            assert_eq!(spec.local, local.join(&entry.name));
+        }
+        assert!(batch_download_paths("/remote", &chosen, &local).is_err());
+        let mut alias = folder.clone();
+        alias.name = "FIRST.BIN".into();
+        alias.path = "/remote/FIRST.BIN".into();
+        assert!(batch_download_specs("/remote", &[chosen[0].clone(), alias], &local).is_err());
+        let mut special = folder.clone();
+        special.is_dir = false;
+        assert!(batch_download_specs("/remote", &[chosen[0].clone(), special], &local).is_err());
+        let mut forged = folder;
+        forged.path = "/other/目录".into();
+        assert!(batch_download_specs("/remote", &[chosen[0].clone(), forged], &local).is_err());
+    }
+
+    #[test]
+    fn mixed_batch_reserves_all_slots_and_maps_tree_job_without_prefix() {
+        let (client, mut worker) = pair();
+        let local = std::env::temp_dir();
+        let keepers: Vec<_> = (0..31)
+            .map(|_| client.download("/remote/old", local.join("old")).unwrap())
+            .collect();
+        let mut dir = entry("dir");
+        dir.is_regular = false;
+        dir.is_dir = true;
+        let items = [entry("first"), dir];
+        assert!(client.download_batch("/remote", &items, &local).is_err());
+        assert_eq!(worker.downloads.len(), 31);
+        worker.downloads.try_recv().unwrap();
+        let accepted = client.download_batch("/remote", &items, &local).unwrap();
+        assert_eq!(accepted.len(), 2);
+        for _ in 0..30 {
+            worker.downloads.try_recv().unwrap();
+        }
+        assert!(
+            matches!(worker.downloads.try_recv(), Ok(DownloadJob::File(job)) if job.remote=="/remote/first")
+        );
+        assert!(
+            matches!(worker.downloads.try_recv(), Ok(DownloadJob::Tree(job)) if job.remote=="/remote/dir")
+        );
+        assert!(matches!(
+            worker.downloads.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop((keepers, accepted));
     }
 
     #[test]

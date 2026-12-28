@@ -487,14 +487,6 @@ impl FileState {
                 == entries.len())
         .then(|| (listing.path.clone(), entries))
     }
-
-    fn batch_snapshot(&self, ticket: FileTicket) -> Option<(String, Vec<Entry>)> {
-        self.selected_entries(ticket).filter(|(_, entries)| {
-            entries
-                .iter()
-                .all(|entry| entry.is_regular && !entry.is_dir)
-        })
-    }
 }
 
 // All paths and owner/generation are captured when admitted by the Files
@@ -524,6 +516,35 @@ pub(crate) struct Transfer {
 }
 
 impl Transfer {
+    fn waiting_download(
+        ticket: FileTicket,
+        id: usize,
+        spec: session_core::sftp::BatchDownloadSpec,
+        owner_name: String,
+    ) -> Self {
+        let local_name = spec
+            .local
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            owner: ticket.owner,
+            generation: ticket.generation,
+            id,
+            directory: spec.remote,
+            download: true,
+            tree_upload: false,
+            owner_name,
+            local_name,
+            work: TransferWork::Waiting(TransferSpec {
+                local: spec.local,
+                tree: spec.tree,
+            }),
+            state: UploadState::Queued,
+        }
+    }
+
     pub(crate) fn finished(&self) -> bool {
         // Close guards must wait until poll_files consumes the terminal
         // receipt; a raw finished task can still become an Unknown receipt.
@@ -2014,22 +2035,16 @@ impl Workspace {
                     this.files.get_mut(&ticket.owner).unwrap().drop_notice = None;
                     let id = this.next_transfer;
                     this.next_transfer += 1;
-                    this.transfers.push(Transfer {
-                        owner: ticket.owner,
-                        generation: ticket.generation,
+                    this.transfers.push(Transfer::waiting_download(
+                        ticket,
                         id,
-                        directory: remote,
-                        download: true,
-                        tree_upload: false,
+                        session_core::sftp::BatchDownloadSpec {
+                            remote,
+                            local,
+                            tree,
+                        },
                         owner_name,
-                        local_name: local
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        work: TransferWork::Waiting(TransferSpec { local, tree }),
-                        state: UploadState::Queued,
-                    });
+                    ));
                     cx.notify();
                 });
             });
@@ -2058,7 +2073,7 @@ impl Workspace {
         }
     }
 
-    fn select_batch_file(
+    fn select_batch_entry(
         &mut self,
         ticket: FileTicket,
         path: &str,
@@ -2108,15 +2123,20 @@ impl Workspace {
         let Some((directory, entries)) = self
             .files
             .get(&ticket.owner)
-            .and_then(|files| files.batch_snapshot(ticket))
+            .and_then(|files| files.selected_entries(ticket))
         else {
             return;
         };
+        // Switching the selected batch to a download consumes no delete
+        // confirmation and invalidates any previous destructive prompt.
+        if let Some(files) = self.files.get_mut(&ticket.owner) {
+            files.batch_delete_prompt = None;
+        }
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("为选中的普通文件选择一个本地目录".into()),
+            prompt: Some("为选中的普通文件和文件夹选择本地父目录（分别下载，不覆盖或合并）".into()),
         });
         let executor = cx.background_executor().clone();
         self.choosing_transfer_path = true;
@@ -2152,7 +2172,7 @@ impl Workspace {
                     if !this
                         .files
                         .get(&ticket.owner)
-                        .and_then(|files| files.batch_snapshot(ticket))
+                        .and_then(|files| files.selected_entries(ticket))
                         .is_some_and(|live| live.0 == directory && live.1 == entries)
                     {
                         return;
@@ -2166,7 +2186,7 @@ impl Workspace {
                             return;
                         }
                     };
-                    let paths = match session_core::sftp::batch_download_paths(
+                    let paths = match session_core::sftp::batch_download_specs(
                         &directory, &entries, &parent,
                     ) {
                         Ok(paths) => paths,
@@ -2184,22 +2204,17 @@ impl Workspace {
                     let files = this.files.get_mut(&ticket.owner).unwrap();
                     files.batch = None;
                     files.drop_notice = None;
-                    for (entry, (remote, local)) in entries.into_iter().zip(paths) {
+                    for spec in paths {
                         let id = this.next_transfer;
                         this.next_transfer += 1;
-                        this.transfers.push(Transfer {
-                            owner: ticket.owner,
-                            generation: ticket.generation,
+                        this.transfers.push(Transfer::waiting_download(
+                            ticket,
                             id,
-                            directory: remote,
-                            download: true,
-                            tree_upload: false,
-                            owner_name: owner_name.clone(),
-                            local_name: entry.name,
-                            work: TransferWork::Waiting(TransferSpec { local, tree: false }),
-                            state: UploadState::Queued,
-                        });
+                            spec,
+                            owner_name.clone(),
+                        ));
                     }
+                    cx.notify();
                 });
             });
         })
@@ -2278,7 +2293,7 @@ impl Workspace {
                                     && batch.is_some_and(|b| b.paths.len() >= DOWNLOAD_BATCH_MAX)),
                         )
                         .on_change(cx.listener(move |this, checked, window, cx| {
-                            this.select_batch_file(ticket, &selection_path, *checked, window, cx);
+                            this.select_batch_entry(ticket, &selection_path, *checked, window, cx);
                         })),
                 )
             })
@@ -2847,8 +2862,8 @@ impl Workspace {
                                         .xsmall()
                                         .disabled(
                                             self.choosing_transfer_path
-                                                || files.delete_batch.is_some()
-                                                || files.batch_snapshot(ticket).is_none(),
+                                                || self.batch_delete_busy(ticket.owner)
+                                                || files.selected_entries(ticket).is_none(),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.choose_download_batch(ticket, window, cx);
@@ -2994,6 +3009,62 @@ mod tests {
                 tree: !download,
             }),
             state: UploadState::Queued,
+        }
+    }
+
+    #[test]
+    fn mixed_download_queue_adapter_keeps_captured_types_targets_and_owner_after_pause() {
+        use super::{Direction, FileTicket, Transfer, drain_transfer_rows};
+        let ticket = FileTicket {
+            owner: EntityId::from(31_u64),
+            generation: 7,
+            context: 10,
+            revision: 2,
+        };
+        let parent = std::env::temp_dir();
+        let entries = [
+            Entry {
+                name: "file".into(),
+                path: "/r/file".into(),
+                is_dir: false,
+                is_regular: true,
+                size: Some(1),
+                modified: Some(2),
+            },
+            Entry {
+                name: "目录".into(),
+                path: "/r/目录".into(),
+                is_dir: true,
+                is_regular: false,
+                size: None,
+                modified: Some(2),
+            },
+        ];
+        let specs = session_core::sftp::batch_download_specs("/r", &entries, &parent).unwrap();
+        let mut rows: Vec<_> = specs
+            .into_iter()
+            .enumerate()
+            .map(|(id, spec)| Transfer::waiting_download(ticket, id, spec, "fixture".into()))
+            .collect();
+        let mut calls = Vec::new();
+        let mut submit = |lane, path: &str, spec: super::TransferSpec| {
+            calls.push((lane, path.to_owned(), spec.local, spec.tree));
+            Some(Err("fixture rejection".into()))
+        };
+        let live = |lane: super::Lane<EntityId>| {
+            lane.owner == ticket.owner && lane.generation == ticket.generation
+        };
+        assert!(!drain_transfer_rows(&mut rows, true, live, &mut submit));
+        assert!(drain_transfer_rows(&mut rows, false, live, &mut submit));
+        assert!(!drain_transfer_rows(&mut rows, false, live, &mut submit));
+        assert_eq!(calls.len(), 2);
+        for (call, entry) in calls.iter().zip(entries) {
+            assert_eq!(call.0.owner, ticket.owner);
+            assert_eq!(call.0.generation, ticket.generation);
+            assert_eq!(call.0.direction, Direction::Download);
+            assert_eq!(call.1, entry.path);
+            assert_eq!(call.2, parent.join(entry.name));
+            assert_eq!(call.3, entry.is_dir);
         }
     }
 

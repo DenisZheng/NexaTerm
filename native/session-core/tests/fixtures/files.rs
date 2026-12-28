@@ -709,6 +709,70 @@ async fn batch_download_preserves_order_and_continues_after_per_file_conflict() 
 }
 
 #[tokio::test]
+async fn mixed_batch_download_preserves_tree_bytes_empty_dirs_and_per_item_conflicts() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.folders.lock().unwrap().extend(
+        [
+            "/trees/mixed-batch",
+            "/trees/mixed-batch/occupied",
+            "/trees/mixed-batch/目录",
+            "/trees/mixed-batch/目录/empty",
+        ]
+        .map(str::to_owned),
+    );
+    fixture
+        .remote
+        .put("/trees/mixed-batch/first.bin", [1, 2, 3]);
+    fixture
+        .remote
+        .put("/trees/mixed-batch/occupied/remote.txt", b"must not merge");
+    fixture
+        .remote
+        .put("/trees/mixed-batch/目录/child.bin", [0, 255, 7]);
+    fixture.remote.put("/trees/mixed-batch/tail.txt", b"tail");
+    let listed = listing(pane.list("/trees/mixed-batch").unwrap())
+        .await
+        .unwrap();
+    let chosen: Vec<_> = ["first.bin", "occupied", "目录", "tail.txt"]
+        .into_iter()
+        .map(|name| by_name(&listed, name).clone())
+        .collect();
+    let destination = tempfile::tempdir().unwrap();
+    std::fs::create_dir(destination.path().join("occupied")).unwrap();
+    std::fs::write(destination.path().join("occupied/local.txt"), b"keep").unwrap();
+    let tasks = pane
+        .download_batch(&listed.path, &chosen, destination.path())
+        .unwrap();
+    assert_eq!(tasks.len(), 4);
+    assert_eq!(finished(&tasks[0]).await, UploadState::Complete);
+    assert!(
+        matches!(finished(&tasks[1]).await, UploadState::Failed(reason) if reason.contains("未覆盖"))
+    );
+    assert_eq!(finished(&tasks[2]).await, UploadState::Complete);
+    assert_eq!(finished(&tasks[3]).await, UploadState::Complete);
+    assert_eq!(
+        std::fs::read(destination.path().join("first.bin")).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("occupied/local.txt")).unwrap(),
+        b"keep"
+    );
+    assert!(!destination.path().join("occupied/remote.txt").exists());
+    assert_eq!(
+        std::fs::read(destination.path().join("目录/child.bin")).unwrap(),
+        [0, 255, 7]
+    );
+    assert!(destination.path().join("目录/empty").is_dir());
+    assert_eq!(
+        std::fs::read(destination.path().join("tail.txt")).unwrap(),
+        b"tail"
+    );
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 4);
+    assert_eq!(fixture.remote.sent_changes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn bounded_tree_download_preserves_topology_and_bytes() {
     let (fixture, pane) = start(1).await;
     fixture.remote.folders.lock().unwrap().extend(
