@@ -15,7 +15,9 @@ use crate::{
     split_view::{QuadView, SplitView},
     ssh_view::{Launch, SshView},
     workspace_editor::Document,
-    workspace_files::{FileState, PendingEditor, RemoteChangeBarrier, Transfer},
+    workspace_files::{
+        FileState, PendingEditor, RemoteChangeBarrier, Transfer, TransferRetryPrompt,
+    },
     workspace_profiles::Profiles,
 };
 
@@ -41,6 +43,8 @@ pub(crate) struct Workspace {
     pub(crate) transfers: Vec<Transfer>,
     pub(crate) transfer_paused: bool,
     pub(crate) next_transfer: usize,
+    pub(crate) transfer_retry: Option<TransferRetryPrompt>,
+    pub(crate) next_transfer_retry_nonce: u64,
     pub(crate) choosing_transfer_path: bool,
     #[cfg(windows)]
     pub(crate) external_copy_busy: bool,
@@ -169,6 +173,8 @@ impl Workspace {
             transfers: Vec::new(),
             transfer_paused: false,
             next_transfer: 0,
+            transfer_retry: None,
+            next_transfer_retry_nonce: 0,
             choosing_transfer_path: false,
             #[cfg(windows)]
             external_copy_busy: false,

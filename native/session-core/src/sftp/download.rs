@@ -1,16 +1,65 @@
 //! Binary SFTP downloads to a checked, task-owned local stage.
 use super::{
-    Error, File, FileAttributes, LocalDestinationStamp, Negotiated, OpenFlags, Reply, Sftp,
-    StatusCode, UploadState, canonicalize, check_directory, local_destination::DestinationLease,
-    open_cancellable, remote_file_path, set_transfer_state, tree_publish::TreeStage,
+    Entry, Error, File, FileAttributes, Listing, LocalDestinationStamp, Negotiated, OpenFlags,
+    Reply, Sftp, StatusCode, UploadState, canonicalize, check_directory, child_path,
+    local_destination::DestinationLease, open_cancellable_typed, remote_file_path,
+    set_transfer_state, tree_publish::TreeStage,
 };
 use russh::client;
 use tokio::{io::AsyncWriteExt, sync::watch};
 use tokio_util::sync::CancellationToken;
 
+/// Captured ordinary-file listing attributes for a user-reviewed repeat
+/// selection. SFTP v3 has no stable object identifier; this rejects observed
+/// type/length/mtime changes, not same-metadata replacement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteDownloadStamp {
+    entry: Entry,
+}
+
+impl RemoteDownloadStamp {
+    pub fn capture(entry: &Entry) -> Reply<Self> {
+        let parent = remote_file_path(&entry.path).ok_or("远端文件路径无效。")?;
+        if !entry.is_regular
+            || entry.is_dir
+            || !entry.allows_delete()
+            || entry.size.is_none()
+            || entry.modified.is_none()
+            || child_path(parent, &entry.name) != entry.path
+        {
+            return Err("远端文件类型、长度或修改时间无法核对，请重新选择。".into());
+        }
+        Ok(Self {
+            entry: entry.clone(),
+        })
+    }
+
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    pub fn matches_listing(&self, listing: &Listing) -> bool {
+        remote_file_path(&self.entry.path) == Some(listing.path.as_str())
+            && listing
+                .entries
+                .iter()
+                .filter(|entry| entry.path == self.entry.path)
+                .count()
+                == 1
+            && listing.entries.contains(&self.entry)
+    }
+
+    fn matches_attrs(&self, attrs: &FileAttributes) -> bool {
+        attrs.file_type().is_file()
+            && attrs.size == self.entry.size
+            && attrs.mtime == self.entry.modified
+    }
+}
+
 pub(super) struct Download {
     pub(super) remote: String,
     pub(super) local: LocalDestinationStamp,
+    pub(super) expected: Option<RemoteDownloadStamp>,
     pub(super) state: watch::Sender<UploadState>,
     pub(super) stop: CancellationToken,
 }
@@ -32,10 +81,10 @@ impl Download {
         if self.stop.is_cancelled() {
             return Cancelled;
         }
-        let sftp = match open_cancellable(ssh, Some(&self.stop)).await {
+        let sftp = match open_cancellable_typed(ssh, Some(&self.stop)).await {
             _ if self.stop.is_cancelled() => return Cancelled,
             Ok(sftp) => sftp,
-            Err(reason) => return Failed(reason),
+            Err(reason) => return UploadState::sftp_setup_failed(reason, true),
         };
         match self.download(&sftp, lease).await {
             Ok(true) => Complete,
@@ -57,6 +106,11 @@ impl Download {
                     .map_err(|_| "无法读取远端文件属性。".to_owned())
             } => result?,
         };
+        if let Some(expected) = &self.expected
+            && (expected.entry.path != self.remote || !expected.matches_attrs(&original))
+        {
+            return Err("此前核对的远端文件属性已变化，请重新选择；未创建本地暂存。".into());
+        }
         let total = download_length(&original)?;
         if !set_transfer_state(
             &self.state,
@@ -268,5 +322,61 @@ fn windows_destination_leaf_rejects_devices_and_alternate_streams() {
     }
     for leaf in ["data.bin", "结果.bin", ".hidden", "com10.log"] {
         assert!(ordinary_windows_leaf(leaf), "{leaf}");
+    }
+}
+
+#[cfg(test)]
+mod retry_source_tests {
+    use super::*;
+    #[test]
+    fn remote_retry_stamp_requires_exact_ordinary_metadata_and_matches_unique_listing() {
+        let entry = Entry {
+            name: "a".into(),
+            path: "/work/a".into(),
+            is_dir: false,
+            is_regular: true,
+            size: Some(1),
+            modified: Some(2),
+        };
+        let stamp = RemoteDownloadStamp::capture(&entry).unwrap();
+        let listing = Listing {
+            path: "/work".into(),
+            entries: vec![entry.clone()],
+            skipped: 0,
+        };
+        assert!(stamp.matches_listing(&listing));
+        let mut changed = listing.clone();
+        changed.entries[0].modified = Some(3);
+        assert!(!stamp.matches_listing(&changed));
+        changed.entries[0] = entry.clone();
+        changed.entries.push(entry.clone());
+        assert!(!stamp.matches_listing(&changed));
+        changed.entries.pop();
+        changed.path = "/other".into();
+        assert!(!stamp.matches_listing(&changed));
+        for unsupported in [
+            Entry {
+                name: "other".into(),
+                ..entry.clone()
+            },
+            Entry {
+                is_dir: true,
+                ..entry.clone()
+            },
+            Entry {
+                is_regular: false,
+                ..entry.clone()
+            },
+            Entry {
+                size: None,
+                ..entry.clone()
+            },
+            Entry {
+                modified: None,
+                ..entry.clone()
+            },
+        ] {
+            assert!(RemoteDownloadStamp::capture(&unsupported).is_err());
+        }
     }
 }

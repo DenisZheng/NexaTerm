@@ -283,6 +283,16 @@ impl PaneSession {
         self.files()?.download_stamped(remote, local)
     }
 
+    pub fn download_stamped_checked(
+        &self,
+        remote: &str,
+        local: crate::sftp::LocalDestinationStamp,
+        expected: crate::sftp::RemoteDownloadStamp,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?
+            .download_stamped_checked(remote, local, expected)
+    }
+
     pub fn download_tree_stamped(
         &self,
         remote: &str,

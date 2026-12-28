@@ -37,6 +37,7 @@ mod windows_stage;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
+pub use download::RemoteDownloadStamp;
 pub use local_destination::{LocalDestinationParent, LocalDestinationStamp};
 pub use local_tree_manifest::LocalSourceStamp;
 use local_tree_manifest::{RegularSourceStamp, open_regular_source};
@@ -187,6 +188,47 @@ fn poll_response<T>(
     Some(result)
 }
 
+/// Actual stage of SFTP session setup, before any file operation. This is
+/// protocol/control-flow evidence, not a classification of localized errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SftpOpenFailure {
+    ChannelTimeout,
+    ChannelUnavailable,
+    SubsystemRequest,
+    SubsystemRefused,
+    SubsystemTimeout,
+    Initialization,
+    UnsupportedVersion,
+    Cancelled,
+}
+
+impl SftpOpenFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ChannelTimeout => "打开 SFTP 通道超时。",
+            Self::ChannelUnavailable => "无法打开 SFTP 通道。",
+            Self::SubsystemRequest => "无法请求 SFTP。",
+            Self::SubsystemRefused => "服务器未启用 SFTP 或拒绝了请求。",
+            Self::SubsystemTimeout => "请求 SFTP 超时。",
+            Self::Initialization => "SFTP 初始化失败。",
+            Self::UnsupportedVersion => "服务器未协商 SFTP v3。",
+            Self::Cancelled => "SFTP 已取消。",
+        }
+    }
+
+    pub fn permits_explicit_retry(self) -> bool {
+        matches!(
+            self,
+            Self::ChannelTimeout
+                | Self::ChannelUnavailable
+                | Self::SubsystemRequest
+                | Self::SubsystemRefused
+                | Self::SubsystemTimeout
+                | Self::Initialization
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UploadState {
     Queued,
@@ -205,11 +247,37 @@ pub enum UploadState {
     Complete,
     Cancelled,
     Failed(String),
+    // Restricted ordinary-file transfers only: an actual SFTP setup error
+    // returned before any file mutation was sent or local stage created.
+    // All other failures (including identity changes) remain non-retryable.
+    FailedBeforeWrite(SftpOpenFailure),
 }
 
 impl UploadState {
     pub fn is_finished(&self) -> bool {
-        matches!(self, Self::Complete | Self::Cancelled | Self::Failed(_))
+        matches!(
+            self,
+            Self::Complete | Self::Cancelled | Self::Failed(_) | Self::FailedBeforeWrite(_)
+        )
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::FailedBeforeWrite(_))
+    }
+
+    pub fn retry_before_write(&self) -> Option<SftpOpenFailure> {
+        match self {
+            Self::FailedBeforeWrite(reason) if reason.permits_explicit_retry() => Some(*reason),
+            _ => None,
+        }
+    }
+
+    fn sftp_setup_failed(reason: SftpOpenFailure, eligible_file: bool) -> Self {
+        if eligible_file && reason.permits_explicit_retry() {
+            Self::FailedBeforeWrite(reason)
+        } else {
+            Self::Failed(reason.message().into())
+        }
     }
 }
 
@@ -512,7 +580,31 @@ impl Client {
         local: LocalDestinationStamp,
     ) -> Reply<UploadTask> {
         remote_file_path(remote).ok_or("请使用有效的远端绝对文件路径。")?;
-        let (job, task) = self.prepare_file_download(remote.into(), local);
+        self.download_file_admission(remote, local, None)
+    }
+
+    /// Ordinary download with the caller's previously observed remote type,
+    /// length and mtime. This is a metadata guard, not a remote inode token.
+    pub fn download_stamped_checked(
+        &self,
+        remote: &str,
+        local: LocalDestinationStamp,
+        expected: RemoteDownloadStamp,
+    ) -> Reply<UploadTask> {
+        if expected.entry().path != remote {
+            return Err("此前核对的远端文件路径不匹配，请重新选择。".into());
+        }
+        self.download_file_admission(remote, local, Some(expected))
+    }
+
+    fn download_file_admission(
+        &self,
+        remote: &str,
+        local: LocalDestinationStamp,
+        expected: Option<RemoteDownloadStamp>,
+    ) -> Reply<UploadTask> {
+        remote_file_path(remote).ok_or("请使用有效的远端绝对文件路径。")?;
+        let (job, task) = self.prepare_file_download(remote.into(), local, expected);
         self.downloads
             .try_send(job)
             .map_err(|_| "下载队列已满或连接已结束。")?;
@@ -536,7 +628,7 @@ impl Client {
                 Ok(if spec.tree {
                     self.prepare_tree_download(spec.remote, local)
                 } else {
-                    self.prepare_file_download(spec.remote, local)
+                    self.prepare_file_download(spec.remote, local, None)
                 })
             })
             .collect();
@@ -555,6 +647,7 @@ impl Client {
         &self,
         remote: String,
         local: LocalDestinationStamp,
+        expected: Option<RemoteDownloadStamp>,
     ) -> (DownloadJob, UploadTask) {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
@@ -562,6 +655,7 @@ impl Client {
             DownloadJob::File(Download {
                 remote,
                 local,
+                expected,
                 state,
                 stop: stop.clone(),
             }),
@@ -987,21 +1081,31 @@ async fn open_cancellable<H: client::Handler>(
     ssh: &client::Handle<H>,
     stop: Option<&CancellationToken>,
 ) -> Result<Negotiated, String> {
+    open_cancellable_typed(ssh, stop)
+        .await
+        .map_err(|reason| reason.message().into())
+}
+
+async fn open_cancellable_typed<H: client::Handler>(
+    ssh: &client::Handle<H>,
+    stop: Option<&CancellationToken>,
+) -> Result<Negotiated, SftpOpenFailure> {
+    use SftpOpenFailure::*;
     // 收完开通应答再竞争取消，避免遗留还没转为可关闭 stream 的 russh 通道。
     let mut channel = timeout(Duration::from_secs(10), ssh.channel_open_session())
         .await
-        .map_err(|_| "打开 SFTP 通道超时。")?
-        .map_err(|_| "无法打开 SFTP 通道。")?;
+        .map_err(|_| ChannelTimeout)?
+        .map_err(|_| ChannelUnavailable)?;
     let request = async {
         channel
             .request_subsystem(true, "sftp")
             .await
-            .map_err(|_| "无法请求 SFTP。")?;
+            .map_err(|_| SubsystemRequest)?;
         loop {
             match channel.wait().await {
                 Some(ChannelMsg::Success) => return Ok(()),
                 Some(ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof) | None => {
-                    return Err("服务器未启用 SFTP 或拒绝了请求。");
+                    return Err(SubsystemRefused);
                 }
                 _ => {}
             }
@@ -1009,20 +1113,19 @@ async fn open_cancellable<H: client::Handler>(
     };
     let result = tokio::select! {
         biased;
-        _ = sftp_stop_requested(stop) => Err("SFTP 已取消。"),
-        result = timeout(Duration::from_secs(10), request) =>
-            result.unwrap_or(Err("请求 SFTP 超时。")),
+        _ = sftp_stop_requested(stop) => Err(Cancelled),
+        result = timeout(Duration::from_secs(10), request) => result.unwrap_or(Err(SubsystemTimeout)),
     };
     let stream = channel.into_stream();
     result?;
     let sftp = Sftp::new(bounded_stream(stream));
     let version = tokio::select! {
         biased;
-        _ = sftp_stop_requested(stop) => return Err("SFTP 已取消。".into()),
-        result = sftp.init() => result.map_err(|_| "SFTP 初始化失败。")?,
+        _ = sftp_stop_requested(stop) => return Err(Cancelled),
+        result = sftp.init() => result.map_err(|_| Initialization)?,
     };
     if version.version != 3 {
-        return Err("服务器未协商 SFTP v3。".into());
+        return Err(UnsupportedVersion);
     }
     Ok(Negotiated {
         raw: sftp,
@@ -1335,6 +1438,17 @@ async fn vacant(sftp: &Sftp, destination: &str) -> Result<(), String> {
     }
 }
 
+enum UploadPrepareFailure {
+    Other(String),
+    Setup(SftpOpenFailure),
+}
+
+impl From<String> for UploadPrepareFailure {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
 impl Upload {
     async fn check_destination(&self, sftp: &Negotiated) -> Reply<()> {
         let Some(baseline) = &self.replacement else {
@@ -1400,15 +1514,17 @@ impl Upload {
     async fn prepare<H: client::Handler>(
         &self,
         ssh: &client::Handle<H>,
-    ) -> Reply<(Negotiated, PreparedSource<'_>)> {
+    ) -> Result<(Negotiated, PreparedSource<'_>), UploadPrepareFailure> {
         let reader = match &self.source {
             UploadSource::Local { path, admission } => source(path, admission.as_ref()).await?,
             UploadSource::Text(text) => PreparedSource::Text(std::io::Cursor::new(text.as_bytes())),
         };
         if self.stop.is_cancelled() {
-            return Err("已取消上传准备。".into());
+            return Err(UploadPrepareFailure::Other("已取消上传准备。".into()));
         }
-        let sftp = open(ssh).await?;
+        let sftp = open_cancellable_typed(ssh, None)
+            .await
+            .map_err(UploadPrepareFailure::Setup)?;
         check_directory(
             &self.directory,
             &canonicalize(&sftp, &self.directory).await?,
@@ -1426,7 +1542,18 @@ impl Upload {
         let (sftp, mut file) = match self.prepare(ssh).await {
             _ if self.stop.is_cancelled() => return Cancelled,
             Ok(prepared) => prepared,
-            Err(reason) => return Failed(reason),
+            Err(UploadPrepareFailure::Other(reason)) => return Failed(reason),
+            Err(UploadPrepareFailure::Setup(reason)) => {
+                let eligible = self.replacement.is_none()
+                    && matches!(
+                        &self.source,
+                        UploadSource::Local {
+                            admission: Some(_),
+                            ..
+                        }
+                    );
+                return UploadState::sftp_setup_failed(reason, eligible);
+            }
         };
         let total = file.total();
         if !self.enter(Running { bytes: 0, total }) {

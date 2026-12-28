@@ -121,6 +121,12 @@ impl LocalDestinationStamp {
         &self.path
     }
 
+    /// Read-only revalidation of the captured original parent at confirmation.
+    /// The worker still acquires and revalidates its active lease before INIT.
+    pub fn verify_parent_identity(&self) -> Reply<()> {
+        self.parent.verify()
+    }
+
     pub(super) fn open(&self) -> Reply<DestinationLease> {
         let binding = &self.parent.0;
         self.parent.verify()?;

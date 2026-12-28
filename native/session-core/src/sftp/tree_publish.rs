@@ -797,6 +797,70 @@ mod tests {
         assert!(!final_path.exists());
     }
 
+    #[test]
+    fn abandoned_file_and_tree_stage_drop_preserves_unknown_children_and_residue() {
+        // Dropping an unfinished worker is NOT a cleanup authorization.
+        // Actual private local fixture: no pathname destructor may recurse
+        // into an unfamiliar child or claim a clean cancellation.
+        for tree in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let final_path = temp.path().join("never-published");
+            let mut staged = stage(&final_path, tree).unwrap();
+            if tree {
+                put(&mut staged, &["own".into()], b"owned");
+            } else {
+                staged
+                    .reserve_payload(5)
+                    .unwrap()
+                    .write_all(b"owned")
+                    .unwrap();
+            }
+            let root = staged.root_path();
+            fs::create_dir(root.join("external")).unwrap();
+            fs::write(root.join("external/keep"), b"foreign").unwrap();
+            drop(staged);
+            assert!(!final_path.exists());
+            assert_eq!(fs::read(root.join("external/keep")).unwrap(), b"foreign");
+            assert_eq!(
+                fs::read(root.join(if tree { "own" } else { PAYLOAD })).unwrap(),
+                b"owned"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_stage_drop_does_not_touch_replacement_parent_or_root() {
+        for replace_parent in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("selected-parent");
+            fs::create_dir(&parent).unwrap();
+            let final_path = parent.join("never-published");
+            let mut staged = stage(&final_path, false).unwrap();
+            staged
+                .reserve_payload(5)
+                .unwrap()
+                .write_all(b"owned")
+                .unwrap();
+            let old_name = staged.root_path();
+            let renamed = temp.path().join("original");
+            let original_stage = if replace_parent {
+                fs::rename(&parent, &renamed).unwrap();
+                fs::create_dir(&parent).unwrap();
+                renamed.join(old_name.file_name().unwrap())
+            } else {
+                fs::rename(&old_name, &renamed).unwrap();
+                renamed
+            };
+            fs::create_dir(&old_name).unwrap();
+            fs::write(old_name.join(PAYLOAD), b"foreign").unwrap();
+            drop(staged); // deliberately do not call publish() or cleanup()
+            assert_eq!(fs::read(old_name.join(PAYLOAD)).unwrap(), b"foreign");
+            assert_eq!(fs::read(original_stage.join(PAYLOAD)).unwrap(), b"owned");
+            assert!(!final_path.exists());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn parent_or_stage_root_replacement_is_not_cleaned_or_published() {

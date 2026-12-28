@@ -384,6 +384,16 @@ impl SshView {
         self.session.download_stamped(remote, local)
     }
 
+    pub(crate) fn download_file_checked(
+        &self,
+        remote: &str,
+        local: session_core::sftp::LocalDestinationStamp,
+        expected: session_core::sftp::RemoteDownloadStamp,
+    ) -> Result<session_core::sftp::UploadTask, String> {
+        self.session
+            .download_stamped_checked(remote, local, expected)
+    }
+
     pub(crate) fn download_tree(
         &self,
         remote: &str,

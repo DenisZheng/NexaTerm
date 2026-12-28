@@ -795,6 +795,12 @@ impl LocalSourceStamp {
         matches!(&self.expected, SourceExpected::Tree(_))
     }
 
+    /// Read-only validation of an original ordinary-file admission stamp.
+    /// Retry never replaces the stamp with one from a newly observed path.
+    pub fn verify_regular_identity(&self) -> Reply<()> {
+        self.open_regular().map(drop)
+    }
+
     // Compare actual opened worker file to admission (without a second
     // separate pre-open check that could be raced).
     pub(super) fn open_regular(&self) -> Reply<RegularSource> {

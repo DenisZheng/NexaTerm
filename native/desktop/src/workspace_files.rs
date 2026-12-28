@@ -17,8 +17,8 @@ use gpui_kit::{
     *,
 };
 use session_core::sftp::{
-    ChangeState, ChangeTask, DOWNLOAD_BATCH_MAX, Entry, ListTask, Listing, TextTask, UploadState,
-    UploadTask,
+    ChangeState, ChangeTask, DOWNLOAD_BATCH_MAX, Entry, ListTask, Listing, RemoteDownloadStamp,
+    TextTask, UploadState, UploadTask,
 };
 
 mod batch_delete;
@@ -29,6 +29,7 @@ mod external_copy;
 mod follow_policy;
 mod properties;
 mod recursive_delete;
+mod retry_transfer;
 mod transfer_policy;
 mod upload_selection;
 use batch_delete::{BatchPrompt, DeleteBatch, receipt_action_live, receipt_label};
@@ -37,6 +38,7 @@ use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
 use properties::PropertiesPrompt;
 use recursive_delete::TreeDeleteUi;
+pub(crate) use retry_transfer::TransferRetryPrompt;
 use transfer_policy::{Action, Direction, Lane, Phase, Row, next_action, prune_for_admission};
 use upload_selection::{SelectionKind, UploadSelection, classify_selection};
 
@@ -59,6 +61,7 @@ pub(crate) struct FileState {
     initial: Option<String>,
     jump: Entity<InputState>,
     listing: Option<Listing>,
+    listing_version: u64,
     page: usize,
     pending: Option<ListTask>,
     cwd_report: Option<Arc<str>>,
@@ -286,6 +289,7 @@ impl FileState {
             initial,
             jump,
             listing: None,
+            listing_version: 0,
             page: 0,
             pending: None,
             cwd_report: None,
@@ -488,6 +492,10 @@ impl FileState {
                     &mut self.revision,
                     listing,
                 ) {
+                    self.listing_version = self
+                        .listing_version
+                        .checked_add(1)
+                        .expect("listing version exhausted");
                     self.error = None;
                 }
             }
@@ -530,6 +538,10 @@ impl FileState {
                     self.page = self.page.min(page_count(listing.entries.len()) - 1);
                 }
                 self.listing = Some(listing);
+                self.listing_version = self
+                    .listing_version
+                    .checked_add(1)
+                    .expect("listing version exhausted");
             }
             Err(error) => self.error = Some(error),
         }
@@ -580,6 +592,7 @@ impl FileState {
 
 // All paths and owner/generation are captured when admitted by the Files
 // ticket. Dispatch never consults the current selection, listing or focus.
+#[derive(Clone)]
 struct TransferSpec {
     local: PathBuf,
     tree: bool,
@@ -588,6 +601,8 @@ struct TransferSpec {
     // without the exact direction and path binding.
     source_stamp: Option<session_core::sftp::LocalSourceStamp>,
     destination_stamp: Option<session_core::sftp::LocalDestinationStamp>,
+    remote_stamp: Option<RemoteDownloadStamp>,
+    retrying: bool,
 }
 
 impl TransferSpec {
@@ -599,6 +614,52 @@ impl TransferSpec {
                     && stamp.is_tree() == self.tree
             })
             .ok_or_else(|| "上传来源身份缺失或不匹配，请重新选择。".into())
+    }
+
+    fn retry_candidate(&self, direction: Direction, remote: &str) -> bool {
+        if self.tree {
+            return false;
+        }
+        match direction {
+            Direction::Upload => {
+                self.destination_stamp.is_none()
+                    && self.remote_stamp.is_none()
+                    && self
+                        .source_stamp
+                        .as_ref()
+                        .is_some_and(|stamp| !stamp.is_tree() && stamp.path() == self.local)
+            }
+            Direction::Download => {
+                self.source_stamp.is_none()
+                    && self
+                        .destination_stamp
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.path() == self.local)
+                    && self
+                        .remote_stamp
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.entry().path == remote)
+            }
+        }
+    }
+
+    // Background read-only revalidation. Never capture a replacement.
+    fn verify_retry_identity(&self, direction: Direction, remote: &str) -> Result<(), String> {
+        if !self.retry_candidate(direction, remote) {
+            return Err("重试身份缺失或不匹配，请重新选择。".into());
+        }
+        match direction {
+            Direction::Upload => self
+                .source_stamp
+                .as_ref()
+                .expect("checked source")
+                .verify_regular_identity(),
+            Direction::Download => self
+                .destination_stamp
+                .as_ref()
+                .expect("checked target")
+                .verify_parent_identity(),
+        }
     }
 
     fn download_target(self) -> Result<session_core::sftp::LocalDestinationStamp, String> {
@@ -625,6 +686,11 @@ pub(crate) struct Transfer {
     local_name: String,
     work: TransferWork,
     state: UploadState,
+    retry_spec: Option<TransferSpec>,
+    retry_after_listing: Option<u64>,
+    retry_note: Option<String>,
+    retry_of: Option<usize>,
+    retried_as: Option<usize>,
 }
 
 impl Transfer {
@@ -633,6 +699,7 @@ impl Transfer {
         id: usize,
         spec: session_core::sftp::BatchDownloadSpec,
         stamp: session_core::sftp::LocalDestinationStamp,
+        remote_stamp: Option<RemoteDownloadStamp>,
         owner_name: String,
     ) -> Self {
         let local_name = spec
@@ -655,8 +722,15 @@ impl Transfer {
                 tree: spec.tree,
                 source_stamp: None,
                 destination_stamp: Some(stamp),
+                remote_stamp,
+                retrying: false,
             }),
             state: UploadState::Queued,
+            retry_spec: None,
+            retry_after_listing: None,
+            retry_note: None,
+            retry_of: None,
+            retried_as: None,
         }
     }
 
@@ -667,13 +741,58 @@ impl Transfer {
     }
 
     pub(crate) fn needs_acknowledgement(&self) -> bool {
-        self.finished() && matches!(self.state, UploadState::Failed(_))
+        self.finished() && self.state.is_failure()
+    }
+
+    fn retry_available(&self) -> bool {
+        self.finished()
+            && self.state.retry_before_write().is_some()
+            && self.retried_as.is_none()
+            && self.retry_after_listing.is_some()
+            && self.retry_spec.as_ref().is_some_and(|spec| {
+                spec.retry_candidate(self.row().lane.direction, &self.directory)
+            })
+    }
+
+    fn retire_retry(&mut self, reason: String) {
+        self.retry_spec = None;
+        self.retry_after_listing = None;
+        self.retry_note = Some(reason);
+    }
+
+    fn new_retry_attempt(&mut self, new_id: usize) -> Option<Self> {
+        if !self.retry_available() || self.id == new_id {
+            return None;
+        }
+        let mut spec = self.retry_spec.take()?;
+        spec.retrying = true;
+        // The old failure row and exact state remain intact, with a one-way
+        // link to the new independently queued attempt.
+        self.retried_as = Some(new_id);
+        Some(Self {
+            owner: self.owner,
+            generation: self.generation,
+            id: new_id,
+            directory: self.directory.clone(),
+            download: self.download,
+            tree_upload: self.tree_upload,
+            owner_name: self.owner_name.clone(),
+            local_name: self.local_name.clone(),
+            work: TransferWork::Waiting(spec),
+            state: UploadState::Queued,
+            retry_spec: None,
+            retry_after_listing: None,
+            retry_note: None,
+            retry_of: Some(self.id),
+            retried_as: None,
+        })
     }
 
     pub(crate) fn cancel(&mut self) {
         match &self.work {
             TransferWork::Waiting(_) => {
                 self.work = TransferWork::Settled;
+                self.retry_spec = None;
                 self.state = UploadState::Cancelled;
             }
             TransferWork::Submitted(task) => task.cancel(),
@@ -719,8 +838,14 @@ impl Transfer {
         else {
             unreachable!()
         };
+        let retry_spec = spec
+            .retry_candidate(lane.direction, &self.directory)
+            .then(|| spec.clone());
         match submit(lane, &self.directory, spec) {
-            Some(Ok(task)) => self.work = TransferWork::Submitted(task),
+            Some(Ok(task)) => {
+                self.retry_spec = retry_spec;
+                self.work = TransferWork::Submitted(task);
+            }
             Some(Err(error)) => self.state = UploadState::Failed(error),
             None => self.state = UploadState::Cancelled,
         }
@@ -790,6 +915,9 @@ fn transfer_caption(state: &UploadState, download: bool) -> String {
         UploadState::Complete => "已完成".into(),
         UploadState::Cancelled => "已取消".into(),
         UploadState::Failed(error) => format!("失败：{error}"),
+        UploadState::FailedBeforeWrite(reason) => {
+            format!("写入前 SFTP 开通失败：{}", reason.message())
+        }
     }
 }
 
@@ -933,6 +1061,19 @@ impl Workspace {
             }
             if state.is_finished() {
                 transfer.work = TransferWork::Settled;
+                if state.retry_before_write().is_some() && transfer.retry_spec.is_some() {
+                    transfer.retry_after_listing = self
+                        .files
+                        .get(&transfer.owner)
+                        .filter(|files| files.generation == Some(transfer.generation))
+                        .map(|files| files.listing_version);
+                    if transfer.retry_after_listing.is_none() {
+                        transfer.retry_spec = None;
+                    }
+                } else {
+                    transfer.retry_spec = None;
+                    transfer.retry_after_listing = None;
+                }
             }
             transfer.state = state;
             changed = true;
@@ -955,6 +1096,8 @@ impl Workspace {
         changed |= self.poll_terminal_directories(&panes, active, window, cx);
         changed |= self.poll_file_properties(&panes, active, window, cx);
         changed |= self.poll_file_comparison(&panes, window, cx);
+        changed |= self.retire_stale_retry_specs(&panes, cx);
+        changed |= self.expire_transfer_retry(window, cx);
         if changed {
             cx.notify();
         }
@@ -980,13 +1123,26 @@ impl Workspace {
                         && pane.read(cx).file_generation() == Some(lane.generation)
                 })?;
                 let view = pane.read(cx);
+                if spec.retrying && !spec.retry_candidate(lane.direction, remote) {
+                    return Some(Err("重试身份不匹配，未派发，请重新选择。".into()));
+                }
                 Some(match (lane.direction, spec.tree) {
                     (Direction::Download, true) => spec
                         .download_target()
                         .and_then(|stamp| view.download_tree(remote, stamp)),
-                    (Direction::Download, false) => spec
-                        .download_target()
-                        .and_then(|stamp| view.download_file(remote, stamp)),
+                    (Direction::Download, false) => {
+                        let retrying = spec.retrying;
+                        let expected = spec.remote_stamp.clone();
+                        spec.download_target().and_then(|stamp| {
+                            if retrying {
+                                let expected =
+                                    expected.ok_or("重试的远端文件属性缺失，请重新选择。")?;
+                                view.download_file_checked(remote, stamp, expected)
+                            } else {
+                                view.download_file(remote, stamp)
+                            }
+                        })
+                    }
                     (Direction::Upload, true) => spec
                         .upload_source()
                         .and_then(|source| view.upload_tree(source, remote)),
@@ -1474,8 +1630,15 @@ impl Workspace {
                     tree: item.tree,
                     source_stamp: Some(item.source),
                     destination_stamp: None,
+                    remote_stamp: None,
+                    retrying: false,
                 }),
                 state: UploadState::Queued,
+                retry_spec: None,
+                retry_after_listing: None,
+                retry_note: None,
+                retry_of: None,
+                retried_as: None,
             });
         }
         self.files.get_mut(&ticket.owner).unwrap().drop_notice = first_error.map(|error| {
@@ -2141,6 +2304,21 @@ impl Workspace {
         {
             return;
         }
+        let remote_stamp = if tree {
+            None
+        } else {
+            self.files
+                .get(&ticket.owner)
+                .and_then(|files| files.listing.as_ref())
+                .and_then(|listing| {
+                    let entry = listing
+                        .entries
+                        .iter()
+                        .find(|entry| entry.path == remote && entry.name == name)?;
+                    let stamp = RemoteDownloadStamp::capture(entry).ok()?;
+                    stamp.matches_listing(listing).then_some(stamp)
+                })
+        };
         let folder = std::env::home_dir().or_else(|| std::env::current_dir().ok());
         let proposed = if name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
             || name.ends_with(['.', ' '])
@@ -2229,6 +2407,7 @@ impl Workspace {
                             tree,
                         },
                         stamp,
+                        remote_stamp,
                         owner_name,
                     ));
                     cx.notify();
@@ -2386,7 +2565,21 @@ impl Workspace {
                         .into_iter()
                         .map(|spec| {
                             let stamp = parent.target(&spec.local)?;
-                            Ok((spec, stamp))
+                            let remote_stamp = if spec.tree {
+                                None
+                            } else {
+                                entries
+                                    .iter()
+                                    .find(|entry| entry.path == spec.remote)
+                                    .and_then(|entry| RemoteDownloadStamp::capture(entry).ok())
+                                    .filter(|stamp| {
+                                        this.files
+                                            .get(&ticket.owner)
+                                            .and_then(|files| files.listing.as_ref())
+                                            .is_some_and(|listing| stamp.matches_listing(listing))
+                                    })
+                            };
+                            Ok((spec, stamp, remote_stamp))
                         })
                         .collect();
                     let prepared = match prepared {
@@ -2405,7 +2598,7 @@ impl Workspace {
                     let files = this.files.get_mut(&ticket.owner).unwrap();
                     files.batch = None;
                     files.drop_notice = None;
-                    for (spec, stamp) in prepared {
+                    for (spec, stamp, remote_stamp) in prepared {
                         let id = this.next_transfer;
                         this.next_transfer += 1;
                         this.transfers.push(Transfer::waiting_download(
@@ -2413,6 +2606,7 @@ impl Workspace {
                             id,
                             spec,
                             stamp,
+                            remote_stamp,
                             owner_name.clone(),
                         ));
                     }
@@ -2767,7 +2961,11 @@ impl Workspace {
                 } else {
                     (&transfer.local_name, &transfer.directory)
                 };
-                let description = format!("{from} → {to} ({})", transfer.owner_name);
+                let description = format!("#{id} {from} → {to} ({})", transfer.owner_name);
+                let retry_link = transfer
+                    .retried_as
+                    .map(|id| format!("此回执已发起新尝试 #{id}"))
+                    .or_else(|| transfer.retry_of.map(|id| format!("原回执 #{id}")));
                 div()
                     .flex()
                     .items_center()
@@ -2786,8 +2984,32 @@ impl Workspace {
                                 } else {
                                     transfer_caption(&transfer.state, transfer.download)
                                 },
-                            )),
+                            ))
+                            .children(retry_link.map(|link| div().text_xs().child(link)))
+                            .children(
+                                transfer
+                                    .retry_note
+                                    .as_ref()
+                                    .map(|note| div().text_xs().child(note.clone())),
+                            ),
                     )
+                    .when(transfer.retry_available(), |row| {
+                        let ready = self.retry_origin(id, cx).is_some();
+                        row.child(
+                            Button::new(("native-retry-transfer", id))
+                                .label(if ready {
+                                    "核对后重试…"
+                                } else {
+                                    "原目录刷新后重试"
+                                })
+                                .xsmall()
+                                .ghost()
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_transfer_retry(id, window, cx)
+                                })),
+                        )
+                    })
                     .when(
                         matches!(
                             transfer.state,
@@ -3205,6 +3427,7 @@ impl Workspace {
             self.active_pane()
                 .and_then(|pane| self.render_tree_receipt(pane.entity_id(), cx)),
         )
+        .children(self.render_transfer_retry(cx))
         .when(!self.transfers.is_empty(), |body| {
             body.child(self.transfer_queue(cx))
         })
@@ -3234,8 +3457,15 @@ mod tests {
                 tree: !download,
                 source_stamp: None,
                 destination_stamp: None,
+                remote_stamp: None,
+                retrying: false,
             }),
             state: UploadState::Queued,
+            retry_spec: None,
+            retry_after_listing: None,
+            retry_note: None,
+            retry_of: None,
+            retried_as: None,
         }
     }
 
@@ -3253,6 +3483,8 @@ mod tests {
                 tree: false,
                 source_stamp: Some(stamp.clone()),
                 destination_stamp: None,
+                remote_stamp: None,
+                retrying: false,
             }
             .upload_source()
             .is_ok()
@@ -3263,6 +3495,8 @@ mod tests {
                 tree: true,
                 source_stamp: Some(stamp.clone()),
                 destination_stamp: None,
+                remote_stamp: None,
+                retrying: false,
             }
             .upload_source()
             .is_err()
@@ -3273,6 +3507,8 @@ mod tests {
                 tree: false,
                 source_stamp: Some(stamp),
                 destination_stamp: None,
+                remote_stamp: None,
+                retrying: false,
             }
             .upload_source()
             .is_err()
@@ -3283,6 +3519,8 @@ mod tests {
                 tree: false,
                 source_stamp: None,
                 destination_stamp: None,
+                remote_stamp: None,
+                retrying: false,
             }
             .upload_source()
             .is_err()
@@ -3301,7 +3539,9 @@ mod tests {
                 local: path.clone(),
                 tree: false,
                 source_stamp: None,
-                destination_stamp: Some(stamp.clone())
+                destination_stamp: Some(stamp.clone()),
+                remote_stamp: None,
+                retrying: false,
             }
             .download_target()
             .is_ok()
@@ -3311,7 +3551,9 @@ mod tests {
                 local: tmp.path().join("other"),
                 tree: true,
                 source_stamp: None,
-                destination_stamp: Some(stamp.clone())
+                destination_stamp: Some(stamp.clone()),
+                remote_stamp: None,
+                retrying: false,
             }
             .download_target()
             .is_err()
@@ -3321,7 +3563,9 @@ mod tests {
                 local: path.clone(),
                 tree: false,
                 source_stamp: None,
-                destination_stamp: None
+                destination_stamp: None,
+                remote_stamp: None,
+                retrying: false,
             }
             .download_target()
             .is_err()
@@ -3334,7 +3578,9 @@ mod tests {
                 local: path,
                 tree: false,
                 source_stamp: Some(original),
-                destination_stamp: Some(stamp)
+                destination_stamp: Some(stamp),
+                remote_stamp: None,
+                retrying: false,
             }
             .download_target()
             .is_err()
@@ -3378,7 +3624,7 @@ mod tests {
             .enumerate()
             .map(|(id, spec)| {
                 let stamp = binding.target(&spec.local).unwrap();
-                Transfer::waiting_download(ticket, id, spec, stamp, "fixture".into())
+                Transfer::waiting_download(ticket, id, spec, stamp, None, "fixture".into())
             })
             .collect();
         let mut calls = Vec::new();

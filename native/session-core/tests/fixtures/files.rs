@@ -704,6 +704,239 @@ async fn finished(task: &UploadTask) -> UploadState {
 }
 
 #[tokio::test]
+async fn actual_sftp_setup_failure_is_typed_only_for_safe_ordinary_files_no_automatic_replay() {
+    use session_core::sftp::{
+        LocalDestinationStamp, LocalSourceStamp, RemoteDownloadStamp, SftpOpenFailure,
+    };
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/retry".into());
+    fixture.remote.put("/trees/retry/remote.bin", b"observed");
+    let listed = listing(pane.list("/trees/retry").unwrap()).await.unwrap();
+    let remote_stamp = RemoteDownloadStamp::capture(by_name(&listed, "remote.bin")).unwrap();
+    let source = local(&fixture, "retry-source", b"upload");
+    let source_stamp = LocalSourceStamp::capture(&source, false).unwrap();
+    let tree = fixture._tmp.path().join("local-tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("child"), b"child").unwrap();
+    let tree_stamp = LocalSourceStamp::capture(&tree, true).unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let target = destination.path().join("result");
+    let stamp = LocalDestinationStamp::capture(&target).unwrap();
+    let before = fixture.remote.initialized_sftp.load(Ordering::SeqCst);
+    fixture.remote.disabled.store(true, Ordering::SeqCst);
+    let upload = pane.upload_stamped(source_stamp.clone(), "/owned").unwrap();
+    let download = pane
+        .download_stamped("/trees/retry/remote.bin", stamp.clone())
+        .unwrap();
+    for task in [&upload, &download] {
+        assert_eq!(
+            finished(task).await,
+            UploadState::FailedBeforeWrite(SftpOpenFailure::SubsystemRefused)
+        );
+        assert_eq!(
+            task.state().retry_before_write(),
+            Some(SftpOpenFailure::SubsystemRefused)
+        );
+    }
+    let ordinary_no_stamp = pane.upload(source, "/owned").unwrap();
+    let editor = pane.save_text_as("/owned/editor", "draft".into()).unwrap();
+    let directory_up = pane.upload_tree_stamped(tree_stamp, "/owned").unwrap();
+    let directory_down = pane
+        .download_tree("/trees/retry", destination.path().join("folder"))
+        .unwrap();
+    for task in [&ordinary_no_stamp, &editor, &directory_up, &directory_down] {
+        assert!(matches!(finished(task).await, UploadState::Failed(_)));
+        assert!(task.state().retry_before_write().is_none());
+    }
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before
+    );
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.remote.opened_reads.load(Ordering::SeqCst), 0);
+    assert!(
+        !fixture
+            .remote
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/owned/retry-source")
+    );
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 0);
+
+    fixture.remote.disabled.store(false, Ordering::SeqCst);
+    // Restoring server availability does not re-dispatch any failed task.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before
+    );
+    let fresh_up = pane.upload_stamped(source_stamp.clone(), "/owned").unwrap();
+    let fresh_down = pane
+        .download_stamped_checked(
+            "/trees/retry/remote.bin",
+            stamp.clone(),
+            remote_stamp.clone(),
+        )
+        .unwrap();
+    assert_eq!(finished(&fresh_up).await, UploadState::Complete);
+    assert_eq!(finished(&fresh_down).await, UploadState::Complete);
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/owned/retry-source"],
+        b"upload"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"observed");
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before + 2
+    );
+    // Explicit new selections hitting now occupied targets are NOT classified
+    // retryable even though an earlier attempt on these paths was eligible.
+    let occupied_upload = pane.upload_stamped(source_stamp, "/owned").unwrap();
+    let occupied_download = pane
+        .download_stamped_checked("/trees/retry/remote.bin", stamp, remote_stamp)
+        .unwrap();
+    for task in [&occupied_upload, &occupied_download] {
+        assert!(
+            matches!(finished(task).await, UploadState::Failed(reason) if reason.contains("未覆盖"))
+        );
+        assert!(task.state().retry_before_write().is_none());
+    }
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/owned/retry-source"],
+        b"upload"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"observed");
+    // Original terminal receipts never get rewritten by a new attempt.
+    assert_eq!(
+        upload.state(),
+        UploadState::FailedBeforeWrite(SftpOpenFailure::SubsystemRefused)
+    );
+    assert_eq!(
+        download.state(),
+        UploadState::FailedBeforeWrite(SftpOpenFailure::SubsystemRefused)
+    );
+}
+
+#[tokio::test]
+async fn explicit_retry_rejects_replaced_local_identity_before_init_and_changed_remote_metadata_before_stage()
+ {
+    use session_core::sftp::{
+        LocalDestinationStamp, LocalSourceStamp, RemoteDownloadStamp, SftpOpenFailure,
+    };
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/retry".into());
+    fixture.remote.put("/trees/retry/remote.bin", b"original");
+    let listed = listing(pane.list("/trees/retry").unwrap()).await.unwrap();
+    let remote_stamp = RemoteDownloadStamp::capture(by_name(&listed, "remote.bin")).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let original_source = temp.path().join("file");
+    std::fs::write(&original_source, b"same").unwrap();
+    let source_stamp = LocalSourceStamp::capture(&original_source, false).unwrap();
+    let original_parent = temp.path().join("parent");
+    std::fs::create_dir(&original_parent).unwrap();
+    let dest = LocalDestinationStamp::capture(&original_parent.join("result")).unwrap();
+    let other = LocalDestinationStamp::capture(&temp.path().join("remote-changed")).unwrap();
+    fixture.remote.disabled.store(true, Ordering::SeqCst);
+    let old_up = pane.upload_stamped(source_stamp.clone(), "/owned").unwrap();
+    let old_down = pane
+        .download_stamped("/trees/retry/remote.bin", dest.clone())
+        .unwrap();
+    let old_remote = pane
+        .download_stamped("/trees/retry/remote.bin", other.clone())
+        .unwrap();
+    for task in [&old_up, &old_down, &old_remote] {
+        assert_eq!(
+            finished(task).await,
+            UploadState::FailedBeforeWrite(SftpOpenFailure::SubsystemRefused)
+        );
+    }
+    std::fs::rename(&original_source, temp.path().join("old-file")).unwrap();
+    std::fs::write(&original_source, b"same").unwrap();
+    std::fs::rename(&original_parent, temp.path().join("old-directory")).unwrap();
+    std::fs::create_dir(&original_parent).unwrap();
+    std::fs::write(original_parent.join("foreign"), b"keep").unwrap();
+    assert!(source_stamp.verify_regular_identity().is_err());
+    assert!(dest.verify_parent_identity().is_err());
+    fixture.remote.disabled.store(false, Ordering::SeqCst);
+    let before = fixture.remote.initialized_sftp.load(Ordering::SeqCst);
+    let again_up = pane.upload_stamped(source_stamp, "/owned").unwrap();
+    let again_down = pane
+        .download_stamped_checked("/trees/retry/remote.bin", dest, remote_stamp.clone())
+        .unwrap();
+    for task in [&again_up, &again_down] {
+        assert!(matches!(finished(task).await, UploadState::Failed(_)));
+        assert!(task.state().retry_before_write().is_none());
+    }
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before
+    );
+    assert_eq!(
+        std::fs::read(original_parent.join("foreign")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(std::fs::read_dir(&original_parent).unwrap().count(), 1);
+    assert!(
+        !fixture
+            .remote
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("/owned/file")
+    );
+
+    // Remote path still exists but its observed length changed. A new attempt
+    // may open a read-only SFTP channel for reinspection, never create stage
+    // or open remote content when the original metadata no longer matches.
+    fixture
+        .remote
+        .put("/trees/retry/remote.bin", b"longer remote replacement");
+    let changed = pane
+        .download_stamped_checked("/trees/retry/remote.bin", other, remote_stamp.clone())
+        .unwrap();
+    assert!(
+        matches!(finished(&changed).await, UploadState::Failed(reason) if reason.contains("属性已变化"))
+    );
+    assert!(changed.state().retry_before_write().is_none());
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(fixture.remote.opened_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 0);
+    assert!(!temp.path().join("remote-changed").exists());
+    assert!(std::fs::read_dir(temp.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".nexaterm-download-")
+    }));
+    let fresh_listing = listing(pane.list("/trees/retry").unwrap()).await.unwrap();
+    assert!(!remote_stamp.matches_listing(&fresh_listing));
+    assert_eq!(
+        old_up.state().retry_before_write(),
+        Some(SftpOpenFailure::SubsystemRefused)
+    );
+    assert_eq!(
+        old_remote.state().retry_before_write(),
+        Some(SftpOpenFailure::SubsystemRefused)
+    );
+}
+
+#[tokio::test]
 async fn batch_download_preserves_order_and_continues_after_per_file_conflict() {
     let (fixture, pane) = start(1).await;
     fixture
@@ -1887,6 +2120,45 @@ async fn publish_is_not_cancellable_and_never_overwrites_racing_destination() {
     assert_eq!(files.len(), 2);
     assert_eq!(files["/delayed/racing"], b"other");
     assert!(files["/delayed/empty"].is_empty());
+}
+
+#[tokio::test]
+async fn stamped_upload_publication_collision_and_missing_reply_never_offer_retry() {
+    use session_core::sftp::LocalSourceStamp;
+    {
+        let (fixture, pane) = start(1).await;
+        let source = local(&fixture, "stamped-race", b"our content");
+        let stamp = LocalSourceStamp::capture(&source, false).unwrap();
+        let task = pane.upload_stamped(stamp, "/delayed").unwrap();
+        fixture.remote.publish.wait().await;
+        assert_eq!(task.state(), UploadState::Publishing);
+        fixture.remote.put("/delayed/stamped-race", b"external");
+        fixture.remote.publish.release();
+        assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+        assert!(task.state().retry_before_write().is_none());
+        assert_eq!(
+            fixture.remote.files.lock().unwrap()["/delayed/stamped-race"],
+            b"external"
+        );
+    }
+    {
+        let (fixture, mut pane) = start(1).await;
+        let source = local(&fixture, "stamped-unknown", b"our content");
+        let stamp = LocalSourceStamp::capture(&source, false).unwrap();
+        let task = pane.upload_stamped(stamp, "/delayed").unwrap();
+        fixture.remote.publish.wait().await;
+        assert_eq!(task.state(), UploadState::Publishing);
+        assert!(pane.disconnect());
+        wait_pane(&mut pane, Viewport::new(45, 13), |p| {
+            *p.status() == PaneStatus::Closed(None)
+        })
+        .await;
+        assert!(
+            matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains("核对"))
+        );
+        assert!(task.state().retry_before_write().is_none());
+        fixture.remote.publish.release();
+    }
 }
 
 #[tokio::test]
