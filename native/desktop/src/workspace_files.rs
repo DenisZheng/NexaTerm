@@ -23,6 +23,8 @@ use session_core::sftp::{
 
 mod comparison;
 mod delete_prompt;
+#[cfg(windows)]
+mod external_copy;
 mod follow_policy;
 mod properties;
 use comparison::ComparePrompt;
@@ -1796,6 +1798,9 @@ impl Workspace {
         let upload_busy = self.choosing_transfer_path;
         let can_download = entry.is_dir || entry.is_regular;
         let can_compare = entry.is_regular && !is_dir && self.shown_editor.is_none();
+        #[cfg(windows)]
+        let can_external_copy =
+            entry.is_regular && !is_dir && !self.external_copy_busy && !self.choosing_transfer_path;
         let delete_entry = entry.clone();
         let can_delete = entry.allows_delete();
         let selection_path = entry.path.clone();
@@ -1853,7 +1858,36 @@ impl Workspace {
                         }
                     }))
             })
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _window, _cx| {
+                #[cfg(windows)]
+                let menu = {
+                    let external_owner = owner.clone();
+                    let external_path = menu_path.clone();
+                    menu.submenu("本地文本副本", _window, _cx, move |menu, _, _| {
+                        use crate::external_text_copy::CopyApp;
+                        [
+                            ("保存并用记事本打开…", CopyApp::Notepad),
+                            ("保存并用默认应用打开…", CopyApp::Associated),
+                            ("保存并选择打开方式…", CopyApp::Choose),
+                        ]
+                        .into_iter()
+                        .fold(menu, |menu, (label, app)| {
+                            let owner = external_owner.clone();
+                            let path = external_path.clone();
+                            menu.item(
+                                PopupMenuItem::new(label)
+                                    .disabled(!can_external_copy)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = owner.update(cx, |this, cx| {
+                                            this.start_external_copy(
+                                                ticket, &path, app, window, cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                    })
+                };
                 let insert_owner = owner.clone();
                 let insert_path = menu_path.clone();
                 let upload_owner = owner.clone();

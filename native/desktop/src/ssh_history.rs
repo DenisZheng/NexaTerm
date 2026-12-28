@@ -189,7 +189,7 @@ impl Render for HistoryView {
     }
 }
 
-fn save_new_text(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn save_new_text(path: &Path, text: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| path.is_absolute() && !p.as_os_str().is_empty())

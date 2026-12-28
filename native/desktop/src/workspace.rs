@@ -41,6 +41,10 @@ pub(crate) struct Workspace {
     pub(crate) transfers: Vec<Transfer>,
     pub(crate) next_transfer: usize,
     pub(crate) choosing_transfer_path: bool,
+    #[cfg(windows)]
+    pub(crate) external_copy_busy: bool,
+    #[cfg(windows)]
+    pub(crate) external_copy_notice: Option<String>,
     pub(crate) files_context: u64,
     pub(crate) documents: HashMap<EntityId, Entity<Document>>,
     pub(crate) shown_editor: Option<EntityId>,
@@ -66,6 +70,8 @@ enum Close {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CloseBlock {
     EditorSave,
+    #[cfg(windows)]
+    ExternalCopy,
     RemotePending,
     RemoteUnknown,
 }
@@ -159,6 +165,10 @@ impl Workspace {
             transfers: Vec::new(),
             next_transfer: 0,
             choosing_transfer_path: false,
+            #[cfg(windows)]
+            external_copy_busy: false,
+            #[cfg(windows)]
+            external_copy_notice: None,
             files_context: 0,
             documents: HashMap::new(),
             shown_editor: None,
@@ -807,6 +817,10 @@ impl Workspace {
                 .iter()
                 .any(|t| owners.contains(&t.owner) && !t.finished());
         let mut blocked = saving.then_some(CloseBlock::EditorSave);
+        #[cfg(windows)]
+        if target == Close::Window && self.external_copy_busy {
+            blocked = Some(CloseBlock::ExternalCopy);
+        }
         if blocked.is_none() && !matches!(target, Close::Editor(_)) {
             for files in owners.iter().filter_map(|owner| self.files.get(owner)) {
                 match files.remote_change_barrier() {
@@ -1314,6 +1328,19 @@ impl Render for Workspace {
                     .child("从左侧保存或打开 SSH 连接。")
                     .into_any_element()
             });
+        #[cfg(windows)]
+        let external_notice = self.external_copy_notice.clone().map(|notice| {
+            div()
+                .px_2()
+                .py_1()
+                .text_sm()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(notice)
+                .into_any_element()
+        });
+        #[cfg(not(windows))]
+        let external_notice: Option<AnyElement> = None;
         div()
             .size_full()
             .flex()
@@ -1321,8 +1348,11 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .children(confirm)
+            .children(external_notice)
             .children(close_block.map(|(target, reason)| {
                 let message = match reason {
+                    #[cfg(windows)]
+                    CloseBlock::ExternalCopy => "请等待本地文本副本操作结束后再关闭。",
                     CloseBlock::EditorSave => "等待另存为结果后再关闭，以免丢失写入状态。",
                     CloseBlock::RemotePending => "正在等待远端文件操作，请等待结果后再关闭。",
                     CloseBlock::RemoteUnknown => {

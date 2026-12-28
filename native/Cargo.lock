@@ -4367,6 +4367,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui-kit",
+ "raw-window-handle",
  "rustix 1.1.6",
  "session-core",
  "similar",

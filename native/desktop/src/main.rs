@@ -3,6 +3,8 @@
 use gpui_kit::*;
 use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
+#[cfg(any(windows, test))]
+mod external_text_copy;
 mod file_compare;
 mod ime_state;
 mod split_view;
