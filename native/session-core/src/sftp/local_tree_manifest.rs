@@ -726,10 +726,10 @@ fn validate_regular_path(path: &Path) -> Result<(), String> {
             _ => return Err("不支持该 Windows 路径命名空间。".into()),
         }
         for part in path.components() {
-            if let Component::Normal(name) = part {
-                if !name.to_str().is_some_and(ordinary_windows_leaf) {
-                    return Err("不支持该 Windows 文件名。".into());
-                }
+            if let Component::Normal(name) = part
+                && !name.to_str().is_some_and(ordinary_windows_leaf)
+            {
+                return Err("不支持该 Windows 文件名。".into());
             }
         }
     }
