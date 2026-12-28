@@ -372,7 +372,7 @@ mod tests {
         else {
             unreachable!()
         };
-        t.retry_spec = Some(spec);
+        t.retry_spec = Some(*spec);
         t.retry_after_listing = Some(2);
         t.state = UploadState::FailedBeforeWrite(SftpOpenFailure::SubsystemRefused);
         t

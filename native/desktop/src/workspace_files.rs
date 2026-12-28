@@ -670,7 +670,7 @@ impl TransferSpec {
 }
 
 enum TransferWork {
-    Waiting(TransferSpec),
+    Waiting(Box<TransferSpec>),
     Submitted(UploadTask),
     Settled,
 }
@@ -717,14 +717,14 @@ impl Transfer {
             tree_upload: false,
             owner_name,
             local_name,
-            work: TransferWork::Waiting(TransferSpec {
+            work: TransferWork::Waiting(Box::new(TransferSpec {
                 local: spec.local,
                 tree: spec.tree,
                 source_stamp: None,
                 destination_stamp: Some(stamp),
                 remote_stamp,
                 retrying: false,
-            }),
+            })),
             state: UploadState::Queued,
             retry_spec: None,
             retry_after_listing: None,
@@ -778,7 +778,7 @@ impl Transfer {
             tree_upload: self.tree_upload,
             owner_name: self.owner_name.clone(),
             local_name: self.local_name.clone(),
-            work: TransferWork::Waiting(spec),
+            work: TransferWork::Waiting(Box::new(spec)),
             state: UploadState::Queued,
             retry_spec: None,
             retry_after_listing: None,
@@ -838,6 +838,7 @@ impl Transfer {
         else {
             unreachable!()
         };
+        let spec = *spec;
         let retry_spec = spec
             .retry_candidate(lane.direction, &self.directory)
             .then(|| spec.clone());
@@ -1625,14 +1626,14 @@ impl Workspace {
                 tree_upload: item.tree,
                 owner_name: owner_name.clone(),
                 local_name: item.name,
-                work: TransferWork::Waiting(TransferSpec {
+                work: TransferWork::Waiting(Box::new(TransferSpec {
                     local: item.source.path().to_path_buf(),
                     tree: item.tree,
                     source_stamp: Some(item.source),
                     destination_stamp: None,
                     remote_stamp: None,
                     retrying: false,
-                }),
+                })),
                 state: UploadState::Queued,
                 retry_spec: None,
                 retry_after_listing: None,
@@ -3452,14 +3453,14 @@ mod tests {
             tree_upload: !download,
             owner_name: format!("owner-{owner}"),
             local_name: format!("local-{id}"),
-            work: super::TransferWork::Waiting(super::TransferSpec {
+            work: super::TransferWork::Waiting(Box::new(super::TransferSpec {
                 local: std::path::PathBuf::from(format!("local-{id}")),
                 tree: !download,
                 source_stamp: None,
                 destination_stamp: None,
                 remote_stamp: None,
                 retrying: false,
-            }),
+            })),
             state: UploadState::Queued,
             retry_spec: None,
             retry_after_listing: None,
