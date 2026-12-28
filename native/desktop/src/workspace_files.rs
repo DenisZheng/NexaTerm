@@ -494,6 +494,17 @@ impl FileState {
 struct TransferSpec {
     local: PathBuf,
     tree: bool,
+    // Mandatory for all admitted uploads; download path identity is a
+    // separate follow-up. The dispatch adapter fails closed without it.
+    source_stamp: Option<session_core::sftp::LocalSourceStamp>,
+}
+
+impl TransferSpec {
+    fn upload_source(self) -> Result<session_core::sftp::LocalSourceStamp, String> {
+        self.source_stamp
+            .filter(|stamp| stamp.path() == self.local && stamp.is_tree() == self.tree)
+            .ok_or_else(|| "上传来源身份缺失或不匹配，请重新选择。".into())
+    }
 }
 
 enum TransferWork {
@@ -540,6 +551,7 @@ impl Transfer {
             work: TransferWork::Waiting(TransferSpec {
                 local: spec.local,
                 tree: spec.tree,
+                source_stamp: None,
             }),
             state: UploadState::Queued,
         }
@@ -862,8 +874,12 @@ impl Workspace {
                 Some(match (lane.direction, spec.tree) {
                     (Direction::Download, true) => view.download_tree(remote, spec.local),
                     (Direction::Download, false) => view.download_file(remote, spec.local),
-                    (Direction::Upload, true) => view.upload_tree(spec.local, remote),
-                    (Direction::Upload, false) => view.upload_file(spec.local, remote),
+                    (Direction::Upload, true) => spec
+                        .upload_source()
+                        .and_then(|source| view.upload_tree(source, remote)),
+                    (Direction::Upload, false) => spec
+                        .upload_source()
+                        .and_then(|source| view.upload_file(source, remote)),
                 })
             },
         )
@@ -1340,8 +1356,9 @@ impl Workspace {
                 owner_name: owner_name.clone(),
                 local_name: item.name,
                 work: TransferWork::Waiting(TransferSpec {
-                    local: item.path,
+                    local: item.source.path().to_path_buf(),
                     tree: item.tree,
+                    source_stamp: Some(item.source),
                 }),
                 state: UploadState::Queued,
             });
@@ -3007,9 +3024,56 @@ mod tests {
             work: super::TransferWork::Waiting(super::TransferSpec {
                 local: std::path::PathBuf::from(format!("local-{id}")),
                 tree: !download,
+                source_stamp: None,
             }),
             state: UploadState::Queued,
         }
+    }
+
+    #[test]
+    fn upload_dispatch_spec_requires_exact_admitted_source_type_and_path() {
+        use super::TransferSpec;
+        use session_core::sftp::LocalSourceStamp;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"file").unwrap();
+        let stamp = LocalSourceStamp::capture(&path, false).unwrap();
+        assert!(
+            TransferSpec {
+                local: path.clone(),
+                tree: false,
+                source_stamp: Some(stamp.clone())
+            }
+            .upload_source()
+            .is_ok()
+        );
+        assert!(
+            TransferSpec {
+                local: path.clone(),
+                tree: true,
+                source_stamp: Some(stamp.clone())
+            }
+            .upload_source()
+            .is_err()
+        );
+        assert!(
+            TransferSpec {
+                local: temp.path().join("other"),
+                tree: false,
+                source_stamp: Some(stamp)
+            }
+            .upload_source()
+            .is_err()
+        );
+        assert!(
+            TransferSpec {
+                local: path,
+                tree: false,
+                source_stamp: None
+            }
+            .upload_source()
+            .is_err()
+        );
     }
 
     #[test]

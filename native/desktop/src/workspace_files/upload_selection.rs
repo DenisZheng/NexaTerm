@@ -1,5 +1,6 @@
 use super::UPLOAD_SELECTION_MAX;
 use crate::file_compare::local_path_allowed as supported_path;
+use session_core::sftp::LocalSourceStamp;
 use std::{collections::HashSet, fs, path::PathBuf};
 
 #[derive(Clone, Copy)]
@@ -11,7 +12,7 @@ pub(super) enum SelectionKind {
 
 #[derive(Debug)]
 pub(super) struct ClassifiedUpload {
-    pub path: PathBuf,
+    pub source: LocalSourceStamp,
     pub name: String,
     pub tree: bool,
 }
@@ -22,9 +23,9 @@ pub(super) struct UploadSelection {
     pub first_error: Option<String>,
 }
 
-fn classify(path: PathBuf, selection: SelectionKind) -> Result<ClassifiedUpload, &'static str> {
+fn classify(path: PathBuf, selection: SelectionKind) -> Result<ClassifiedUpload, String> {
     if !supported_path(&path) {
-        return Err("请选择支持的本地绝对文件或目录路径。");
+        return Err("请选择支持的本地绝对文件或目录路径。".into());
     }
     // Remove trailing slash/dot without resolving symlinks: symlink followed
     // by slash would otherwise bypass lstat.
@@ -43,19 +44,20 @@ fn classify(path: PathBuf, selection: SelectionKind) -> Result<ClassifiedUpload,
     {
         use std::os::windows::fs::MetadataExt;
         if attrs.file_attributes() & 0x400 != 0 {
-            return Err("不支持上传重解析点。");
+            return Err("不支持上传重解析点。".into());
         }
     }
     let tree = attrs.is_dir();
     if attrs.file_type().is_symlink() || (!tree && !attrs.is_file()) {
-        return Err("不支持上传链接或特殊文件。");
+        return Err("不支持上传链接或特殊文件。".into());
     }
     match (selection, tree) {
-        (SelectionKind::Files, true) => return Err("文件选择器只接受普通文件。"),
-        (SelectionKind::Directories, false) => return Err("目录选择器只接受普通目录。"),
+        (SelectionKind::Files, true) => return Err("文件选择器只接受普通文件。".into()),
+        (SelectionKind::Directories, false) => return Err("目录选择器只接受普通目录。".into()),
         _ => {}
     }
-    Ok(ClassifiedUpload { path, name, tree })
+    let source = LocalSourceStamp::capture(&path, tree)?;
+    Ok(ClassifiedUpload { source, name, tree })
 }
 
 /// Runs off the UI thread. Worker safety checks must still repeat at actual open.

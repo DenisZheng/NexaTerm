@@ -227,6 +227,21 @@ impl PaneSession {
         self.files()?.upload_tree(local, directory)
     }
 
+    pub fn upload_stamped(
+        &self,
+        stamp: crate::sftp::LocalSourceStamp,
+        directory: &str,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.upload_stamped(stamp, directory)
+    }
+    pub fn upload_tree_stamped(
+        &self,
+        stamp: crate::sftp::LocalSourceStamp,
+        directory: &str,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.upload_tree_stamped(stamp, directory)
+    }
+
     pub fn download(
         &self,
         remote: &str,

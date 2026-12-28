@@ -10,7 +10,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
-use super::{download::ordinary_windows_leaf, valid_leaf};
+use super::{Reply, download::ordinary_windows_leaf, valid_leaf};
 
 const MAX_NODES: usize = 1_000;
 const MAX_DIRS: usize = 256;
@@ -204,6 +204,14 @@ impl Budget {
 
 impl LocalTreeManifest {
     pub(super) fn scan(root: &Path, stop: &CancellationToken) -> Result<Self, String> {
+        Self::scan_checked(root, stop, None)
+    }
+
+    pub(super) fn scan_checked(
+        root: &Path,
+        stop: &CancellationToken,
+        admission: Option<&LocalSourceStamp>,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         check_scan(stop, start)?;
         let root_name = validate_root(root)?;
@@ -214,6 +222,9 @@ impl LocalTreeManifest {
         let mut budget = Budget::new();
         budget.admit(0, root_name.len())?;
         let root_file = open_root(&root)?;
+        if let Some(stamp) = admission {
+            stamp.check_tree_root(&root, &root_file)?;
+        }
         let root_identity = Identity::from_file(&root_file)?;
         if root_identity.kind != Kind::Directory {
             return Err(BAD_KIND.into());
@@ -681,6 +692,7 @@ pub(super) struct RegularSource {
     pub(super) stamp: RegularSourceStamp,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct RegularSourceStamp {
     path: PathBuf,
     identity: Identity,
@@ -699,6 +711,102 @@ impl RegularSourceStamp {
         self.identity
             .check(&current.file)
             .map_err(|_| REGULAR_CHANGED)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectoryId {
+    device: u64,
+    inode: u64,
+}
+
+impl DirectoryId {
+    fn read(file: &File) -> Reply<Self> {
+        let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+        if kind(&meta)? != Kind::Directory {
+            return Err(CHANGED.into());
+        }
+        #[cfg(unix)]
+        let (device, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let (device, inode) = windows_identity(file)?;
+        Ok(Self { device, inode })
+    }
+
+    fn verify(self, file: &File) -> Reply<()> {
+        if Self::read(file)? != self {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+// Opaque, immutable, cloneable admission receipt (not a live handle).
+#[derive(Clone, Debug)]
+pub struct LocalSourceStamp {
+    path: PathBuf,
+    expected: SourceExpected,
+}
+
+#[derive(Clone, Debug)]
+enum SourceExpected {
+    File(RegularSourceStamp),
+    Tree(DirectoryId),
+}
+
+impl LocalSourceStamp {
+    /// Blocking; call from GPUI background executor or spawn_blocking.
+    /// No content read or recursive scan at admission.
+    pub fn capture(path: &Path, tree: bool) -> Reply<Self> {
+        validate_regular_path(path)?;
+        // Strip trailing separators/. without following a leaf symlink.
+        let path: PathBuf = path.components().collect();
+        let expected = if tree {
+            validate_root(&path)?;
+            let dir = open_root(&path)?;
+            SourceExpected::Tree(DirectoryId::read(&dir)?)
+        } else {
+            let opened = open_regular_source(&path)?;
+            SourceExpected::File(opened.stamp)
+        };
+        Ok(Self { path, expected })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn is_tree(&self) -> bool {
+        matches!(&self.expected, SourceExpected::Tree(_))
+    }
+
+    // Compare actual opened worker file to admission (without a second
+    // separate pre-open check that could be raced).
+    pub(super) fn open_regular(&self) -> Reply<RegularSource> {
+        let SourceExpected::File(expected) = &self.expected else {
+            return Err(REGULAR_BAD_KIND.into());
+        };
+        let opened = open_regular_source(&self.path)?;
+        if opened.stamp.identity != expected.identity {
+            return Err("排队期间本地源文件已变化，请重新选择；未开始上传。".into());
+        }
+        // The returned worker stamp is equal to admission's observed
+        // identity; existing PreparedSource::verify can remain unchanged.
+        Ok(opened)
+    }
+
+    // LocalTreeManifest::scan_checked must call this on its actual root
+    // handle immediately after open_root, before any visit_names.
+    fn check_tree_root(&self, path: &Path, file: &File) -> Reply<()> {
+        let SourceExpected::Tree(expected) = &self.expected else {
+            return Err(BAD_KIND.into());
+        };
+        if self.path != path || expected.verify(file).is_err() {
+            return Err("排队期间本地源目录已变化，请重新选择；未开始上传。".into());
+        }
         Ok(())
     }
 }
@@ -971,5 +1079,64 @@ mod regular_source_tests {
                 .is_err()
         );
         pinned.stamp.verify(&pinned.file).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod admission_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn admission_file_stamp_refuses_replaced_object_even_same_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file.txt");
+        fs::write(&path, b"same").unwrap();
+        let stamp = LocalSourceStamp::capture(&path, false).unwrap();
+        assert!(stamp.open_regular().is_ok());
+        fs::rename(&path, temp.path().join("original")).unwrap();
+        fs::write(&path, b"same").unwrap();
+        assert!(stamp.open_regular().is_err());
+        assert_eq!(fs::read(temp.path().join("original")).unwrap(), b"same");
+        assert!(LocalSourceStamp::capture(&path, true).is_err());
+    }
+
+    #[test]
+    fn admission_tree_stamp_pins_root_not_preexisting_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("directory");
+        fs::create_dir(&root).unwrap();
+        let stamp = LocalSourceStamp::capture(&root, true).unwrap();
+        fs::write(root.join("new"), b"added before actual scan").unwrap();
+        let manifest =
+            LocalTreeManifest::scan_checked(&root, &CancellationToken::new(), Some(&stamp))
+                .unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        fs::rename(&root, temp.path().join("old-directory")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(
+            LocalTreeManifest::scan_checked(&root, &CancellationToken::new(), Some(&stamp))
+                .is_err()
+        );
+        assert!(LocalSourceStamp::capture(&root, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admission_stamp_refuses_replaced_symlink_and_fifo_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source");
+        fs::write(&path, b"bytes").unwrap();
+        let stamp = LocalSourceStamp::capture(&path, false).unwrap();
+        let original = temp.path().join("original");
+        fs::rename(&path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        assert!(stamp.open_regular().is_err());
+        fs::remove_file(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, Mode, mkfifoat};
+            mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+            assert!(stamp.open_regular().is_err());
+        }
     }
 }

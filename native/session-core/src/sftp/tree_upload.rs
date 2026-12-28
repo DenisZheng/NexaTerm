@@ -11,8 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Error, FileAttributes, OpenFlags, Reply, Sftp, UploadState, canonical_path, canonicalize,
-    check_directory, child_path, local_tree_manifest::LocalTreeManifest, open_cancellable,
-    remote_file_path, set_transfer_state, vacant,
+    check_directory, child_path,
+    local_tree_manifest::{LocalSourceStamp, LocalTreeManifest},
+    open_cancellable, remote_file_path, set_transfer_state, vacant,
 };
 
 const LIMIT: Duration = Duration::from_secs(45 * 60);
@@ -21,6 +22,7 @@ const CANCELED: &str = "目录上传已取消。";
 
 pub(super) struct TreeUpload {
     pub(super) local: PathBuf,
+    pub(super) admission: Option<LocalSourceStamp>,
     pub(super) directory: String,
     pub(super) root: String,
     pub(super) state: watch::Sender<UploadState>,
@@ -35,7 +37,13 @@ impl TreeUpload {
         }
         let root = self.local.clone();
         let stop = self.stop.clone();
-        let manifest = match spawn_blocking(move || LocalTreeManifest::scan(&root, &stop)).await {
+        let admission = self.admission.clone();
+        let manifest = match spawn_blocking(move || match admission {
+            Some(stamp) => LocalTreeManifest::scan_checked(&root, &stop, Some(&stamp)),
+            None => LocalTreeManifest::scan(&root, &stop),
+        })
+        .await
+        {
             _ if self.stop.is_cancelled() => return Cancelled,
             Ok(Ok(manifest)) => Arc::new(manifest),
             Ok(Err(reason)) => return Failed(reason),
@@ -484,6 +492,7 @@ mod tests {
         let (state, _) = watch::channel(UploadState::Queued);
         TreeUpload {
             local: path.to_path_buf(),
+            admission: None,
             directory: "/remote".into(),
             root: format!("/remote/{}", path.file_name().unwrap().to_str().unwrap()),
             state,

@@ -33,6 +33,7 @@ mod tree_upload;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
+pub use local_tree_manifest::LocalSourceStamp;
 use local_tree_manifest::{RegularSourceStamp, open_regular_source};
 pub use properties::{FileKind, FileProperties, PropertiesTask};
 use tree_download::TreeDownload;
@@ -279,7 +280,10 @@ struct ReadRequest<T> {
 }
 
 enum UploadSource {
-    Local(PathBuf),
+    Local {
+        path: PathBuf,
+        admission: Option<LocalSourceStamp>,
+    },
     Text(String),
 }
 
@@ -389,6 +393,22 @@ impl Client {
     }
 
     pub fn upload(&self, local: PathBuf, directory: &str) -> Result<UploadTask, String> {
+        self.upload_local(local, directory, None)
+    }
+
+    pub fn upload_stamped(&self, stamp: LocalSourceStamp, directory: &str) -> Reply<UploadTask> {
+        if stamp.is_tree() {
+            return Err("请选择普通文件来源。".into());
+        }
+        self.upload_local(stamp.path().to_path_buf(), directory, Some(stamp))
+    }
+
+    fn upload_local(
+        &self,
+        local: PathBuf,
+        directory: &str,
+        admission: Option<LocalSourceStamp>,
+    ) -> Reply<UploadTask> {
         if !canonical_path(directory) || !local.is_absolute() {
             return Err("请选择有效的远端目录及本地绝对文件路径。".into());
         }
@@ -398,10 +418,38 @@ impl Client {
             .filter(|name| valid_leaf(name))
             .ok_or("不支持该文件名。")?;
         let destination = child_path(directory, name);
-        self.enqueue(UploadSource::Local(local), directory, destination, None)
+        self.enqueue(
+            UploadSource::Local {
+                path: local,
+                admission,
+            },
+            directory,
+            destination,
+            None,
+        )
     }
 
     pub fn upload_tree(&self, local: PathBuf, directory: &str) -> Reply<UploadTask> {
+        self.upload_tree_local(local, directory, None)
+    }
+
+    pub fn upload_tree_stamped(
+        &self,
+        stamp: LocalSourceStamp,
+        directory: &str,
+    ) -> Reply<UploadTask> {
+        if !stamp.is_tree() {
+            return Err("请选择普通目录来源。".into());
+        }
+        self.upload_tree_local(stamp.path().to_path_buf(), directory, Some(stamp))
+    }
+
+    fn upload_tree_local(
+        &self,
+        local: PathBuf,
+        directory: &str,
+        admission: Option<LocalSourceStamp>,
+    ) -> Reply<UploadTask> {
         if !canonical_path(directory) || !local.is_absolute() {
             return Err("请选择有效的远端绝对目录及本地绝对目录。".into());
         }
@@ -419,6 +467,7 @@ impl Client {
         self.writes
             .try_send(WriteJob::Tree(TreeUpload {
                 local,
+                admission,
                 directory: directory.into(),
                 root: root.clone(),
                 state,
@@ -1185,11 +1234,19 @@ impl PreparedSource<'_> {
     }
 }
 
-async fn source(path: &Path) -> Reply<PreparedSource<'static>> {
+async fn source(
+    path: &Path,
+    admission: Option<&LocalSourceStamp>,
+) -> Reply<PreparedSource<'static>> {
     let path = path.to_path_buf();
-    let opened = tokio::task::spawn_blocking(move || open_regular_source(&path))
-        .await
-        .map_err(|_| "本地文件打开任务中断。")??;
+    let admission = admission.cloned();
+    let opened = tokio::task::spawn_blocking(move || match admission {
+        Some(stamp) if stamp.path() == path => stamp.open_regular(),
+        Some(_) => Err("排队来源路径不匹配，未上传。".into()),
+        None => open_regular_source(&path),
+    })
+    .await
+    .map_err(|_| "本地文件打开任务中断。")??;
     Ok(PreparedSource::Local {
         file: File::from_std(opened.file),
         stamp: opened.stamp,
@@ -1271,7 +1328,7 @@ impl Upload {
         ssh: &client::Handle<H>,
     ) -> Reply<(Negotiated, PreparedSource<'_>)> {
         let reader = match &self.source {
-            UploadSource::Local(local) => source(local).await?,
+            UploadSource::Local { path, admission } => source(path, admission.as_ref()).await?,
             UploadSource::Text(text) => PreparedSource::Text(std::io::Cursor::new(text.as_bytes())),
         };
         if self.stop.is_cancelled() {

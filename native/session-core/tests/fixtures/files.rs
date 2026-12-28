@@ -1421,6 +1421,48 @@ async fn upload_captures_destination_and_progress_without_blocking_listing() {
     assert_eq!(files["/pause/中文 a.txt"], data);
 }
 
+#[tokio::test]
+async fn admitted_upload_sources_replaced_while_queued_fail_before_sftp_init() {
+    use session_core::sftp::LocalSourceStamp;
+    let (fixture, pane) = start(1).await;
+    let path = local(&fixture, "stamped.txt", b"same");
+    let stamped = LocalSourceStamp::capture(&path, false).unwrap();
+    let root = fixture._tmp.path().join("tree-source");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("child"), b"known").unwrap();
+    let stamped_tree = LocalSourceStamp::capture(&root, true).unwrap();
+    let before = fixture.remote.initialized_sftp.load(Ordering::SeqCst);
+    assert!(pane.upload_tree_stamped(stamped.clone(), "/owned").is_err());
+    assert!(pane.upload_stamped(stamped_tree.clone(), "/owned").is_err());
+    std::fs::rename(&path, fixture._tmp.path().join("original-file")).unwrap();
+    std::fs::write(&path, b"same").unwrap();
+    std::fs::rename(&root, fixture._tmp.path().join("original-root")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("different"), b"not selected").unwrap();
+    let file = pane.upload_stamped(stamped, "/owned").unwrap();
+    let tree = pane.upload_tree_stamped(stamped_tree, "/owned").unwrap();
+    assert!(matches!(finished(&file).await, UploadState::Failed(_)));
+    assert!(matches!(finished(&tree).await, UploadState::Failed(_)));
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before
+    );
+    assert!(fixture.remote.files.lock().unwrap().is_empty());
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 0);
+    let control = pane
+        .upload_stamped(LocalSourceStamp::capture(&path, false).unwrap(), "/owned")
+        .unwrap();
+    assert_eq!(finished(&control).await, UploadState::Complete);
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/owned/stamped.txt"],
+        b"same"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn ordinary_upload_rejects_non_regular_sources_before_remote_create() {
