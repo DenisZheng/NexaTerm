@@ -23,12 +23,14 @@ use tokio_util::sync::CancellationToken;
 
 mod change;
 mod download;
+mod properties;
 mod tree_download;
 mod tree_manifest;
 mod tree_publish;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
+pub use properties::{FileKind, FileProperties, PropertiesTask};
 use tree_download::TreeDownload;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -289,6 +291,7 @@ pub(crate) struct Client {
     owner: Arc<()>,
     lists: mpsc::Sender<ReadRequest<Listing>>,
     texts: mpsc::Sender<ReadRequest<TextImage>>,
+    properties: mpsc::Sender<ReadRequest<FileProperties>>,
     writes: mpsc::Sender<WriteJob>,
     downloads: mpsc::Sender<DownloadJob>,
     stop: CancellationToken,
@@ -297,6 +300,7 @@ pub(crate) struct Client {
 pub(crate) struct Worker {
     lists: mpsc::Receiver<ReadRequest<Listing>>,
     texts: mpsc::Receiver<ReadRequest<TextImage>>,
+    properties: mpsc::Receiver<ReadRequest<FileProperties>>,
     writes: mpsc::Receiver<WriteJob>,
     downloads: mpsc::Receiver<DownloadJob>,
     pub stop: CancellationToken,
@@ -305,6 +309,7 @@ pub(crate) struct Worker {
 pub(crate) fn pair() -> (Client, Worker) {
     let (list_tx, lists) = mpsc::channel(8);
     let (text_tx, texts) = mpsc::channel(2);
+    let (properties_tx, properties) = mpsc::channel(2);
     let (write_tx, writes) = mpsc::channel(32);
     let (download_tx, downloads) = mpsc::channel(32);
     let stop = CancellationToken::new();
@@ -313,6 +318,7 @@ pub(crate) fn pair() -> (Client, Worker) {
             owner: Arc::new(()),
             lists: list_tx,
             texts: text_tx,
+            properties: properties_tx,
             writes: write_tx,
             downloads: download_tx,
             stop: stop.clone(),
@@ -320,6 +326,7 @@ pub(crate) fn pair() -> (Client, Worker) {
         Worker {
             lists,
             texts,
+            properties,
             writes,
             downloads,
             stop,
@@ -582,12 +589,20 @@ impl Worker {
         let Self {
             lists,
             texts,
+            properties,
             mut writes,
             mut downloads,
             stop,
         } = self;
         let list_loop = read_loop(ssh, &stop, lists, read_directory, "读取目录超时，请重试。");
         let text_loop = read_loop(ssh, &stop, texts, read_text, "读取文本超时，请重试。");
+        let properties_loop = read_loop(
+            ssh,
+            &stop,
+            properties,
+            properties::read_properties,
+            "读取属性超时，请重试。",
+        );
         let write_loop = async {
             loop {
                 let Some(job) = (tokio::select! {
@@ -626,7 +641,13 @@ impl Worker {
                 }
             }
         };
-        tokio::join!(list_loop, text_loop, write_loop, download_loop);
+        tokio::join!(
+            list_loop,
+            text_loop,
+            properties_loop,
+            write_loop,
+            download_loop
+        );
     }
 }
 

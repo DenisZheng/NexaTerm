@@ -213,6 +213,9 @@ impl server::Handler for Peer {
         if data == b"enable-paste" {
             session.data(id, b"\x1b[?2004h\r\nPASTE-READY".as_slice())?;
         }
+        if data == b"disable-paste" {
+            session.data(id, b"\x1b[?2004l\r\nPASTE-OFF".as_slice())?;
+        }
         if data == b"only-left" || data == b"only-right" {
             session.data(id, b"\r\n".as_slice())?;
             session.data(id, data.to_vec())?;
@@ -760,6 +763,52 @@ async fn paste_uses_only_its_live_session_mode() {
     // 收到同一队列的哨兵后，之前被拒绝的粘贴不可能延后进入网线。
     b.poll(Some(size));
     assert_eq!(b.take_notice(), Some(PasteError::NeedsBracketedMode));
+    drop(a);
+    drop(b);
+    left.done().await;
+    right.done().await;
+}
+
+#[tokio::test]
+async fn path_insertion_requires_each_panes_live_bracketed_mode() {
+    let (mut left, mut right) = tokio::join!(Fixture::new(false), Fixture::new(false));
+    let size = Viewport::new(45, 13);
+    let mut a = PaneSession::new(left.target.clone());
+    let mut b = PaneSession::new(right.target.clone());
+    for (pane, fixture) in [(&mut a, &mut left), (&mut b, &mut right)] {
+        wait_pane(pane, size, |p| *p.status() == PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(45, 13));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    }
+    assert!(a.input(Input::Bytes(b"enable-paste".to_vec())));
+    assert_eq!(left.event().await, Seen::Bytes(b"enable-paste".to_vec()));
+    wait_pane(&mut a, size, |p| has_marker(p, "PASTE-READY")).await;
+
+    let token = "'/a b'";
+    let path = Paste::path_token(token.into()).unwrap().unwrap();
+    assert!(a.input(Input::Paste(path.clone())));
+    assert!(b.input(Input::Paste(path.clone())));
+    assert_eq!(
+        left.event().await,
+        Seen::Bytes(b"\x1b[200~'/a b'\x1b[201~".to_vec())
+    );
+    // Same single line accepted as ordinary clipboard input; receiving this
+    // witness also proves the previous path insertion was rejected, not sent late.
+    assert!(b.input(Input::Paste(Paste::new(token.into()).unwrap().unwrap())));
+    assert_eq!(right.event().await, Seen::Bytes(token.as_bytes().to_vec()));
+    b.poll(Some(size));
+    assert_eq!(b.take_notice(), Some(PasteError::PathNeedsBracketedMode));
+
+    assert!(a.input(Input::Bytes(b"disable-paste".to_vec())));
+    assert_eq!(left.event().await, Seen::Bytes(b"disable-paste".to_vec()));
+    wait_pane(&mut a, size, |p| has_marker(p, "PASTE-OFF")).await;
+    assert!(a.input(Input::Paste(path)));
+    assert!(a.input(Input::Bytes(b"left-marker".to_vec())));
+    assert_eq!(left.event().await, Seen::Bytes(b"left-marker".to_vec()));
+    a.poll(Some(size));
+    assert_eq!(a.take_notice(), Some(PasteError::PathNeedsBracketedMode));
+
     drop(a);
     drop(b);
     left.done().await;

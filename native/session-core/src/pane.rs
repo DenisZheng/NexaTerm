@@ -182,6 +182,12 @@ impl PaneSession {
         self.files()?.list(path)
     }
 
+    /// 只读取这一代 SSH 的 SFTP LSTAT 属性，不跟随末级符号链接。
+    /// 调用方按连接代次与请求身份校验迟到的结果。
+    pub fn file_properties(&self, path: &str) -> Result<crate::sftp::PropertiesTask, String> {
+        self.files()?.file_properties(path)
+    }
+
     /// 路径来自本窗格的列表。调用方按连接代次校验迟到的结果。
     pub fn read_text(&self, path: &str) -> Result<crate::sftp::TextTask, String> {
         self.files()?.read_text(path)

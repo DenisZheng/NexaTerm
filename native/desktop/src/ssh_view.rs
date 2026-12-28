@@ -14,7 +14,9 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::{Fingerprint, Input, PaneSession, PaneStatus, Paste, Target, TargetAuth};
+use session_core::{
+    Fingerprint, Input, PaneSession, PaneStatus, Paste, PasteError, Target, TargetAuth,
+};
 use terminal_runtime::{CellPoint, Viewport};
 
 #[path = "ssh_passphrase.rs"]
@@ -315,6 +317,13 @@ impl SshView {
         self.session.list(path)
     }
 
+    pub(crate) fn file_properties(
+        &self,
+        path: &str,
+    ) -> Result<session_core::sftp::PropertiesTask, String> {
+        self.session.file_properties(path)
+    }
+
     pub(crate) fn read_text(&self, path: &str) -> Result<session_core::sftp::TextTask, String> {
         self.session.read_text(path)
     }
@@ -568,6 +577,27 @@ impl SshView {
     }
 
     pub(crate) fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_paste(Paste::new(text), window, cx);
+    }
+
+    /// Inserts a quoted remote path only with live bracketed-paste mode enabled.
+    pub(crate) fn paste_path_token(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_ssh() {
+            self.submit_paste(Paste::path_token(text), window, cx);
+        }
+    }
+
+    fn submit_paste(
+        &mut self,
+        paste: Result<Option<Paste>, PasteError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.session.status() != &PaneStatus::Connected
             || self.ime.borrow().marked(self.ticket()).is_some()
         {
@@ -575,7 +605,7 @@ impl SshView {
         }
         self.selection = None;
         self.notice = None;
-        match Paste::new(text) {
+        match paste {
             Ok(Some(paste)) => {
                 self.focus.focus(window, cx);
                 self.session.input(Input::Paste(paste));

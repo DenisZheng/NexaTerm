@@ -23,13 +23,16 @@ use session_core::sftp::{
 
 mod delete_prompt;
 mod follow_policy;
+mod properties;
 use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
+use properties::PropertiesPrompt;
 
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
 const MAX_TRANSFER_ROWS: usize = 128;
+const UPLOAD_SELECTION_MAX: usize = 32;
 const CWD_STARTUP_UI_LIMIT: Duration = Duration::from_secs(10);
 const FOLLOW_MIN_INTERVAL: Duration = Duration::from_millis(300);
 
@@ -59,6 +62,8 @@ pub(crate) struct FileState {
     change_draft: Option<ChangeDraft>,
     delete_prompt: Option<DeletePrompt<FileTicket>>,
     next_delete_id: u64,
+    properties: Option<PropertiesPrompt<FileTicket>>,
+    next_properties_id: u64,
     change: Option<PendingChange>,
     change_notice: Option<ChangeNotice>,
 }
@@ -210,6 +215,8 @@ impl FileState {
             change_draft: None,
             delete_prompt: None,
             next_delete_id: 0,
+            properties: None,
+            next_properties_id: 0,
             change: None,
             change_notice: None,
         }
@@ -245,6 +252,7 @@ impl FileState {
         self.batch = None;
         self.change_draft = None;
         self.delete_prompt = None;
+        self.properties = None;
         if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
             self.change_notice = None;
         }
@@ -352,6 +360,7 @@ impl FileState {
     fn request(&mut self, work: Result<ListTask, String>) {
         self.change_draft = None;
         self.delete_prompt = None;
+        self.properties = None;
         self.revision += 1;
         self.error = None;
         self.pending = None;
@@ -472,11 +481,27 @@ fn remote_parent(path: &str) -> &str {
         .unwrap_or("/")
 }
 
+// A path offered by the Files view identifies either its own directory or a
+// listed child directory. Do not resolve a stale picker to the new current path.
+fn upload_target(listing: Option<&Listing>, directory: &str) -> bool {
+    listing.is_some_and(|listing| {
+        listing.path == directory
+            || listing
+                .entries
+                .iter()
+                .any(|entry| entry.is_dir && !entry.is_regular && entry.path == directory)
+    })
+}
+
 fn shell_path(path: &str) -> Option<String> {
-    if !path.starts_with('/') || path.chars().any(char::is_control) {
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
         return None;
     }
-    // POSIX shell 单引号。仅走已有 Paste 语义，不追加 CR/LF。
+    // POSIX shell 单引号。仅走括号式 Paste，真实发送时再检查模式，不追加 CR/LF。
     Some(format!("'{}'", path.replace('\'', "'\\''")))
 }
 
@@ -559,6 +584,7 @@ impl Workspace {
             }
         }
         changed |= self.poll_terminal_directories(&panes, active, window, cx);
+        changed |= self.poll_file_properties(&panes, active, window, cx);
         if changed {
             cx.notify();
         }
@@ -573,7 +599,7 @@ impl Workspace {
     ) -> bool {
         let active = active.filter(|owner| {
             self.allows_file_action()
-                && !self.choosing_download
+                && !self.choosing_transfer_path
                 && self.pending_editor.is_none()
                 && !panes.iter().any(|other| {
                     other.entity_id() != *owner && other.read(cx).focus_handle().is_focused(window)
@@ -779,7 +805,7 @@ impl Workspace {
         let Some(pane) = self.ticket_pane(ticket, window, cx) else {
             return;
         };
-        if self.choosing_download || self.pending_editor.is_some() {
+        if self.choosing_transfer_path || self.pending_editor.is_some() {
             return;
         }
         let view = pane.read(cx);
@@ -861,6 +887,22 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Dropping on a child row must not also enqueue against the list below.
+        cx.stop_propagation();
+        if self.choosing_transfer_path {
+            return;
+        }
+        self.enqueue_uploads(ticket, directory, paths, window, cx);
+    }
+
+    fn enqueue_uploads(
+        &mut self,
+        ticket: FileTicket,
+        directory: &str,
+        paths: &[PathBuf],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pane) = self.ticket_pane(ticket, window, cx) else {
             return;
         };
@@ -868,12 +910,15 @@ impl Workspace {
         let Some(files) = self.files.get_mut(&ticket.owner) else {
             return;
         };
-        if files.pending.is_some() {
+        if files.pending.is_some() || !upload_target(files.listing.as_ref(), directory) {
+            return;
+        }
+        if paths.is_empty() {
             return;
         }
         files.drop_notice = None;
-        if paths.len() > 32 {
-            files.drop_notice = Some("本次最多拖入 32 个文件。".into());
+        if paths.len() > UPLOAD_SELECTION_MAX {
+            files.drop_notice = Some("本次最多上传 32 个文件。".into());
             cx.notify();
             return;
         }
@@ -924,8 +969,58 @@ impl Workspace {
                 paths.len() - accepted
             ));
         }
-        cx.stop_propagation();
         cx.notify();
+    }
+
+    fn choose_upload(
+        &mut self,
+        ticket: FileTicket,
+        directory: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing_transfer_path
+            || self.ticket_pane(ticket, window, cx).is_none()
+            || !self.files.get(&ticket.owner).is_some_and(|files| {
+                files.pending.is_none() && upload_target(files.listing.as_ref(), &directory)
+            })
+        {
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要上传的普通文件（不覆盖远端现有文件）".into()),
+        });
+        self.choosing_transfer_path = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picker.await;
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.choosing_transfer_path = false;
+                    cx.notify();
+                    // Use the original ticket and directory. A switched pane,
+                    // reconnect, refresh or changed listing invalidates it.
+                    if this.ticket_pane(ticket, window, cx).is_none() {
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(Some(paths))) => {
+                            this.enqueue_uploads(ticket, &directory, &paths, window, cx);
+                        }
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            if let Some(files) = this.files.get_mut(&ticket.owner) {
+                                files.drop_notice = Some("无法打开本地文件选择器。".into());
+                            }
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     fn start_change(
@@ -1226,7 +1321,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
             return;
         }
         let folder = std::env::home_dir().or_else(|| std::env::current_dir().ok());
@@ -1248,7 +1343,7 @@ impl Workspace {
                 prompt: Some("选择父目录；下载会创建一个新的同名文件夹".into()),
             })
         });
-        self.choosing_download = true;
+        self.choosing_transfer_path = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = if let Some(chosen) = chosen_parent {
@@ -1267,7 +1362,7 @@ impl Workspace {
             };
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.choosing_download = false;
+                    this.choosing_transfer_path = false;
                     cx.notify();
                     let Some(pane) = this.ticket_pane(ticket, window, cx) else {
                         return;
@@ -1331,7 +1426,7 @@ impl Workspace {
     }
 
     fn toggle_batch_mode(&mut self, ticket: FileTicket, window: &Window, cx: &mut Context<Self>) {
-        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
             return;
         }
         if let Some(files) = self.files.get_mut(&ticket.owner)
@@ -1358,7 +1453,7 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
             return;
         }
         if let Some(files) = self.files.get_mut(&ticket.owner)
@@ -1390,7 +1485,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing_download || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
             return;
         }
         let Some((directory, entries)) = self
@@ -1407,7 +1502,7 @@ impl Workspace {
             prompt: Some("为选中的普通文件选择一个本地目录".into()),
         });
         let executor = cx.background_executor().clone();
-        self.choosing_download = true;
+        self.choosing_transfer_path = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = match picker.await {
@@ -1430,7 +1525,7 @@ impl Workspace {
             };
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.choosing_download = false;
+                    this.choosing_transfer_path = false;
                     cx.notify();
                     let Some(pane) = this.ticket_pane(ticket, window, cx) else {
                         return;
@@ -1515,7 +1610,7 @@ impl Workspace {
             && let Some(pane) = self.ticket_pane(ticket, window, cx)
             && let Some(text) = shell_path(path)
         {
-            pane.update(cx, |pane, cx| pane.paste_text(text, window, cx));
+            pane.update(cx, |pane, cx| pane.paste_path_token(text, window, cx));
         }
     }
 
@@ -1532,6 +1627,7 @@ impl Workspace {
         let menu_name = entry.name.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
+        let upload_busy = self.choosing_transfer_path;
         let can_download = entry.is_dir || entry.is_regular;
         let delete_entry = entry.clone();
         let can_delete = entry.allows_delete();
@@ -1569,7 +1665,7 @@ impl Workspace {
                         ))
                         .checked(checked)
                         .disabled(
-                            self.choosing_download
+                            self.choosing_transfer_path
                                 || (!checked
                                     && batch.is_some_and(|b| b.paths.len() >= DOWNLOAD_BATCH_MAX)),
                         )
@@ -1593,6 +1689,12 @@ impl Workspace {
             .context_menu(move |menu, _, _| {
                 let insert_owner = owner.clone();
                 let insert_path = menu_path.clone();
+                let upload_owner = owner.clone();
+                let upload_path = if is_dir {
+                    menu_path.clone()
+                } else {
+                    remote_parent(&menu_path).to_owned()
+                };
                 let download_owner = owner.clone();
                 let download_path = menu_path.clone();
                 let download_name = menu_name.clone();
@@ -1602,6 +1704,8 @@ impl Workspace {
                 let delete_entry = delete_entry.clone();
                 let edit_owner = owner.clone();
                 let edit_path = menu_path.clone();
+                let properties_owner = owner.clone();
+                let properties_path = menu_path.clone();
                 let copy_owner = owner.clone();
                 let copy_path = menu_path.clone();
                 let open_owner = owner.clone();
@@ -1612,6 +1716,19 @@ impl Workspace {
                             .update(cx, |this, cx| this.navigate(ticket, &open_path, window, cx));
                     },
                 ))
+                .item(
+                    PopupMenuItem::new(if is_dir {
+                        "上传文件到此目录…"
+                    } else {
+                        "上传文件到所在目录…"
+                    })
+                    .disabled(upload_busy)
+                    .on_click(move |_, window, cx| {
+                        let _ = upload_owner.update(cx, |this, cx| {
+                            this.choose_upload(ticket, upload_path.clone(), window, cx);
+                        });
+                    }),
+                )
                 .item(
                     PopupMenuItem::new(if is_dir {
                         "下载文件夹到本地…"
@@ -1673,6 +1790,11 @@ impl Workspace {
                             });
                         }),
                 )
+                .item(PopupMenuItem::new("属性…").on_click(move |_, window, cx| {
+                    let _ = properties_owner.update(cx, |this, cx| {
+                        this.open_file_properties(ticket, &properties_path, window, cx);
+                    });
+                }))
                 .item(
                     PopupMenuItem::new("删除…")
                         .disabled(change_blocked || !can_delete)
@@ -1782,6 +1904,7 @@ impl Workspace {
             let refresh = path
                 .unwrap_or_else(|| files.initial.as_deref().unwrap_or("."))
                 .to_owned();
+            let upload_directory = path.map(str::to_owned);
             let jump = files.jump.clone();
             let mut frame = frame
                 .child(
@@ -1853,7 +1976,7 @@ impl Workspace {
                             files.cwd_report.is_none()
                                 || files.cwd_probe.is_some()
                                 || !files.cwd_idle()
-                                || self.choosing_download
+                                || self.choosing_transfer_path
                                 || self.pending_editor.is_some(),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1875,6 +1998,21 @@ impl Workspace {
                 .when(files.cwd_probe.is_some(), |frame| {
                     frame.child(div().text_xs().child("正在核对终端报告目录…"))
                 })
+                .child(
+                    Button::new("remote-upload-files")
+                        .label("上传文件…")
+                        .xsmall()
+                        .disabled(
+                            path.is_none()
+                                || files.pending.is_some()
+                                || self.choosing_transfer_path,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(directory) = &upload_directory {
+                                this.choose_upload(ticket, directory.clone(), window, cx);
+                            }
+                        })),
+                )
                 .child(
                     Button::new("remote-new-folder")
                         .label("新建文件夹…")
@@ -1903,6 +2041,7 @@ impl Workspace {
                 )
                 .children(self.render_change(ticket, files, cx))
                 .children(self.render_delete(ticket, files, cx))
+                .children(self.render_file_properties(ticket, files, cx))
                 .when(
                     files.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown),
                     |frame| {
@@ -1947,7 +2086,7 @@ impl Workspace {
                     .min_h(px(48.))
                     .p_2()
                     .text_xs()
-                    .child("拖文件到空白区上传到当前目录，或拖到目录行。")
+                    .child("点击上传文件，或拖文件到空白区／目录行。")
                     .drag_over::<ExternalPaths>(move |region, _, _, _| region.bg(style))
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                         this.files_drop(ticket, &directory, paths.paths(), window, cx)
@@ -1969,7 +2108,9 @@ impl Workspace {
                                         "退出多选"
                                     })
                                     .xsmall()
-                                    .disabled(files.pending.is_some() || self.choosing_download)
+                                    .disabled(
+                                        files.pending.is_some() || self.choosing_transfer_path,
+                                    )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.toggle_batch_mode(ticket, window, cx);
                                     })),
@@ -1979,7 +2120,9 @@ impl Workspace {
                                     Button::new("files-batch-download")
                                         .label(format!("下载所选 ({})", batch.paths.len()))
                                         .xsmall()
-                                        .disabled(self.choosing_download || batch.paths.len() < 2)
+                                        .disabled(
+                                            self.choosing_transfer_path || batch.paths.len() < 2,
+                                        )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.choose_download_batch(ticket, window, cx);
                                         })),
@@ -2087,7 +2230,9 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Listing, apply_cwd_listing, page_count, remote_parent, shell_path};
+    use super::{
+        Entry, Listing, apply_cwd_listing, page_count, remote_parent, shell_path, upload_target,
+    };
 
     #[test]
     fn equivalent_cwd_leaves_listing_and_all_ticket_components_unchanged() {
@@ -2133,6 +2278,37 @@ mod tests {
     }
 
     #[test]
+    fn upload_target_only_accepts_current_listing_or_a_directory_entry() {
+        let listing = Listing {
+            path: "/remote".into(),
+            entries: vec![
+                Entry {
+                    name: "child".into(),
+                    path: "/remote/child".into(),
+                    is_dir: true,
+                    is_regular: false,
+                    size: None,
+                    modified: None,
+                },
+                Entry {
+                    name: "file".into(),
+                    path: "/remote/file".into(),
+                    is_dir: false,
+                    is_regular: true,
+                    size: Some(1),
+                    modified: None,
+                },
+            ],
+            skipped: 0,
+        };
+        assert!(upload_target(Some(&listing), "/remote"));
+        assert!(upload_target(Some(&listing), "/remote/child"));
+        assert!(!upload_target(Some(&listing), "/remote/file"));
+        assert!(!upload_target(Some(&listing), "/remote/stale"));
+        assert!(!upload_target(None, "/remote"));
+    }
+
+    #[test]
     fn large_directories_have_reachable_last_page() {
         assert_eq!(page_count(0), 1);
         assert_eq!(page_count(200), 1);
@@ -2151,5 +2327,7 @@ mod tests {
         assert_eq!(shell_path("/tmp/a'b c"), Some("'/tmp/a'\\''b c'".into()));
         assert_eq!(shell_path("/tmp/a\nb"), None);
         assert_eq!(shell_path("relative"), None);
+        assert_eq!(shell_path("/tmp/a\u{2028}b"), None);
+        assert_eq!(shell_path("/tmp/a\u{2029}b"), None);
     }
 }
