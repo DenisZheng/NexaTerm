@@ -4368,6 +4368,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "session-core",
+ "similar",
  "tempfile",
  "terminal-runtime",
 ]

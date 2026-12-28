@@ -1073,7 +1073,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1306,6 +1306,7 @@ impl Render for Workspace {
                     .child(div().flex_1().min_h(px(0.)).child(view.clone()))
                     .into_any_element()
             })
+            .or_else(|| self.render_file_comparison(window, cx))
             .or_else(|| self.active().map(Tab::view))
             .unwrap_or_else(|| {
                 div()

@@ -21,9 +21,11 @@ use session_core::sftp::{
     UploadTask,
 };
 
+mod comparison;
 mod delete_prompt;
 mod follow_policy;
 mod properties;
+use comparison::ComparePrompt;
 use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
 use properties::PropertiesPrompt;
@@ -64,6 +66,8 @@ pub(crate) struct FileState {
     next_delete_id: u64,
     properties: Option<PropertiesPrompt<FileTicket>>,
     next_properties_id: u64,
+    comparison: Option<ComparePrompt>,
+    next_comparison_id: u64,
     change: Option<PendingChange>,
     change_notice: Option<ChangeNotice>,
 }
@@ -226,6 +230,8 @@ impl FileState {
             next_delete_id: 0,
             properties: None,
             next_properties_id: 0,
+            comparison: None,
+            next_comparison_id: 0,
             change: None,
             change_notice: None,
         }
@@ -262,6 +268,7 @@ impl FileState {
         self.change_draft = None;
         self.delete_prompt = None;
         self.properties = None;
+        self.comparison = None;
         if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
             self.change_notice = None;
         }
@@ -370,6 +377,7 @@ impl FileState {
         self.change_draft = None;
         self.delete_prompt = None;
         self.properties = None;
+        self.comparison = None;
         self.revision += 1;
         self.error = None;
         self.pending = None;
@@ -605,6 +613,7 @@ impl Workspace {
         }
         changed |= self.poll_terminal_directories(&panes, active, window, cx);
         changed |= self.poll_file_properties(&panes, active, window, cx);
+        changed |= self.poll_file_comparison(&panes, window, cx);
         if changed {
             cx.notify();
         }
@@ -1786,6 +1795,7 @@ impl Workspace {
         let is_dir = entry.is_dir;
         let upload_busy = self.choosing_transfer_path;
         let can_download = entry.is_dir || entry.is_regular;
+        let can_compare = entry.is_regular && !is_dir && self.shown_editor.is_none();
         let delete_entry = entry.clone();
         let can_delete = entry.allows_delete();
         let selection_path = entry.path.clone();
@@ -1863,6 +1873,8 @@ impl Workspace {
                 let delete_entry = delete_entry.clone();
                 let edit_owner = owner.clone();
                 let edit_path = menu_path.clone();
+                let compare_owner = owner.clone();
+                let compare_path = menu_path.clone();
                 let properties_owner = owner.clone();
                 let properties_path = menu_path.clone();
                 let copy_owner = owner.clone();
@@ -1943,6 +1955,15 @@ impl Workspace {
                         .on_click(move |_, window, cx| {
                             let _ = edit_owner.update(cx, |this, cx| {
                                 this.open_remote_editor(ticket, &edit_path, window, cx)
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("与远端文件比较…")
+                        .disabled(!can_compare)
+                        .on_click(move |_, window, cx| {
+                            let _ = compare_owner.update(cx, |this, cx| {
+                                this.open_file_comparison(ticket, &compare_path, window, cx);
                             });
                         }),
                 )
