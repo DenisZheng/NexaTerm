@@ -1398,10 +1398,10 @@ impl Render for Workspace {
                     .px_2()
                     .py_1()
                     .child(message)
-                    .when(matches!(reason, CloseBlock::TransferReceipt | CloseBlock::BatchReceipt), |row| {
+                    .when(matches!(reason, CloseBlock::TransferReceipt | CloseBlock::BatchReceipt | CloseBlock::RemoteUnknown), |row| {
                         row.child(
                             Button::new("close-view-transfer-receipts")
-                                .label(if reason == CloseBlock::BatchReceipt { "查看 Files 回执" } else { "查看全部传输记录" })
+                                .label(if reason != CloseBlock::TransferReceipt { "查看 Files 回执" } else { "查看全部传输记录" })
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.close_epoch != close_epoch
@@ -1411,10 +1411,11 @@ impl Render for Workspace {
                                     {
                                         return;
                                     }
-                                    if reason == CloseBlock::BatchReceipt {
+                                    if reason != CloseBlock::TransferReceipt {
+                                        let wanted = if reason == CloseBlock::BatchReceipt { RemoteChangeBarrier::BatchReceipt } else { RemoteChangeBarrier::Unknown };
                                         let owner = this.close_owners(target).into_iter().find(|owner| {
                                             this.files.get(owner).is_some_and(|files|
-                                                files.remote_change_barrier() == Some(RemoteChangeBarrier::BatchReceipt))
+                                                files.remote_change_barrier() == Some(wanted))
                                         });
                                         let Some(owner) = owner else { return };
                                         let Some(tab) = this.tabs.iter_mut().find(|tab| tab.panes.iter().any(|pane| pane.entity_id() == owner)) else { return };
@@ -1432,29 +1433,6 @@ impl Render for Workspace {
                                     }
                                     this.show_files = true;
                                     this.files_context += 1;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(reason == CloseBlock::RemoteUnknown, |row| {
-                        row.child(
-                            Button::new("close-acknowledge-remote-change")
-                                .label("已知悉结果未确认")
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.close_epoch != close_epoch
-                                        || this.close_notice != Some(target)
-                                        || this.close_state(target, cx).0
-                                            != Some(CloseBlock::RemoteUnknown)
-                                    {
-                                        return;
-                                    }
-                                    for owner in this.close_owners(target) {
-                                        if let Some(files) = this.files.get_mut(&owner) {
-                                            files.acknowledge_remote_change();
-                                        }
-                                    }
-                                    this.close_notice = None;
                                     cx.notify();
                                 })),
                         )

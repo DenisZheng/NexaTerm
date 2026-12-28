@@ -81,6 +81,7 @@ pub(crate) struct FileState {
     comparison: Option<ComparePrompt>,
     next_comparison_id: u64,
     change: Option<PendingChange>,
+    next_change_id: u64,
     change_notice: Option<ChangeNotice>,
 }
 
@@ -155,18 +156,61 @@ enum ChangeTarget {
 }
 
 struct PendingChange {
+    id: u64,
+    generation: u64,
     directory: String,
     target: Option<ChangeTarget>,
     task: ChangeTask,
 }
 
 impl PendingChange {
-    fn unknown_notice(&self) -> ChangeNotice {
-        ChangeNotice::Unknown {
-            directory: self.directory.clone(),
-            target: self.target.clone(),
-        }
+    fn receipt(&self, generation: Option<u64>) -> Option<(ChangeNotice, bool)> {
+        terminal_change_receipt(
+            self.task.state(),
+            self.id,
+            self.generation,
+            generation,
+            &self.directory,
+            &self.target,
+        )
     }
+}
+
+fn terminal_change_receipt(
+    state: ChangeState,
+    id: u64,
+    origin: u64,
+    current: Option<u64>,
+    directory: &str,
+    target: &Option<ChangeTarget>,
+) -> Option<(ChangeNotice, bool)> {
+    let old = current != Some(origin);
+    let prefix = if old { "上一连接代次 " } else { "" };
+    let location = delete_path_label(directory);
+    let (notice, refresh) = match state {
+        ChangeState::Queued | ChangeState::Publishing => return None,
+        ChangeState::Complete => (
+            ChangeNotice::Message(format!("{prefix}远端操作在 {location} 确认完成。")),
+            !old,
+        ),
+        ChangeState::Cancelled => (
+            ChangeNotice::Message(format!("{prefix}远端操作在 {location} 发布前已取消。")),
+            false,
+        ),
+        ChangeState::Rejected(error) => (
+            ChangeNotice::Message(format!("{prefix}远端操作在 {location} 被拒绝：{error}")),
+            false,
+        ),
+        ChangeState::Unknown => (
+            ChangeNotice::Unknown {
+                id,
+                directory: directory.to_owned(),
+                target: target.clone(),
+            },
+            false,
+        ),
+    };
+    Some((notice, refresh))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +223,7 @@ pub(crate) enum RemoteChangeBarrier {
 enum ChangeNotice {
     Message(String),
     Unknown {
+        id: u64,
         directory: String,
         target: Option<ChangeTarget>,
     },
@@ -188,7 +233,9 @@ impl ChangeNotice {
     fn text(&self) -> String {
         match self {
             Self::Message(message) => message.clone(),
-            Self::Unknown { directory, target } => {
+            Self::Unknown {
+                directory, target, ..
+            } => {
                 let action = match target {
                     Some(ChangeTarget::Delete(path)) => format!("删除{}", delete_path_label(path)),
                     Some(ChangeTarget::CreateFile(path)) => {
@@ -202,6 +249,16 @@ impl ChangeNotice {
                 )
             }
         }
+    }
+}
+
+fn clear_exact_unknown_notice(notice: &mut Option<ChangeNotice>, id: u64) -> bool {
+    if matches!(notice.as_ref(), Some(ChangeNotice::Unknown { id: current, .. }) if *current == id)
+    {
+        *notice = None;
+        true
+    } else {
+        false
     }
 }
 
@@ -249,6 +306,7 @@ impl FileState {
             comparison: None,
             next_comparison_id: 0,
             change: None,
+            next_change_id: 0,
             change_notice: None,
         }
     }
@@ -279,9 +337,19 @@ impl FileState {
         }
     }
 
-    pub(crate) fn acknowledge_remote_change(&mut self) {
-        if self.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown) {
-            self.change_notice = None;
+    pub(crate) fn unknown_change_id(&self) -> Option<u64> {
+        if self.remote_change_barrier() != Some(RemoteChangeBarrier::Unknown) {
+            return None;
+        }
+        match self.change_notice.as_ref()? {
+            ChangeNotice::Unknown { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn acknowledge_remote_change(&mut self, id: u64) {
+        if self.unknown_change_id() == Some(id) {
+            clear_exact_unknown_notice(&mut self.change_notice, id);
         }
     }
 
@@ -303,17 +371,10 @@ impl FileState {
         }
         self.properties = None;
         self.comparison = None;
-        if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
-            self.change_notice = None;
-        }
-        if let Some(change) = self.change.take()
-            && matches!(
-                change.task.state(),
-                ChangeState::Publishing | ChangeState::Unknown
-            )
-        {
-            self.change_notice = Some(change.unknown_notice());
-        }
+        // The generation's worker owns any accepted ChangeTask until its
+        // actual terminal state. Keep the old receiver and any already
+        // recorded receipt through reset; no synthetic Unknown or refresh
+        // of a new generation.
         self.revision += 1;
         self.pending = None;
         self.refresh_after.clear();
@@ -770,24 +831,15 @@ impl Workspace {
                 changed = true;
             }
             changed |= files.poll();
-            if let Some(change) = &files.change {
-                let outcome = match change.task.state() {
-                    ChangeState::Queued | ChangeState::Publishing => None,
-                    ChangeState::Complete => {
-                        files.refresh_after.insert(change.directory.clone());
-                        Some(ChangeNotice::Message("远端操作完成。".into()))
-                    }
-                    ChangeState::Cancelled => {
-                        Some(ChangeNotice::Message("远端操作已取消。".into()))
-                    }
-                    ChangeState::Rejected(error) => Some(ChangeNotice::Message(error)),
-                    ChangeState::Unknown => Some(change.unknown_notice()),
-                };
-                if let Some(notice) = outcome {
-                    files.change = None;
-                    files.change_notice = Some(notice);
-                    changed = true;
+            if let Some(change) = &files.change
+                && let Some((notice, refresh)) = change.receipt(files.generation)
+            {
+                if refresh {
+                    files.refresh_after.insert(change.directory.clone());
                 }
+                files.change = None;
+                files.change_notice = Some(notice);
+                changed = true;
             }
             if let Some(batch) = &mut files.delete_batch {
                 if Instant::now() >= batch.deadline {
@@ -1526,7 +1578,13 @@ impl Workspace {
         };
         match work {
             Ok(task) => {
+                let receipt_id = files.next_change_id;
+                files.next_change_id = receipt_id
+                    .checked_add(1)
+                    .expect("single change receipt ID exhausted");
                 files.change = Some(PendingChange {
+                    id: receipt_id,
+                    generation: ticket.generation,
                     directory: draft.directory.clone(),
                     target,
                     task,
@@ -1658,7 +1716,13 @@ impl Workspace {
             .delete_remote(&prompt.directory, &prompt.entry)
         {
             Ok(task) => {
+                let receipt_id = files.next_change_id;
+                files.next_change_id = receipt_id
+                    .checked_add(1)
+                    .expect("single change receipt ID exhausted");
                 files.change = Some(PendingChange {
+                    id: receipt_id,
+                    generation: ticket.generation,
                     directory: prompt.directory,
                     target: Some(ChangeTarget::Delete(prompt.entry.path)),
                     task,
@@ -1824,6 +1888,36 @@ impl Workspace {
                     }
                 }))))
             .into_any_element())
+    }
+
+    fn render_single_change_ack(&self, owner: EntityId, cx: &Context<Self>) -> Option<AnyElement> {
+        let id = self.files.get(&owner)?.unknown_change_id()?;
+        let context = self.files_context;
+        Some(
+            Button::new("remote-acknowledge-exact-change")
+                .label("已核对此操作未确认回执")
+                .xsmall()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !receipt_action_live(
+                        this.allows_file_action(),
+                        this.files_context,
+                        context,
+                        this.active_pane().map(Entity::entity_id),
+                        owner,
+                        this.panes().iter().any(|other| {
+                            other.entity_id() != owner
+                                && other.read(cx).focus_handle().is_focused(window)
+                        }),
+                    ) {
+                        return;
+                    }
+                    if let Some(files) = this.files.get_mut(&owner) {
+                        files.acknowledge_remote_change(id);
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_batch_delete_receipt(
@@ -2839,24 +2933,6 @@ impl Workspace {
                 .children(self.render_delete(ticket, files, cx))
                 .children(self.render_batch_delete_prompt(ticket, files, cx))
                 .children(self.render_file_properties(ticket, files, cx))
-                .when(
-                    files.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown),
-                    |frame| {
-                        frame.child(
-                            Button::new("remote-acknowledge-change")
-                                .label("已知悉结果未确认")
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.ticket_pane(ticket, window, cx).is_some()
-                                        && let Some(files) = this.files.get_mut(&ticket.owner)
-                                    {
-                                        files.acknowledge_remote_change();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    },
-                )
                 .when(files.change.is_some(), |frame| {
                     frame.child(div().text_xs().child("正在处理远端操作…"))
                 })
@@ -3007,16 +3083,20 @@ impl Workspace {
             }
             frame
         } else {
-            let unknown = self
+            let old_files = self
                 .active_pane()
-                .and_then(|pane| self.files.get(&pane.entity_id()))
-                .and_then(|files| match &files.change_notice {
-                    Some(notice @ ChangeNotice::Unknown { .. }) => Some(notice.text()),
-                    _ => None,
-                });
+                .and_then(|pane| self.files.get(&pane.entity_id()));
             frame
                 .child(div().text_sm().child("连接 SSH 后可查看远程文件。"))
-                .children(unknown.map(|notice| div().text_xs().child(notice)))
+                .when(
+                    old_files.is_some_and(|files| files.change.is_some()),
+                    |frame| frame.child(div().text_xs().child("等待已派发远端操作的真实回执…")),
+                )
+                .children(
+                    old_files
+                        .and_then(|files| files.change_notice.as_ref())
+                        .map(|notice| div().text_xs().child(notice.text())),
+                )
         };
         let open_editor = self.active_pane().map(Entity::entity_id).filter(|owner| {
             self.documents.contains_key(owner) && self.shown_editor != Some(*owner)
@@ -3033,6 +3113,10 @@ impl Workspace {
             )
         }))
         .child(frame)
+        .children(
+            self.active_pane()
+                .and_then(|pane| self.render_single_change_ack(pane.entity_id(), cx)),
+        )
         .children(
             self.active_pane()
                 .and_then(|pane| self.render_batch_delete_receipt(pane.entity_id(), cx)),
@@ -3235,6 +3319,64 @@ mod tests {
             assert_eq!(call.2, parent.join(entry.name));
             assert_eq!(call.3, entry.is_dir);
         }
+    }
+
+    #[test]
+    fn single_unknown_receipt_requires_exact_current_operation_id() {
+        let mut notice = Some(super::ChangeNotice::Unknown {
+            id: 11,
+            directory: "/work".into(),
+            target: None,
+        });
+        assert!(!super::clear_exact_unknown_notice(&mut notice, 10));
+        assert!(notice.is_some());
+        assert!(super::clear_exact_unknown_notice(&mut notice, 11));
+        assert!(!super::clear_exact_unknown_notice(&mut notice, 11));
+    }
+
+    #[test]
+    fn old_single_change_terminal_receipt_is_not_invented_or_refreshed_into_new_generation() {
+        use super::{ChangeNotice, ChangeTarget, terminal_change_receipt};
+        use session_core::sftp::ChangeState;
+        let target = Some(ChangeTarget::Delete("/work/file".into()));
+        assert!(
+            terminal_change_receipt(ChangeState::Publishing, 9, 3, Some(4), "/work", &target)
+                .is_none()
+        );
+        assert!(
+            terminal_change_receipt(ChangeState::Queued, 9, 3, None, "/work", &target).is_none()
+        );
+        let (result, refresh) =
+            terminal_change_receipt(ChangeState::Complete, 9, 3, Some(4), "/work", &target)
+                .unwrap();
+        assert!(!refresh);
+        assert!(result.text().contains("上一连接代次"));
+        assert!(result.text().contains("确认完成"));
+        assert!(
+            terminal_change_receipt(ChangeState::Complete, 9, 3, Some(3), "/work", &target)
+                .unwrap()
+                .1
+        );
+        let (result, refresh) =
+            terminal_change_receipt(ChangeState::Unknown, 9, 3, Some(4), "/work", &target).unwrap();
+        assert!(!refresh);
+        assert!(matches!(&result, ChangeNotice::Unknown { id: 9, .. }));
+        assert!(result.text().contains("/work/file"));
+        let (result, refresh) = terminal_change_receipt(
+            ChangeState::Rejected("fixture".into()),
+            9,
+            3,
+            None,
+            "/work",
+            &target,
+        )
+        .unwrap();
+        assert!(!refresh);
+        assert!(result.text().contains("fixture"));
+        let (result, refresh) =
+            terminal_change_receipt(ChangeState::Cancelled, 9, 3, None, "/work", &target).unwrap();
+        assert!(!refresh);
+        assert!(result.text().contains("发布前已取消"));
     }
 
     #[test]

@@ -2382,6 +2382,42 @@ async fn delete_rejects_unconfirmed_paths_links_special_and_changed_entries_befo
 }
 
 #[tokio::test]
+async fn single_change_retained_task_keeps_known_complete_across_reconnect_without_replay() {
+    let (mut fixture, mut pane) = start(2).await;
+    fixture.remote.put("/delete/done", b"selected");
+    fixture.remote.put("/delete/keep", b"unrelated");
+    let listed = delete_listing(&pane).await;
+    let task = pane
+        .delete_remote(&listed.path, by_name(&listed, "done"))
+        .unwrap();
+    assert_eq!(changed(&task).await, ChangeState::Complete);
+    assert!(pane.disconnect());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    // The UI may not have polled the completed receipt before disconnect.
+    assert_eq!(task.state(), ChangeState::Complete);
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    assert_eq!(task.state(), ChangeState::Complete);
+    assert!(
+        !delete_listing(&pane)
+            .await
+            .entries
+            .iter()
+            .any(|entry| entry.name == "done")
+    );
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [(false, "/delete/done".into())]
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/keep"],
+        b"unrelated"
+    );
+}
+
+#[tokio::test]
 async fn lost_delete_reply_is_unknown_and_reconnect_does_not_replay_or_send_queued_delete() {
     let (mut fixture, mut pane) = start(2).await;
     fixture
