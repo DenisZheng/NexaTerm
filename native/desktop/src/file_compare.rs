@@ -1,5 +1,10 @@
 //! Read-only, bounded line comparison for two complete text snapshots.
-use std::time::Duration;
+use std::{
+    fs::{self, File, Metadata},
+    io::Read,
+    path::{Component, Path},
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::component::diff::DiffFile;
 use session_core::sftp::TEXT_MAX_BYTES;
@@ -25,6 +30,211 @@ pub(crate) fn validate_text(bytes: &[u8]) -> Result<&str, &'static str> {
         }
     }
     Ok(text)
+}
+
+const LOCAL_KIND: &str = "请选择普通本地文件（不支持符号链接、重解析点或特殊文件）。";
+const LOCAL_READ: &str = "无法读取或核对本地文件。";
+const LOCAL_CHANGED: &str = "读取期间本地文件发生变化，请重新选择。";
+
+#[derive(Debug, PartialEq, Eq)]
+struct LocalStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: SystemTime,
+}
+
+fn local_stamp(attrs: &Metadata) -> Result<LocalStamp, &'static str> {
+    if !attrs.is_file() {
+        return Err(LOCAL_KIND);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if attrs.file_attributes() & 0x400 != 0 {
+            return Err(LOCAL_KIND);
+        }
+    }
+    if attrs.len() > TEXT_MAX_BYTES as u64 {
+        return Err("仅支持 1 MiB 以内的文本比较。");
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(LocalStamp {
+        len: attrs.len(),
+        modified: attrs.modified().map_err(|_| LOCAL_READ)?,
+        #[cfg(unix)]
+        identity: (attrs.dev(), attrs.ino(), attrs.ctime(), attrs.ctime_nsec()),
+        #[cfg(windows)]
+        created: attrs.created().map_err(|_| LOCAL_READ)?,
+    })
+}
+
+fn local_path_allowed(path: &Path) -> bool {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ) && !matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share)
+                    if !matches!(share.to_string_lossy().to_ascii_uppercase().as_str(), "PIPE" | "MAILSLOT" | "IPC$"))
+        ) {
+            return false;
+        }
+        for part in path.components() {
+            if let Component::Normal(name) = part {
+                // Same rejection policy as SFTP Windows download destinations:
+                // no device aliases, streams or Win32-normalized trailing space/dot.
+                let Some(leaf) = name.to_str() else {
+                    return false;
+                };
+                let stem = leaf
+                    .split('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end()
+                    .to_ascii_uppercase();
+                if leaf.ends_with(['.', ' '])
+                    || leaf.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+                    || leaf.chars().any(char::is_control)
+                    || matches!(
+                        stem.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                    )
+                    || stem
+                        .strip_prefix("COM")
+                        .or_else(|| stem.strip_prefix("LPT"))
+                        .is_some_and(|tail| {
+                            matches!(
+                                tail,
+                                "0" | "1"
+                                    | "2"
+                                    | "3"
+                                    | "4"
+                                    | "5"
+                                    | "6"
+                                    | "7"
+                                    | "8"
+                                    | "9"
+                                    | "¹"
+                                    | "²"
+                                    | "³"
+                            )
+                        })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn open_local(path: &Path) -> Result<File, &'static str> {
+    use rustix::fs::{Mode, OFlags, open};
+    open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| LOCAL_READ)
+}
+
+#[cfg(windows)]
+fn open_local(path: &Path) -> Result<File, &'static str> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    // Refuse sharing for write/delete while the selected handle is read.
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|_| LOCAL_READ)
+}
+
+#[cfg(windows)]
+fn windows_identity(file: &File) -> Result<(u64, u64), &'static str> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // Same handle query as the session-core directory manifest. The File keeps
+    // the handle alive, and a successful query initializes the output.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
+        || unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0
+    {
+        return Err(LOCAL_KIND);
+    }
+    let info = unsafe { info.assume_init() };
+    let inode = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if inode == 0 {
+        return Err(LOCAL_READ);
+    }
+    Ok((u64::from(info.dwVolumeSerialNumber), inode))
+}
+
+/// Read only a user-selected ordinary file. A bounded read and both handle and
+/// path metadata checks prevent accepting a different object on path replacement.
+/// The selected leaf is never followed as a link. This is not a filesystem lock
+/// on Unix, nor a guarantee against deliberate concurrent mutation spoofing all
+/// metadata; compare the complete captured bytes, never reopen for the diff.
+pub(crate) fn read_local_text(path: &Path) -> Result<String, String> {
+    if !local_path_allowed(path) {
+        return Err(LOCAL_KIND.into());
+    }
+    let before = local_stamp(&fs::symlink_metadata(path).map_err(|_| LOCAL_READ)?)?;
+    let file = open_local(path)?;
+    let opened = local_stamp(&file.metadata().map_err(|_| LOCAL_READ)?)?;
+    if before != opened {
+        return Err(LOCAL_CHANGED.into());
+    }
+    #[cfg(windows)]
+    let identity = windows_identity(&file)?;
+    let mut bytes = Vec::with_capacity(opened.len as usize);
+    (&file)
+        .take(TEXT_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| LOCAL_READ)?;
+    if bytes.len() > TEXT_MAX_BYTES {
+        return Err("仅支持 1 MiB 以内的文本比较。".into());
+    }
+    if local_stamp(&file.metadata().map_err(|_| LOCAL_READ)?)? != opened
+        || local_stamp(&fs::symlink_metadata(path).map_err(|_| LOCAL_READ)?)? != opened
+        || bytes.len() as u64 != opened.len
+    {
+        return Err(LOCAL_CHANGED.into());
+    }
+    #[cfg(windows)]
+    {
+        // Reopen the path while the first handle is still pinned; detecting an
+        // ancestor rename/reparse substitution requires an actual object ID.
+        let current = open_local(path)?;
+        if local_stamp(&current.metadata().map_err(|_| LOCAL_READ)?)? != opened
+            || windows_identity(&current)? != identity
+        {
+            return Err(LOCAL_CHANGED.into());
+        }
+    }
+    validate_text(&bytes)
+        .map(str::to_owned)
+        .map_err(str::to_owned)
 }
 
 /// Produce one complete, read-only GPUI document. The actual source names are
@@ -94,6 +304,63 @@ fn append_patch_line(patch: &mut String, tag: char, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::{MAX_LINE_BYTES, MAX_LINES, build_diff, comparison_patch, validate_text};
+
+    #[test]
+    fn local_source_reads_exact_bytes_and_rejects_nontext() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.txt");
+        let fixture = "\u{feff}中文\r\n末行";
+        std::fs::write(&path, fixture).unwrap();
+        assert_eq!(super::read_local_text(&path).unwrap(), fixture);
+        for invalid in [b"\xFF".as_slice(), b"x\0".as_slice()] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(super::read_local_text(&path).is_err());
+        }
+        std::fs::write(&path, vec![b'x'; super::TEXT_MAX_BYTES + 1]).unwrap();
+        assert!(super::read_local_text(&path).is_err());
+        assert!(super::read_local_text(temp.path()).is_err());
+        assert!(super::read_local_text(std::path::Path::new("relative.txt")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_source_rejects_symbolic_link() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        std::fs::write(&source, b"ordinary").unwrap();
+        let link = temp.path().join("link.txt");
+        symlink(source, &link).unwrap();
+        assert!(super::read_local_text(&link).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_source_rejects_fifo_without_waiting_for_writer() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("fifo");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(super::read_local_text(&fifo).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_source_rejects_device_namespaces_and_streams() {
+        use std::path::Path;
+        for path in [
+            r"\\.\NUL",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file",
+            r"C:\temp\CON.txt",
+            r"C:\temp\valid.txt:stream",
+            r"\\server\PIPE\name",
+        ] {
+            assert!(!super::local_path_allowed(Path::new(path)));
+        }
+        assert!(super::local_path_allowed(Path::new(
+            r"C:\temp\普通文本.txt"
+        )));
+    }
 
     #[test]
     fn compare_preflight_rejects_invalid_or_excessive_text() {

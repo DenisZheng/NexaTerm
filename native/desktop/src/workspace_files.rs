@@ -1959,7 +1959,7 @@ impl Workspace {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("与远端文件比较…")
+                    PopupMenuItem::new("文件比较…")
                         .disabled(!can_compare)
                         .on_click(move |_, window, cx| {
                             let _ = compare_owner.update(cx, |this, cx| {

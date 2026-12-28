@@ -11,3 +11,9 @@ gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pr
 session-core = { path = "../session-core" }
 similar = "=2.7.0"
 tempfile = "=3.27.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
