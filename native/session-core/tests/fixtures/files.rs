@@ -7,6 +7,7 @@ use session_core::{
     Input, PaneSession, PaneStatus,
     sftp::{
         ChangeState, ChangeTask, Entry, ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask,
+        TreeDeletePhase, TreeDeletePlan, TreeDeleteReceipt, TreeDeleteStatus, TreeDeleteTask,
         UploadState, UploadTask,
         delete_batch::{Batch as DeleteBatch, Receipt as DeleteReceipt},
     },
@@ -56,6 +57,8 @@ pub(super) struct Remote {
     folders: Mutex<HashSet<String>>,
     sent_changes: AtomicUsize,
     delete_requests: Mutex<Vec<(bool, String)>>,
+    delete_mtimes: Mutex<HashMap<String, u32>>,
+    delete_aliases: Mutex<HashMap<String, String>>,
     empty_requests: Mutex<Vec<(&'static str, String)>>,
     empty_race: Barrier,
     empty_reply: Barrier,
@@ -79,6 +82,18 @@ impl Remote {
 
     fn put(&self, path: &str, bytes: impl Into<Vec<u8>>) {
         self.files.lock().unwrap().insert(path.into(), bytes.into());
+    }
+
+    fn bump_delete_parent(&self, path: &str) {
+        if path.starts_with("/delete/") {
+            let parent = path.rsplit_once('/').unwrap().0;
+            *self
+                .delete_mtimes
+                .lock()
+                .unwrap()
+                .entry(parent.into())
+                .or_insert(42) += 1;
+        }
     }
 
     fn attrs(&self, path: &str) -> Result<FileAttributes, StatusCode> {
@@ -123,7 +138,7 @@ impl Remote {
             }),
             gid: Some(100),
             atime: Some(28),
-            mtime: Some(42),
+            mtime: Some(*self.delete_mtimes.lock().unwrap().get(path).unwrap_or(&42)),
             size,
             ..Default::default()
         })
@@ -178,10 +193,17 @@ impl russh_sftp::server::Handler for Backend {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let alias = self
+            .remote
+            .delete_aliases
+            .lock()
+            .unwrap()
+            .get(&path)
+            .cloned();
         let resolved = match path.as_str() {
             "." => format!("/mnt/localhome/test-{}", self.generation),
             "/moved" => "/substituted".to_string(),
-            _ => path,
+            _ => alias.unwrap_or(path),
         };
         Ok(Name {
             id,
@@ -193,7 +215,7 @@ impl russh_sftp::server::Handler for Backend {
         if path == "/later" {
             return Err(StatusCode::NoSuchFile);
         }
-        if path.starts_with("/trees/") {
+        if path.starts_with("/trees/") || path.starts_with("/delete/") || path == "/delete" {
             self.listed = false;
         }
         Ok(Handle { id, handle: path })
@@ -207,7 +229,7 @@ impl russh_sftp::server::Handler for Backend {
             self.remote.list.pause().await;
         }
         self.listed = true;
-        if handle.starts_with("/trees/") {
+        if handle.starts_with("/trees/") || handle.starts_with("/delete/") {
             let prefix = format!("{handle}/");
             let mut paths: Vec<_> = self.remote.files.lock().unwrap().keys().cloned().collect();
             paths.extend(self.remote.folders.lock().unwrap().iter().cloned());
@@ -547,6 +569,9 @@ impl russh_sftp::server::Handler for Backend {
                 .lock()
                 .unwrap()
                 .push((false, name.clone()));
+            if name.ends_with("/b-denied") {
+                return Err(StatusCode::PermissionDenied);
+            }
             if !self.remote.attrs(&name)?.file_type().is_file() {
                 return Err(StatusCode::Failure);
             }
@@ -560,7 +585,11 @@ impl russh_sftp::server::Handler for Backend {
             .remove(&name)
             .ok_or(StatusCode::NoSuchFile)?;
         self.remote.permissions.lock().unwrap().remove(&name);
-        if name == "/delete/drop-reply" {
+        self.remote.bump_delete_parent(&name);
+        if name == "/delete/drop-reply"
+            || name.ends_with("/drop-reply")
+            || name.ends_with("/a-pause")
+        {
             self.remote.publish.pause().await;
         }
         Ok(success(id))
@@ -590,6 +619,7 @@ impl russh_sftp::server::Handler for Backend {
             return Err(StatusCode::Failure);
         }
         folders.remove(&path);
+        self.remote.bump_delete_parent(&path);
         Ok(success(id))
     }
 }
@@ -2257,6 +2287,354 @@ async fn native_delete_batch_keeps_real_unknown_on_disconnect_and_never_replays_
         *fixture.remote.delete_requests.lock().unwrap(),
         [(false, "/delete/drop-reply".into())]
     );
+}
+
+async fn tree_plan(pane: &PaneSession, root: &str) -> TreeDeletePlan {
+    let listing = delete_listing(pane).await;
+    let mut task = pane
+        .plan_delete_tree("/delete", by_name(&listing, root))
+        .unwrap();
+    timeout(LIMIT, async {
+        loop {
+            if let Some(result) = task.poll() {
+                return result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn tree_done(task: &TreeDeleteTask) -> TreeDeleteStatus {
+    timeout(LIMIT, async {
+        loop {
+            let status = task.state();
+            if status.phase == TreeDeletePhase::Finished {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn seed_delete_tree(remote: &Remote, names: &[&str]) {
+    let mut dirs = remote.folders.lock().unwrap();
+    dirs.insert("/delete".into());
+    dirs.extend(names.iter().map(|s| s.to_string()));
+}
+
+#[tokio::test]
+async fn recursive_delete_review_zero_mutations_then_exact_postorder_with_parent_mtime_changes() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(
+        r,
+        &["/delete/tree", "/delete/tree/nested", "/delete/tree/empty"],
+    );
+    r.put("/delete/tree/a", b"abc");
+    r.put("/delete/tree/nested/b", b"defg");
+    r.put("/delete/keep", b"unselected");
+    let plan = tree_plan(&pane, "tree").await;
+    assert_eq!(plan.root(), "/delete/tree");
+    assert_eq!(plan.total_bytes(), 7);
+    assert_eq!(
+        plan.items()
+            .iter()
+            .map(|i| (i.is_dir, i.path.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (false, "/delete/tree/a"),
+            (false, "/delete/tree/nested/b"),
+            (true, "/delete/tree/empty"),
+            (true, "/delete/tree/nested"),
+            (true, "/delete/tree")
+        ]
+    );
+    assert!(r.delete_requests.lock().unwrap().is_empty());
+    let task = pane.delete_tree(plan).unwrap();
+    let receipt = tree_done(&task).await;
+    assert_eq!(
+        receipt.receipts,
+        vec![TreeDeleteReceipt::Complete; 5],
+        "{receipt:?}"
+    );
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[
+            (false, "/delete/tree/a".into()),
+            (false, "/delete/tree/nested/b".into()),
+            (true, "/delete/tree/empty".into()),
+            (true, "/delete/tree/nested".into()),
+            (true, "/delete/tree".into())
+        ]
+    );
+    assert!(r.attrs("/delete/tree").is_err());
+    assert_eq!(r.files.lock().unwrap()["/delete/keep"], b"unselected");
+    assert!(r.delete_mtimes.lock().unwrap()["/delete/tree"] > 42);
+}
+
+#[tokio::test]
+async fn recursive_delete_rejects_changed_review_and_symlink_without_mutations() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(
+        r,
+        &["/delete/tree-add", "/delete/tree-link", "/delete/tree-size"],
+    );
+    r.put("/delete/tree-add/a", b"a");
+    r.put("/delete/tree-size/a", b"a");
+    r.put("/delete/tree-link/link", b"synthetic link");
+    let plan = tree_plan(&pane, "tree-add").await;
+    // Keep original mtime intentionally: namespace comparison must detect the new node.
+    r.put("/delete/tree-add/unplanned", b"keep");
+    let status = tree_done(&pane.delete_tree(plan).unwrap()).await;
+    assert!(
+        status
+            .receipts
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_))),
+        "{status:?}"
+    );
+    let plan = tree_plan(&pane, "tree-size").await;
+    r.put("/delete/tree-size/a", b"changed length");
+    assert!(
+        tree_done(&pane.delete_tree(plan).unwrap())
+            .await
+            .receipts
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_)))
+    );
+    let listing = delete_listing(&pane).await;
+    let mut task = pane
+        .plan_delete_tree("/delete", by_name(&listing, "tree-link"))
+        .unwrap();
+    let result = timeout(LIMIT, async {
+        loop {
+            if let Some(result) = task.poll() {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(r.delete_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        r.files.lock().unwrap()["/delete/tree-add/unplanned"],
+        b"keep"
+    );
+}
+
+#[tokio::test]
+async fn recursive_delete_stops_after_real_permission_rejection() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(r, &["/delete/tree-reject"]);
+    for path in ["a", "b-denied", "c-tail"] {
+        r.put(&format!("/delete/tree-reject/{path}"), b"keep");
+    }
+    let plan = tree_plan(&pane, "tree-reject").await;
+    let status = tree_done(&pane.delete_tree(plan).unwrap()).await;
+    assert_eq!(status.receipts[0], TreeDeleteReceipt::Complete);
+    assert!(
+        matches!(status.receipts[1], TreeDeleteReceipt::Rejected(_)),
+        "{status:?}"
+    );
+    assert!(
+        status.receipts[2..]
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_)))
+    );
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[
+            (false, "/delete/tree-reject/a".into()),
+            (false, "/delete/tree-reject/b-denied".into())
+        ]
+    );
+    assert_eq!(
+        r.files.lock().unwrap()["/delete/tree-reject/c-tail"],
+        b"keep"
+    );
+    assert!(r.attrs("/delete/tree-reject").is_ok());
+}
+
+#[tokio::test]
+async fn recursive_delete_stops_on_unplanned_child_after_confirmed_first_remove() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(r, &["/delete/tree-race"]);
+    r.put("/delete/tree-race/a-pause", b"removed");
+    r.put("/delete/tree-race/tail", b"keep");
+    let task = pane
+        .delete_tree(tree_plan(&pane, "tree-race").await)
+        .unwrap();
+    r.publish.wait().await;
+    assert_eq!(task.state().receipts[0], TreeDeleteReceipt::Publishing);
+    r.put("/delete/tree-race/unplanned", b"new");
+    r.bump_delete_parent("/delete/tree-race/unplanned");
+    r.publish.release();
+    let status = tree_done(&task).await;
+    assert_eq!(status.receipts[0], TreeDeleteReceipt::Complete);
+    assert!(
+        status.receipts[1..]
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_))),
+        "{status:?}"
+    );
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[(false, "/delete/tree-race/a-pause".into())]
+    );
+    assert_eq!(
+        r.files.lock().unwrap()["/delete/tree-race/unplanned"],
+        b"new"
+    );
+    assert_eq!(r.files.lock().unwrap()["/delete/tree-race/tail"], b"keep");
+}
+
+#[tokio::test]
+async fn recursive_delete_rejects_stable_parent_alias_after_confirmed_first_remove() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(r, &["/delete/tree-alias", "/delete/tree-alias/nested"]);
+    r.put("/delete/tree-alias/a-pause", b"removed");
+    r.put("/delete/tree-alias/nested/tail", b"keep");
+    let task = pane
+        .delete_tree(tree_plan(&pane, "tree-alias").await)
+        .unwrap();
+    r.publish.wait().await;
+    r.delete_aliases
+        .lock()
+        .unwrap()
+        .insert("/delete/tree-alias/nested".into(), "/outside".into());
+    r.publish.release();
+    let status = tree_done(&task).await;
+    assert_eq!(status.receipts[0], TreeDeleteReceipt::Complete);
+    assert!(
+        status.receipts[1..]
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_))),
+        "{status:?}"
+    );
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[(false, "/delete/tree-alias/a-pause".into())]
+    );
+    assert_eq!(
+        r.files.lock().unwrap()["/delete/tree-alias/nested/tail"],
+        b"keep"
+    );
+}
+
+#[tokio::test]
+async fn recursive_delete_lost_reply_unknown_and_old_plan_never_replayed_on_reconnect() {
+    let (mut fixture, mut pane) = start(2).await;
+    let r = fixture.remote.clone();
+    seed_delete_tree(&r, &["/delete/tree-unknown", "/delete/tree-old"]);
+    r.put("/delete/tree-unknown/drop-reply", b"removed");
+    r.put("/delete/tree-unknown/tail", b"keep");
+    let old = tree_plan(&pane, "tree-old").await;
+    let task = pane
+        .delete_tree(tree_plan(&pane, "tree-unknown").await)
+        .unwrap();
+    r.publish.wait().await;
+    assert_eq!(task.state().receipts[0], TreeDeleteReceipt::Publishing);
+    assert!(pane.disconnect());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let status = tree_done(&task).await;
+    assert_eq!(status.receipts[0], TreeDeleteReceipt::Unknown);
+    assert!(
+        status.receipts[1..]
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_)))
+    );
+    r.publish.release();
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    assert!(pane.delete_tree(old).is_err());
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[(false, "/delete/tree-unknown/drop-reply".into())]
+    );
+    assert!(r.attrs("/delete/tree-unknown/drop-reply").is_err());
+    assert_eq!(
+        r.files.lock().unwrap()["/delete/tree-unknown/tail"],
+        b"keep"
+    );
+}
+
+#[tokio::test]
+async fn recursive_delete_review_lane_is_read_only_and_queued_cancellation_has_no_tree_mutations() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(r, &["/delete/tree-queued"]);
+    r.put("/delete/tree-queued/a", b"keep");
+    r.put("/delete/drop-reply", b"separate existing delete");
+    let listed = delete_listing(&pane).await;
+    // Hold the existing write lane in a published operation. The dedicated
+    // read-only review lane must still finish, without issuing tree mutations.
+    let first = pane
+        .delete_remote("/delete", by_name(&listed, "drop-reply"))
+        .unwrap();
+    r.publish.wait().await;
+    let reviewed = tree_plan(&pane, "tree-queued").await;
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[(false, "/delete/drop-reply".into())]
+    );
+    let task = pane.delete_tree(reviewed).unwrap();
+    assert_eq!(task.state().phase, TreeDeletePhase::Queued);
+    task.cancel_remaining();
+    r.publish.release();
+    assert_eq!(changed(&first).await, ChangeState::Complete);
+    let status = tree_done(&task).await;
+    assert!(
+        status
+            .receipts
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_))),
+        "{status:?}"
+    );
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[(false, "/delete/drop-reply".into())]
+    );
+    assert_eq!(r.files.lock().unwrap()["/delete/tree-queued/a"], b"keep");
+}
+
+#[tokio::test]
+async fn recursive_delete_cancel_during_publication_retains_actual_success_but_no_tail() {
+    let (fixture, pane) = start(1).await;
+    let r = &fixture.remote;
+    seed_delete_tree(r, &["/delete/tree-cancel"]);
+    r.put("/delete/tree-cancel/a-pause", b"removed");
+    r.put("/delete/tree-cancel/tail", b"keep");
+    let task = pane
+        .delete_tree(tree_plan(&pane, "tree-cancel").await)
+        .unwrap();
+    r.publish.wait().await;
+    task.cancel_remaining();
+    assert_eq!(task.state().receipts[0], TreeDeleteReceipt::Publishing);
+    r.publish.release();
+    let status = tree_done(&task).await;
+    assert_eq!(status.receipts[0], TreeDeleteReceipt::Complete);
+    assert!(
+        status.receipts[1..]
+            .iter()
+            .all(|x| matches!(x, TreeDeleteReceipt::NotSent(_)))
+    );
+    assert_eq!(
+        r.delete_requests.lock().unwrap().as_slice(),
+        &[(false, "/delete/tree-cancel/a-pause".into())]
+    );
+    assert_eq!(r.files.lock().unwrap()["/delete/tree-cancel/tail"], b"keep");
 }
 
 #[tokio::test]

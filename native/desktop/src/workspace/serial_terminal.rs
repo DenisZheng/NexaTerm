@@ -149,7 +149,7 @@ impl Workspace {
         self.grow = None;
         self.moving = None;
         self.show_files = false;
-        self.files_context += 1;
+        self.advance_files_context();
         let ticket = Arc::new(());
         let old = self.serial.take();
         self.serial = Some(SerialPanel {

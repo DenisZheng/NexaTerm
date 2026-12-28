@@ -76,6 +76,7 @@ enum CloseBlock {
     RemotePending,
     RemoteUnknown,
     BatchReceipt,
+    TreeReceipt,
     TransferReceipt,
 }
 
@@ -359,7 +360,7 @@ impl Workspace {
         self.tabs.push(tab);
         self.active_tab = Some(tab_id);
         self.shown_editor = None;
-        self.files_context += 1;
+        self.advance_files_context();
         self.show_files = false;
         cx.notify();
     }
@@ -397,7 +398,7 @@ impl Workspace {
                     tab.panes.iter().map(Entity::entity_id),
                 )
             {
-                this.files_context += 1;
+                this.advance_files_context();
                 cx.notify();
             }
         })
@@ -444,7 +445,7 @@ impl Workspace {
         if self.active_tab != Some(id) {
             self.grow = None;
             self.moving = None;
-            self.files_context += 1;
+            self.advance_files_context();
             self.shown_editor = None;
         }
         self.active_tab = Some(id);
@@ -475,10 +476,10 @@ impl Workspace {
             && self
                 .active_pane()
                 .is_some_and(|pane| pane.entity_id() == owner)
-            && let Some(editor) = self.documents.get(&owner)
+            && let Some(editor) = self.documents.get(&owner).cloned()
         {
             if self.shown_editor != Some(owner) {
-                self.files_context += 1;
+                self.advance_files_context();
                 self.shown_editor = Some(owner);
             }
             let presentation = self.files_context;
@@ -513,7 +514,7 @@ impl Workspace {
 
     fn hide_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown_editor.take().is_some() {
-            self.files_context += 1;
+            self.advance_files_context();
         }
         if let Some(pane) = self.active_pane() {
             pane.read(cx).focus_handle().focus(window, cx);
@@ -670,7 +671,7 @@ impl Workspace {
                 self.release_pane(&departing, window, cx);
                 if self.active_tab == Some(id) {
                     if previous != next {
-                        self.files_context += 1;
+                        self.advance_files_context();
                     }
                     if restore_focus
                         && self.shown_editor.is_none()
@@ -706,7 +707,7 @@ impl Workspace {
             self.release_pane(&departing, window, cx);
             if self.active_tab == Some(id) {
                 if previous != next {
-                    self.files_context += 1;
+                    self.advance_files_context();
                 }
                 if restore_focus
                     && self.shown_editor.is_none()
@@ -736,7 +737,7 @@ impl Workspace {
         self.release_pane(&departing, window, cx);
         survivor.update(cx, |pane, cx| pane.mark_single(cx));
         if self.active_tab == Some(id) && previous != survivor_id {
-            self.files_context += 1;
+            self.advance_files_context();
         }
         if self.active_tab == Some(id) && self.shown_editor.is_none() && restore_focus {
             survivor.read(cx).focus_handle().focus(window, cx);
@@ -836,6 +837,9 @@ impl Workspace {
                     Some(RemoteChangeBarrier::BatchReceipt) => {
                         blocked = Some(CloseBlock::BatchReceipt)
                     }
+                    Some(RemoteChangeBarrier::TreeReceipt) => {
+                        blocked = Some(CloseBlock::TreeReceipt)
+                    }
                     None => {}
                 }
             }
@@ -869,7 +873,7 @@ impl Workspace {
         self.close_notice = blocked.map(|_| target);
         if blocked.is_none() && (dirty || uploads) {
             self.closing = Some(target);
-            self.files_context += 1;
+            self.advance_files_context();
         }
         cx.notify();
         !(blocked.is_some() || dirty || uploads)
@@ -1156,7 +1160,7 @@ impl Render for Workspace {
                                 }
                                 if this.show_files {
                                     this.show_files = false;
-                                    this.files_context += 1;
+                                    this.advance_files_context();
                                     cx.notify();
                                 }
                             })),
@@ -1184,7 +1188,7 @@ impl Render for Workspace {
                                     }
                                     this.serial = None;
                                     this.show_files = true;
-                                    this.files_context += 1;
+                                    this.advance_files_context();
                                     cx.notify();
                                 }
                             })),
@@ -1387,6 +1391,7 @@ impl Render for Workspace {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
                     }
                     CloseBlock::BatchReceipt => "批量删除有未确认或部分失败的回执。请切换对应窗格并查看 Files 回执，核对后清除。",
+                    CloseBlock::TreeReceipt => "递归删除的最终回执尚未核对。请查看原窗格的全部 Files 回执，核对后清除。",
                     CloseBlock::TransferReceipt => {
                         "有失败或结果未确认的传输。请核对并移除相应记录后再关闭窗口。"
                     }
@@ -1398,7 +1403,7 @@ impl Render for Workspace {
                     .px_2()
                     .py_1()
                     .child(message)
-                    .when(matches!(reason, CloseBlock::TransferReceipt | CloseBlock::BatchReceipt | CloseBlock::RemoteUnknown), |row| {
+                    .when(matches!(reason, CloseBlock::TransferReceipt | CloseBlock::BatchReceipt | CloseBlock::TreeReceipt | CloseBlock::RemoteUnknown), |row| {
                         row.child(
                             Button::new("close-view-transfer-receipts")
                                 .label(if reason != CloseBlock::TransferReceipt { "查看 Files 回执" } else { "查看全部传输记录" })
@@ -1412,7 +1417,12 @@ impl Render for Workspace {
                                         return;
                                     }
                                     if reason != CloseBlock::TransferReceipt {
-                                        let wanted = if reason == CloseBlock::BatchReceipt { RemoteChangeBarrier::BatchReceipt } else { RemoteChangeBarrier::Unknown };
+                                        let wanted = match reason {
+                                            CloseBlock::BatchReceipt => RemoteChangeBarrier::BatchReceipt,
+                                            CloseBlock::TreeReceipt => RemoteChangeBarrier::TreeReceipt,
+                                            CloseBlock::RemoteUnknown => RemoteChangeBarrier::Unknown,
+                                            _ => return,
+                                        };
                                         let owner = this.close_owners(target).into_iter().find(|owner| {
                                             this.files.get(owner).is_some_and(|files|
                                                 files.remote_change_barrier() == Some(wanted))
@@ -1432,7 +1442,7 @@ impl Render for Workspace {
                                         this.wsl = None;
                                     }
                                     this.show_files = true;
-                                    this.files_context += 1;
+                                    this.advance_files_context();
                                     cx.notify();
                                 })),
                         )

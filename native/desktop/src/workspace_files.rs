@@ -28,6 +28,7 @@ mod delete_prompt;
 mod external_copy;
 mod follow_policy;
 mod properties;
+mod recursive_delete;
 mod transfer_policy;
 mod upload_selection;
 use batch_delete::{BatchPrompt, DeleteBatch, receipt_action_live, receipt_label};
@@ -35,6 +36,7 @@ use comparison::ComparePrompt;
 use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
 use properties::PropertiesPrompt;
+use recursive_delete::TreeDeleteUi;
 use transfer_policy::{Action, Direction, Lane, Phase, Row, next_action, prune_for_admission};
 use upload_selection::{SelectionKind, UploadSelection, classify_selection};
 
@@ -75,6 +77,7 @@ pub(crate) struct FileState {
     batch_delete_prompt: Option<BatchPrompt>,
     delete_batch: Option<DeleteBatch>,
     batch_delete_report: Option<DeleteBatch>,
+    tree_delete: Option<TreeDeleteUi>,
     next_delete_id: u64,
     properties: Option<PropertiesPrompt<FileTicket>>,
     next_properties_id: u64,
@@ -218,6 +221,7 @@ pub(crate) enum RemoteChangeBarrier {
     Pending,
     Unknown,
     BatchReceipt,
+    TreeReceipt,
 }
 
 enum ChangeNotice {
@@ -300,6 +304,7 @@ impl FileState {
             batch_delete_prompt: None,
             delete_batch: None,
             batch_delete_report: None,
+            tree_delete: None,
             next_delete_id: 0,
             properties: None,
             next_properties_id: 0,
@@ -314,8 +319,20 @@ impl FileState {
     pub(crate) fn remote_change_barrier(&self) -> Option<RemoteChangeBarrier> {
         // Keep guarding even a terminal task until poll_files has recorded its
         // outcome; auto-close must not race ahead and drop an unknown result.
-        if self.change.is_some() || self.delete_batch.is_some() {
+        if self.change.is_some()
+            || self.delete_batch.is_some()
+            || self
+                .tree_delete
+                .as_ref()
+                .is_some_and(TreeDeleteUi::is_running)
+        {
             Some(RemoteChangeBarrier::Pending)
+        } else if self
+            .tree_delete
+            .as_ref()
+            .is_some_and(TreeDeleteUi::is_report)
+        {
+            Some(RemoteChangeBarrier::TreeReceipt)
         } else if self
             .batch_delete_report
             .as_ref()
@@ -330,6 +347,7 @@ impl FileState {
     }
 
     pub(crate) fn stop_delete_batch_tail(&mut self) {
+        self.retire_tree_delete();
         if let Some(batch) = &mut self.delete_batch {
             batch
                 .state
@@ -353,7 +371,16 @@ impl FileState {
         }
     }
 
+    pub(crate) fn retire_tree_delete(&mut self) {
+        TreeDeleteUi::retire(&mut self.tree_delete);
+    }
+
+    fn destructive_busy(&self) -> bool {
+        self.tree_delete.is_some() || self.remote_change_barrier().is_some()
+    }
+
     fn reset(&mut self, generation: Option<u64>) {
+        self.retire_tree_delete();
         self.generation = generation;
         self.cwd_report = None;
         self.cwd_startup_until = (generation.is_some() && self.initial.is_none())
@@ -391,7 +418,7 @@ impl FileState {
             && self.change_draft.is_none()
             && self.delete_prompt.is_none()
             && self.batch_delete_prompt.is_none()
-            && self.remote_change_barrier().is_none()
+            && !self.destructive_busy()
     }
 
     fn begin_cwd(
@@ -470,6 +497,7 @@ impl FileState {
     }
 
     fn request(&mut self, work: Result<ListTask, String>) {
+        self.retire_tree_delete();
         self.change_draft = None;
         self.delete_prompt = None;
         self.batch_delete_prompt = None;
@@ -798,6 +826,15 @@ fn shell_path(path: &str) -> Option<String> {
 }
 
 impl Workspace {
+    // Every display authority retirement stops future recursive publications
+    // synchronously, before a stale callback or the next polling tick.
+    pub(crate) fn advance_files_context(&mut self) {
+        self.files_context += 1;
+        for files in self.files.values_mut() {
+            files.retire_tree_delete();
+        }
+    }
+
     pub(crate) fn poll_files(&mut self, window: &Window, cx: &mut Context<Self>) {
         let active = self.active_pane().map(Entity::entity_id);
         let panes = self.panes();
@@ -816,6 +853,11 @@ impl Workspace {
                         && !self.documents.contains_key(&owner)
                         && Instant::now() < batch.deadline
                 });
+            let tree_live = self
+                .files
+                .get(&owner)
+                .and_then(|files| files.tree_delete.as_ref())
+                .is_some_and(|state| self.tree_delete_live(state.request().ticket, window, cx));
             let Some(files) = self.files.get_mut(&owner) else {
                 continue;
             };
@@ -831,6 +873,7 @@ impl Workspace {
                 changed = true;
             }
             changed |= files.poll();
+            changed |= files.poll_tree_delete(tree_live);
             if let Some(change) = &files.change
                 && let Some((notice, refresh)) = change.receipt(files.generation)
             {
@@ -1068,7 +1111,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.batch_delete_busy(ticket.owner) {
+        if self.protected_delete_busy(ticket.owner) {
             return;
         }
         let Some(pane) = self.ticket_pane(ticket, window, cx) else {
@@ -1202,7 +1245,7 @@ impl Workspace {
         }
         if !self.show_files {
             self.show_files = true;
-            self.files_context += 1;
+            self.advance_files_context();
         }
         if let Some(ticket) = self
             .files
@@ -1308,6 +1351,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|listing| page < page_count(listing.entries.len()))
         {
+            files.retire_tree_delete();
             files.page = page;
             files.batch_delete_prompt = None;
             files.revision += 1;
@@ -1323,7 +1367,7 @@ impl Workspace {
         cx: &App,
     ) -> bool {
         self.ticket_pane(ticket, window, cx).is_some()
-            && !self.batch_delete_busy(ticket.owner)
+            && !self.protected_delete_busy(ticket.owner)
             && self.files.get(&ticket.owner).is_some_and(|files| {
                 files.pending.is_none() && upload_target(files.listing.as_ref(), directory)
             })
@@ -1509,7 +1553,7 @@ impl Workspace {
         let Some(files) = self.files.get_mut(&ticket.owner) else {
             return;
         };
-        if files.pending.is_some() || files.remote_change_barrier().is_some() {
+        if files.pending.is_some() || files.destructive_busy() {
             return;
         }
         let Some(listing) = &files.listing else {
@@ -1555,7 +1599,7 @@ impl Workspace {
         if draft.ticket != ticket
             || draft.input.entity_id() != identity
             || files.pending.is_some()
-            || files.remote_change_barrier().is_some()
+            || files.destructive_busy()
         {
             return;
         }
@@ -1666,7 +1710,7 @@ impl Workspace {
         let Some(files) = self.files.get_mut(&ticket.owner) else {
             return;
         };
-        if files.pending.is_some() || files.remote_change_barrier().is_some() {
+        if files.pending.is_some() || files.destructive_busy() {
             return;
         }
         let Some(listing) = &files.listing else {
@@ -1699,7 +1743,7 @@ impl Workspace {
         let Some(files) = self.files.get_mut(&ticket.owner) else {
             return;
         };
-        if files.pending.is_some() || files.remote_change_barrier().is_some() {
+        if files.pending.is_some() || files.destructive_busy() {
             return;
         }
         let Some(listing) = &files.listing else {
@@ -1733,9 +1777,10 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn batch_delete_busy(&self, owner: EntityId) -> bool {
+    pub(crate) fn protected_delete_busy(&self, owner: EntityId) -> bool {
         self.files.get(&owner).is_some_and(|files| {
-            files.delete_batch.is_some()
+            files.tree_delete.is_some()
+                || files.delete_batch.is_some()
                 || files
                     .batch_delete_report
                     .as_ref()
@@ -1759,7 +1804,7 @@ impl Workspace {
                     && files.refresh_after.is_empty()
                     && files.cwd_probe.is_none()
                     && files.comparison.is_none()
-                    && files.remote_change_barrier().is_none()
+                    && !files.destructive_busy()
                     && files.batch_delete_report.is_none()
             })
             && {
@@ -2091,7 +2136,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.choosing_transfer_path
-            || self.batch_delete_busy(ticket.owner)
+            || self.protected_delete_busy(ticket.owner)
             || self.ticket_pane(ticket, window, cx).is_none()
         {
             return;
@@ -2151,7 +2196,7 @@ impl Workspace {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_transfer_path = false;
                     cx.notify();
-                    if this.batch_delete_busy(ticket.owner)
+                    if this.protected_delete_busy(ticket.owner)
                         || this.ticket_pane(ticket, window, cx).is_none()
                     {
                         return;
@@ -2194,7 +2239,10 @@ impl Workspace {
     }
 
     fn toggle_batch_mode(&mut self, ticket: FileTicket, window: &Window, cx: &mut Context<Self>) {
-        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path
+            || self.protected_delete_busy(ticket.owner)
+            || self.ticket_pane(ticket, window, cx).is_none()
+        {
             return;
         }
         if let Some(files) = self.files.get_mut(&ticket.owner)
@@ -2222,7 +2270,10 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path
+            || self.protected_delete_busy(ticket.owner)
+            || self.ticket_pane(ticket, window, cx).is_none()
+        {
             return;
         }
         if let Some(files) = self.files.get_mut(&ticket.owner)
@@ -2256,7 +2307,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.choosing_transfer_path
-            || self.batch_delete_busy(ticket.owner)
+            || self.protected_delete_busy(ticket.owner)
             || self.ticket_pane(ticket, window, cx).is_none()
         {
             return;
@@ -2299,7 +2350,7 @@ impl Workspace {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_transfer_path = false;
                     cx.notify();
-                    if this.batch_delete_busy(ticket.owner)
+                    if this.protected_delete_busy(ticket.owner)
                         || this.ticket_pane(ticket, window, cx).is_none()
                     {
                         return;
@@ -2400,13 +2451,22 @@ impl Workspace {
         let menu_name = entry.name.clone();
         let owner = cx.weak_entity();
         let is_dir = entry.is_dir;
-        let upload_busy = self.choosing_transfer_path;
-        let can_download = entry.is_dir || entry.is_regular;
-        let can_compare = entry.is_regular && !is_dir && self.shown_editor.is_none();
+        let protected_delete = self.protected_delete_busy(ticket.owner);
+        let upload_busy = self.choosing_transfer_path || protected_delete;
+        let can_download = (entry.is_dir || entry.is_regular) && !protected_delete;
+        let can_compare =
+            entry.is_regular && !is_dir && self.shown_editor.is_none() && !protected_delete;
         #[cfg(windows)]
-        let can_external_copy =
-            entry.is_regular && !is_dir && !self.external_copy_busy && !self.choosing_transfer_path;
+        let can_external_copy = entry.is_regular
+            && !is_dir
+            && !self.external_copy_busy
+            && !self.choosing_transfer_path
+            && !protected_delete;
         let delete_entry = entry.clone();
+        let can_tree_delete = entry.is_dir
+            && !entry.is_regular
+            && entry.modified.is_some()
+            && self.tree_delete_can_start(ticket);
         let can_delete = entry.allows_delete();
         let selection_path = entry.path.clone();
         let batch = self
@@ -2417,7 +2477,7 @@ impl Workspace {
         let change_blocked = self
             .files
             .get(&ticket.owner)
-            .is_none_or(|files| files.remote_change_barrier().is_some());
+            .is_none_or(FileState::destructive_busy);
         let terminal_visible = self.shown_editor.is_none();
         let style = cx.theme().muted;
         div()
@@ -2440,6 +2500,7 @@ impl Workspace {
                         .checked(checked)
                         .disabled(
                             self.choosing_transfer_path
+                                || protected_delete
                                 || (!checked
                                     && batch.is_some_and(|b| b.paths.len() >= DOWNLOAD_BATCH_MAX)),
                         )
@@ -2507,6 +2568,8 @@ impl Workspace {
                 let rename_owner = owner.clone();
                 let delete_owner = owner.clone();
                 let delete_entry = delete_entry.clone();
+                let tree_owner = owner.clone();
+                let tree_entry = delete_entry.clone();
                 let edit_owner = owner.clone();
                 let edit_path = menu_path.clone();
                 let compare_owner = owner.clone();
@@ -2587,7 +2650,7 @@ impl Workspace {
                 )
                 .item(
                     PopupMenuItem::new("编辑 UTF-8 文本…")
-                        .disabled(is_dir)
+                        .disabled(is_dir || protected_delete)
                         .on_click(move |_, window, cx| {
                             let _ = edit_owner.update(cx, |this, cx| {
                                 this.open_remote_editor(ticket, &edit_path, window, cx)
@@ -2626,6 +2689,15 @@ impl Workspace {
                         this.open_file_properties(ticket, &properties_path, window, cx);
                     });
                 }))
+                .item(
+                    PopupMenuItem::new("检查目录并递归删除…")
+                        .disabled(!can_tree_delete)
+                        .on_click(move |_, window, cx| {
+                            let _ = tree_owner.update(cx, |this, cx| {
+                                this.request_tree_delete(ticket, &tree_entry, window, cx)
+                            });
+                        }),
+                )
                 .item(
                     PopupMenuItem::new("删除…")
                         .disabled(change_blocked || !can_delete)
@@ -2772,6 +2844,14 @@ impl Workspace {
         let frame = if let Some(pane) = self.active_pane()
             && let Some(files) = self.files.get(&pane.entity_id())
             && let Some(ticket) = files.ticket(pane.entity_id(), self.files_context)
+            && let Some(review) = self.render_tree_review(ticket, files, cx)
+        {
+            // Give a destructive review the full Files area. The ordinary
+            // file rows, upload controls and unrelated prompts stay hidden.
+            frame.child(review)
+        } else if let Some(pane) = self.active_pane()
+            && let Some(files) = self.files.get(&pane.entity_id())
+            && let Some(ticket) = files.ticket(pane.entity_id(), self.files_context)
         {
             let path = files.listing.as_ref().map(|listing| listing.path.as_str());
             let up = path.map(remote_parent).map(str::to_owned);
@@ -2880,7 +2960,8 @@ impl Workspace {
                         .disabled(
                             path.is_none()
                                 || files.pending.is_some()
-                                || self.choosing_transfer_path,
+                                || self.choosing_transfer_path
+                                || self.protected_delete_busy(ticket.owner),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(directory) = &upload_directory {
@@ -2895,7 +2976,8 @@ impl Workspace {
                         .disabled(
                             path.is_none()
                                 || files.pending.is_some()
-                                || self.choosing_transfer_path,
+                                || self.choosing_transfer_path
+                                || self.protected_delete_busy(ticket.owner),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(directory) = &tree_upload_directory {
@@ -2908,9 +2990,7 @@ impl Workspace {
                         .label("新建文件夹…")
                         .xsmall()
                         .disabled(
-                            path.is_none()
-                                || files.pending.is_some()
-                                || files.remote_change_barrier().is_some(),
+                            path.is_none() || files.pending.is_some() || files.destructive_busy(),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_change(ticket, ChangeIntent::NewFolder, window, cx)
@@ -2921,9 +3001,7 @@ impl Workspace {
                         .label("新建空文件…")
                         .xsmall()
                         .disabled(
-                            path.is_none()
-                                || files.pending.is_some()
-                                || files.remote_change_barrier().is_some(),
+                            path.is_none() || files.pending.is_some() || files.destructive_busy(),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_change(ticket, ChangeIntent::NewFile, window, cx)
@@ -2982,7 +3060,9 @@ impl Workspace {
                                     })
                                     .xsmall()
                                     .disabled(
-                                        files.pending.is_some() || self.choosing_transfer_path,
+                                        files.pending.is_some()
+                                            || self.choosing_transfer_path
+                                            || self.protected_delete_busy(ticket.owner),
                                     )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.toggle_batch_mode(ticket, window, cx);
@@ -2995,7 +3075,7 @@ impl Workspace {
                                         .xsmall()
                                         .disabled(
                                             self.choosing_transfer_path
-                                                || self.batch_delete_busy(ticket.owner)
+                                                || self.protected_delete_busy(ticket.owner)
                                                 || files.selected_entries(ticket).is_none(),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3120,6 +3200,10 @@ impl Workspace {
         .children(
             self.active_pane()
                 .and_then(|pane| self.render_batch_delete_receipt(pane.entity_id(), cx)),
+        )
+        .children(
+            self.active_pane()
+                .and_then(|pane| self.render_tree_receipt(pane.entity_id(), cx)),
         )
         .when(!self.transfers.is_empty(), |body| {
             body.child(self.transfer_queue(cx))

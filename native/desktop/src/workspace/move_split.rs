@@ -87,7 +87,7 @@ impl Workspace {
                 .disabled(self.moving.is_some())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.moving.is_none() && this.move_anchor(cx) == Some(anchor) {
-                        this.files_context += 1;
+                        this.advance_files_context();
                         this.moving = Some(MoveDraft {
                             anchor,
                             ticket: Rc::new(()),
@@ -144,7 +144,7 @@ impl Workspace {
             self.close_notice = None;
         }
         self.moving = None;
-        self.files_context += 1;
+        self.advance_files_context();
         left.update(cx, |view, cx| view.mark_split_left(cx));
         left.read(cx).focus_handle().focus(window, cx);
         cx.notify();

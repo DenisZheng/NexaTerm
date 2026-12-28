@@ -27,6 +27,7 @@ mod download;
 mod local_destination;
 mod local_tree_manifest;
 mod properties;
+mod tree_delete;
 mod tree_download;
 mod tree_manifest;
 mod tree_publish;
@@ -40,6 +41,11 @@ pub use local_destination::{LocalDestinationParent, LocalDestinationStamp};
 pub use local_tree_manifest::LocalSourceStamp;
 use local_tree_manifest::{RegularSourceStamp, open_regular_source};
 pub use properties::{FileKind, FileProperties, PropertiesTask};
+use tree_delete::{PlanRequest, TreeDelete};
+pub use tree_delete::{
+    TreeDeleteItem, TreeDeletePhase, TreeDeletePlan, TreeDeletePlanTask, TreeDeleteReceipt,
+    TreeDeleteStatus, TreeDeleteTask,
+};
 use tree_download::TreeDownload;
 use tree_upload::TreeUpload;
 
@@ -304,6 +310,7 @@ enum WriteJob {
     Upload(Upload),
     Change(Change),
     Tree(TreeUpload),
+    DeleteTree(TreeDelete),
 }
 
 enum DownloadJob {
@@ -317,6 +324,7 @@ pub(crate) struct Client {
     texts: mpsc::Sender<ReadRequest<TextImage>>,
     properties: mpsc::Sender<ReadRequest<FileProperties>>,
     writes: mpsc::Sender<WriteJob>,
+    plans: mpsc::Sender<PlanRequest>,
     downloads: mpsc::Sender<DownloadJob>,
     stop: CancellationToken,
 }
@@ -326,6 +334,7 @@ pub(crate) struct Worker {
     texts: mpsc::Receiver<ReadRequest<TextImage>>,
     properties: mpsc::Receiver<ReadRequest<FileProperties>>,
     writes: mpsc::Receiver<WriteJob>,
+    plans: mpsc::Receiver<PlanRequest>,
     downloads: mpsc::Receiver<DownloadJob>,
     pub stop: CancellationToken,
 }
@@ -335,6 +344,7 @@ pub(crate) fn pair() -> (Client, Worker) {
     let (text_tx, texts) = mpsc::channel(2);
     let (properties_tx, properties) = mpsc::channel(2);
     let (write_tx, writes) = mpsc::channel(32);
+    let (plan_tx, plans) = mpsc::channel(2);
     let (download_tx, downloads) = mpsc::channel(32);
     let stop = CancellationToken::new();
     (
@@ -344,6 +354,7 @@ pub(crate) fn pair() -> (Client, Worker) {
             texts: text_tx,
             properties: properties_tx,
             writes: write_tx,
+            plans: plan_tx,
             downloads: download_tx,
             stop: stop.clone(),
         },
@@ -352,6 +363,7 @@ pub(crate) fn pair() -> (Client, Worker) {
             texts,
             properties,
             writes,
+            plans,
             downloads,
             stop,
         },
@@ -638,6 +650,23 @@ impl Client {
         )
     }
 
+    pub fn plan_delete_tree(&self, directory: &str, root: &Entry) -> Reply<TreeDeletePlanTask> {
+        let (job, task) =
+            PlanRequest::new(directory, root, self.owner.clone(), self.stop.child_token())?;
+        self.plans
+            .try_send(job)
+            .map_err(|_| "目录检查队列已满或连接已结束。")?;
+        Ok(task)
+    }
+
+    pub fn delete_tree(&self, plan: TreeDeletePlan) -> Reply<TreeDeleteTask> {
+        let (job, task) = TreeDelete::new(plan, &self.owner, self.stop.child_token())?;
+        self.writes
+            .try_send(WriteJob::DeleteTree(job))
+            .map_err(|_| "远端写入队列已满或连接已结束。")?;
+        Ok(task)
+    }
+
     pub fn delete(&self, directory: &str, confirmed: &Entry) -> Reply<ChangeTask> {
         let (job, task) = Change::delete(directory, confirmed, self.stop.child_token())?;
         self.writes
@@ -771,6 +800,7 @@ impl Worker {
             texts,
             properties,
             mut writes,
+            mut plans,
             mut downloads,
             stop,
         } = self;
@@ -797,11 +827,24 @@ impl Worker {
                         job.state.send_replace(result);
                     }
                     WriteJob::Change(job) => job.run(ssh).await,
+                    WriteJob::DeleteTree(job) => job.run(ssh).await,
                     WriteJob::Tree(job) => {
                         let result = job.run(ssh).await;
                         job.state.send_replace(result);
                     }
                 }
+            }
+        };
+        let plan_loop = async {
+            loop {
+                let Some(job) = (tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => None,
+                    request = plans.recv() => request,
+                }) else {
+                    break;
+                };
+                job.run(ssh).await;
             }
         };
         let download_loop = async {
@@ -830,6 +873,7 @@ impl Worker {
             text_loop,
             properties_loop,
             write_loop,
+            plan_loop,
             download_loop
         );
     }

@@ -292,6 +292,21 @@ impl SshView {
         self.session.delete_remote(directory, confirmed)
     }
 
+    pub(crate) fn plan_delete_tree(
+        &self,
+        directory: &str,
+        root: &session_core::sftp::Entry,
+    ) -> Result<session_core::sftp::TreeDeletePlanTask, String> {
+        self.session.plan_delete_tree(directory, root)
+    }
+
+    pub(crate) fn delete_tree(
+        &self,
+        plan: session_core::sftp::TreeDeletePlan,
+    ) -> Result<session_core::sftp::TreeDeleteTask, String> {
+        self.session.delete_tree(plan)
+    }
+
     pub(crate) fn create_empty_remote(
         &self,
         directory: &str,

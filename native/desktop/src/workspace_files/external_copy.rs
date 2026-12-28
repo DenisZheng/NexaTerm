@@ -26,7 +26,7 @@ impl Workspace {
     ) {
         if self.external_copy_busy
             || self.choosing_transfer_path
-            || self.batch_delete_busy(ticket.owner)
+            || self.protected_delete_busy(ticket.owner)
         {
             return;
         }

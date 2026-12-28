@@ -161,6 +161,23 @@ impl PaneSession {
         self.files()?.delete(directory, confirmed)
     }
 
+    /// Read-only bounded tree plan; no deletion occurs until the same connection
+    /// consumes the returned opaque plan by explicit delete_tree.
+    pub fn plan_delete_tree(
+        &self,
+        directory: &str,
+        root: &crate::sftp::Entry,
+    ) -> Result<crate::sftp::TreeDeletePlanTask, String> {
+        self.files()?.plan_delete_tree(directory, root)
+    }
+
+    pub fn delete_tree(
+        &self,
+        plan: crate::sftp::TreeDeletePlan,
+    ) -> Result<crate::sftp::TreeDeleteTask, String> {
+        self.files()?.delete_tree(plan)
+    }
+
     pub fn create_empty_remote(
         &self,
         directory: &str,

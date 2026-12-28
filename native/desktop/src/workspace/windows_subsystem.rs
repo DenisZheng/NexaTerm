@@ -89,7 +89,7 @@ impl Workspace {
         self.grow = None;
         self.moving = None;
         self.show_files = false;
-        self.files_context += 1;
+        self.advance_files_context();
         let stop = Arc::new(AtomicBool::new(false));
         self.wsl = Some(WslPanel::Loading(stop.clone()));
         cx.notify();
