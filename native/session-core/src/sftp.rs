@@ -14,7 +14,7 @@ use russh_sftp::{
     protocol::{FileAttributes, OpenFlags, Packet, StatusCode},
 };
 use tokio::{
-    fs::{self, File},
+    fs::File,
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{mpsc, oneshot, watch},
     time::timeout,
@@ -32,6 +32,7 @@ mod tree_upload;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
+use local_tree_manifest::{RegularSourceStamp, open_regular_source};
 pub use properties::{FileKind, FileProperties, PropertiesTask};
 use tree_download::TreeDownload;
 use tree_upload::TreeUpload;
@@ -387,8 +388,8 @@ impl Client {
     }
 
     pub fn upload(&self, local: PathBuf, directory: &str) -> Result<UploadTask, String> {
-        if !canonical_path(directory) {
-            return Err("请先定位到有效的远端目录。".into());
+        if !canonical_path(directory) || !local.is_absolute() {
+            return Err("请选择有效的远端目录及本地绝对文件路径。".into());
         }
         let name = local
             .file_name()
@@ -1092,40 +1093,57 @@ async fn check_replace_directory(sftp: &Sftp, directory: &str, file_mode: u32) -
     Ok(())
 }
 
-async fn source(path: &Path) -> Result<(File, u64), String> {
-    let metadata = fs::symlink_metadata(path)
-        .await
-        .map_err(|_| "无法读取本地文件信息。")?;
-    if !metadata.is_file() {
-        return Err("仅支持普通文件，不能上传目录、链接或设备。".into());
-    }
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    let file = options.open(path).await.map_err(|_| "无法打开本地文件。")?;
-    let opened = file
-        .metadata()
-        .await
-        .map_err(|_| "无法读取本地文件信息。")?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if opened.file_attributes() & 0x400 != 0 {
-            return Err("不能上传重解析点。".into());
+enum PreparedSource<'a> {
+    Local {
+        file: File,
+        stamp: RegularSourceStamp,
+    },
+    Text(std::io::Cursor<&'a [u8]>),
+}
+
+impl PreparedSource<'_> {
+    fn total(&self) -> u64 {
+        match self {
+            Self::Local { stamp, .. } => stamp.size(),
+            Self::Text(text) => text.get_ref().len() as u64,
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
-            return Err("本地文件路径已变化。".into());
+
+    fn reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin + '_) {
+        match self {
+            Self::Local { file, .. } => file,
+            Self::Text(text) => text,
         }
     }
-    if !opened.is_file() {
-        return Err("本地文件类型已变化。".into());
+
+    // Revalidate the original local handle and its current name before
+    // publication. Keep the original handle alive through rename, including
+    // Windows read-only sharing; a Unix descriptor does not freeze content.
+    async fn verify(self) -> Reply<Option<std::fs::File>> {
+        match self {
+            Self::Text(_) => Ok(None),
+            Self::Local { file, stamp } => {
+                let file = file.into_std().await;
+                tokio::task::spawn_blocking(move || {
+                    stamp.verify(&file)?;
+                    Ok(Some(file))
+                })
+                .await
+                .map_err(|_| "本地文件核对任务中断。")?
+            }
+        }
     }
-    Ok((file, opened.len()))
+}
+
+async fn source(path: &Path) -> Reply<PreparedSource<'static>> {
+    let path = path.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || open_regular_source(&path))
+        .await
+        .map_err(|_| "本地文件打开任务中断。")??;
+    Ok(PreparedSource::Local {
+        file: File::from_std(opened.file),
+        stamp: opened.stamp,
+    })
 }
 
 async fn vacant(sftp: &Sftp, destination: &str) -> Result<(), String> {
@@ -1201,24 +1219,21 @@ impl Upload {
     async fn prepare<H: client::Handler>(
         &self,
         ssh: &client::Handle<H>,
-    ) -> Result<(Negotiated, Box<dyn AsyncRead + Unpin + Send + '_>, u64), String> {
-        let (reader, total): (Box<dyn AsyncRead + Unpin + Send>, _) = match &self.source {
-            UploadSource::Local(local) => {
-                let (file, total) = source(local).await?;
-                (Box::new(file), total)
-            }
-            UploadSource::Text(text) => (
-                Box::new(std::io::Cursor::new(text.as_bytes())),
-                text.len() as u64,
-            ),
+    ) -> Reply<(Negotiated, PreparedSource<'_>)> {
+        let reader = match &self.source {
+            UploadSource::Local(local) => source(local).await?,
+            UploadSource::Text(text) => PreparedSource::Text(std::io::Cursor::new(text.as_bytes())),
         };
+        if self.stop.is_cancelled() {
+            return Err("已取消上传准备。".into());
+        }
         let sftp = open(ssh).await?;
         check_directory(
             &self.directory,
             &canonicalize(&sftp, &self.directory).await?,
         )?;
         self.check_destination(&sftp).await?;
-        Ok((sftp, reader, total))
+        Ok((sftp, reader))
     }
 
     async fn run<H: client::Handler>(&self, ssh: &client::Handle<H>) -> UploadState {
@@ -1227,11 +1242,12 @@ impl Upload {
             return Cancelled;
         }
         // 只读准备阶段收完开通应答，不因取消丢失通道；取消后不再创建远端文件。
-        let (sftp, mut file, total) = match self.prepare(ssh).await {
+        let (sftp, mut file) = match self.prepare(ssh).await {
             _ if self.stop.is_cancelled() => return Cancelled,
             Ok(prepared) => prepared,
             Err(reason) => return Failed(reason),
         };
+        let total = file.total();
         if !self.enter(Running { bytes: 0, total }) {
             return Cancelled;
         }
@@ -1254,7 +1270,7 @@ impl Upload {
             biased;
             _ = self.stop.cancelled() => Ok(None),
             result = async {
-                self.copy(&sftp, &mut file, &handle, total).await?;
+                self.copy(&sftp, file.reader(), &handle, total).await?;
                 self.verify_temp(&sftp, &handle, total).await
             } => result,
         };
@@ -1265,7 +1281,7 @@ impl Upload {
         let (result, keep_temp) = match copied.and_then(|temporary| closed.map(|_| temporary)) {
             Err(reason) => (Failed(reason), false),
             Ok(_) if self.stop.is_cancelled() => (Cancelled, false),
-            Ok(temporary) => self.publish(&sftp, &temp, temporary).await,
+            Ok(temporary) => self.publish(&sftp, &temp, temporary, file).await,
         };
         if keep_temp && self.replacement.is_some() {
             return match result {
@@ -1288,7 +1304,7 @@ impl Upload {
     async fn copy(
         &self,
         sftp: &Sftp,
-        file: &mut (impl AsyncRead + Unpin),
+        file: &mut (impl AsyncRead + Unpin + ?Sized),
         handle: &str,
         total: u64,
     ) -> Result<(), String> {
@@ -1327,6 +1343,7 @@ impl Upload {
         sftp: &Negotiated,
         temp: &str,
         temporary: Option<TextMetadata>,
+        source: PreparedSource<'_>,
     ) -> (UploadState, bool) {
         use UploadState::*;
         // 核对与 rename 之间仍有竞争窗口；协议没有条件替换。
@@ -1342,6 +1359,10 @@ impl Upload {
                 return (Failed("无法确认远端临时文件仍匹配，未覆盖。".into()), true);
             }
         }
+        let _source_guard = match source.verify().await {
+            Ok(guard) => guard,
+            Err(reason) => return (Failed(reason), false),
+        };
         if !self.enter(Publishing) {
             return (Cancelled, false);
         }

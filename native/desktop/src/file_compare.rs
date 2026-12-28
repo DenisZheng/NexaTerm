@@ -72,7 +72,7 @@ fn local_stamp(attrs: &Metadata) -> Result<LocalStamp, &'static str> {
     })
 }
 
-fn local_path_allowed(path: &Path) -> bool {
+pub(crate) fn local_path_allowed(path: &Path) -> bool {
     if !path.is_absolute()
         || path.file_name().is_none()
         || path.components().any(|part| part == Component::ParentDir)

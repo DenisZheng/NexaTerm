@@ -27,10 +27,12 @@ mod delete_prompt;
 mod external_copy;
 mod follow_policy;
 mod properties;
+mod upload_selection;
 use comparison::ComparePrompt;
 use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
 use properties::PropertiesPrompt;
+use upload_selection::{SelectionKind, UploadSelection, classify_selection};
 
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
@@ -965,70 +967,129 @@ impl Workspace {
         }
     }
 
+    fn upload_selection_live(
+        &self,
+        ticket: FileTicket,
+        directory: &str,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        self.ticket_pane(ticket, window, cx).is_some()
+            && self.files.get(&ticket.owner).is_some_and(|files| {
+                files.pending.is_none() && upload_target(files.listing.as_ref(), directory)
+            })
+    }
+
     fn files_drop(
         &mut self,
         ticket: FileTicket,
         directory: &str,
         paths: &[PathBuf],
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Dropping on a child row must not also enqueue against the list below.
         cx.stop_propagation();
-        if self.choosing_transfer_path {
+        if self.choosing_transfer_path
+            || !self.upload_selection_live(ticket, directory, window, cx)
+            || paths.is_empty()
+        {
             return;
         }
-        self.enqueue_uploads(ticket, directory, paths, window, cx);
+        if paths.len() > UPLOAD_SELECTION_MAX {
+            self.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                Some("本次最多上传 32 项（文件或目录），整批未入队。".into());
+            cx.notify();
+            return;
+        }
+
+        let executor = cx.background_executor().clone();
+        let paths = paths.to_vec();
+        let directory = directory.to_owned();
+        // Share the existing picker lock: all current paths into pickers and
+        // drop respect it, so an old callback cannot unlock a newer operation.
+        self.choosing_transfer_path = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = executor
+                .spawn(async move { classify_selection(paths, SelectionKind::Mixed).map(Some) })
+                .await;
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.finish_upload_selection(ticket, &directory, result, window, cx);
+                });
+            });
+        })
+        .detach();
     }
 
-    fn enqueue_uploads(
+    fn finish_upload_selection(
         &mut self,
         ticket: FileTicket,
         directory: &str,
-        paths: &[PathBuf],
+        result: Result<Option<UploadSelection>, String>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // Release the picker/classification lock even if the ticket is stale.
+        self.choosing_transfer_path = false;
+        cx.notify();
+        if !self.upload_selection_live(ticket, directory, window, cx) {
+            return;
+        }
+        let selection = match result {
+            Ok(Some(selection)) => selection,
+            Ok(None) => return,
+            Err(error) => {
+                self.files.get_mut(&ticket.owner).unwrap().drop_notice = Some(error);
+                return;
+            }
+        };
+        if selection.requested == 0 {
+            return;
+        }
+
         let Some(pane) = self.ticket_pane(ticket, window, cx) else {
             return;
         };
         let owner_name = self.active_title().unwrap_or_default();
-        let Some(files) = self.files.get_mut(&ticket.owner) else {
-            return;
-        };
-        if files.pending.is_some() || !upload_target(files.listing.as_ref(), directory) {
-            return;
-        }
-        if paths.is_empty() {
-            return;
-        }
-        files.drop_notice = None;
-        if paths.len() > UPLOAD_SELECTION_MAX {
-            files.drop_notice = Some("本次最多上传 32 个文件。".into());
-            cx.notify();
+        let active = self
+            .transfers
+            .iter()
+            .filter(|transfer| !transfer.finished())
+            .count();
+        if active + selection.items.len() > MAX_TRANSFER_ROWS {
+            self.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                Some("传输列表空位不足，整批未入队。".into());
             return;
         }
-        // 保留当前操作结果；过多已结束记录优先从最早记录清理。
-        while self.transfers.len() + paths.len() > MAX_TRANSFER_ROWS {
-            let Some(old) = self.transfers.iter().position(Transfer::finished) else {
-                break;
-            };
-            self.transfers.remove(old);
-        }
-        if self.transfers.len() + paths.len() > MAX_TRANSFER_ROWS {
-            files.drop_notice = Some("上传队列已满，部分上传结束后再试。".into());
-            cx.notify();
-            return;
-        }
+
         let mut accepted = 0;
-        let mut first_error = None;
-        for path in paths {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            match pane.read(cx).upload_file(path.clone(), directory) {
+        let mut first_error = selection.first_error;
+        for item in selection.items {
+            // Identify a disposable row before submitting, but don't remove
+            // it until this specific admission succeeds.
+            let eviction = if self.transfers.len() >= MAX_TRANSFER_ROWS {
+                match self.transfers.iter().position(Transfer::finished) {
+                    Some(old) => Some(old),
+                    None => {
+                        first_error.get_or_insert_with(|| "传输列表已满。".into());
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
+            let task = if item.tree {
+                pane.read(cx).upload_tree(item.path, directory)
+            } else {
+                pane.read(cx).upload_file(item.path, directory)
+            };
+            match task {
                 Ok(task) => {
+                    if let Some(old) = eviction {
+                        self.transfers.remove(old);
+                    }
                     accepted += 1;
                     let id = self.next_transfer;
                     self.next_transfer += 1;
@@ -1038,79 +1099,24 @@ impl Workspace {
                         id,
                         directory: directory.to_owned(),
                         download: false,
-                        tree_upload: false,
+                        tree_upload: item.tree,
                         owner_name: owner_name.clone(),
-                        local_name: name,
+                        local_name: item.name,
                         task,
                         state: UploadState::Queued,
                     });
                 }
                 Err(error) => {
-                    first_error.get_or_insert_with(|| format!("{name}：{error}"));
+                    first_error.get_or_insert_with(|| format!("{}：{error}", item.name));
                 }
             }
         }
-        if let Some(error) = first_error {
-            files.drop_notice = Some(format!(
+        self.files.get_mut(&ticket.owner).unwrap().drop_notice = first_error.map(|error| {
+            format!(
                 "已入队 {accepted} 项，未入队 {} 项。首个失败：{error}",
-                paths.len() - accepted
-            ));
-        }
-        cx.notify();
-    }
-
-    fn enqueue_tree_upload(
-        &mut self,
-        ticket: FileTicket,
-        directory: &str,
-        local: PathBuf,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
-            return;
-        };
-        let owner_name = self.active_title().unwrap_or_default();
-        let Some(files) = self.files.get_mut(&ticket.owner) else {
-            return;
-        };
-        if files.pending.is_some() || !upload_target(files.listing.as_ref(), directory) {
-            return;
-        }
-        if self.transfers.len() >= MAX_TRANSFER_ROWS {
-            if let Some(old) = self.transfers.iter().position(Transfer::finished) {
-                self.transfers.remove(old);
-            } else {
-                files.drop_notice = Some("传输队列已满，请稍后再试。".into());
-                cx.notify();
-                return;
-            }
-        }
-        let local_name = local
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        files.drop_notice = None;
-        match pane.read(cx).upload_tree(local, directory) {
-            Ok(task) => {
-                let id = self.next_transfer;
-                self.next_transfer += 1;
-                self.transfers.push(Transfer {
-                    owner: ticket.owner,
-                    generation: ticket.generation,
-                    id,
-                    directory: directory.to_owned(),
-                    download: false,
-                    tree_upload: true,
-                    owner_name,
-                    local_name,
-                    task,
-                    state: UploadState::Queued,
-                });
-            }
-            Err(error) => files.drop_notice = Some(error),
-        }
+                selection.requested - accepted
+            )
+        });
         cx.notify();
     }
 
@@ -1123,66 +1129,44 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.choosing_transfer_path
-            || self.ticket_pane(ticket, window, cx).is_none()
-            || !self.files.get(&ticket.owner).is_some_and(|files| {
-                files.pending.is_none() && upload_target(files.listing.as_ref(), &directory)
-            })
+            || !self.upload_selection_live(ticket, &directory, window, cx)
         {
             return;
         }
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: !tree,
             directories: tree,
-            multiple: !tree,
+            multiple: true,
             prompt: Some(
                 if tree {
-                    "选择一个文件夹；新建同名远端目录，不覆盖，失败或取消可能保留部分内容"
+                    "选择文件夹；分别新建同名远端目录，不覆盖，失败或取消可能保留部分内容"
                 } else {
                     "选择要上传的普通文件（不覆盖远端现有文件）"
                 }
                 .into(),
             ),
         });
+        let kind = if tree {
+            SelectionKind::Directories
+        } else {
+            SelectionKind::Files
+        };
+        let executor = cx.background_executor().clone();
         self.choosing_transfer_path = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = picker.await;
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) => {
+                    executor
+                        .spawn(async move { classify_selection(paths, kind).map(Some) })
+                        .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err("无法打开本地选择器，未入队。".into()),
+            };
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.choosing_transfer_path = false;
-                    cx.notify();
-                    // Use the original ticket and directory. A switched pane,
-                    // reconnect, refresh or changed listing invalidates it.
-                    if this.ticket_pane(ticket, window, cx).is_none() {
-                        return;
-                    }
-                    match result {
-                        Ok(Ok(Some(mut paths))) if tree && paths.len() == 1 => {
-                            this.enqueue_tree_upload(
-                                ticket,
-                                &directory,
-                                paths.remove(0),
-                                window,
-                                cx,
-                            );
-                        }
-                        Ok(Ok(Some(paths))) if !tree => {
-                            this.enqueue_uploads(ticket, &directory, &paths, window, cx);
-                        }
-                        Ok(Ok(None)) => {}
-                        _ => {
-                            if let Some(files) = this.files.get_mut(&ticket.owner) {
-                                files.drop_notice = Some(
-                                    if tree {
-                                        "未获取一个有效的本地目录；未入队。"
-                                    } else {
-                                        "无法打开本地文件选择器。"
-                                    }
-                                    .into(),
-                                );
-                            }
-                        }
-                    }
+                    this.finish_upload_selection(ticket, &directory, result, window, cx);
                 });
             });
         })
@@ -2331,7 +2315,7 @@ impl Workspace {
                     .min_h(px(48.))
                     .p_2()
                     .text_xs()
-                    .child("点击上传文件，或拖文件到空白区／目录行。")
+                    .child("点击上传文件或文件夹，或混合拖入空白区／目录行（最多 32 项）。")
                     .drag_over::<ExternalPaths>(move |region, _, _, _| region.bg(style))
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                         this.files_drop(ticket, &directory, paths.paths(), window, cx)

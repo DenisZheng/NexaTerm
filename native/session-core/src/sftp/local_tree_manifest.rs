@@ -669,3 +669,307 @@ mod tests {
         assert!(manifest.open_file(&manifest.files[0]).is_err());
     }
 }
+
+// Single-file uploads reuse the manifest's file identity logic without
+// applying directory-tree count/size caps.
+const REGULAR_BAD_KIND: &str = "仅支持普通本地文件，不跟随链接、重解析点或特殊文件。";
+const REGULAR_CHANGED: &str = "本地文件或路径已变化，已停止上传；未发布目标。";
+const REGULAR_UNAVAILABLE: &str = "无法安全打开或核对本地文件，已停止上传。";
+
+pub(super) struct RegularSource {
+    pub(super) file: File,
+    pub(super) stamp: RegularSourceStamp,
+}
+
+pub(super) struct RegularSourceStamp {
+    path: PathBuf,
+    identity: Identity,
+}
+
+impl RegularSourceStamp {
+    pub(super) fn size(&self) -> u64 {
+        self.identity.size
+    }
+
+    /// Verify while the original read handle is still live and before publication.
+    /// No read or remote action occurs here.
+    pub(super) fn verify(&self, file: &File) -> Result<(), String> {
+        self.identity.check(file).map_err(|_| REGULAR_CHANGED)?;
+        let current = open_regular_source(&self.path)?;
+        self.identity
+            .check(&current.file)
+            .map_err(|_| REGULAR_CHANGED)?;
+        Ok(())
+    }
+}
+
+fn validate_regular_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err("请选择普通本地绝对文件路径。".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share)
+                    if !matches!(
+                        share.to_string_lossy().to_ascii_uppercase().as_str(),
+                        "PIPE" | "MAILSLOT" | "IPC$"
+                    ) => {}
+                _ => return Err("不支持该 Windows 路径命名空间。".into()),
+            },
+            _ => return Err("不支持该 Windows 路径命名空间。".into()),
+        }
+        for part in path.components() {
+            if let Component::Normal(name) = part {
+                if !name.to_str().is_some_and(ordinary_windows_leaf) {
+                    return Err("不支持该 Windows 文件名。".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split the stat/open boundary deliberately: the deterministic regressions
+/// replace the selected leaf between these exact two functions.
+fn regular_before(path: &Path) -> Result<Metadata, String> {
+    validate_regular_path(path)?;
+    let before = fs::symlink_metadata(path).map_err(|_| REGULAR_UNAVAILABLE)?;
+    if kind(&before).map_err(|_| REGULAR_BAD_KIND)? != Kind::File {
+        return Err(REGULAR_BAD_KIND.into());
+    }
+    Ok(before)
+}
+
+pub(super) fn open_regular_source(path: &Path) -> Result<RegularSource, String> {
+    let before = regular_before(path)?;
+    open_regular_after_stat(path, &before)
+}
+
+/// Returns a pinned read handle, rejecting leaf symlink/FIFO races.
+fn open_regular_after_stat(path: &Path, before: &Metadata) -> Result<RegularSource, String> {
+    if kind(before).map_err(|_| REGULAR_BAD_KIND)? != Kind::File {
+        return Err(REGULAR_BAD_KIND.into());
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| REGULAR_UNAVAILABLE)?,
+        )
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK, GetFileType,
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            // Refuse concurrent writers/deleters. A sharing violation is a safe failure.
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| REGULAR_UNAVAILABLE)?;
+        // SAFETY: the handle remains owned by File throughout the call.
+        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(REGULAR_BAD_KIND.into());
+        }
+        file
+    };
+    let after = file.metadata().map_err(|_| REGULAR_UNAVAILABLE)?;
+    if kind(&after).map_err(|_| REGULAR_BAD_KIND)? != Kind::File
+        || before.len() != after.len()
+        || before.modified().map_err(|_| REGULAR_UNAVAILABLE)?
+            != after.modified().map_err(|_| REGULAR_UNAVAILABLE)?
+    {
+        return Err(REGULAR_CHANGED.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return Err(REGULAR_CHANGED.into());
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Stable std Metadata does not expose a reliable pre-open Windows file ID.
+        // Match available pre-stat timestamps; first safe opened handle defines identity.
+        if before.created().map_err(|_| REGULAR_UNAVAILABLE)?
+            != after.created().map_err(|_| REGULAR_UNAVAILABLE)?
+        {
+            return Err(REGULAR_CHANGED.into());
+        }
+    }
+    let identity = Identity::from_file(&file).map_err(|_| REGULAR_UNAVAILABLE)?;
+    // Also check our baseline against the first actual opened metadata, so
+    // a write between handle metadata and the identity query is not accepted.
+    if identity.size != after.len()
+        || identity.modified != after.modified().map_err(|_| REGULAR_UNAVAILABLE)?
+    {
+        return Err(REGULAR_CHANGED.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (identity.device, identity.inode, identity.changed)
+            != (
+                after.dev(),
+                after.ino(),
+                (after.ctime(), after.ctime_nsec()),
+            )
+        {
+            return Err(REGULAR_CHANGED.into());
+        }
+    }
+    Ok(RegularSource {
+        file,
+        stamp: RegularSourceStamp {
+            path: path.to_path_buf(),
+            identity,
+        },
+    })
+}
+
+#[cfg(test)]
+mod regular_source_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn exact_chinese_and_empty_source() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("中文.txt", "中文\r\n末行"), ("空文件.txt", "")] {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            let mut source = open_regular_source(&path).unwrap();
+            let mut bytes = Vec::new();
+            source.file.read_to_end(&mut bytes).unwrap();
+            assert_eq!(source.stamp.size(), bytes.len() as u64);
+            assert_eq!(bytes, text.as_bytes());
+            source.stamp.verify(&source.file).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_original_inode_after_stat_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        let moved = dir.path().join("moved");
+        fs::write(&path, b"same").unwrap();
+        let before = regular_before(&path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        assert!(open_regular_after_stat(&path, &before).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fifo_swap_after_stat_returns_without_writer() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        fs::write(&path, b"same").unwrap();
+        let before = regular_before(&path).unwrap();
+        fs::rename(&path, dir.path().join("moved")).unwrap();
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(open_regular_after_stat(&path, &before).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_size_replacement_and_same_size_post_open_path_swap_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        fs::write(&path, b"same").unwrap();
+        let before = regular_before(&path).unwrap();
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        fs::write(&path, b"same").unwrap();
+        assert!(open_regular_after_stat(&path, &before).is_err());
+
+        let source = open_regular_source(&path).unwrap();
+        fs::rename(&path, dir.path().join("second")).unwrap();
+        fs::write(&path, b"same").unwrap();
+        assert!(source.stamp.verify(&source.file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_size_write_during_open_read_fails_revalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        fs::write(&path, b"ABCDEF").unwrap();
+        let mut source = open_regular_source(&path).unwrap();
+        let mut first = [0; 3];
+        source.file.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"ABC");
+        fs::write(&path, b"UVWXYZ").unwrap();
+        // Force a distinct stable timestamp, including filesystems with
+        // coarse timestamp resolution. The original inode and length stay.
+        let old_time = source.stamp.identity.modified;
+        File::open(&path)
+            .unwrap()
+            .set_modified(old_time + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(source.file.metadata().unwrap().len(), source.stamp.size());
+        assert!(source.stamp.verify(&source.file).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_special_paths_and_conflicting_writer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        for path in [
+            r"\\.\NUL",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file",
+            r"C:\temp\CON.txt",
+            r"C:\temp\valid.txt:stream",
+            r"\\server\PIPE\name",
+        ] {
+            assert!(validate_regular_path(Path::new(path)).is_err());
+        }
+        assert!(validate_regular_path(Path::new(r"C:\temp\普通文本.txt")).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        fs::write(&path, b"same").unwrap();
+        let writer = fs::OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .unwrap();
+        assert!(open_regular_source(&path).is_err());
+        drop(writer);
+        let pinned = open_regular_source(&path).unwrap();
+        assert!(
+            fs::OpenOptions::new()
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&path)
+                .is_err()
+        );
+        pinned.stamp.verify(&pinned.file).unwrap();
+    }
+}

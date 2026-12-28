@@ -63,6 +63,8 @@ pub(super) struct Remote {
     open_download: Barrier,
     close_download: Barrier,
     opened_reads: AtomicUsize,
+    opened_uploads: AtomicUsize,
+    initialized_sftp: AtomicUsize,
     closed_reads: AtomicUsize,
     write: Barrier,
     publish: Barrier,
@@ -163,6 +165,7 @@ impl russh_sftp::server::Handler for Backend {
         _version: u32,
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
+        self.remote.initialized_sftp.fetch_add(1, Ordering::SeqCst);
         let mut version = Version::new();
         if self.remote.posix.load(Ordering::SeqCst) {
             version
@@ -328,6 +331,7 @@ impl russh_sftp::server::Handler for Backend {
                 handle: filename,
             });
         }
+        self.remote.opened_uploads.fetch_add(1, Ordering::SeqCst);
         assert!(filename.contains("/.nexaterm-") && filename.ends_with(".part"));
         assert_eq!(
             flags.bits(),
@@ -1350,6 +1354,100 @@ async fn upload_captures_destination_and_progress_without_blocking_listing() {
     let files = fixture.remote.files.lock().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files["/pause/中文 a.txt"], data);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_upload_rejects_non_regular_sources_before_remote_create() {
+    use std::os::unix::fs::symlink;
+
+    let (fixture, pane) = start(1).await;
+    let before = fixture.remote.initialized_sftp.load(Ordering::SeqCst);
+    assert!(pane.upload(PathBuf::from("relative"), "/owned").is_err());
+    let original = local(&fixture, "original", b"readable");
+    let alias = fixture._tmp.path().join("alias");
+    symlink(&original, &alias).unwrap();
+    let invalid = vec![alias, fixture._tmp.path().join("missing")];
+    #[cfg(target_os = "linux")]
+    let invalid = {
+        let mut invalid = invalid;
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let fifo = fixture._tmp.path().join("pipe");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        invalid.push(fifo);
+        invalid
+    };
+    for path in invalid {
+        let task = pane.upload(path, "/owned").unwrap();
+        assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    }
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before
+    );
+    assert!(fixture.remote.files.lock().unwrap().is_empty());
+    let control = pane.upload(original, "/owned").unwrap();
+    assert_eq!(finished(&control).await, UploadState::Complete);
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/owned/original"],
+        b"readable"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_upload_changed_local_source_is_not_published() {
+    use std::fs::File;
+
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/pause/preserve", b"unrelated");
+    let path = local(&fixture, "changing", &vec![65; 40_000]);
+    let old_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let running = pane.upload(path.clone(), "/pause").unwrap();
+    fixture.remote.write.wait().await;
+    // The second SFTP write is held by the fixture; mutate the original
+    // inode without changing its length, then force a distinct timestamp.
+    std::fs::write(&path, vec![66; 40_000]).unwrap();
+    File::open(&path)
+        .unwrap()
+        .set_modified(old_time + Duration::from_secs(10))
+        .unwrap();
+    fixture.remote.write.release();
+    assert!(matches!(finished(&running).await, UploadState::Failed(_)));
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 1);
+    let files = fixture.remote.files.lock().unwrap();
+    assert!(!files.contains_key("/pause/changing"));
+    assert_eq!(files.len(), 1);
+    assert_eq!(files["/pause/preserve"], b"unrelated");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ordinary_upload_with_conflicting_writer_is_rejected_before_remote_create() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let (fixture, pane) = start(1).await;
+    let path = local(&fixture, "locked.txt", b"locked");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(&path)
+        .unwrap();
+    let failed = pane.upload(path.clone(), "/owned").unwrap();
+    assert!(matches!(finished(&failed).await, UploadState::Failed(_)));
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 0);
+    drop(writer);
+    let control = pane.upload(path, "/owned").unwrap();
+    assert_eq!(finished(&control).await, UploadState::Complete);
+    assert_eq!(fixture.remote.opened_uploads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
