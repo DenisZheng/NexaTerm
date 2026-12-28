@@ -24,15 +24,19 @@ use tokio_util::sync::CancellationToken;
 mod change;
 pub mod delete_batch;
 mod download;
+mod local_destination;
 mod local_tree_manifest;
 mod properties;
 mod tree_download;
 mod tree_manifest;
 mod tree_publish;
 mod tree_upload;
+#[cfg(windows)]
+mod windows_stage;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
+pub use local_destination::{LocalDestinationParent, LocalDestinationStamp};
 pub use local_tree_manifest::LocalSourceStamp;
 use local_tree_manifest::{RegularSourceStamp, open_regular_source};
 pub use properties::{FileKind, FileProperties, PropertiesTask};
@@ -233,7 +237,7 @@ impl UploadTask {
             }
             UploadState::Running { .. } if closed => UploadState::Failed(
                 if self.download {
-                    "下载中断，未发布目标文件。"
+                    "下载中断，未发布目标文件；本地可能留有暂存对象。"
                 } else {
                     "上传中断，远端可能留有临时文件。"
                 }
@@ -483,11 +487,19 @@ impl Client {
         })
     }
 
-    pub fn download(&self, remote: &str, local: PathBuf) -> Result<UploadTask, String> {
+    /// Direct clients capture the actual local parent at admission as well.
+    /// GUI callers capture in a background executor, before queueing.
+    pub fn download(&self, remote: &str, local: PathBuf) -> Reply<UploadTask> {
         remote_file_path(remote).ok_or("请使用有效的远端绝对文件路径。")?;
-        if !local.is_absolute() || local.file_name().is_none() {
-            return Err("请选择本地绝对文件路径。".into());
-        }
+        self.download_stamped(remote, LocalDestinationStamp::capture(&local)?)
+    }
+
+    pub fn download_stamped(
+        &self,
+        remote: &str,
+        local: LocalDestinationStamp,
+    ) -> Reply<UploadTask> {
+        remote_file_path(remote).ok_or("请使用有效的远端绝对文件路径。")?;
         let (job, task) = self.prepare_file_download(remote.into(), local);
         self.downloads
             .try_send(job)
@@ -495,10 +507,8 @@ impl Client {
         Ok(task)
     }
 
-    /// Admission reserves one slot per selected ordinary file or directory.
-    /// Completion is independent per item, with no overwrite, merge, rollback
-    /// or automatic retry. The desktop queue uses the same pure plan but
-    /// dispatches one selected item at a time to preserve pausing.
+    /// One shared observed parent identity, one slot per selected ordinary
+    /// file or directory. Completion is independent, no overwrite/merge/retry.
     pub fn download_batch(
         &self,
         directory: &str,
@@ -506,16 +516,19 @@ impl Client {
         local_parent: &Path,
     ) -> Reply<Vec<UploadTask>> {
         let specs = batch_download_specs(directory, entries, local_parent)?;
-        let (jobs, tasks): (Vec<_>, Vec<_>) = specs
+        let parent = LocalDestinationParent::capture(local_parent)?;
+        let prepared: Reply<Vec<_>> = specs
             .into_iter()
             .map(|spec| {
-                if spec.tree {
-                    self.prepare_tree_download(spec.remote, spec.local)
+                let local = parent.target(&spec.local)?;
+                Ok(if spec.tree {
+                    self.prepare_tree_download(spec.remote, local)
                 } else {
-                    self.prepare_file_download(spec.remote, spec.local)
-                }
+                    self.prepare_file_download(spec.remote, local)
+                })
             })
-            .unzip();
+            .collect();
+        let (jobs, tasks): (Vec<_>, Vec<_>) = prepared?.into_iter().unzip();
         let permits = self
             .downloads
             .try_reserve_many(jobs.len())
@@ -526,7 +539,11 @@ impl Client {
         Ok(tasks)
     }
 
-    fn prepare_file_download(&self, remote: String, local: PathBuf) -> (DownloadJob, UploadTask) {
+    fn prepare_file_download(
+        &self,
+        remote: String,
+        local: LocalDestinationStamp,
+    ) -> (DownloadJob, UploadTask) {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
         (
@@ -548,11 +565,20 @@ impl Client {
 
     pub fn download_tree(&self, remote: &str, local: PathBuf) -> Reply<UploadTask> {
         remote_file_path(remote).ok_or("请选择一个普通远端目录，不能下载根目录。")?;
-        if !local.is_absolute()
-            || local
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_none_or(|leaf| !valid_leaf(leaf) || !download::ordinary_windows_leaf(leaf))
+        self.download_tree_stamped(remote, LocalDestinationStamp::capture(&local)?)
+    }
+
+    pub fn download_tree_stamped(
+        &self,
+        remote: &str,
+        local: LocalDestinationStamp,
+    ) -> Reply<UploadTask> {
+        remote_file_path(remote).ok_or("请选择一个普通远端目录，不能下载根目录。")?;
+        if local
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|leaf| !valid_leaf(leaf) || !download::ordinary_windows_leaf(leaf))
         {
             return Err("请选择有效的本地目录名。".into());
         }
@@ -563,7 +589,11 @@ impl Client {
         Ok(task)
     }
 
-    fn prepare_tree_download(&self, remote: String, local: PathBuf) -> (DownloadJob, UploadTask) {
+    fn prepare_tree_download(
+        &self,
+        remote: String,
+        local: LocalDestinationStamp,
+    ) -> (DownloadJob, UploadTask) {
         let stop = self.stop.child_token();
         let (state, events) = watch::channel(UploadState::Queued);
         (
@@ -1607,7 +1637,8 @@ mod download_batch_tests {
     #[test]
     fn mixed_batch_reserves_all_slots_and_maps_tree_job_without_prefix() {
         let (client, mut worker) = pair();
-        let local = std::env::temp_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().to_path_buf();
         let keepers: Vec<_> = (0..31)
             .map(|_| client.download("/remote/old", local.join("old")).unwrap())
             .collect();
@@ -1639,7 +1670,8 @@ mod download_batch_tests {
     #[test]
     fn full_queue_rejects_batch_without_enqueuing_prefix_then_reuses_permits() {
         let (client, mut worker) = pair();
-        let local = std::env::temp_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().to_path_buf();
         let keepers: Vec<_> = (0..31)
             .map(|_| {
                 client

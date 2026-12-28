@@ -494,16 +494,28 @@ impl FileState {
 struct TransferSpec {
     local: PathBuf,
     tree: bool,
-    // Mandatory for all admitted uploads; download path identity is a
-    // separate follow-up. The dispatch adapter fails closed without it.
+    // Mandatory identity of the selected source/target, captured before
+    // admission in the picker background executor. Dispatch fails closed
+    // without the exact direction and path binding.
     source_stamp: Option<session_core::sftp::LocalSourceStamp>,
+    destination_stamp: Option<session_core::sftp::LocalDestinationStamp>,
 }
 
 impl TransferSpec {
     fn upload_source(self) -> Result<session_core::sftp::LocalSourceStamp, String> {
         self.source_stamp
-            .filter(|stamp| stamp.path() == self.local && stamp.is_tree() == self.tree)
+            .filter(|stamp| {
+                self.destination_stamp.is_none()
+                    && stamp.path() == self.local
+                    && stamp.is_tree() == self.tree
+            })
             .ok_or_else(|| "上传来源身份缺失或不匹配，请重新选择。".into())
+    }
+
+    fn download_target(self) -> Result<session_core::sftp::LocalDestinationStamp, String> {
+        self.destination_stamp
+            .filter(|stamp| self.source_stamp.is_none() && stamp.path() == self.local)
+            .ok_or_else(|| "下载父目录身份缺失或不匹配，请重新选择。".into())
     }
 }
 
@@ -531,6 +543,7 @@ impl Transfer {
         ticket: FileTicket,
         id: usize,
         spec: session_core::sftp::BatchDownloadSpec,
+        stamp: session_core::sftp::LocalDestinationStamp,
         owner_name: String,
     ) -> Self {
         let local_name = spec
@@ -552,6 +565,7 @@ impl Transfer {
                 local: spec.local,
                 tree: spec.tree,
                 source_stamp: None,
+                destination_stamp: Some(stamp),
             }),
             state: UploadState::Queued,
         }
@@ -872,8 +886,12 @@ impl Workspace {
                 })?;
                 let view = pane.read(cx);
                 Some(match (lane.direction, spec.tree) {
-                    (Direction::Download, true) => view.download_tree(remote, spec.local),
-                    (Direction::Download, false) => view.download_file(remote, spec.local),
+                    (Direction::Download, true) => spec
+                        .download_target()
+                        .and_then(|stamp| view.download_tree(remote, stamp)),
+                    (Direction::Download, false) => spec
+                        .download_target()
+                        .and_then(|stamp| view.download_file(remote, stamp)),
                     (Direction::Upload, true) => spec
                         .upload_source()
                         .and_then(|source| view.upload_tree(source, remote)),
@@ -1359,6 +1377,7 @@ impl Workspace {
                     local: item.source.path().to_path_buf(),
                     tree: item.tree,
                     source_stamp: Some(item.source),
+                    destination_stamp: None,
                 }),
                 state: UploadState::Queued,
             });
@@ -2002,21 +2021,36 @@ impl Workspace {
                 prompt: Some("选择父目录；下载会创建一个新的同名文件夹".into()),
             })
         });
+        let executor = cx.background_executor().clone();
         self.choosing_transfer_path = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = if let Some(chosen) = chosen_parent {
                 match chosen.await {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
-                        Ok(Some(paths.remove(0).join(&name)))
+                        let selected = paths.remove(0);
+                        executor
+                            .spawn(async move {
+                                let parent =
+                                    session_core::sftp::LocalDestinationParent::capture(&selected)?;
+                                parent.target(&parent.path().join(&name)).map(Some)
+                            })
+                            .await
                     }
                     Ok(Ok(None)) => Ok(None),
-                    _ => Err("无法打开本地文件夹选择器。"),
+                    _ => Err("无法打开本地文件夹选择器。".into()),
                 }
             } else {
                 match chosen_file.unwrap().await {
-                    Ok(Ok(path)) => Ok(path),
-                    _ => Err("无法打开系统保存对话框。"),
+                    Ok(Ok(Some(path))) => {
+                        executor
+                            .spawn(async move {
+                                session_core::sftp::LocalDestinationStamp::capture(&path).map(Some)
+                            })
+                            .await
+                    }
+                    Ok(Ok(None)) => Ok(None),
+                    _ => Err("无法打开系统保存对话框。".into()),
                 }
             };
             let _ = cx.update(|window, app| {
@@ -2028,21 +2062,16 @@ impl Workspace {
                     {
                         return;
                     }
-                    let local = match result {
-                        Ok(Some(path)) => path,
+                    let stamp = match result {
+                        Ok(Some(stamp)) => stamp,
                         Ok(None) => return,
                         Err(error) => {
-                            this.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                                Some(error.into());
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice = Some(error);
                             cx.notify();
                             return;
                         }
                     };
-                    if !local.is_absolute() || local.file_name().is_none() {
-                        this.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                            Some("请选择有效的本地绝对路径。".into());
-                        return;
-                    }
+                    let local = stamp.path().to_path_buf();
                     if !this.admit_transfers(1) {
                         this.files.get_mut(&ticket.owner).unwrap().drop_notice =
                             Some("传输列表已满，请先移除失败记录。".into());
@@ -2060,6 +2089,7 @@ impl Workspace {
                             local,
                             tree,
                         },
+                        stamp,
                         owner_name,
                     ));
                     cx.notify();
@@ -2164,18 +2194,12 @@ impl Workspace {
                     let parent = paths.remove(0);
                     executor
                         .spawn(async move {
-                            let path = parent
-                                .canonicalize()
-                                .map_err(|_| "本地目录不可用，整批未入队。")?;
-                            if !path.is_dir() {
-                                return Err("请选择文件夹，整批未入队。");
-                            }
-                            Ok(Some(path))
+                            session_core::sftp::LocalDestinationParent::capture(&parent).map(Some)
                         })
                         .await
                 }
                 Ok(Ok(None)) => Ok(None),
-                _ => Err("无法打开本地文件夹选择器，整批未入队。"),
+                _ => Err("无法打开本地文件夹选择器，整批未入队。".into()),
             };
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
@@ -2198,13 +2222,14 @@ impl Workspace {
                         Ok(Some(path)) => path,
                         Ok(None) => return,
                         Err(error) => {
-                            this.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                                Some(error.into());
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice = Some(error);
                             return;
                         }
                     };
                     let paths = match session_core::sftp::batch_download_specs(
-                        &directory, &entries, &parent,
+                        &directory,
+                        &entries,
+                        parent.path(),
                     ) {
                         Ok(paths) => paths,
                         Err(error) => {
@@ -2212,7 +2237,21 @@ impl Workspace {
                             return;
                         }
                     };
-                    if !this.admit_transfers(paths.len()) {
+                    let prepared: Result<Vec<_>, String> = paths
+                        .into_iter()
+                        .map(|spec| {
+                            let stamp = parent.target(&spec.local)?;
+                            Ok((spec, stamp))
+                        })
+                        .collect();
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(reason) => {
+                            this.files.get_mut(&ticket.owner).unwrap().drop_notice = Some(reason);
+                            return;
+                        }
+                    };
+                    if !this.admit_transfers(prepared.len()) {
                         this.files.get_mut(&ticket.owner).unwrap().drop_notice =
                             Some("传输列表空位不足（失败记录需手动移除），整批未入队。".into());
                         return;
@@ -2221,13 +2260,14 @@ impl Workspace {
                     let files = this.files.get_mut(&ticket.owner).unwrap();
                     files.batch = None;
                     files.drop_notice = None;
-                    for spec in paths {
+                    for (spec, stamp) in prepared {
                         let id = this.next_transfer;
                         this.next_transfer += 1;
                         this.transfers.push(Transfer::waiting_download(
                             ticket,
                             id,
                             spec,
+                            stamp,
                             owner_name.clone(),
                         ));
                     }
@@ -3025,6 +3065,7 @@ mod tests {
                 local: std::path::PathBuf::from(format!("local-{id}")),
                 tree: !download,
                 source_stamp: None,
+                destination_stamp: None,
             }),
             state: UploadState::Queued,
         }
@@ -3042,7 +3083,8 @@ mod tests {
             TransferSpec {
                 local: path.clone(),
                 tree: false,
-                source_stamp: Some(stamp.clone())
+                source_stamp: Some(stamp.clone()),
+                destination_stamp: None,
             }
             .upload_source()
             .is_ok()
@@ -3051,7 +3093,8 @@ mod tests {
             TransferSpec {
                 local: path.clone(),
                 tree: true,
-                source_stamp: Some(stamp.clone())
+                source_stamp: Some(stamp.clone()),
+                destination_stamp: None,
             }
             .upload_source()
             .is_err()
@@ -3060,7 +3103,8 @@ mod tests {
             TransferSpec {
                 local: temp.path().join("other"),
                 tree: false,
-                source_stamp: Some(stamp)
+                source_stamp: Some(stamp),
+                destination_stamp: None,
             }
             .upload_source()
             .is_err()
@@ -3069,9 +3113,62 @@ mod tests {
             TransferSpec {
                 local: path,
                 tree: false,
-                source_stamp: None
+                source_stamp: None,
+                destination_stamp: None,
             }
             .upload_source()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn download_dispatch_requires_exact_selected_destination_not_recapture() {
+        use super::TransferSpec;
+        use session_core::sftp::{LocalDestinationStamp, LocalSourceStamp};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("target");
+        let stamp = LocalDestinationStamp::capture(&path).unwrap();
+        assert!(
+            TransferSpec {
+                local: path.clone(),
+                tree: false,
+                source_stamp: None,
+                destination_stamp: Some(stamp.clone())
+            }
+            .download_target()
+            .is_ok()
+        );
+        assert!(
+            TransferSpec {
+                local: tmp.path().join("other"),
+                tree: true,
+                source_stamp: None,
+                destination_stamp: Some(stamp.clone())
+            }
+            .download_target()
+            .is_err()
+        );
+        assert!(
+            TransferSpec {
+                local: path.clone(),
+                tree: false,
+                source_stamp: None,
+                destination_stamp: None
+            }
+            .download_target()
+            .is_err()
+        );
+        let source = tmp.path().join("source");
+        std::fs::write(&source, b"source").unwrap();
+        let original = LocalSourceStamp::capture(&source, false).unwrap();
+        assert!(
+            TransferSpec {
+                local: path,
+                tree: false,
+                source_stamp: Some(original),
+                destination_stamp: Some(stamp)
+            }
+            .download_target()
             .is_err()
         );
     }
@@ -3085,7 +3182,8 @@ mod tests {
             context: 10,
             revision: 2,
         };
-        let parent = std::env::temp_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().to_path_buf();
         let entries = [
             Entry {
                 name: "file".into(),
@@ -3104,15 +3202,22 @@ mod tests {
                 modified: Some(2),
             },
         ];
-        let specs = session_core::sftp::batch_download_specs("/r", &entries, &parent).unwrap();
+        let binding = session_core::sftp::LocalDestinationParent::capture(&parent).unwrap();
+        let specs =
+            session_core::sftp::batch_download_specs("/r", &entries, binding.path()).unwrap();
         let mut rows: Vec<_> = specs
             .into_iter()
             .enumerate()
-            .map(|(id, spec)| Transfer::waiting_download(ticket, id, spec, "fixture".into()))
+            .map(|(id, spec)| {
+                let stamp = binding.target(&spec.local).unwrap();
+                Transfer::waiting_download(ticket, id, spec, stamp, "fixture".into())
+            })
             .collect();
         let mut calls = Vec::new();
         let mut submit = |lane, path: &str, spec: super::TransferSpec| {
-            calls.push((lane, path.to_owned(), spec.local, spec.tree));
+            let tree = spec.tree;
+            let stamp = spec.download_target().expect("exact admitted destination");
+            calls.push((lane, path.to_owned(), stamp.path().to_path_buf(), tree));
             Some(Err("fixture rejection".into()))
         };
         let live = |lane: super::Lane<EntityId>| {

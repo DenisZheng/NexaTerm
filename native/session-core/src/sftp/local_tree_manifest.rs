@@ -46,13 +46,13 @@ pub(super) struct LocalTreeManifest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Directory,
     File,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Identity {
+pub(super) struct Identity {
     kind: Kind,
     device: u64,
     inode: u64,
@@ -63,7 +63,7 @@ struct Identity {
 }
 
 impl Identity {
-    fn from_file(file: &File) -> Result<Self, String> {
+    pub(super) fn from_file(file: &File) -> Result<Self, String> {
         let attrs = file.metadata().map_err(|_| UNAVAILABLE)?;
         let kind = kind(&attrs)?;
         #[cfg(unix)]
@@ -86,6 +86,18 @@ impl Identity {
             #[cfg(unix)]
             changed,
         })
+    }
+
+    // A private download stage legitimately changes size and timestamps.
+    // Compare its observed object identity, not source revision metadata.
+    pub(super) fn same_object(&self, file: &File) -> Reply<()> {
+        let current = Self::from_file(file)?;
+        if self.kind == current.kind && self.device == current.device && self.inode == current.inode
+        {
+            Ok(())
+        } else {
+            Err(CHANGED.into())
+        }
     }
 
     fn check(&self, file: &File) -> Result<(), String> {
@@ -353,7 +365,7 @@ impl LocalTreeManifest {
 }
 
 #[cfg(unix)]
-fn open_root(path: &Path) -> Result<File, String> {
+pub(super) fn open_root(path: &Path) -> Result<File, String> {
     use rustix::fs::{Mode, OFlags, open};
     use std::os::unix::fs::MetadataExt;
     let before = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
@@ -382,7 +394,7 @@ fn open_root(path: &Path) -> Result<File, String> {
 }
 
 #[cfg(unix)]
-fn open_child(
+pub(super) fn open_child(
     parent: &File,
     _path: &Path,
     name: &str,
@@ -413,7 +425,7 @@ fn open_child(
 }
 
 #[cfg(unix)]
-fn visit_names(
+pub(super) fn visit_names(
     dir: &File,
     _path: &Path,
     admit: &mut impl FnMut(&str) -> Result<(), String>,
@@ -476,12 +488,12 @@ fn open_windows(path: &Path, expected: Option<Kind>) -> Result<File, String> {
 }
 
 #[cfg(windows)]
-fn open_root(path: &Path) -> Result<File, String> {
+pub(super) fn open_root(path: &Path) -> Result<File, String> {
     open_windows(path, Some(Kind::Directory))
 }
 
 #[cfg(windows)]
-fn open_child(
+pub(super) fn open_child(
     _parent: &File,
     path: &Path,
     name: &str,
@@ -491,7 +503,7 @@ fn open_child(
 }
 
 #[cfg(windows)]
-fn visit_names(
+pub(super) fn visit_names(
     _dir: &File,
     path: &Path,
     admit: &mut impl FnMut(&str) -> Result<(), String>,
@@ -716,13 +728,13 @@ impl RegularSourceStamp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DirectoryId {
+pub(super) struct DirectoryId {
     device: u64,
     inode: u64,
 }
 
 impl DirectoryId {
-    fn read(file: &File) -> Reply<Self> {
+    pub(super) fn read(file: &File) -> Reply<Self> {
         let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
         if kind(&meta)? != Kind::Directory {
             return Err(CHANGED.into());
@@ -737,7 +749,7 @@ impl DirectoryId {
         Ok(Self { device, inode })
     }
 
-    fn verify(self, file: &File) -> Reply<()> {
+    pub(super) fn verify(self, file: &File) -> Reply<()> {
         if Self::read(file)? != self {
             return Err(CHANGED.into());
         }
@@ -812,11 +824,15 @@ impl LocalSourceStamp {
 }
 
 fn validate_regular_path(path: &Path) -> Result<(), String> {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path.components().any(|part| part == Component::ParentDir)
-    {
+    if path.file_name().is_none() {
         return Err("请选择普通本地绝对文件路径。".into());
+    }
+    validate_absolute_path(path)
+}
+
+pub(super) fn validate_absolute_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err("请选择有效的本地绝对路径。".into());
     }
     #[cfg(windows)]
     {

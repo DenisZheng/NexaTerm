@@ -1,28 +1,34 @@
-//! Binary SFTP downloads to a task-owned local sibling temp file.
+//! Binary SFTP downloads to a checked, task-owned local stage.
 use super::{
-    Error, File, FileAttributes, Negotiated, OpenFlags, Reply, Sftp, StatusCode, UploadState,
-    canonicalize, check_directory, open_cancellable, remote_file_path, set_transfer_state,
+    Error, File, FileAttributes, LocalDestinationStamp, Negotiated, OpenFlags, Reply, Sftp,
+    StatusCode, UploadState, canonicalize, check_directory, local_destination::DestinationLease,
+    open_cancellable, remote_file_path, set_transfer_state, tree_publish::TreeStage,
 };
 use russh::client;
-use std::path::{Path, PathBuf};
-use tokio::{
-    io::{self, AsyncWriteExt},
-    sync::watch,
-};
+use tokio::{io::AsyncWriteExt, sync::watch};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Download {
     pub(super) remote: String,
-    pub(super) local: PathBuf,
+    pub(super) local: LocalDestinationStamp,
     pub(super) state: watch::Sender<UploadState>,
     pub(super) stop: CancellationToken,
 }
 
-const LOCAL_OCCUPIED: &str = "本地目标已存在，未覆盖。";
-
 impl Download {
     pub(super) async fn run<H: client::Handler>(&self, ssh: &client::Handle<H>) -> UploadState {
         use UploadState::*;
+        if self.stop.is_cancelled() {
+            return Cancelled;
+        }
+        // Validate the actual parent chosen at admission BEFORE any SFTP INIT
+        // or local content write. Do not resolve a replacement as a new parent.
+        let local = self.local.clone();
+        let lease = match tokio::task::spawn_blocking(move || local.open()).await {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(reason)) => return Failed(reason),
+            Err(_) => return Failed("无法核对本地目标父目录。".into()),
+        };
         if self.stop.is_cancelled() {
             return Cancelled;
         }
@@ -31,15 +37,16 @@ impl Download {
             Ok(sftp) => sftp,
             Err(reason) => return Failed(reason),
         };
-        match self.download(&sftp).await {
-            _ if self.stop.is_cancelled() && *self.state.borrow() != Publishing => Cancelled,
+        match self.download(&sftp, lease).await {
             Ok(true) => Complete,
             Ok(false) => Cancelled,
+            // A cancelled transfer with uncertain cleanup is a FAILURE,
+            // not a falsely clean cancellation.
             Err(reason) => Failed(reason),
         }
     }
 
-    async fn download(&self, sftp: &Negotiated) -> Reply<bool> {
+    async fn download(&self, sftp: &Negotiated, lease: DestinationLease) -> Reply<bool> {
         let directory = remote_file_path(&self.remote).ok_or("远端路径无效。")?;
         let original = tokio::select! {
             biased;
@@ -58,16 +65,52 @@ impl Download {
         ) {
             return Ok(false);
         }
-        let staging_path = self.local.clone();
-        let local = self.local.clone();
-        let (file, temp, target) =
-            tokio::task::spawn_blocking(move || download_temp(&staging_path))
-                .await
-                .map_err(|_| "无法准备本地下载。")??;
+        let (stage, file) = tokio::task::spawn_blocking(move || {
+            let mut stage = TreeStage::new(lease, false)?;
+            match stage.reserve_payload(total) {
+                Ok(file) => Ok((stage, file)),
+                Err(reason) => Err(stage.with_cleanup_error(reason)),
+            }
+        })
+        .await
+        .map_err(|_| "无法准备本地下载；可能留有暂存对象。")??;
         let mut file = File::from_std(file);
-        if self.stop.is_cancelled() {
-            return Ok(false);
+        let copied = self.copy_to_stage(sftp, &mut file, total, &original).await;
+        // Complete any pending tokio local write before explicit cleanup.
+        let flushed = file.flush().await;
+        drop(file.into_std().await);
+        let copied = match (copied, flushed) {
+            (Ok(true), Ok(())) => Ok(true),
+            (Ok(false), Ok(())) => Ok(false),
+            (Err(error), _) => Err(error),
+            (_, Err(_)) => Err("本地暂存写入未能确认。".into()),
+        };
+        if matches!(copied, Ok(true))
+            && set_transfer_state(&self.state, &self.stop, UploadState::Publishing)
+        {
+            tokio::task::spawn_blocking(move || stage.publish_payload())
+                .await
+                .map_err(|_| "未收到下载提交结果，请核对本地目标；不会自动重试。")??;
+            return Ok(true);
         }
+        let cleaned = tokio::task::spawn_blocking(move || stage.cleanup())
+            .await
+            .map_err(|_| "未收到暂存清理结果，请核对原父目录。")?;
+        match (copied, cleaned) {
+            (Err(reason), Ok(())) => Err(reason),
+            (Ok(_), Ok(())) => Ok(false),
+            (Err(reason), Err(cleanup)) => Err(format!("{reason} {cleanup}")),
+            (_, Err(cleanup)) => Err(cleanup),
+        }
+    }
+
+    async fn copy_to_stage(
+        &self,
+        sftp: &Negotiated,
+        file: &mut File,
+        total: u64,
+        original: &FileAttributes,
+    ) -> Reply<bool> {
         let handle = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return Ok(false),
@@ -77,18 +120,13 @@ impl Download {
         let copied = tokio::select! {
             biased;
             _ = self.stop.cancelled() => Ok(false),
-            result = copy_checked(sftp, &self.remote, &handle, &mut file, total, &original, |bytes| {
+            result = copy_checked(sftp, &self.remote, &handle, file, total, original, |bytes| {
                 self.state.send_replace(UploadState::Running { bytes, total });
             }) => result.map(|()| true),
         };
         let closed = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => {
-                // 不等失去响应的对端；整个下载专用子通道随即释放。
-                // 等待可能已提交的本地写操作释放句柄，再删除临时文件。
-                let _ = file.flush().await;
-                return Ok(false);
-            }
+            _ = self.stop.cancelled() => return Ok(false),
             result = sftp.close(handle) => result.map_err(|_| "远端未确认文件关闭。"),
         };
         if !copied? {
@@ -98,13 +136,6 @@ impl Download {
         file.sync_all()
             .await
             .map_err(|_| "无法完成本地文件写入。")?;
-        drop(file);
-        if !set_transfer_state(&self.state, &self.stop, UploadState::Publishing) {
-            return Ok(false);
-        }
-        tokio::task::spawn_blocking(move || publish_download(temp, &local, &target))
-            .await
-            .map_err(|_| "未收到下载提交结果，请核对本地目标。")??;
         Ok(true)
     }
 }
@@ -190,18 +221,6 @@ pub(super) fn check_download_revision(
     Ok(())
 }
 
-pub(super) fn download_target(local: &Path) -> Reply<PathBuf> {
-    let parent = local.parent().ok_or("本地目标目录无效。")?;
-    let leaf = local.file_name().ok_or("本地文件名无效。")?;
-    // Windows ADS can modify an existing file without replacing its directory entry.
-    #[cfg(windows)]
-    if !ordinary_windows_leaf(&leaf.to_string_lossy()) {
-        return Err("不支持本地设备名、备用数据流或非普通文件名。".into());
-    }
-    let parent = parent.canonicalize().map_err(|_| "本地目标目录不可用。")?;
-    Ok(parent.join(leaf))
-}
-
 pub(super) fn ordinary_windows_leaf(leaf: &str) -> bool {
     if leaf.is_empty()
         || leaf.ends_with(['.', ' '])
@@ -250,33 +269,4 @@ fn windows_destination_leaf_rejects_devices_and_alternate_streams() {
     for leaf in ["data.bin", "结果.bin", ".hidden", "com10.log"] {
         assert!(ordinary_windows_leaf(leaf), "{leaf}");
     }
-}
-
-fn download_temp(local: &Path) -> Reply<(std::fs::File, tempfile::TempPath, PathBuf)> {
-    let target = download_target(local)?;
-    match target.symlink_metadata() {
-        Ok(_) => return Err(LOCAL_OCCUPIED.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err("无法检查本地目标。".into()),
-    }
-    let (file, temp) = tempfile::Builder::new()
-        .prefix(".nexaterm-download-")
-        .suffix(".part")
-        .tempfile_in(target.parent().ok_or("本地目标目录无效。")?)
-        .map_err(|_| "无法在目标目录准备临时文件。")?
-        .into_parts();
-    Ok((file, temp, target))
-}
-
-fn publish_download(temp: tempfile::TempPath, local: &Path, target: &Path) -> Reply<()> {
-    if download_target(local)? != target {
-        return Err("本地目标目录已变化，未发布。".into());
-    }
-    temp.persist_noclobber(target).map_err(|error| {
-        if error.error.kind() == io::ErrorKind::AlreadyExists {
-            LOCAL_OCCUPIED.into()
-        } else {
-            "无法提交本地下载，未请求覆盖。".into()
-        }
-    })
 }

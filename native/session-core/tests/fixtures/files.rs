@@ -66,6 +66,7 @@ pub(super) struct Remote {
     opened_reads: AtomicUsize,
     opened_uploads: AtomicUsize,
     initialized_sftp: AtomicUsize,
+    first_owned_tree_read: Mutex<Option<String>>,
     closed_reads: AtomicUsize,
     write: Barrier,
     publish: Barrier,
@@ -359,7 +360,20 @@ impl russh_sftp::server::Handler for Backend {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        if matches!(handle.as_str(), "/slow-read" | "/trees/cancel/a.bin") && offset == 0 {
+        let first_owned = if handle.starts_with("/trees/owned/") && offset == 0 {
+            let mut first = self.remote.first_owned_tree_read.lock().unwrap();
+            if first.is_none() {
+                *first = Some(handle.clone());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if (matches!(handle.as_str(), "/slow-read" | "/trees/cancel/a.bin") && offset == 0)
+            || first_owned
+        {
             self.remote.read.pause().await;
         }
         let files = self.remote.files.lock().unwrap();
@@ -1121,6 +1135,243 @@ async fn download_late_collision_and_cancellation_do_not_publish_or_leave_temp()
     assert_eq!(finished(&task).await, UploadState::Cancelled);
     assert!(!second.exists());
     assert!(no_download_temp(&fixture));
+}
+
+#[tokio::test]
+async fn replaced_download_parent_rejects_queued_file_tree_and_mixed_batch_before_sftp_init() {
+    use session_core::sftp::LocalDestinationParent;
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/slow-read", b"hold");
+    fixture.remote.put("/remote/file", b"file");
+    fixture.remote.put("/remote/next", b"next");
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/queued".into());
+    fixture.remote.put("/trees/queued/child", b"child");
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("parent");
+    std::fs::create_dir(&selected).unwrap();
+    let binding = LocalDestinationParent::capture(&selected).unwrap();
+    let ui_stamp = binding.target(&selected.join("paused-ui")).unwrap();
+    let ui_tree = binding.target(&selected.join("paused-dir")).unwrap();
+    let blocker = pane
+        .download("/slow-read", temp.path().join("blocker"))
+        .unwrap();
+    fixture.remote.read.wait().await;
+    let before = fixture.remote.initialized_sftp.load(Ordering::SeqCst);
+    let queued_file = pane
+        .download("/remote/file", selected.join("ordinary"))
+        .unwrap();
+    let queued_dir = pane
+        .download_tree("/trees/queued", selected.join("directory"))
+        .unwrap();
+    let batch_entries = [
+        Entry {
+            name: "next".into(),
+            path: "/remote/next".into(),
+            is_dir: false,
+            is_regular: true,
+            size: Some(4),
+            modified: Some(42),
+        },
+        Entry {
+            name: "tree".into(),
+            path: "/remote/tree".into(),
+            is_dir: true,
+            is_regular: false,
+            size: None,
+            modified: Some(42),
+        },
+    ];
+    let batch = pane
+        .download_batch("/remote", &batch_entries, &selected)
+        .unwrap();
+    // UI paused rows still retain their ORIGINAL binding, not one captured
+    // at eventual core submission. All direct jobs above are already queued.
+    std::fs::rename(&selected, temp.path().join("old")).unwrap();
+    std::fs::create_dir(&selected).unwrap();
+    std::fs::write(selected.join("marker"), b"external").unwrap();
+    let submitted_ui = pane.download_stamped("/remote/file", ui_stamp).unwrap();
+    let submitted_ui_tree = pane
+        .download_tree_stamped("/trees/queued", ui_tree)
+        .unwrap();
+    fixture.remote.read.release();
+    assert_eq!(finished(&blocker).await, UploadState::Complete);
+    for task in [queued_file, queued_dir, submitted_ui, submitted_ui_tree]
+        .iter()
+        .chain(batch.iter())
+    {
+        assert!(
+            matches!(finished(task).await, UploadState::Failed(reason) if reason.contains("父目录已变化"))
+        );
+    }
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before
+    );
+    assert_eq!(std::fs::read_dir(&selected).unwrap().count(), 1);
+    assert_eq!(std::fs::read(selected.join("marker")).unwrap(), b"external");
+    assert_eq!(
+        std::fs::read_dir(temp.path().join("old")).unwrap().count(),
+        0
+    );
+    // An explicit new selection is a different admission, not a retry.
+    let fresh = pane
+        .download("/remote/file", selected.join("fresh"))
+        .unwrap();
+    assert_eq!(finished(&fresh).await, UploadState::Complete);
+    assert_eq!(std::fs::read(selected.join("fresh")).unwrap(), b"file");
+    assert_eq!(
+        fixture.remote.initialized_sftp.load(Ordering::SeqCst),
+        before + 1
+    );
+}
+
+fn find_stage(parent: &std::path::Path, prefix: &str) -> PathBuf {
+    std::fs::read_dir(parent)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(prefix)
+        })
+        .expect("real staged local destination")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn in_flight_parent_swap_keeps_external_temp_spelling_and_reports_cancel_cleanup_failure() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/slow-read", b"own data");
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("destination");
+    std::fs::create_dir(&parent).unwrap();
+    let output = parent.join("out");
+    let task = pane.download("/slow-read", output.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    let stage = find_stage(&parent, ".nexaterm-download-");
+    let old = temp.path().join("old-parent");
+    std::fs::rename(&parent, &old).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    // Deliberately reuse the old stage spelling in a foreign directory.
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("payload"), b"external keep").unwrap();
+    task.cancel();
+    fixture.remote.read.release();
+    assert!(
+        matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains("清理"))
+    );
+    assert_eq!(
+        std::fs::read(stage.join("payload")).unwrap(),
+        b"external keep"
+    );
+    assert!(old.join(stage.file_name().unwrap()).exists()); // conservative residual
+    assert!(!output.exists());
+    assert!(!old.join("out").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn in_flight_file_stage_root_swap_is_neither_published_nor_removed() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/slow-read", b"local download");
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out");
+    let task = pane.download("/slow-read", output.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    let stage = find_stage(temp.path(), ".nexaterm-download-");
+    let old = temp.path().join("old-stage");
+    std::fs::rename(&stage, &old).unwrap();
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("payload"), b"external keep").unwrap();
+    fixture.remote.read.release();
+    assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    assert_eq!(
+        std::fs::read(stage.join("payload")).unwrap(),
+        b"external keep"
+    );
+    assert_eq!(
+        std::fs::read(old.join("payload")).unwrap(),
+        b"local download"
+    );
+    assert!(!output.exists());
+}
+
+#[tokio::test]
+async fn tree_replaced_reserved_next_file_is_not_opened_written_or_cleaned() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/owned".into());
+    fixture.remote.put("/trees/owned/a.bin", b"first");
+    fixture.remote.put("/trees/owned/b.bin", b"second");
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out");
+    let task = pane.download_tree("/trees/owned", output.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    let stage = find_stage(temp.path(), ".nexaterm-tree-");
+    let first = fixture
+        .remote
+        .first_owned_tree_read
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    let next = match first.as_str() {
+        "/trees/owned/a.bin" => "b.bin",
+        "/trees/owned/b.bin" => "a.bin",
+        _ => panic!("unexpected first remote read"),
+    };
+    // Server directory order is not a contract. The barrier proves the
+    // other reserved file has not yet been opened or downloaded.
+    let before = fixture.remote.opened_reads.load(Ordering::SeqCst);
+    assert_eq!(before, 1);
+    assert_eq!(std::fs::metadata(stage.join(next)).unwrap().len(), 0);
+    let old = temp.path().join("old-reserved");
+    std::fs::rename(stage.join(next), &old).unwrap();
+    std::fs::write(stage.join(next), b"external keep").unwrap();
+    fixture.remote.read.release();
+    assert!(matches!(finished(&task).await, UploadState::Failed(_)));
+    assert_eq!(fixture.remote.opened_reads.load(Ordering::SeqCst), before);
+    assert_eq!(std::fs::read(stage.join(next)).unwrap(), b"external keep");
+    assert_eq!(std::fs::read(old).unwrap(), b"");
+    assert!(!output.exists());
+}
+
+#[tokio::test]
+async fn tree_unplanned_stage_child_never_publishes_or_recursively_cleans() {
+    let (fixture, pane) = start(1).await;
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/trees/owned".into());
+    fixture.remote.put("/trees/owned/a.bin", b"first");
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("out");
+    let task = pane.download_tree("/trees/owned", output.clone()).unwrap();
+    fixture.remote.read.wait().await;
+    let stage = find_stage(temp.path(), ".nexaterm-tree-");
+    std::fs::create_dir(stage.join("external")).unwrap();
+    std::fs::write(stage.join("external/keep"), b"preserve").unwrap();
+    fixture.remote.read.release();
+    assert!(
+        matches!(finished(&task).await, UploadState::Failed(reason) if reason.contains("清理"))
+    );
+    assert_eq!(
+        std::fs::read(stage.join("external/keep")).unwrap(),
+        b"preserve"
+    );
+    assert!(!output.exists());
 }
 
 #[tokio::test]

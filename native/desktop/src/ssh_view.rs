@@ -364,17 +364,17 @@ impl SshView {
     pub(crate) fn download_file(
         &self,
         remote: &str,
-        local: PathBuf,
+        local: session_core::sftp::LocalDestinationStamp,
     ) -> Result<session_core::sftp::UploadTask, String> {
-        self.session.download(remote, local)
+        self.session.download_stamped(remote, local)
     }
 
     pub(crate) fn download_tree(
         &self,
         remote: &str,
-        local: PathBuf,
+        local: session_core::sftp::LocalDestinationStamp,
     ) -> Result<session_core::sftp::UploadTask, String> {
-        self.session.download_tree(remote, local)
+        self.session.download_tree_stamped(remote, local)
     }
 
     fn open_history(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {

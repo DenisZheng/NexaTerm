@@ -258,6 +258,22 @@ impl PaneSession {
         self.files()?.download_tree(remote, local)
     }
 
+    pub fn download_stamped(
+        &self,
+        remote: &str,
+        local: crate::sftp::LocalDestinationStamp,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.download_stamped(remote, local)
+    }
+
+    pub fn download_tree_stamped(
+        &self,
+        remote: &str,
+        local: crate::sftp::LocalDestinationStamp,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.download_tree_stamped(remote, local)
+    }
+
     pub fn download_batch(
         &self,
         directory: &str,
