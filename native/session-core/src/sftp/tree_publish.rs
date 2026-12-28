@@ -433,7 +433,15 @@ fn publish_error(lease: &DestinationLease, error: io::Error) -> String {
     {
         OCCUPIED.into()
     } else {
-        "无法无覆盖提交下载；目标文件系统可能不支持，请核对，不会自动重试。".into()
+        // Keep the native OS error available (not a path or payload) to
+        // distinguish unsupported filesystems, sharing, permission and API
+        // errors; do not retry or attempt a different rename.
+        let mut reason =
+            "无法无覆盖提交下载；目标文件系统可能不支持，请核对，不会自动重试。".to_owned();
+        if let Some(code) = error.raw_os_error() {
+            reason.push_str(&format!(" (OS error {code})"));
+        }
+        reason
     }
 }
 
@@ -696,6 +704,56 @@ mod tests {
         staged.cleanup().unwrap();
         assert!(!stage_path.exists());
         assert!(!cancelled.exists());
+    }
+
+    #[test]
+    fn payload_publish_and_collision_preserve_exact_file_and_stage() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let final_path = sandbox.path().join("selected.bin");
+        let mut staged = stage(&final_path, false).unwrap();
+        let root = staged.root_path();
+        staged
+            .reserve_payload(3)
+            .unwrap()
+            .write_all(b"one")
+            .unwrap();
+        staged.publish_payload().unwrap();
+        assert_eq!(fs::read(&final_path).unwrap(), b"one");
+        assert!(!root.exists());
+
+        let occupied = sandbox.path().join("occupied.bin");
+        let mut staged = stage(&occupied, false).unwrap();
+        let root = staged.root_path();
+        staged
+            .reserve_payload(3)
+            .unwrap()
+            .write_all(b"two")
+            .unwrap();
+        fs::write(&occupied, b"foreign").unwrap();
+        assert_eq!(staged.publish_payload().unwrap_err(), OCCUPIED);
+        assert_eq!(fs::read(&occupied).unwrap(), b"foreign");
+        assert!(!root.exists());
+        assert_eq!(fs::read(&final_path).unwrap(), b"one");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_destination_parent_cannot_move_during_native_relative_publish() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let parent = sandbox.path().join("parent");
+        let relocated = sandbox.path().join("relocated");
+        fs::create_dir(&parent).unwrap();
+        let final_path = parent.join("selected");
+        let mut staged = stage(&final_path, true).unwrap();
+        put(&mut staged, &["data".into()], b"one");
+        assert!(fs::rename(&parent, &relocated).is_err());
+        assert!(!relocated.exists());
+        staged.publish().unwrap();
+        assert_eq!(fs::read(final_path.join("data")).unwrap(), b"one");
+        // Dropping the active lease releases the guard; it isn't a permanent
+        // restriction or a path-dependent retry.
+        fs::rename(&parent, &relocated).unwrap();
+        assert_eq!(fs::read(relocated.join("selected/data")).unwrap(), b"one");
     }
 
     #[test]

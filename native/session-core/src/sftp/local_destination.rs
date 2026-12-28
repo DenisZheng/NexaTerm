@@ -174,7 +174,7 @@ fn open_parent(path: &Path, _allow_delete: bool) -> Reply<File> {
 pub(super) fn open_parent(path: &Path, allow_delete: bool) -> Reply<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     };
     let mut share = FILE_SHARE_READ | FILE_SHARE_WRITE;
@@ -182,7 +182,11 @@ pub(super) fn open_parent(path: &Path, allow_delete: bool) -> Reply<File> {
         share |= FILE_SHARE_DELETE;
     }
     let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_GENERIC_READ | FILE_TRAVERSE)
+        // These handles identify/traverse the parent; contents are read or
+        // created by separate verified child operations. The WDK rename
+        // contract recommends this minimal access so its internal relative
+        // target open does not conflict with the parent handle.
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
         .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
