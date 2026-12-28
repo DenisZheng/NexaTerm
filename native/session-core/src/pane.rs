@@ -219,6 +219,14 @@ impl PaneSession {
         self.files()?.upload(local, directory)
     }
 
+    pub fn upload_tree(
+        &self,
+        local: std::path::PathBuf,
+        directory: &str,
+    ) -> Result<crate::sftp::UploadTask, String> {
+        self.files()?.upload_tree(local, directory)
+    }
+
     pub fn download(
         &self,
         remote: &str,

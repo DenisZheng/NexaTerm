@@ -353,6 +353,14 @@ impl SshView {
         self.session.upload(file, path)
     }
 
+    pub(crate) fn upload_tree(
+        &self,
+        local: PathBuf,
+        directory: &str,
+    ) -> Result<session_core::sftp::UploadTask, String> {
+        self.session.upload_tree(local, directory)
+    }
+
     pub(crate) fn download_file(
         &self,
         remote: &str,

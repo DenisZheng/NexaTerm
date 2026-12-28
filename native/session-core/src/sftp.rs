@@ -23,15 +23,18 @@ use tokio_util::sync::CancellationToken;
 
 mod change;
 mod download;
+mod local_tree_manifest;
 mod properties;
 mod tree_download;
 mod tree_manifest;
 mod tree_publish;
+mod tree_upload;
 use change::Change;
 pub use change::{ChangeState, ChangeTask};
 use download::Download;
 pub use properties::{FileKind, FileProperties, PropertiesTask};
 use tree_download::TreeDownload;
+use tree_upload::TreeUpload;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Entry {
@@ -203,6 +206,7 @@ pub struct UploadTask {
     state: watch::Receiver<UploadState>,
     download: bool,
     tree: bool,
+    remote_tree: Option<String>,
     stop: CancellationToken,
 }
 
@@ -212,6 +216,15 @@ impl UploadTask {
         let state = self.state.borrow().clone();
         match state {
             UploadState::Queued if self.stop.is_cancelled() || closed => UploadState::Cancelled,
+            UploadState::TreeScanning if closed && self.remote_tree.is_some() => {
+                UploadState::Failed("目录上传准备中断，未发送远端创建请求。".into())
+            }
+            UploadState::TreeRunning { .. } if closed && self.remote_tree.is_some() => {
+                UploadState::Failed(format!(
+                    "目录上传中断，远端结果未知，请核对目标；可能留有部分文件，不会自动重试：{}",
+                    self.remote_tree.as_deref().unwrap_or_default()
+                ))
+            }
             UploadState::TreeScanning | UploadState::TreeRunning { .. } if closed => {
                 UploadState::Failed("目录下载中断，未发布目标；本地可能留有暂存目录。".into())
             }
@@ -224,7 +237,7 @@ impl UploadTask {
                 .into(),
             ),
             UploadState::Publishing if closed => UploadState::Failed(
-                if self.tree {
+                if self.tree && self.download {
                     "未收到目录提交结果，请核对本地目标；不会自动重试。"
                 } else if self.download {
                     "未收到下载提交结果，请核对本地目标。"
@@ -280,6 +293,7 @@ struct Upload {
 enum WriteJob {
     Upload(Upload),
     Change(Change),
+    Tree(TreeUpload),
 }
 
 enum DownloadJob {
@@ -385,6 +399,39 @@ impl Client {
         self.enqueue(UploadSource::Local(local), directory, destination, None)
     }
 
+    pub fn upload_tree(&self, local: PathBuf, directory: &str) -> Reply<UploadTask> {
+        if !canonical_path(directory) || !local.is_absolute() {
+            return Err("请选择有效的远端绝对目录及本地绝对目录。".into());
+        }
+        let name = local
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_leaf(name) && download::ordinary_windows_leaf(name))
+            .ok_or("不支持该目录名称。")?;
+        let root = child_path(directory, name);
+        if root.len() > 4096 {
+            return Err("远端目标目录路径过长。".into());
+        }
+        let stop = self.stop.child_token();
+        let (state, events) = watch::channel(UploadState::Queued);
+        self.writes
+            .try_send(WriteJob::Tree(TreeUpload {
+                local,
+                directory: directory.into(),
+                root: root.clone(),
+                state,
+                stop: stop.clone(),
+            }))
+            .map_err(|_| "上传队列已满或连接已结束。")?;
+        Ok(UploadTask {
+            state: events,
+            download: false,
+            tree: true,
+            remote_tree: Some(root),
+            stop,
+        })
+    }
+
     pub fn download(&self, remote: &str, local: PathBuf) -> Result<UploadTask, String> {
         remote_file_path(remote).ok_or("请使用有效的远端绝对文件路径。")?;
         if !local.is_absolute() || local.file_name().is_none() {
@@ -434,6 +481,7 @@ impl Client {
                 state: events,
                 download: true,
                 tree: false,
+                remote_tree: None,
                 stop,
             },
         )
@@ -463,6 +511,7 @@ impl Client {
             state: events,
             download: true,
             tree: true,
+            remote_tree: None,
             stop,
         })
     }
@@ -539,6 +588,7 @@ impl Client {
             state: events,
             download: false,
             tree: false,
+            remote_tree: None,
             stop,
         })
     }
@@ -617,6 +667,10 @@ impl Worker {
                         job.state.send_replace(result);
                     }
                     WriteJob::Change(job) => job.run(ssh).await,
+                    WriteJob::Tree(job) => {
+                        let result = job.run(ssh).await;
+                        job.state.send_replace(result);
+                    }
                 }
             }
         };

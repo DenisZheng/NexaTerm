@@ -435,6 +435,7 @@ pub(crate) struct Transfer {
     id: usize,
     directory: String,
     download: bool,
+    tree_upload: bool,
     owner_name: String,
     local_name: String,
     task: UploadTask,
@@ -453,7 +454,13 @@ impl Transfer {
 fn transfer_caption(state: &UploadState, download: bool) -> String {
     match state {
         UploadState::Queued => "排队".into(),
-        UploadState::TreeScanning => "正在核对远端目录清单…".into(),
+        UploadState::TreeScanning => {
+            if download {
+                "正在核对远端目录清单…".into()
+            } else {
+                "正在核对本地目录清单…".into()
+            }
+        }
         UploadState::Running { bytes, total } => format!(
             "{}中 {bytes}/{total} B",
             if download { "下载" } else { "上传" }
@@ -464,7 +471,10 @@ fn transfer_caption(state: &UploadState, download: bool) -> String {
             files,
             file_count,
         } => {
-            format!("下载目录中 {files}/{file_count} 个文件，{bytes}/{total} B")
+            format!(
+                "{}目录中 {files}/{file_count} 个文件，{bytes}/{total} B",
+                if download { "下载" } else { "上传" }
+            )
         }
         UploadState::Publishing => "提交到目标目录".into(),
         UploadState::Complete => "已完成".into(),
@@ -555,7 +565,8 @@ impl Workspace {
                 continue;
             }
             if !transfer.download
-                && matches!(state, UploadState::Complete)
+                && (matches!(state, UploadState::Complete)
+                    || (transfer.tree_upload && state.is_finished()))
                 && let Some(files) = self.files.get_mut(&transfer.owner)
                 && files.generation == Some(transfer.generation)
                 && (files.pending.is_some()
@@ -952,6 +963,7 @@ impl Workspace {
                         id,
                         directory: directory.to_owned(),
                         download: false,
+                        tree_upload: false,
                         owner_name: owner_name.clone(),
                         local_name: name,
                         task,
@@ -972,10 +984,66 @@ impl Workspace {
         cx.notify();
     }
 
+    fn enqueue_tree_upload(
+        &mut self,
+        ticket: FileTicket,
+        directory: &str,
+        local: PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        let owner_name = self.active_title().unwrap_or_default();
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        if files.pending.is_some() || !upload_target(files.listing.as_ref(), directory) {
+            return;
+        }
+        if self.transfers.len() >= MAX_TRANSFER_ROWS {
+            if let Some(old) = self.transfers.iter().position(Transfer::finished) {
+                self.transfers.remove(old);
+            } else {
+                files.drop_notice = Some("传输队列已满，请稍后再试。".into());
+                cx.notify();
+                return;
+            }
+        }
+        let local_name = local
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        files.drop_notice = None;
+        match pane.read(cx).upload_tree(local, directory) {
+            Ok(task) => {
+                let id = self.next_transfer;
+                self.next_transfer += 1;
+                self.transfers.push(Transfer {
+                    owner: ticket.owner,
+                    generation: ticket.generation,
+                    id,
+                    directory: directory.to_owned(),
+                    download: false,
+                    tree_upload: true,
+                    owner_name,
+                    local_name,
+                    task,
+                    state: UploadState::Queued,
+                });
+            }
+            Err(error) => files.drop_notice = Some(error),
+        }
+        cx.notify();
+    }
+
     fn choose_upload(
         &mut self,
         ticket: FileTicket,
         directory: String,
+        tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -988,10 +1056,17 @@ impl Workspace {
             return;
         }
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("选择要上传的普通文件（不覆盖远端现有文件）".into()),
+            files: !tree,
+            directories: tree,
+            multiple: !tree,
+            prompt: Some(
+                if tree {
+                    "选择一个文件夹；新建同名远端目录，不覆盖，失败或取消可能保留部分内容"
+                } else {
+                    "选择要上传的普通文件（不覆盖远端现有文件）"
+                }
+                .into(),
+            ),
         });
         self.choosing_transfer_path = true;
         cx.notify();
@@ -1007,13 +1082,29 @@ impl Workspace {
                         return;
                     }
                     match result {
-                        Ok(Ok(Some(paths))) => {
+                        Ok(Ok(Some(mut paths))) if tree && paths.len() == 1 => {
+                            this.enqueue_tree_upload(
+                                ticket,
+                                &directory,
+                                paths.remove(0),
+                                window,
+                                cx,
+                            );
+                        }
+                        Ok(Ok(Some(paths))) if !tree => {
                             this.enqueue_uploads(ticket, &directory, &paths, window, cx);
                         }
                         Ok(Ok(None)) => {}
                         _ => {
                             if let Some(files) = this.files.get_mut(&ticket.owner) {
-                                files.drop_notice = Some("无法打开本地文件选择器。".into());
+                                files.drop_notice = Some(
+                                    if tree {
+                                        "未获取一个有效的本地目录；未入队。"
+                                    } else {
+                                        "无法打开本地文件选择器。"
+                                    }
+                                    .into(),
+                                );
                             }
                         }
                     }
@@ -1406,6 +1497,7 @@ impl Workspace {
                                 id,
                                 directory: remote,
                                 download: true,
+                                tree_upload: false,
                                 owner_name,
                                 local_name: local
                                     .file_name()
@@ -1587,6 +1679,7 @@ impl Workspace {
                             id,
                             directory: entry.path,
                             download: true,
+                            tree_upload: false,
                             owner_name: owner_name.clone(),
                             local_name: entry.name,
                             task,
@@ -1695,6 +1788,8 @@ impl Workspace {
                 } else {
                     remote_parent(&menu_path).to_owned()
                 };
+                let tree_upload_owner = owner.clone();
+                let tree_upload_path = menu_path.clone();
                 let download_owner = owner.clone();
                 let download_path = menu_path.clone();
                 let download_name = menu_name.clone();
@@ -1725,9 +1820,24 @@ impl Workspace {
                     .disabled(upload_busy)
                     .on_click(move |_, window, cx| {
                         let _ = upload_owner.update(cx, |this, cx| {
-                            this.choose_upload(ticket, upload_path.clone(), window, cx);
+                            this.choose_upload(ticket, upload_path.clone(), false, window, cx);
                         });
                     }),
+                )
+                .item(
+                    PopupMenuItem::new("上传文件夹到此目录…")
+                        .disabled(upload_busy || !is_dir)
+                        .on_click(move |_, window, cx| {
+                            let _ = tree_upload_owner.update(cx, |this, cx| {
+                                this.choose_upload(
+                                    ticket,
+                                    tree_upload_path.clone(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
                 )
                 .item(
                     PopupMenuItem::new(if is_dir {
@@ -1905,6 +2015,7 @@ impl Workspace {
                 .unwrap_or_else(|| files.initial.as_deref().unwrap_or("."))
                 .to_owned();
             let upload_directory = path.map(str::to_owned);
+            let tree_upload_directory = upload_directory.clone();
             let jump = files.jump.clone();
             let mut frame = frame
                 .child(
@@ -2009,7 +2120,22 @@ impl Workspace {
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(directory) = &upload_directory {
-                                this.choose_upload(ticket, directory.clone(), window, cx);
+                                this.choose_upload(ticket, directory.clone(), false, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("remote-upload-directory")
+                        .label("上传文件夹…")
+                        .xsmall()
+                        .disabled(
+                            path.is_none()
+                                || files.pending.is_some()
+                                || self.choosing_transfer_path,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(directory) = &tree_upload_directory {
+                                this.choose_upload(ticket, directory.clone(), true, window, cx);
                             }
                         })),
                 )
@@ -2231,7 +2357,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, Listing, apply_cwd_listing, page_count, remote_parent, shell_path, upload_target,
+        Entry, Listing, UploadState, apply_cwd_listing, page_count, remote_parent, shell_path,
+        transfer_caption, upload_target,
     };
 
     #[test]
@@ -2306,6 +2433,32 @@ mod tests {
         assert!(!upload_target(Some(&listing), "/remote/file"));
         assert!(!upload_target(Some(&listing), "/remote/stale"));
         assert!(!upload_target(None, "/remote"));
+    }
+
+    #[test]
+    fn directory_transfer_status_distinguishes_upload_from_download() {
+        assert_eq!(
+            transfer_caption(&UploadState::TreeScanning, false),
+            "正在核对本地目录清单…"
+        );
+        assert_eq!(
+            transfer_caption(&UploadState::TreeScanning, true),
+            "正在核对远端目录清单…"
+        );
+        let running = UploadState::TreeRunning {
+            bytes: 3,
+            total: 7,
+            files: 1,
+            file_count: 2,
+        };
+        assert_eq!(
+            transfer_caption(&running, false),
+            "上传目录中 1/2 个文件，3/7 B"
+        );
+        assert_eq!(
+            transfer_caption(&running, true),
+            "下载目录中 1/2 个文件，3/7 B"
+        );
     }
 
     #[test]
