@@ -22,6 +22,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod change;
+pub mod delete_batch;
 mod download;
 mod local_tree_manifest;
 mod properties;

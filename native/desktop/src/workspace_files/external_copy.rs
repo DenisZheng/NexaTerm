@@ -24,7 +24,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_copy_busy || self.choosing_transfer_path {
+        if self.external_copy_busy
+            || self.choosing_transfer_path
+            || self.batch_delete_busy(ticket.owner)
+        {
             return;
         }
         let Some(pane) = self.ticket_pane(ticket, window, cx) else {

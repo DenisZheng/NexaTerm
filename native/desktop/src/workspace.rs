@@ -75,6 +75,7 @@ enum CloseBlock {
     ExternalCopy,
     RemotePending,
     RemoteUnknown,
+    BatchReceipt,
     TransferReceipt,
 }
 
@@ -832,6 +833,9 @@ impl Workspace {
                         break;
                     }
                     Some(RemoteChangeBarrier::Unknown) => blocked = Some(CloseBlock::RemoteUnknown),
+                    Some(RemoteChangeBarrier::BatchReceipt) => {
+                        blocked = Some(CloseBlock::BatchReceipt)
+                    }
                     None => {}
                 }
             }
@@ -853,6 +857,13 @@ impl Workspace {
         }
         self.grow = None;
         self.moving = None;
+        if !matches!(target, Close::Editor(_)) {
+            for owner in self.close_owners(target) {
+                if let Some(files) = self.files.get_mut(&owner) {
+                    files.stop_delete_batch_tail();
+                }
+            }
+        }
         self.close_epoch += 1;
         let (blocked, dirty, uploads) = self.close_state(target, cx);
         self.close_notice = blocked.map(|_| target);
@@ -975,7 +986,12 @@ impl Workspace {
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
-        self.show_files && self.closing.is_none()
+        self.show_files
+            && self.closing.is_none()
+            && self.grow.is_none()
+            && self.moving.is_none()
+            && self.serial.is_none()
+            && !self.wsl_selecting()
     }
 
     #[cfg(not(windows))]
@@ -1370,6 +1386,7 @@ impl Render for Workspace {
                     CloseBlock::RemoteUnknown => {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
                     }
+                    CloseBlock::BatchReceipt => "批量删除有未确认或部分失败的回执。请切换对应窗格并查看 Files 回执，核对后清除。",
                     CloseBlock::TransferReceipt => {
                         "有失败或结果未确认的传输。请核对并移除相应记录后再关闭窗口。"
                     }
@@ -1381,18 +1398,32 @@ impl Render for Workspace {
                     .px_2()
                     .py_1()
                     .child(message)
-                    .when(reason == CloseBlock::TransferReceipt, |row| {
+                    .when(matches!(reason, CloseBlock::TransferReceipt | CloseBlock::BatchReceipt), |row| {
                         row.child(
                             Button::new("close-view-transfer-receipts")
-                                .label("查看全部传输记录")
+                                .label(if reason == CloseBlock::BatchReceipt { "查看 Files 回执" } else { "查看全部传输记录" })
                                 .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.close_epoch != close_epoch
                                         || this.close_notice != Some(target)
                                         || this.close_state(target, cx).0
-                                            != Some(CloseBlock::TransferReceipt)
+                                            != Some(reason)
                                     {
                                         return;
+                                    }
+                                    if reason == CloseBlock::BatchReceipt {
+                                        let owner = this.close_owners(target).into_iter().find(|owner| {
+                                            this.files.get(owner).is_some_and(|files|
+                                                files.remote_change_barrier() == Some(RemoteChangeBarrier::BatchReceipt))
+                                        });
+                                        let Some(owner) = owner else { return };
+                                        let Some(tab) = this.tabs.iter_mut().find(|tab| tab.panes.iter().any(|pane| pane.entity_id() == owner)) else { return };
+                                        tab.active = owner;
+                                        let tab_id = tab.id;
+                                        this.shown_editor = None; // preserve actual draft entity
+                                        this.grow = None;
+                                        this.moving = None;
+                                        this.switch(tab_id, window, cx);
                                     }
                                     this.serial = None;
                                     #[cfg(windows)]

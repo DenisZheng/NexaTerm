@@ -76,6 +76,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.shown_editor.is_some()
+            || self.batch_delete_busy(ticket.owner)
             || self.choosing_transfer_path
             || self.ticket_pane(ticket, window, cx).is_none()
         {
@@ -109,6 +110,7 @@ impl Workspace {
 
     fn comparison_live(&self, ticket: FileTicket, id: u64, window: &Window, cx: &App) -> bool {
         self.shown_editor.is_none()
+            && !self.batch_delete_busy(ticket.owner)
             && self.ticket_pane(ticket, window, cx).is_some()
             && self
                 .files

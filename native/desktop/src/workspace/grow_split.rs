@@ -65,6 +65,7 @@ impl Workspace {
                 .disabled(self.grow.is_some())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.grow.is_none() && this.grow_origin(cx) == Some(origin) {
+                        this.files_context += 1;
                         this.grow = Some(GrowDraft {
                             origin,
                             ticket: Rc::new(()),

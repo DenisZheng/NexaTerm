@@ -21,6 +21,7 @@ use session_core::sftp::{
     UploadTask,
 };
 
+mod batch_delete;
 mod comparison;
 mod delete_prompt;
 #[cfg(windows)]
@@ -29,6 +30,7 @@ mod follow_policy;
 mod properties;
 mod transfer_policy;
 mod upload_selection;
+use batch_delete::{BatchPrompt, DeleteBatch, receipt_action_live, receipt_label};
 use comparison::ComparePrompt;
 use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
@@ -70,6 +72,9 @@ pub(crate) struct FileState {
     editor_notice: Option<String>,
     change_draft: Option<ChangeDraft>,
     delete_prompt: Option<DeletePrompt<FileTicket>>,
+    batch_delete_prompt: Option<BatchPrompt>,
+    delete_batch: Option<DeleteBatch>,
+    batch_delete_report: Option<DeleteBatch>,
     next_delete_id: u64,
     properties: Option<PropertiesPrompt<FileTicket>>,
     next_properties_id: u64,
@@ -168,6 +173,7 @@ impl PendingChange {
 pub(crate) enum RemoteChangeBarrier {
     Pending,
     Unknown,
+    BatchReceipt,
 }
 
 enum ChangeNotice {
@@ -234,6 +240,9 @@ impl FileState {
             editor_notice: None,
             change_draft: None,
             delete_prompt: None,
+            batch_delete_prompt: None,
+            delete_batch: None,
+            batch_delete_report: None,
             next_delete_id: 0,
             properties: None,
             next_properties_id: 0,
@@ -247,12 +256,26 @@ impl FileState {
     pub(crate) fn remote_change_barrier(&self) -> Option<RemoteChangeBarrier> {
         // Keep guarding even a terminal task until poll_files has recorded its
         // outcome; auto-close must not race ahead and drop an unknown result.
-        if self.change.is_some() {
+        if self.change.is_some() || self.delete_batch.is_some() {
             Some(RemoteChangeBarrier::Pending)
+        } else if self
+            .batch_delete_report
+            .as_ref()
+            .is_some_and(|batch| batch.needs_review())
+        {
+            Some(RemoteChangeBarrier::BatchReceipt)
         } else if matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
             Some(RemoteChangeBarrier::Unknown)
         } else {
             None
+        }
+    }
+
+    pub(crate) fn stop_delete_batch_tail(&mut self) {
+        if let Some(batch) = &mut self.delete_batch {
+            batch
+                .state
+                .stop_tail("用户请求关闭有关窗格或窗口；余项未发送。");
         }
     }
 
@@ -274,6 +297,10 @@ impl FileState {
         self.batch = None;
         self.change_draft = None;
         self.delete_prompt = None;
+        self.batch_delete_prompt = None;
+        if let Some(batch) = &mut self.delete_batch {
+            batch.state.stop_tail("连接代次已变化；未派发项停止。");
+        }
         self.properties = None;
         self.comparison = None;
         if !matches!(self.change_notice, Some(ChangeNotice::Unknown { .. })) {
@@ -302,6 +329,7 @@ impl FileState {
             && self.refresh_after.is_empty()
             && self.change_draft.is_none()
             && self.delete_prompt.is_none()
+            && self.batch_delete_prompt.is_none()
             && self.remote_change_barrier().is_none()
     }
 
@@ -383,6 +411,7 @@ impl FileState {
     fn request(&mut self, work: Result<ListTask, String>) {
         self.change_draft = None;
         self.delete_prompt = None;
+        self.batch_delete_prompt = None;
         self.properties = None;
         self.comparison = None;
         self.revision += 1;
@@ -437,7 +466,7 @@ impl FileState {
             .filter(|batch| batch.ticket == ticket && self.pending.is_none())
     }
 
-    fn batch_snapshot(&self, ticket: FileTicket) -> Option<(String, Vec<Entry>)> {
+    fn selected_entries(&self, ticket: FileTicket) -> Option<(String, Vec<Entry>)> {
         let batch = self.current_batch(ticket)?;
         let listing = self.listing.as_ref()?;
         let entries: Vec<_> = listing
@@ -445,11 +474,26 @@ impl FileState {
             .iter()
             .skip(self.page * ROWS_PER_PAGE)
             .take(ROWS_PER_PAGE)
-            .filter(|entry| entry.is_regular && !entry.is_dir && batch.paths.contains(&entry.path))
+            .filter(|entry| entry.allows_delete() && batch.paths.contains(&entry.path))
             .cloned()
             .collect();
-        ((2..=DOWNLOAD_BATCH_MAX).contains(&entries.len()) && entries.len() == batch.paths.len())
-            .then(|| (listing.path.clone(), entries))
+        ((2..=DOWNLOAD_BATCH_MAX).contains(&entries.len())
+            && entries.len() == batch.paths.len()
+            && entries
+                .iter()
+                .map(|entry| &entry.path)
+                .collect::<HashSet<_>>()
+                .len()
+                == entries.len())
+        .then(|| (listing.path.clone(), entries))
+    }
+
+    fn batch_snapshot(&self, ticket: FileTicket) -> Option<(String, Vec<Entry>)> {
+        self.selected_entries(ticket).filter(|(_, entries)| {
+            entries
+                .iter()
+                .all(|entry| entry.is_regular && !entry.is_dir)
+        })
     }
 }
 
@@ -654,6 +698,16 @@ impl Workspace {
             let owner = pane.entity_id();
             let view = pane.read(cx);
             let generation = view.file_generation();
+            let batch_live = self
+                .files
+                .get(&owner)
+                .and_then(|files| files.delete_batch.as_ref())
+                .is_some_and(|batch| {
+                    self.ticket_pane(batch.ticket, window, cx).is_some()
+                        && !self.choosing_transfer_path
+                        && !self.documents.contains_key(&owner)
+                        && Instant::now() < batch.deadline
+                });
             let Some(files) = self.files.get_mut(&owner) else {
                 continue;
             };
@@ -685,6 +739,31 @@ impl Workspace {
                 if let Some(notice) = outcome {
                     files.change = None;
                     files.change_notice = Some(notice);
+                    changed = true;
+                }
+            }
+            if let Some(batch) = &mut files.delete_batch {
+                if Instant::now() >= batch.deadline {
+                    changed |= batch.state.stop_tail("超过批量派发时间上限；余项未发送。");
+                }
+                let directory = &batch.directory;
+                changed |= batch.state.step(batch_live, DeleteBatch::observe, |entry| {
+                    view.delete_remote(directory, entry)
+                });
+                if !batch.state.has_pending() {
+                    let batch = files.delete_batch.take().expect("accepted batch");
+                    // Refresh after terminal known outcomes, never between items.
+                    if batch.any_completed()
+                        && !batch.state.needs_acknowledgement()
+                        && files.generation == Some(batch.ticket.generation)
+                        && files
+                            .listing
+                            .as_ref()
+                            .is_some_and(|listing| listing.path == batch.directory)
+                    {
+                        files.refresh_after.insert(batch.directory.clone());
+                    }
+                    files.batch_delete_report = Some(batch);
                     changed = true;
                 }
             }
@@ -882,6 +961,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.batch_delete_busy(ticket.owner) {
+            return;
+        }
         let Some(pane) = self.ticket_pane(ticket, window, cx) else {
             return;
         };
@@ -1120,6 +1202,7 @@ impl Workspace {
                 .is_some_and(|listing| page < page_count(listing.entries.len()))
         {
             files.page = page;
+            files.batch_delete_prompt = None;
             files.revision += 1;
             cx.notify();
         }
@@ -1133,6 +1216,7 @@ impl Workspace {
         cx: &App,
     ) -> bool {
         self.ticket_pane(ticket, window, cx).is_some()
+            && !self.batch_delete_busy(ticket.owner)
             && self.files.get(&ticket.owner).is_some_and(|files| {
                 files.pending.is_none() && upload_target(files.listing.as_ref(), directory)
             })
@@ -1332,6 +1416,7 @@ impl Workspace {
             ChangeIntent::NewFolder | ChangeIntent::NewFile => String::new(),
         };
         files.delete_prompt = None;
+        files.batch_delete_prompt = None;
         files.change_draft = Some(ChangeDraft {
             ticket,
             directory: listing.path.clone(),
@@ -1475,9 +1560,13 @@ impl Workspace {
         let Some(prompt) = DeletePrompt::new(ticket, files.next_delete_id, listing, entry) else {
             return;
         };
-        files.next_delete_id = files.next_delete_id.wrapping_add(1);
+        files.next_delete_id = files
+            .next_delete_id
+            .checked_add(1)
+            .expect("delete prompt ID exhausted");
         files.change_draft = None;
         files.delete_prompt = Some(prompt);
+        files.batch_delete_prompt = None;
         files.change_notice = None;
         cx.notify();
     }
@@ -1521,6 +1610,255 @@ impl Workspace {
             Err(error) => files.change_notice = Some(ChangeNotice::Message(error)),
         }
         cx.notify();
+    }
+
+    pub(crate) fn batch_delete_busy(&self, owner: EntityId) -> bool {
+        self.files.get(&owner).is_some_and(|files| {
+            files.delete_batch.is_some()
+                || files
+                    .batch_delete_report
+                    .as_ref()
+                    .is_some_and(DeleteBatch::needs_review)
+        })
+    }
+
+    fn batch_delete_can_start(&self, ticket: FileTicket) -> bool {
+        !self.choosing_transfer_path
+            && !self.documents.contains_key(&ticket.owner)
+            && self
+                .pending_editor
+                .as_ref()
+                .is_none_or(|pending| pending.owner() != ticket.owner)
+            && !self
+                .transfers
+                .iter()
+                .any(|row| row.owner == ticket.owner && !row.finished())
+            && self.files.get(&ticket.owner).is_some_and(|files| {
+                files.pending.is_none()
+                    && files.refresh_after.is_empty()
+                    && files.cwd_probe.is_none()
+                    && files.comparison.is_none()
+                    && files.remote_change_barrier().is_none()
+                    && files.batch_delete_report.is_none()
+            })
+            && {
+                #[cfg(windows)]
+                {
+                    !self.external_copy_busy
+                }
+                #[cfg(not(windows))]
+                {
+                    true
+                }
+            }
+    }
+
+    fn request_batch_delete(
+        &mut self,
+        ticket: FileTicket,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ticket_pane(ticket, window, cx).is_none() {
+            return;
+        }
+        if !self.batch_delete_can_start(ticket) {
+            self.editor_notice(
+                ticket.owner,
+                "请先关闭当前编辑器或比较、等待目录刷新和本窗格传输结束，并核对上一批回执；草稿不会自动丢弃。",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        let Some((_, entries)) = files.selected_entries(ticket) else {
+            return;
+        };
+        let Some(listing) = &files.listing else {
+            return;
+        };
+        let Some(prompt) = BatchPrompt::new(ticket, files.next_delete_id, listing, entries) else {
+            files.change_notice = Some(ChangeNotice::Message(
+                "选中项有不确定的类型、属性或重复路径；整批未发送。".into(),
+            ));
+            cx.notify();
+            return;
+        };
+        files.next_delete_id = files
+            .next_delete_id
+            .checked_add(1)
+            .expect("delete prompt ID exhausted");
+        files.change_draft = None;
+        files.delete_prompt = None;
+        files.batch_delete_prompt = Some(prompt);
+        files.change_notice = None;
+        cx.notify();
+    }
+
+    fn confirm_batch_delete(
+        &mut self,
+        ticket: FileTicket,
+        id: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
+            return;
+        };
+        if !self.batch_delete_can_start(ticket) {
+            return;
+        }
+        let Some(files) = self.files.get_mut(&ticket.owner) else {
+            return;
+        };
+        let Some((directory, entries)) = files.selected_entries(ticket) else {
+            return;
+        };
+        let Some(prompt) = files.batch_delete_prompt.as_ref() else {
+            return;
+        };
+        if !prompt.matches(ticket, id, &directory, &entries) {
+            return;
+        }
+        let Some(mut batch) = files.batch_delete_prompt.take().and_then(DeleteBatch::new) else {
+            return;
+        };
+        files.batch = None;
+        // The first request is dispatched only after consuming the exact
+        // one-shot confirmation. A synchronous rejection counts as NotSent.
+        batch.state.step(true, DeleteBatch::observe, |entry| {
+            pane.read(cx).delete_remote(&directory, entry)
+        });
+        if batch.state.has_pending() {
+            files.delete_batch = Some(batch);
+        } else {
+            files.batch_delete_report = Some(batch);
+        }
+        cx.notify();
+    }
+
+    fn render_batch_delete_prompt(
+        &self,
+        ticket: FileTicket,
+        files: &FileState,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = files
+            .batch_delete_prompt
+            .as_ref()
+            .filter(|prompt| prompt.ticket == ticket)?;
+        let id = prompt.id;
+        Some(div().flex().flex_col().gap_1()
+            .child(div().text_xs().child(format!("确认删除 {} 项（文件和空目录）；不可撤销；遇失败、未确认或上下文变化即停止余项。", prompt.entries.len())))
+            .child(div().id("batch-delete-paths").max_h(px(120.)).overflow_y_scroll().overflow_x_scroll()
+                .children(prompt.entries.iter().map(|entry| div().text_xs().whitespace_nowrap().child(delete_path_label(&entry.path)))))
+            .child(div().flex().gap_1()
+                .child(Button::new("batch-delete-confirm").label("确认逐项删除").danger().xsmall()
+                    .disabled(!self.batch_delete_can_start(ticket))
+                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_batch_delete(ticket, id, window, cx))))
+                .child(Button::new("batch-delete-cancel").label("取消").xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(files) = this.files.get_mut(&ticket.owner)
+                        && files.batch_delete_prompt.as_ref().is_some_and(|prompt| prompt.ticket == ticket && prompt.id == id)
+                    {
+                        files.batch_delete_prompt = None;
+                        cx.notify();
+                    }
+                }))))
+            .into_any_element())
+    }
+
+    fn render_batch_delete_receipt(
+        &self,
+        owner: EntityId,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let files = self.files.get(&owner)?;
+        let (batch, running) = if let Some(batch) = &files.delete_batch {
+            (batch, true)
+        } else {
+            (files.batch_delete_report.as_ref()?, false)
+        };
+        let id = batch.id;
+        let context = self.files_context;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(div().text_xs().child(if running {
+                    "批量删除执行记录（逐项确认）"
+                } else {
+                    "批量删除回执（请核对原目录）"
+                }))
+                .child(
+                    div()
+                        .id("batch-delete-receipts")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .children(
+                            batch
+                                .state
+                                .entries()
+                                .iter()
+                                .zip(batch.state.receipts())
+                                .map(|(entry, receipt)| {
+                                    div().text_xs().whitespace_nowrap().child(format!(
+                                        "{}：{}",
+                                        delete_path_label(&entry.path),
+                                        receipt_label(receipt)
+                                    ))
+                                }),
+                        ),
+                )
+                .child(
+                    Button::new("batch-delete-receipt-action")
+                        .label(if running {
+                            "停止余项（已派发项等待结果）"
+                        } else {
+                            "已核对，清除回执"
+                        })
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !receipt_action_live(
+                                this.allows_file_action(),
+                                this.files_context,
+                                context,
+                                this.active_pane().map(Entity::entity_id),
+                                owner,
+                                this.panes().iter().any(|other| {
+                                    other.entity_id() != owner
+                                        && other.read(cx).focus_handle().is_focused(window)
+                                }),
+                            ) {
+                                return;
+                            }
+                            let Some(files) = this.files.get_mut(&owner) else {
+                                return;
+                            };
+                            if running {
+                                if let Some(batch) = &mut files.delete_batch
+                                    && batch.id == id
+                                {
+                                    batch.state.stop_tail("用户停止剩余未派发项。");
+                                }
+                            } else if files
+                                .batch_delete_report
+                                .as_ref()
+                                .is_some_and(|batch| batch.id == id)
+                            {
+                                files.batch_delete_report = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_delete(
@@ -1601,7 +1939,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path
+            || self.batch_delete_busy(ticket.owner)
+            || self.ticket_pane(ticket, window, cx).is_none()
+        {
             return;
         }
         let folder = std::env::home_dir().or_else(|| std::env::current_dir().ok());
@@ -1644,7 +1985,9 @@ impl Workspace {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_transfer_path = false;
                     cx.notify();
-                    if this.ticket_pane(ticket, window, cx).is_none() {
+                    if this.batch_delete_busy(ticket.owner)
+                        || this.ticket_pane(ticket, window, cx).is_none()
+                    {
                         return;
                     }
                     let local = match result {
@@ -1702,6 +2045,7 @@ impl Workspace {
             && files.listing.is_some()
             && files.pending.is_none()
         {
+            files.batch_delete_prompt = None;
             files.batch = if files.current_batch(ticket).is_some() {
                 None
             } else {
@@ -1733,7 +2077,7 @@ impl Workspace {
                 .iter()
                 .skip(files.page * ROWS_PER_PAGE)
                 .take(ROWS_PER_PAGE)
-                .any(|entry| entry.path == path && entry.is_regular && !entry.is_dir)
+                .any(|entry| entry.path == path && entry.allows_delete())
             && let Some(batch) = &mut files.batch
             && batch.ticket == ticket
         {
@@ -1743,6 +2087,7 @@ impl Workspace {
                 batch.paths.remove(path)
             };
             if changed {
+                files.batch_delete_prompt = None;
                 cx.notify();
             }
         }
@@ -1754,7 +2099,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosing_transfer_path || self.ticket_pane(ticket, window, cx).is_none() {
+        if self.choosing_transfer_path
+            || self.batch_delete_busy(ticket.owner)
+            || self.ticket_pane(ticket, window, cx).is_none()
+        {
             return;
         }
         let Some((directory, entries)) = self
@@ -1796,7 +2144,9 @@ impl Workspace {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_transfer_path = false;
                     cx.notify();
-                    if this.ticket_pane(ticket, window, cx).is_none() {
+                    if this.batch_delete_busy(ticket.owner)
+                        || this.ticket_pane(ticket, window, cx).is_none()
+                    {
                         return;
                     }
                     if !this
@@ -1916,14 +2266,11 @@ impl Workspace {
             .gap_1()
             .px_1()
             .hover(|row| row.bg(style))
-            .when(batch.is_some() && entry.is_regular && !is_dir, |row| {
+            .when(batch.is_some() && entry.allows_delete(), |row| {
                 row.child(
                     Checkbox::new(("native-file-batch-check", index))
                         .small()
-                        .accessibility_label(format!(
-                            "选择 {} 下载",
-                            delete_path_label(&entry.name)
-                        ))
+                        .accessibility_label(format!("选择 {}", delete_path_label(&entry.name)))
                         .checked(checked)
                         .disabled(
                             self.choosing_transfer_path
@@ -2418,6 +2765,7 @@ impl Workspace {
                 )
                 .children(self.render_change(ticket, files, cx))
                 .children(self.render_delete(ticket, files, cx))
+                .children(self.render_batch_delete_prompt(ticket, files, cx))
                 .children(self.render_file_properties(ticket, files, cx))
                 .when(
                     files.remote_change_barrier() == Some(RemoteChangeBarrier::Unknown),
@@ -2480,7 +2828,7 @@ impl Workspace {
                             .child(
                                 Button::new("files-batch-mode")
                                     .label(if batch.is_none() {
-                                        "多选下载"
+                                        "多选"
                                     } else {
                                         "退出多选"
                                     })
@@ -2498,10 +2846,25 @@ impl Workspace {
                                         .label(format!("下载所选 ({})", batch.paths.len()))
                                         .xsmall()
                                         .disabled(
-                                            self.choosing_transfer_path || batch.paths.len() < 2,
+                                            self.choosing_transfer_path
+                                                || files.delete_batch.is_some()
+                                                || files.batch_snapshot(ticket).is_none(),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.choose_download_batch(ticket, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("files-batch-delete")
+                                        .label(format!("删除所选 ({})…", batch.paths.len()))
+                                        .danger()
+                                        .xsmall()
+                                        .disabled(
+                                            files.selected_entries(ticket).is_none()
+                                                || !self.batch_delete_can_start(ticket),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.request_batch_delete(ticket, window, cx)
                                         })),
                                 )
                             }),
@@ -2598,6 +2961,10 @@ impl Workspace {
             )
         }))
         .child(frame)
+        .children(
+            self.active_pane()
+                .and_then(|pane| self.render_batch_delete_receipt(pane.entity_id(), cx)),
+        )
         .when(!self.transfers.is_empty(), |body| {
             body.child(self.transfer_queue(cx))
         })

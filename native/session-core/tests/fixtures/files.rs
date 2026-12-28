@@ -8,6 +8,7 @@ use session_core::{
     sftp::{
         ChangeState, ChangeTask, Entry, ListTask, Listing, TEXT_MAX_BYTES, TextSnapshot, TextTask,
         UploadState, UploadTask,
+        delete_batch::{Batch as DeleteBatch, Receipt as DeleteReceipt},
     },
 };
 use std::{
@@ -1704,6 +1705,201 @@ fn by_name<'a>(listing: &'a Listing, name: &str) -> &'a Entry {
         .iter()
         .find(|entry| entry.name == name)
         .unwrap()
+}
+
+async fn drive_delete_batch(
+    pane: &PaneSession,
+    batch: &mut DeleteBatch<Entry, ChangeTask>,
+    live: bool,
+) {
+    timeout(LIMIT, async {
+        while batch.has_pending() {
+            batch.step(
+                live,
+                |task| task.state().into(),
+                |entry| pane.delete_remote("/delete", entry),
+            );
+            if batch.has_pending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_delete_batch_reuses_real_remove_rmdir_in_exact_order() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/delete/a", b"file");
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/delete/empty".into());
+    fixture.remote.put("/delete/keep", b"unselected");
+    let listed = delete_listing(&pane).await;
+    let mut batch: DeleteBatch<Entry, ChangeTask> = DeleteBatch::new(vec![
+        by_name(&listed, "a").clone(),
+        by_name(&listed, "empty").clone(),
+    ])
+    .unwrap();
+    assert!(fixture.remote.delete_requests.lock().unwrap().is_empty());
+    drive_delete_batch(&pane, &mut batch, true).await;
+    assert_eq!(
+        batch.receipts(),
+        &[DeleteReceipt::Complete, DeleteReceipt::Complete]
+    );
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [(false, "/delete/a".into()), (true, "/delete/empty".into())]
+    );
+    assert!(fixture.remote.attrs("/delete/a").is_err());
+    assert!(fixture.remote.attrs("/delete/empty").is_err());
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/keep"],
+        b"unselected"
+    );
+    assert!(!batch.step(true, |task| task.state().into(), |_| panic!("never replay")));
+}
+
+#[tokio::test]
+async fn native_delete_batch_stops_after_nonempty_dir_rejection_and_retains_prior_success() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/delete/a", b"first");
+    fixture
+        .remote
+        .folders
+        .lock()
+        .unwrap()
+        .insert("/delete/nonempty".into());
+    fixture.remote.put("/delete/nonempty/child", b"child");
+    fixture.remote.put("/delete/tail", b"tail");
+    let listed = delete_listing(&pane).await;
+    let mut batch: DeleteBatch<Entry, ChangeTask> = DeleteBatch::new(vec![
+        by_name(&listed, "a").clone(),
+        by_name(&listed, "nonempty").clone(),
+        by_name(&listed, "tail").clone(),
+    ])
+    .unwrap();
+    drive_delete_batch(&pane, &mut batch, true).await;
+    assert_eq!(batch.receipts()[0], DeleteReceipt::Complete);
+    assert!(matches!(batch.receipts()[1], DeleteReceipt::Rejected(_)));
+    assert!(matches!(batch.receipts()[2], DeleteReceipt::NotSent(_)));
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [
+            (false, "/delete/a".into()),
+            (true, "/delete/nonempty".into())
+        ]
+    );
+    assert!(fixture.remote.attrs("/delete/a").is_err());
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/nonempty/child"],
+        b"child"
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/tail"],
+        b"tail"
+    );
+}
+
+#[tokio::test]
+async fn native_delete_batch_keeps_real_completion_when_original_display_becomes_stale() {
+    let (fixture, pane) = start(1).await;
+    fixture.remote.put("/delete/drop-reply", b"removed");
+    fixture.remote.put("/delete/tail", b"not sent");
+    let listed = delete_listing(&pane).await;
+    let mut batch: DeleteBatch<Entry, ChangeTask> = DeleteBatch::new(vec![
+        by_name(&listed, "drop-reply").clone(),
+        by_name(&listed, "tail").clone(),
+    ])
+    .unwrap();
+    assert!(batch.step(
+        true,
+        |task| task.state().into(),
+        |entry| pane.delete_remote("/delete", entry)
+    ));
+    fixture.remote.publish.wait().await;
+    assert!(batch.step(
+        false,
+        |task| task.state().into(),
+        |_| panic!("display changed")
+    ));
+    assert_eq!(batch.receipts()[0], DeleteReceipt::Accepted);
+    fixture.remote.publish.release();
+    drive_delete_batch(&pane, &mut batch, false).await;
+    assert_eq!(batch.receipts()[0], DeleteReceipt::Complete);
+    assert!(matches!(batch.receipts()[1], DeleteReceipt::NotSent(_)));
+    assert!(!batch.step(
+        true,
+        |task| task.state().into(),
+        |_| panic!("view restored must not resume batch")
+    ));
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/tail"],
+        b"not sent"
+    );
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [(false, "/delete/drop-reply".into())]
+    );
+}
+
+#[tokio::test]
+async fn native_delete_batch_keeps_real_unknown_on_disconnect_and_never_replays_tail() {
+    let (mut fixture, mut pane) = start(2).await;
+    fixture
+        .remote
+        .put("/delete/drop-reply", b"removed without receipt");
+    fixture.remote.put("/delete/tail", b"not sent");
+    let listed = delete_listing(&pane).await;
+    let mut batch: DeleteBatch<Entry, ChangeTask> = DeleteBatch::new(vec![
+        by_name(&listed, "drop-reply").clone(),
+        by_name(&listed, "tail").clone(),
+    ])
+    .unwrap();
+    assert!(batch.step(
+        true,
+        |task| task.state().into(),
+        |entry| pane.delete_remote("/delete", entry)
+    ));
+    fixture.remote.publish.wait().await;
+    assert_eq!(batch.receipts()[0], DeleteReceipt::Accepted);
+    // Same reducer used by the native UI when connection generation resets.
+    batch.stop_tail("connection generation changed");
+    assert!(pane.disconnect());
+    let grid = Viewport::new(45, 13);
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    drive_delete_batch(&pane, &mut batch, false).await;
+    assert_eq!(batch.receipts()[0], DeleteReceipt::Unknown);
+    assert!(matches!(batch.receipts()[1], DeleteReceipt::NotSent(_)));
+    assert!(batch.needs_acknowledgement());
+    fixture.remote.publish.release();
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, grid, |p| *p.status() == PaneStatus::Connected).await;
+    assert!(!batch.step(
+        true,
+        |task| task.state().into(),
+        |_| panic!("must not replay on reconnect")
+    ));
+    assert!(
+        !delete_listing(&pane)
+            .await
+            .entries
+            .iter()
+            .any(|entry| entry.name == "drop-reply")
+    );
+    assert_eq!(
+        fixture.remote.files.lock().unwrap()["/delete/tail"],
+        b"not sent"
+    );
+    assert_eq!(
+        *fixture.remote.delete_requests.lock().unwrap(),
+        [(false, "/delete/drop-reply".into())]
+    );
 }
 
 #[tokio::test]
