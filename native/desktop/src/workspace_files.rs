@@ -27,17 +27,20 @@ mod delete_prompt;
 mod external_copy;
 mod follow_policy;
 mod properties;
+mod transfer_policy;
 mod upload_selection;
 use comparison::ComparePrompt;
 use delete_prompt::{DeletePrompt, delete_path_label};
 use follow_policy::{FollowPolicy, FollowTarget};
 use properties::PropertiesPrompt;
+use transfer_policy::{Action, Direction, Lane, Phase, Row, next_action, prune_for_admission};
 use upload_selection::{SelectionKind, UploadSelection, classify_selection};
 
 use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document};
 
 const ROWS_PER_PAGE: usize = 200;
 const MAX_TRANSFER_ROWS: usize = 128;
+const DEFAULT_TRANSFER_CONCURRENCY: usize = 3;
 const UPLOAD_SELECTION_MAX: usize = 32;
 const CWD_STARTUP_UI_LIMIT: Duration = Duration::from_secs(10);
 const FOLLOW_MIN_INTERVAL: Duration = Duration::from_millis(300);
@@ -450,6 +453,19 @@ impl FileState {
     }
 }
 
+// All paths and owner/generation are captured when admitted by the Files
+// ticket. Dispatch never consults the current selection, listing or focus.
+struct TransferSpec {
+    local: PathBuf,
+    tree: bool,
+}
+
+enum TransferWork {
+    Waiting(TransferSpec),
+    Submitted(UploadTask),
+    Settled,
+}
+
 pub(crate) struct Transfer {
     pub(crate) owner: EntityId,
     generation: u64,
@@ -459,17 +475,110 @@ pub(crate) struct Transfer {
     tree_upload: bool,
     owner_name: String,
     local_name: String,
-    task: UploadTask,
+    work: TransferWork,
     state: UploadState,
 }
 
 impl Transfer {
     pub(crate) fn finished(&self) -> bool {
-        self.task.state().is_finished()
+        // Close guards must wait until poll_files consumes the terminal
+        // receipt; a raw finished task can still become an Unknown receipt.
+        matches!(self.work, TransferWork::Settled)
     }
+
+    pub(crate) fn needs_acknowledgement(&self) -> bool {
+        self.finished() && matches!(self.state, UploadState::Failed(_))
+    }
+
     pub(crate) fn cancel(&mut self) {
-        self.task.cancel();
+        match &self.work {
+            TransferWork::Waiting(_) => {
+                self.work = TransferWork::Settled;
+                self.state = UploadState::Cancelled;
+            }
+            TransferWork::Submitted(task) => task.cancel(),
+            TransferWork::Settled => {}
+        }
     }
+
+    fn row(&self) -> Row<EntityId> {
+        Row {
+            id: self.id,
+            lane: Lane {
+                owner: self.owner,
+                generation: self.generation,
+                direction: if self.download {
+                    Direction::Download
+                } else {
+                    Direction::Upload
+                },
+            },
+            // Only a polled receipt can be removed; a just-completed backend
+            // task still holds its slot until the Files refresh is observed.
+            phase: match &self.work {
+                TransferWork::Waiting(_) => Phase::Waiting,
+                TransferWork::Submitted(_) => Phase::Submitted,
+                TransferWork::Settled => match &self.state {
+                    UploadState::Complete => Phase::Complete,
+                    UploadState::Cancelled => Phase::Cancelled,
+                    _ => Phase::Failed,
+                },
+            },
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        submit: impl FnOnce(Lane<EntityId>, &str, TransferSpec) -> Option<Result<UploadTask, String>>,
+    ) {
+        let lane = self.row().lane;
+        let TransferWork::Waiting(_) = self.work else {
+            return;
+        };
+        let TransferWork::Waiting(spec) = std::mem::replace(&mut self.work, TransferWork::Settled)
+        else {
+            unreachable!()
+        };
+        match submit(lane, &self.directory, spec) {
+            Some(Ok(task)) => self.work = TransferWork::Submitted(task),
+            Some(Err(error)) => self.state = UploadState::Failed(error),
+            None => self.state = UploadState::Cancelled,
+        }
+    }
+
+    fn remove_allowed(&self) -> bool {
+        matches!(self.work, TransferWork::Settled)
+    }
+}
+
+// One path for real scheduling and deterministic tests. The submit adapter
+// must re-check the exact owner and generation and may reject a stale lane.
+fn drain_transfer_rows(
+    transfers: &mut [Transfer],
+    paused: bool,
+    current: impl Fn(Lane<EntityId>) -> bool,
+    mut submit: impl FnMut(Lane<EntityId>, &str, TransferSpec) -> Option<Result<UploadTask, String>>,
+) -> bool {
+    let mut changed = false;
+    loop {
+        let rows: Vec<_> = transfers.iter().map(Transfer::row).collect();
+        let Some(action) = next_action(&rows, paused, DEFAULT_TRANSFER_CONCURRENCY, &current)
+        else {
+            break;
+        };
+        let id = match action {
+            Action::CancelStale(id) | Action::Dispatch(id) => id,
+        };
+        let Some(row) = transfers.iter_mut().find(|row| row.id == id) else {
+            break;
+        };
+        match action {
+            Action::CancelStale(_) => row.cancel(),
+            Action::Dispatch(_) => row.dispatch(&mut submit),
+        }
+        changed = true;
+    }
+    changed
 }
 
 fn transfer_caption(state: &UploadState, download: bool) -> String {
@@ -581,7 +690,10 @@ impl Workspace {
             }
         }
         for transfer in &mut self.transfers {
-            let state = transfer.task.state();
+            let TransferWork::Submitted(task) = &transfer.work else {
+                continue;
+            };
+            let state = task.state();
             if state == transfer.state {
                 continue;
             }
@@ -598,9 +710,13 @@ impl Workspace {
             {
                 files.refresh_after.insert(transfer.directory.clone());
             }
+            if state.is_finished() {
+                transfer.work = TransferWork::Settled;
+            }
             transfer.state = state;
             changed = true;
         }
+        changed |= self.dispatch_transfers(&panes, cx);
         for pane in &panes {
             if let Some(files) = self.files.get_mut(&pane.entity_id())
                 && files.pending.is_none()
@@ -621,6 +737,48 @@ impl Workspace {
         if changed {
             cx.notify();
         }
+    }
+
+    // Called by the ordinary Workspace poll even when the Files pane is
+    // hidden. Pause is a dispatch gate, not a promise to stop accepted bytes.
+    fn dispatch_transfers(&mut self, panes: &[Entity<SshView>], cx: &Context<Self>) -> bool {
+        let paused = self.transfer_paused || !self.allows_open_connection();
+        let current = |lane: Lane<EntityId>| {
+            panes.iter().any(|pane| {
+                pane.entity_id() == lane.owner
+                    && pane.read(cx).file_generation() == Some(lane.generation)
+            })
+        };
+        drain_transfer_rows(
+            &mut self.transfers,
+            paused,
+            current,
+            |lane, remote, spec| {
+                let pane = panes.iter().find(|pane| {
+                    pane.entity_id() == lane.owner
+                        && pane.read(cx).file_generation() == Some(lane.generation)
+                })?;
+                let view = pane.read(cx);
+                Some(match (lane.direction, spec.tree) {
+                    (Direction::Download, true) => view.download_tree(remote, spec.local),
+                    (Direction::Download, false) => view.download_file(remote, spec.local),
+                    (Direction::Upload, true) => view.upload_tree(spec.local, remote),
+                    (Direction::Upload, false) => view.upload_file(spec.local, remote),
+                })
+            },
+        )
+    }
+
+    // Admission is atomic with respect to pruning; Failed includes uncertain
+    // outcomes and is never auto-evicted. Only explicit removal clears it.
+    fn admit_transfers(&mut self, count: usize) -> bool {
+        let rows: Vec<_> = self.transfers.iter().map(Transfer::row).collect();
+        let Some(prune) = prune_for_admission(&rows, count, MAX_TRANSFER_ROWS) else {
+            return false;
+        };
+        self.transfers
+            .retain(|transfer| !prune.contains(&transfer.id));
+        true
     }
 
     fn poll_terminal_directories(
@@ -1049,67 +1207,39 @@ impl Workspace {
             return;
         }
 
-        let Some(pane) = self.ticket_pane(ticket, window, cx) else {
-            return;
-        };
-        let owner_name = self.active_title().unwrap_or_default();
-        let active = self
-            .transfers
-            .iter()
-            .filter(|transfer| !transfer.finished())
-            .count();
-        if active + selection.items.len() > MAX_TRANSFER_ROWS {
-            self.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                Some("传输列表空位不足，整批未入队。".into());
+        if self.ticket_pane(ticket, window, cx).is_none() {
             return;
         }
-
-        let mut accepted = 0;
-        let mut first_error = selection.first_error;
+        let owner_name = self.active_title().unwrap_or_default();
+        if selection.items.is_empty() {
+            self.files.get_mut(&ticket.owner).unwrap().drop_notice = selection.first_error;
+            return;
+        }
+        if !self.admit_transfers(selection.items.len()) {
+            self.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                Some("传输列表空位不足（失败记录需手动移除），整批未入队。".into());
+            return;
+        }
+        let accepted = selection.items.len();
+        let first_error = selection.first_error;
         for item in selection.items {
-            // Identify a disposable row before submitting, but don't remove
-            // it until this specific admission succeeds.
-            let eviction = if self.transfers.len() >= MAX_TRANSFER_ROWS {
-                match self.transfers.iter().position(Transfer::finished) {
-                    Some(old) => Some(old),
-                    None => {
-                        first_error.get_or_insert_with(|| "传输列表已满。".into());
-                        break;
-                    }
-                }
-            } else {
-                None
-            };
-            let task = if item.tree {
-                pane.read(cx).upload_tree(item.path, directory)
-            } else {
-                pane.read(cx).upload_file(item.path, directory)
-            };
-            match task {
-                Ok(task) => {
-                    if let Some(old) = eviction {
-                        self.transfers.remove(old);
-                    }
-                    accepted += 1;
-                    let id = self.next_transfer;
-                    self.next_transfer += 1;
-                    self.transfers.push(Transfer {
-                        owner: ticket.owner,
-                        generation: ticket.generation,
-                        id,
-                        directory: directory.to_owned(),
-                        download: false,
-                        tree_upload: item.tree,
-                        owner_name: owner_name.clone(),
-                        local_name: item.name,
-                        task,
-                        state: UploadState::Queued,
-                    });
-                }
-                Err(error) => {
-                    first_error.get_or_insert_with(|| format!("{}：{error}", item.name));
-                }
-            }
+            let id = self.next_transfer;
+            self.next_transfer += 1;
+            self.transfers.push(Transfer {
+                owner: ticket.owner,
+                generation: ticket.generation,
+                id,
+                directory: directory.to_owned(),
+                download: false,
+                tree_upload: item.tree,
+                owner_name: owner_name.clone(),
+                local_name: item.name,
+                work: TransferWork::Waiting(TransferSpec {
+                    local: item.path,
+                    tree: item.tree,
+                }),
+                state: UploadState::Queued,
+            });
         }
         self.files.get_mut(&ticket.owner).unwrap().drop_notice = first_error.map(|error| {
             format!(
@@ -1514,9 +1644,9 @@ impl Workspace {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_transfer_path = false;
                     cx.notify();
-                    let Some(pane) = this.ticket_pane(ticket, window, cx) else {
+                    if this.ticket_pane(ticket, window, cx).is_none() {
                         return;
-                    };
+                    }
                     let local = match result {
                         Ok(Some(path)) => path,
                         Ok(None) => return,
@@ -1527,48 +1657,36 @@ impl Workspace {
                             return;
                         }
                     };
-                    if this.transfers.len() >= MAX_TRANSFER_ROWS {
-                        if let Some(old) = this.transfers.iter().position(Transfer::finished) {
-                            this.transfers.remove(old);
-                        } else {
-                            this.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                                Some("传输队列已满，请稍后再试。".into());
-                            cx.notify();
-                            return;
-                        }
+                    if !local.is_absolute() || local.file_name().is_none() {
+                        this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                            Some("请选择有效的本地绝对路径。".into());
+                        return;
                     }
-                    let view = pane.read(cx);
-                    let result = if tree {
-                        view.download_tree(&remote, local.clone())
-                    } else {
-                        view.download_file(&remote, local.clone())
-                    };
+                    if !this.admit_transfers(1) {
+                        this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                            Some("传输列表已满，请先移除失败记录。".into());
+                        return;
+                    }
                     let owner_name = this.active_title().unwrap_or_default();
-                    let files = this.files.get_mut(&ticket.owner).unwrap();
-                    files.drop_notice = None;
-                    match result {
-                        Ok(task) => {
-                            let id = this.next_transfer;
-                            this.next_transfer += 1;
-                            this.transfers.push(Transfer {
-                                owner: ticket.owner,
-                                generation: ticket.generation,
-                                id,
-                                directory: remote,
-                                download: true,
-                                tree_upload: false,
-                                owner_name,
-                                local_name: local
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned(),
-                                task,
-                                state: UploadState::Queued,
-                            });
-                        }
-                        Err(error) => files.drop_notice = Some(error),
-                    }
+                    this.files.get_mut(&ticket.owner).unwrap().drop_notice = None;
+                    let id = this.next_transfer;
+                    this.next_transfer += 1;
+                    this.transfers.push(Transfer {
+                        owner: ticket.owner,
+                        generation: ticket.generation,
+                        id,
+                        directory: remote,
+                        download: true,
+                        tree_upload: false,
+                        owner_name,
+                        local_name: local
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        work: TransferWork::Waiting(TransferSpec { local, tree }),
+                        state: UploadState::Queued,
+                    });
                     cx.notify();
                 });
             });
@@ -1678,9 +1796,9 @@ impl Workspace {
                 let _ = this.update(app, |this, cx| {
                     this.choosing_transfer_path = false;
                     cx.notify();
-                    let Some(pane) = this.ticket_pane(ticket, window, cx) else {
+                    if this.ticket_pane(ticket, window, cx).is_none() {
                         return;
-                    };
+                    }
                     if !this
                         .files
                         .get(&ticket.owner)
@@ -1698,50 +1816,37 @@ impl Workspace {
                             return;
                         }
                     };
-                    let active = this
-                        .transfers
-                        .iter()
-                        .filter(|transfer| !transfer.finished())
-                        .count();
-                    if active + entries.len() > MAX_TRANSFER_ROWS {
-                        this.files.get_mut(&ticket.owner).unwrap().drop_notice =
-                            Some("传输列表空位不足，整批未入队。".into());
-                        return;
-                    }
-                    let tasks = match pane.read(cx).download_batch(&directory, &entries, &parent) {
-                        Ok(tasks) => tasks,
+                    let paths = match session_core::sftp::batch_download_paths(
+                        &directory, &entries, &parent,
+                    ) {
+                        Ok(paths) => paths,
                         Err(error) => {
                             this.files.get_mut(&ticket.owner).unwrap().drop_notice = Some(error);
                             return;
                         }
                     };
-                    let mut discard =
-                        (this.transfers.len() + tasks.len()).saturating_sub(MAX_TRANSFER_ROWS);
-                    this.transfers.retain(|transfer| {
-                        if discard > 0 && transfer.finished() {
-                            discard -= 1;
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    if !this.admit_transfers(paths.len()) {
+                        this.files.get_mut(&ticket.owner).unwrap().drop_notice =
+                            Some("传输列表空位不足（失败记录需手动移除），整批未入队。".into());
+                        return;
+                    }
                     let owner_name = this.active_title().unwrap_or_default();
                     let files = this.files.get_mut(&ticket.owner).unwrap();
                     files.batch = None;
                     files.drop_notice = None;
-                    for (entry, task) in entries.into_iter().zip(tasks) {
+                    for (entry, (remote, local)) in entries.into_iter().zip(paths) {
                         let id = this.next_transfer;
                         this.next_transfer += 1;
                         this.transfers.push(Transfer {
                             owner: ticket.owner,
                             generation: ticket.generation,
                             id,
-                            directory: entry.path,
+                            directory: remote,
                             download: true,
                             tree_upload: false,
                             owner_name: owner_name.clone(),
                             local_name: entry.name,
-                            task,
+                            work: TransferWork::Waiting(TransferSpec { local, tree: false }),
                             state: UploadState::Queued,
                         });
                     }
@@ -2044,7 +2149,32 @@ impl Workspace {
             .flex_none()
             .border_t_1()
             .border_color(cx.theme().border)
-            .child(div().px_1().text_xs().child("传输队列（全部会话）"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_1()
+                    .child(div().text_xs().child(if self.transfer_paused {
+                        "传输队列（已暂停启动新任务）"
+                    } else {
+                        "传输队列（全部会话）"
+                    }))
+                    .child(
+                        Button::new("native-transfer-pause")
+                            .label(if self.transfer_paused {
+                                "继续队列"
+                            } else {
+                                "暂停队列"
+                            })
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.transfer_paused = !this.transfer_paused;
+                                cx.notify();
+                            })),
+                    ),
+            )
             .children(self.transfers.iter().rev().map(|transfer| {
                 let id = transfer.id;
                 let (from, to) = if transfer.download {
@@ -2063,11 +2193,15 @@ impl Workspace {
                             .flex_1()
                             .min_w(px(0.))
                             .child(div().text_xs().truncate().child(description))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .child(transfer_caption(&transfer.state, transfer.download)),
-                            ),
+                            .child(div().text_xs().child(
+                                if matches!(transfer.work, TransferWork::Waiting(_))
+                                    && self.transfer_paused
+                                {
+                                    "等待（已暂停）".into()
+                                } else {
+                                    transfer_caption(&transfer.state, transfer.download)
+                                },
+                            )),
                     )
                     .when(
                         matches!(
@@ -2096,6 +2230,20 @@ impl Workspace {
                             )
                         },
                     )
+                    .when(transfer.remove_allowed(), |row| {
+                        row.child(
+                            Button::new(("native-remove-transfer", id))
+                                .label("移除记录")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.transfers.retain(|transfer| {
+                                        transfer.id != id || !transfer.remove_allowed()
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    })
             }))
             .into_any_element()
     }
@@ -2463,6 +2611,92 @@ mod tests {
         EditorLocationTicket, EntityId, Entry, Listing, UploadState, apply_cwd_listing, page_count,
         remote_parent, shell_path, transfer_caption, upload_target,
     };
+
+    fn queue_test_row(id: usize, owner: u64, generation: u64, download: bool) -> super::Transfer {
+        super::Transfer {
+            owner: EntityId::from(owner),
+            generation,
+            id,
+            directory: format!("/accepted/{id}"),
+            download,
+            tree_upload: !download,
+            owner_name: format!("owner-{owner}"),
+            local_name: format!("local-{id}"),
+            work: super::TransferWork::Waiting(super::TransferSpec {
+                local: std::path::PathBuf::from(format!("local-{id}")),
+                tree: !download,
+            }),
+            state: UploadState::Queued,
+        }
+    }
+
+    #[test]
+    fn queue_dispatches_only_captured_targets_once_after_resume() {
+        use super::{Direction, Phase, drain_transfer_rows};
+        let a = EntityId::from(11);
+        let b = EntityId::from(12);
+        let mut rows = vec![
+            queue_test_row(1, 11, 3, false),
+            queue_test_row(2, 11, 2, false), // obsolete generation
+            queue_test_row(3, 12, 8, true),
+            queue_test_row(4, 12, 8, true), // cancelled before dispatch
+        ];
+        rows[3].cancel();
+        assert!(rows[3].finished());
+        let current = |lane: super::Lane<EntityId>| {
+            (lane.owner == a && lane.generation == 3) || (lane.owner == b && lane.generation == 8)
+        };
+        let mut calls = Vec::new();
+        let mut submit = |lane, remote: &str, spec: super::TransferSpec| {
+            calls.push((lane, remote.to_owned(), spec.local, spec.tree));
+            Some(Err("fixture rejected request".into()))
+        };
+        assert!(drain_transfer_rows(&mut rows, true, current, &mut submit));
+        assert_eq!(rows[1].row().phase, Phase::Cancelled);
+        assert!(!rows[0].finished());
+        assert!(!rows[0].remove_allowed());
+        assert!(!drain_transfer_rows(&mut rows, true, current, &mut submit));
+        assert!(drain_transfer_rows(&mut rows, false, current, &mut submit));
+        assert!(!drain_transfer_rows(&mut rows, false, current, &mut submit));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0.owner, a);
+        assert_eq!(calls[0].0.direction, Direction::Upload);
+        assert_eq!(calls[0].1, "/accepted/1");
+        assert_eq!(calls[0].2, std::path::PathBuf::from("local-1"));
+        assert!(calls[0].3);
+        assert_eq!(calls[1].0.owner, b);
+        assert_eq!(calls[1].0.direction, Direction::Download);
+        assert_eq!(calls[1].1, "/accepted/3");
+        assert_eq!(rows[0].row().phase, Phase::Failed);
+        assert!(rows[0].remove_allowed());
+        assert!(rows[0].needs_acknowledgement());
+        assert_eq!(rows[2].row().phase, Phase::Failed);
+        assert_eq!(rows[3].row().phase, Phase::Cancelled);
+        assert!(!rows[3].needs_acknowledgement());
+    }
+
+    #[test]
+    fn queue_rechecks_recipient_at_submission_without_retargeting() {
+        let mut rows = vec![queue_test_row(5, 11, 3, false)];
+        let mut attempts = 0;
+        assert!(super::drain_transfer_rows(
+            &mut rows,
+            false,
+            |_| true,
+            |_, _, _| {
+                attempts += 1;
+                None // exact owner/generation no longer available in adapter
+            }
+        ));
+        assert_eq!(attempts, 1);
+        assert_eq!(rows[0].row().phase, super::Phase::Cancelled);
+        assert!(!super::drain_transfer_rows(
+            &mut rows,
+            false,
+            |_| true,
+            |_, _, _| { panic!("cancelled row must never dispatch again") }
+        ));
+    }
 
     #[test]
     fn equivalent_cwd_leaves_listing_and_all_ticket_components_unchanged() {

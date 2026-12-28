@@ -595,7 +595,8 @@ impl Client {
     }
 }
 
-fn batch_download_paths(
+/// Validate the complete selected batch without starting any network task.
+pub fn batch_download_paths(
     directory: &str,
     entries: &[Entry],
     local_parent: &Path,

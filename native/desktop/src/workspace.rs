@@ -39,6 +39,7 @@ pub(crate) struct Workspace {
     pub(crate) show_files: bool,
     pub(crate) files: HashMap<EntityId, FileState>,
     pub(crate) transfers: Vec<Transfer>,
+    pub(crate) transfer_paused: bool,
     pub(crate) next_transfer: usize,
     pub(crate) choosing_transfer_path: bool,
     #[cfg(windows)]
@@ -74,6 +75,7 @@ enum CloseBlock {
     ExternalCopy,
     RemotePending,
     RemoteUnknown,
+    TransferReceipt,
 }
 
 // Count is part of the layout snapshot: 4→3 keeps the view entity.
@@ -163,6 +165,7 @@ impl Workspace {
             show_files: false,
             files: HashMap::new(),
             transfers: Vec::new(),
+            transfer_paused: false,
             next_transfer: 0,
             choosing_transfer_path: false,
             #[cfg(windows)]
@@ -815,7 +818,7 @@ impl Workspace {
             && self
                 .transfers
                 .iter()
-                .any(|t| owners.contains(&t.owner) && !t.finished());
+                .any(|t| (target == Close::Window || owners.contains(&t.owner)) && !t.finished());
         let mut blocked = saving.then_some(CloseBlock::EditorSave);
         #[cfg(windows)]
         if target == Close::Window && self.external_copy_busy {
@@ -832,6 +835,14 @@ impl Workspace {
                     None => {}
                 }
             }
+        }
+        // Pane/tab closure preserves the workspace-wide queue. Window closure
+        // would discard even retired-pane receipts, so require explicit review.
+        if blocked.is_none()
+            && target == Close::Window
+            && self.transfers.iter().any(Transfer::needs_acknowledgement)
+        {
+            blocked = Some(CloseBlock::TransferReceipt);
         }
         (blocked, dirty, uploads)
     }
@@ -898,7 +909,7 @@ impl Workspace {
         for transfer in self
             .transfers
             .iter_mut()
-            .filter(|transfer| owners.contains(&transfer.owner))
+            .filter(|transfer| target == Close::Window || owners.contains(&transfer.owner))
         {
             transfer.cancel();
         }
@@ -908,47 +919,48 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(100)).await;
-                let done =
-                    this.update_in(cx, |this, window, cx| {
-                        if this.closing != Some(target) || this.close_epoch != epoch {
-                            return true;
-                        }
-                        if this.close_state(target, cx).0.is_some() {
-                            this.closing = None;
-                            this.closing_wait = false;
-                            this.close_notice = Some(target);
-                            cx.notify();
-                            return true;
-                        }
-                        if this.transfers.iter().any(|transfer| {
-                            owners.contains(&transfer.owner) && !transfer.finished()
-                        }) {
-                            return false;
-                        }
-                        this.closing_wait = false;
-                        // 输入法结束等迟到修改仍需用户确认，不能默默丢弃。
-                        if drafts.iter().any(|(editor, acknowledged)| {
-                            editor.read(cx).buffer(cx) != *acknowledged
-                        }) {
-                            cx.notify();
-                            return true;
-                        }
+                let done = this.update_in(cx, |this, window, cx| {
+                    if this.closing != Some(target) || this.close_epoch != epoch {
+                        return true;
+                    }
+                    if this.close_state(target, cx).0.is_some() {
                         this.closing = None;
-                        match target {
-                            Close::Tab(id) => this.close_tab(id, window, cx),
-                            Close::Pane(target) => {
-                                let restore = confirm_focus.as_ref().is_some_and(|original| {
-                                    window
-                                        .focused(cx)
-                                        .is_none_or(|current| current == *original)
-                                });
-                                this.close_pane(target, restore, window, cx)
-                            }
-                            Close::Window => window.remove_window(),
-                            Close::Editor(_) => unreachable!(),
+                        this.closing_wait = false;
+                        this.close_notice = Some(target);
+                        cx.notify();
+                        return true;
+                    }
+                    if this.transfers.iter().any(|transfer| {
+                        (target == Close::Window || owners.contains(&transfer.owner))
+                            && !transfer.finished()
+                    }) {
+                        return false;
+                    }
+                    this.closing_wait = false;
+                    // 输入法结束等迟到修改仍需用户确认，不能默默丢弃。
+                    if drafts
+                        .iter()
+                        .any(|(editor, acknowledged)| editor.read(cx).buffer(cx) != *acknowledged)
+                    {
+                        cx.notify();
+                        return true;
+                    }
+                    this.closing = None;
+                    match target {
+                        Close::Tab(id) => this.close_tab(id, window, cx),
+                        Close::Pane(target) => {
+                            let restore = confirm_focus.as_ref().is_some_and(|original| {
+                                window
+                                    .focused(cx)
+                                    .is_none_or(|current| current == *original)
+                            });
+                            this.close_pane(target, restore, window, cx)
                         }
-                        true
-                    });
+                        Close::Window => window.remove_window(),
+                        Close::Editor(_) => unreachable!(),
+                    }
+                    true
+                });
                 if done.unwrap_or(true) {
                     break;
                 }
@@ -1358,6 +1370,9 @@ impl Render for Workspace {
                     CloseBlock::RemoteUnknown => {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
                     }
+                    CloseBlock::TransferReceipt => {
+                        "有失败或结果未确认的传输。请核对并移除相应记录后再关闭窗口。"
+                    }
                 };
                 div()
                     .flex()
@@ -1366,6 +1381,30 @@ impl Render for Workspace {
                     .px_2()
                     .py_1()
                     .child(message)
+                    .when(reason == CloseBlock::TransferReceipt, |row| {
+                        row.child(
+                            Button::new("close-view-transfer-receipts")
+                                .label("查看全部传输记录")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.close_epoch != close_epoch
+                                        || this.close_notice != Some(target)
+                                        || this.close_state(target, cx).0
+                                            != Some(CloseBlock::TransferReceipt)
+                                    {
+                                        return;
+                                    }
+                                    this.serial = None;
+                                    #[cfg(windows)]
+                                    {
+                                        this.wsl = None;
+                                    }
+                                    this.show_files = true;
+                                    this.files_context += 1;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(reason == CloseBlock::RemoteUnknown, |row| {
                         row.child(
                             Button::new("close-acknowledge-remote-change")
