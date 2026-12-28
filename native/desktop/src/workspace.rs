@@ -463,14 +463,44 @@ impl Workspace {
                 .is_some_and(|pane| pane.entity_id() == owner)
             && let Some(editor) = self.documents.get(&owner)
         {
-            self.shown_editor = Some(owner);
-            editor.update(cx, |editor, cx| editor.focus(window, cx));
+            if self.shown_editor != Some(owner) {
+                self.files_context += 1;
+                self.shown_editor = Some(owner);
+            }
+            let presentation = self.files_context;
+            editor.update(cx, |editor, cx| editor.present(presentation, window, cx));
             cx.notify();
         }
     }
 
+    /// Reload/discard must be bound to the active, visible document presentation.
+    /// The context advances on hide/show, tab and pane changes, and close intent.
+    pub(crate) fn editor_presentation(&self, owner: EntityId) -> Option<u64> {
+        (self.closing.is_none()
+            && self.shown_editor == Some(owner)
+            && self
+                .active_pane()
+                .is_some_and(|pane| pane.entity_id() == owner))
+        .then_some(self.files_context)
+    }
+
+    /// UI events can arrive before the next polling tick. Require the exact
+    /// currently displayed document entity when accepting a destructive draft
+    /// confirmation, even if an old entity is still held by GPUI.
+    pub(crate) fn editor_presentation_for_document(
+        &self,
+        owner: EntityId,
+        document: EntityId,
+    ) -> Option<u64> {
+        (self.documents.get(&owner)?.entity_id() == document)
+            .then(|| self.editor_presentation(owner))
+            .flatten()
+    }
+
     fn hide_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shown_editor = None;
+        if self.shown_editor.take().is_some() {
+            self.files_context += 1;
+        }
         if let Some(pane) = self.active_pane() {
             pane.read(cx).focus_handle().focus(window, cx);
         }
@@ -1227,6 +1257,7 @@ impl Render for Workspace {
                         .child("正在收尾操作，编辑器暂时锁定。")
                         .into_any_element();
                 }
+                let location = self.capture_editor_location(owner, cx);
                 div()
                     .size_full()
                     .flex()
@@ -1237,6 +1268,18 @@ impl Render for Workspace {
                             .gap_2()
                             .p_1()
                             .items_center()
+                            .child(
+                                Button::new("editor-locate-folder")
+                                    .small()
+                                    .ghost()
+                                    .label("定位所在目录")
+                                    .disabled(location.is_none())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(target) = &location {
+                                            this.locate_editor_folder(target, window, cx);
+                                        }
+                                    })),
+                            )
                             .child(
                                 Button::new("editor-hide")
                                     .small()

@@ -76,6 +76,15 @@ struct FileTicket {
     revision: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EditorLocationTicket {
+    owner: EntityId,
+    document: EntityId,
+    presentation: u64,
+    generation: u64,
+    path: String,
+}
+
 struct BatchSelection {
     ticket: FileTicket,
     paths: HashSet<String>,
@@ -749,6 +758,7 @@ impl Workspace {
                     match result.and_then(|text| {
                         Document::open(
                             &pane,
+                            cx.entity().downgrade(),
                             pending.ticket.generation,
                             pending.path,
                             text,
@@ -779,13 +789,67 @@ impl Workspace {
         }
 
         for (&owner, editor) in &self.documents {
-            let path = editor.update(cx, |editor, cx| editor.poll(window, cx));
+            let presentation = self.editor_presentation(owner);
+            let path = editor.update(cx, |editor, cx| editor.poll(presentation, window, cx));
             if let Some(path) = path
                 && let Some(files) = self.files.get_mut(&owner)
                 && files.generation == Some(editor.read(cx).generation())
             {
                 files.refresh_after.insert(remote_parent(&path).to_owned());
             }
+        }
+    }
+
+    pub(crate) fn capture_editor_location(
+        &self,
+        owner: EntityId,
+        cx: &App,
+    ) -> Option<EditorLocationTicket> {
+        let presentation = self.editor_presentation(owner)?;
+        let document = self.documents.get(&owner)?;
+        let current = document.read(cx);
+        let generation = current.generation();
+        let pane = self.active_pane()?;
+        if pane.read(cx).file_generation() != Some(generation)
+            || self.files.get(&owner)?.generation != Some(generation)
+        {
+            return None;
+        }
+        Some(EditorLocationTicket {
+            owner,
+            document: document.entity_id(),
+            presentation,
+            generation,
+            path: current.path().to_owned(),
+        })
+    }
+
+    /// Opens Files at the displayed document's parent, retaining the editor
+    /// and its unsaved buffer. Never uses a shell command or a new connection.
+    pub(crate) fn locate_editor_folder(
+        &mut self,
+        target: &EditorLocationTicket,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capture_editor_location(target.owner, cx).as_ref() != Some(target)
+            || self.panes().iter().any(|other| {
+                other.entity_id() != target.owner
+                    && other.read(cx).focus_handle().is_focused(window)
+            })
+        {
+            return;
+        }
+        if !self.show_files {
+            self.show_files = true;
+            self.files_context += 1;
+        }
+        if let Some(ticket) = self
+            .files
+            .get(&target.owner)
+            .and_then(|files| files.ticket(target.owner, self.files_context))
+        {
+            self.navigate(ticket, remote_parent(&target.path), window, cx);
         }
     }
 
@@ -2357,8 +2421,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        Entry, Listing, UploadState, apply_cwd_listing, page_count, remote_parent, shell_path,
-        transfer_caption, upload_target,
+        EditorLocationTicket, EntityId, Entry, Listing, UploadState, apply_cwd_listing, page_count,
+        remote_parent, shell_path, transfer_caption, upload_target,
     };
 
     #[test]
@@ -2466,6 +2530,53 @@ mod tests {
         assert_eq!(page_count(0), 1);
         assert_eq!(page_count(200), 1);
         assert_eq!(page_count(201), 2);
+    }
+
+    #[test]
+    fn editor_location_identity_distinguishes_same_path_reopen_and_save_as() {
+        let ticket = EditorLocationTicket {
+            owner: EntityId::from(1_u64),
+            document: EntityId::from(2_u64),
+            presentation: 3,
+            generation: 4,
+            path: "/mnt/localhome/u/x".into(),
+        };
+        assert_eq!(remote_parent(&ticket.path), "/mnt/localhome/u");
+        assert_ne!(
+            ticket,
+            EditorLocationTicket {
+                document: EntityId::from(9_u64),
+                ..ticket.clone()
+            }
+        );
+        assert_ne!(
+            ticket,
+            EditorLocationTicket {
+                presentation: 5,
+                ..ticket.clone()
+            }
+        );
+        assert_ne!(
+            ticket,
+            EditorLocationTicket {
+                generation: 5,
+                ..ticket.clone()
+            }
+        );
+        assert_ne!(
+            ticket,
+            EditorLocationTicket {
+                path: "/mnt/localhome/u/y".into(),
+                ..ticket.clone()
+            }
+        );
+        assert_ne!(
+            ticket,
+            EditorLocationTicket {
+                owner: EntityId::from(7_u64),
+                ..ticket.clone()
+            }
+        );
     }
 
     #[test]

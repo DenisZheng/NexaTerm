@@ -3,7 +3,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState, Rope},
     },
     prelude::FluentBuilder,
     *,
@@ -12,7 +12,7 @@ use session_core::sftp::{
     TEXT_MAX_BYTES, TextBaseline, TextSnapshot, TextTask, UploadState, UploadTask,
 };
 
-use crate::ssh_view::SshView;
+use crate::{ssh_view::SshView, workspace::Workspace};
 
 #[derive(Clone, Copy)]
 struct Format {
@@ -127,6 +127,66 @@ fn matching_baseline(expected: &str, observed: Option<TextSnapshot>) -> Option<T
         .and_then(|snapshot| snapshot.baseline)
 }
 
+/// A destructive *local* draft action is bound to the displayed document,
+/// its transport generation, and the exact editor revision (not only text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftAction {
+    Reload,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftBinding {
+    owner: EntityId,
+    generation: u64,
+    observed_generation: Option<u64>,
+    path: String,
+    presentation: u64,
+    revision: u64,
+}
+
+struct DraftTicket {
+    nonce: u64,
+    binding: DraftBinding,
+    text: Rope,
+}
+
+impl DraftTicket {
+    fn matches(&self, nonce: u64, binding: Option<&DraftBinding>, text: &Rope) -> bool {
+        self.nonce == nonce && binding == Some(&self.binding) && self.text == *text
+    }
+}
+
+struct DraftConfirmation {
+    action: DraftAction,
+    ticket: DraftTicket,
+}
+
+struct Reload {
+    ticket: DraftTicket,
+    work: TextTask,
+}
+
+/// Both the new editable text and the matching remote baseline are prepared
+/// before replacing any part of the old document. An invalid snapshot leaves
+/// every part of the old draft, format and baseline unchanged.
+struct Reloaded {
+    format: Format,
+    saved: String,
+    baseline: Option<TextBaseline>,
+}
+
+impl Reloaded {
+    fn decode(snapshot: TextSnapshot) -> Result<Self, String> {
+        let (format, saved) = Format::decode(snapshot.text).map_err(str::to_owned)?;
+        Ok(Self {
+            format,
+            saved,
+            baseline: snapshot.baseline,
+        })
+    }
+}
+
 struct Comparison {
     remote: Entity<EditorState>,
     draft: Entity<EditorState>,
@@ -149,6 +209,7 @@ fn first_difference(remote: &str, draft: &str) -> Option<usize> {
 
 pub(crate) struct Document {
     owner: WeakEntity<SshView>,
+    workspace: WeakEntity<Workspace>,
     version: FileVersion,
     format: Format,
     editor: Entity<EditorState>,
@@ -160,6 +221,11 @@ pub(crate) struct Document {
     saving: Option<Save>,
     compare_read: Option<(String, TextTask)>,
     compared: Option<Comparison>,
+    presentation: Option<u64>,
+    draft_revision: u64,
+    draft_nonce: u64,
+    draft_confirmation: Option<DraftConfirmation>,
+    reloading: Option<Reload>,
     notice: String,
     _changes: Subscription,
 }
@@ -167,6 +233,7 @@ pub(crate) struct Document {
 impl Document {
     pub(crate) fn open(
         owner: &Entity<SshView>,
+        workspace: WeakEntity<Workspace>,
         generation: u64,
         path: String,
         snapshot: TextSnapshot,
@@ -176,13 +243,10 @@ impl Document {
         let (format, saved) = Format::decode(snapshot.text)?;
         Ok(cx.new(|cx| {
             let editor = cx.new(|cx| EditorState::new(window, cx).default_value(saved.as_str()));
-            let changes = cx.subscribe(&editor, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            });
+            let changes = cx.subscribe(&editor, Self::on_editor_change);
             Self {
                 owner: owner.downgrade(),
+                workspace,
                 version: FileVersion {
                     generation,
                     path,
@@ -198,6 +262,11 @@ impl Document {
                 saving: None,
                 compare_read: None,
                 compared: None,
+                presentation: None,
+                draft_revision: 0,
+                draft_nonce: 0,
+                draft_confirmation: None,
+                reloading: None,
                 notice: String::new(),
                 _changes: changes,
             }
@@ -253,6 +322,282 @@ impl Document {
             && self.recheck.is_none()
             && self.compare_read.is_none()
             && self.compared.is_none()
+            && self.draft_confirmation.is_none()
+            && self.reloading.is_none()
+    }
+
+    /// A repeat display of the same context merely restores focus. Changing
+    /// the context or hiding the document retires outstanding confirmation and
+    /// read results; an old request cannot survive a hide/show or A→B→A.
+    pub(crate) fn present(
+        &mut self,
+        presentation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_presentation(Some(presentation), cx);
+        self.focus(window, cx);
+    }
+
+    fn set_presentation(&mut self, current: Option<u64>, cx: &mut Context<Self>) {
+        if self.presentation != current {
+            self.presentation = current;
+            self.invalidate_draft_action("编辑器显示目标已变化，草稿仍保留。", cx);
+        }
+    }
+
+    fn invalidate_draft_action(&mut self, message: &str, cx: &mut Context<Self>) {
+        // Always retire a captured nonce, even if its request was just taken
+        // out of the current slot.
+        self.draft_nonce += 1;
+        let interrupted =
+            self.draft_confirmation.take().is_some() | self.reloading.take().is_some();
+        if interrupted {
+            self.notice = message.to_owned();
+            cx.notify();
+        }
+    }
+
+    fn binding(&self, cx: &App) -> Option<DraftBinding> {
+        let owner = self.owner.upgrade()?;
+        Some(DraftBinding {
+            owner: owner.entity_id(),
+            generation: self.version.generation,
+            observed_generation: owner.read(cx).file_generation(),
+            path: self.version.path.clone(),
+            presentation: self.presentation?,
+            revision: self.draft_revision,
+        })
+    }
+
+    fn ticket_is_current(&self, ticket: &DraftTicket, cx: &App) -> bool {
+        ticket.matches(
+            self.draft_nonce,
+            self.binding(cx).as_ref(),
+            self.editor.read(cx).text(),
+        )
+    }
+
+    fn on_editor_change(
+        &mut self,
+        source: Entity<EditorState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if source.entity_id() == self.editor.entity_id() && matches!(event, InputEvent::Change) {
+            // Every committed edit counts, including undo or a change
+            // returning to the previous text (text-only ABA).
+            self.draft_revision += 1;
+            self.cancel_stale_draft_action(cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel_stale_draft_action(&mut self, cx: &mut Context<Self>) {
+        if self
+            .draft_confirmation
+            .as_ref()
+            .is_some_and(|pending| !self.ticket_is_current(&pending.ticket, cx))
+            || self
+                .reloading
+                .as_ref()
+                .is_some_and(|pending| !self.ticket_is_current(&pending.ticket, cx))
+        {
+            self.invalidate_draft_action("草稿或连接已变化，旧操作已失效；请重新确认。", cx);
+        }
+    }
+
+    fn composing(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.editor.update(cx, |state, cx| {
+            EntityInputHandler::marked_text_range(state, window, cx).is_some()
+        })
+    }
+
+    /// Direct UI callbacks are not dispatched by Workspace's polling update.
+    /// Read the live workspace authority here, rather than waiting for the
+    /// next poll to synchronize a hide, close or tab/pane switch.
+    fn authority_is_current(&self, cx: &Context<Self>) -> bool {
+        let Some(presentation) = self.presentation else {
+            return false;
+        };
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        self.workspace.upgrade().is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .editor_presentation_for_document(owner.entity_id(), cx.entity_id())
+                == Some(presentation)
+        })
+    }
+
+    fn begin_draft_action(
+        &mut self,
+        action: DraftAction,
+        captured_presentation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if captured_presentation.is_none()
+            || captured_presentation != self.presentation
+            || !self.authority_is_current(cx)
+            || !self.idle()
+            || (action == DraftAction::Reload && self.current_owner(cx).is_none())
+            || (action == DraftAction::Discard && !self.dirty(cx))
+        {
+            return;
+        }
+        if self.composing(window, cx) {
+            self.notice = "请先结束输入法组合，草稿未改变。".into();
+            cx.notify();
+            return;
+        }
+        // Do not require the user to shorten a too-large draft just to
+        // discard it. The ticket retains a shared Rope rather than an
+        // unbounded String; remote reads and writes remain bounded.
+        let Some(binding) = self.binding(cx) else {
+            return;
+        };
+        self.draft_nonce += 1;
+        let ticket = DraftTicket {
+            nonce: self.draft_nonce,
+            binding,
+            // Shared Rope clone avoids materializing the draft. Exact
+            // equality also covers an uncommitted preedit or a queued Change
+            // notification not yet delivered.
+            text: self.editor.read(cx).text().clone(),
+        };
+        if self.dirty(cx) {
+            self.draft_confirmation = Some(DraftConfirmation { action, ticket });
+            self.notice.clear();
+            cx.notify();
+        } else {
+            self.run_draft_action(action, ticket, window, cx);
+        }
+    }
+
+    fn confirm_draft_action(&mut self, nonce: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.authority_is_current(cx)
+            || self
+                .draft_confirmation
+                .as_ref()
+                .is_none_or(|pending| pending.ticket.nonce != nonce)
+        {
+            return;
+        }
+        let pending = self.draft_confirmation.take().unwrap();
+        self.run_draft_action(pending.action, pending.ticket, window, cx);
+    }
+
+    fn cancel_draft_action(&mut self, nonce: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.authority_is_current(cx) {
+            return;
+        }
+        if self
+            .draft_confirmation
+            .as_ref()
+            .is_some_and(|pending| pending.ticket.nonce == nonce)
+            || self
+                .reloading
+                .as_ref()
+                .is_some_and(|pending| pending.ticket.nonce == nonce)
+        {
+            self.invalidate_draft_action("操作已取消，草稿仍保留。", cx);
+            if self.focus.contains_focused(window, cx) {
+                self.focus(window, cx);
+            }
+        }
+    }
+
+    fn run_draft_action(
+        &mut self,
+        action: DraftAction,
+        ticket: DraftTicket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.authority_is_current(cx)
+            || !self.ticket_is_current(&ticket, cx)
+            || !self.idle()
+            || self.composing(window, cx)
+        {
+            self.notice = "草稿、连接或输入法状态已变化，未执行旧操作；请重新确认。".into();
+            cx.notify();
+            return;
+        }
+        match action {
+            DraftAction::Discard => {
+                // Deliberately local: do not perform an SFTP request, change
+                // the remote baseline, or make an unavailable baseline valid.
+                let saved = self.version.saved.clone();
+                self.install_draft(saved, window, cx);
+                self.notice = "已丢弃本地修改，恢复上次保存的内容；未访问远端。".into();
+            }
+            DraftAction::Reload => {
+                let Some(owner) = self.current_owner(cx) else {
+                    self.notice = "原连接已结束，未读取远端；草稿仍保留。".into();
+                    cx.notify();
+                    return;
+                };
+                match owner.read(cx).read_text(&ticket.binding.path) {
+                    Ok(work) => {
+                        self.reloading = Some(Reload { ticket, work });
+                        self.notice = "正在重新读取远端版本；此时可继续编辑。".into();
+                    }
+                    Err(error) => self.notice = format!("{error} 草稿仍保留。"),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn install_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Successful replacement retires the prior editor entity (and any
+        // late native input addressed to it). A new editor has a clean undo
+        // stack, no stale composition, and a freshly bound Change observer.
+        let should_focus = self.focus.contains_focused(window, cx);
+        let editor = cx.new(|cx| EditorState::new(window, cx).default_value(text));
+        self._changes = cx.subscribe(&editor, Self::on_editor_change);
+        self.editor = editor;
+        self.draft_revision += 1;
+        if should_focus {
+            self.focus(window, cx);
+        }
+    }
+
+    fn poll_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_stale_draft_action(cx);
+        let Some(result) = self
+            .reloading
+            .as_mut()
+            .and_then(|pending| pending.work.poll_snapshot())
+        else {
+            return;
+        };
+        let pending = self.reloading.take().unwrap();
+        if !self.ticket_is_current(&pending.ticket, cx)
+            || self.current_owner(cx).is_none()
+            || self.composing(window, cx)
+        {
+            self.notice = "草稿、连接或输入法状态已变化，未应用重新加载结果。".into();
+            cx.notify();
+            return;
+        }
+        match result.and_then(Reloaded::decode) {
+            Ok(reloaded) => {
+                self.format = reloaded.format;
+                self.version.saved = reloaded.saved.clone();
+                self.baseline = reloaded.baseline;
+                self.install_draft(reloaded.saved, window, cx);
+                self.notice = if self.baseline.is_some() {
+                    "已重新加载远端版本。".into()
+                } else {
+                    "已重新加载远端文本，但远端基线不可用，只能另存为。".into()
+                };
+            }
+            Err(error) => self.notice = format!("{error} 原草稿仍保留。"),
+        }
+        cx.notify();
     }
 
     fn prepare_replace(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -311,6 +656,8 @@ impl Document {
             || self.recheck.is_some()
             || self.compare_read.is_some()
             || self.compared.is_some()
+            || self.draft_confirmation.is_some()
+            || self.reloading.is_some()
         {
             return;
         }
@@ -397,7 +744,14 @@ impl Document {
     }
 
     /// 返回已确认写入的路径供原 pane 刷新列表；失败不确认草稿。
-    pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+    pub(crate) fn poll(
+        &mut self,
+        presentation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.set_presentation(presentation, cx);
+        self.poll_reload(window, cx);
         let current = self
             .owner
             .upgrade()
@@ -598,6 +952,7 @@ impl Render for Document {
         let editor = self.editor.clone();
         let replace_editor = editor.clone();
         let busy = !self.idle();
+        let presentation = self.presentation;
         let cancellable = self.saving.as_ref().is_some_and(|save| {
             matches!(
                 save.observed,
@@ -650,6 +1005,26 @@ impl Render for Document {
                         )
                     })
                     .child(
+                        Button::new("editor-reload")
+                            .small()
+                            .ghost()
+                            .label("重新加载远端…")
+                            .disabled(!connected || busy || presentation.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.begin_draft_action(DraftAction::Reload, presentation, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("editor-discard")
+                            .small()
+                            .ghost()
+                            .label("丢弃本地修改…")
+                            .disabled(!dirty || busy || presentation.is_none())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.begin_draft_action(DraftAction::Discard, presentation, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("editor-compare")
                             .small()
                             .ghost()
@@ -658,6 +1033,37 @@ impl Render for Document {
                             .on_click(cx.listener(Self::begin_compare)),
                     ),
             )
+            .children(self.draft_confirmation.as_ref().map(|pending| {
+                let nonce = pending.ticket.nonce;
+                let (hint, label) = match pending.action {
+                    DraftAction::Reload => (
+                        "重新读取远端文件。读取成功且草稿未变化时，才会丢弃当前未保存修改。此操作不会写入远端。",
+                        "确认重新加载",
+                    ),
+                    DraftAction::Discard => (
+                        "丢弃当前未保存的本地修改，恢复上次保存的内容；不会访问远端，也不会解除保存冲突。",
+                        "确认丢弃",
+                    ),
+                };
+                div().flex().flex_col().gap_1()
+                    .child(div().text_sm().child(hint))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("editor-draft-confirm").small().label(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_draft_action(nonce, window, cx);
+                            })))
+                        .child(Button::new("editor-draft-cancel").small().ghost().label("取消")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cancel_draft_action(nonce, window, cx);
+                            }))))
+            }))
+            .children(self.reloading.as_ref().map(|pending| {
+                let nonce = pending.ticket.nonce;
+                Button::new("editor-reload-cancel").small().ghost().label("取消重新加载")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.cancel_draft_action(nonce, window, cx);
+                    }))
+            }))
             .when(self.confirm_replace && connected, |frame| {
                 frame.child(div().flex().flex_col().gap_1()
                     .child(div().text_sm().child("替换原文件。只核对普通权限和所有者/组；不保证保留 ACL、扩展属性或硬链接。核对与替换之间仍可能发生外部修改。"))
@@ -716,7 +1122,10 @@ impl Render for Document {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileVersion, Format, TEXT_MAX_BYTES, first_difference, sibling};
+    use super::{
+        DraftBinding, DraftTicket, EntityId, FileVersion, Format, Reloaded, Rope, TEXT_MAX_BYTES,
+        TextSnapshot, first_difference, sibling,
+    };
 
     #[test]
     fn bom_and_crlf_round_trip_and_keep_original_convention() {
@@ -774,6 +1183,123 @@ mod tests {
         );
         for bad in ["a", ".", "..", "", " x", "x ", "x/y", "x\\y", "x\n"] {
             assert_eq!(sibling("/dir/a", bad), None);
+        }
+    }
+    #[test]
+    fn draft_ticket_rejects_new_edit_generation_even_after_text_aba() {
+        let binding = DraftBinding {
+            owner: EntityId::from(1_u64),
+            generation: 4,
+            observed_generation: Some(4),
+            path: "/file".into(),
+            presentation: 8,
+            revision: 3,
+        };
+        let text = Rope::from("draft");
+        let ticket = DraftTicket {
+            nonce: 9,
+            binding: binding.clone(),
+            text: text.clone(),
+        };
+        assert!(ticket.matches(9, Some(&binding), &text));
+        let mut changed = binding.clone();
+        // Two edits; the text is back to its original content.
+        changed.revision += 2;
+        assert!(!ticket.matches(9, Some(&changed), &text));
+        // Preedit/changed text before the editor Change event is delivered.
+        assert!(!ticket.matches(9, Some(&binding), &Rope::from("draft新")));
+        // Confirmation closed and reopened on the same unchanged document.
+        assert!(!ticket.matches(10, Some(&binding), &text));
+        // A hidden document cannot apply a previously authorized read.
+        assert!(!ticket.matches(9, None, &text));
+    }
+
+    #[test]
+    fn draft_ticket_can_confirm_discard_of_a_draft_too_large_to_save() {
+        let binding = DraftBinding {
+            owner: EntityId::from(1_u64),
+            generation: 4,
+            observed_generation: Some(4),
+            path: "/file".into(),
+            presentation: 8,
+            revision: 3,
+        };
+        let text = Rope::from("x".repeat(TEXT_MAX_BYTES + 1).as_str());
+        let ticket = DraftTicket {
+            nonce: 9,
+            binding: binding.clone(),
+            text: text.clone(),
+        };
+        assert!(ticket.matches(9, Some(&binding), &text));
+        let (format, _) = Format::decode("saved".into()).unwrap();
+        assert!(format.encode(&text.to_string()).is_err());
+    }
+
+    #[test]
+    fn draft_ticket_rejects_retarget_reconnect_and_presentation_aba() {
+        let binding = DraftBinding {
+            owner: EntityId::from(1_u64),
+            generation: 4,
+            observed_generation: Some(4),
+            path: "/file".into(),
+            presentation: 8,
+            revision: 3,
+        };
+        let text = Rope::from("draft");
+        let ticket = DraftTicket {
+            nonce: 9,
+            binding: binding.clone(),
+            text: text.clone(),
+        };
+        for other in [
+            DraftBinding {
+                owner: EntityId::from(2_u64),
+                ..binding.clone()
+            },
+            DraftBinding {
+                generation: 5,
+                ..binding.clone()
+            },
+            DraftBinding {
+                observed_generation: None,
+                ..binding.clone()
+            },
+            DraftBinding {
+                observed_generation: Some(5),
+                ..binding.clone()
+            },
+            DraftBinding {
+                path: "/other".into(),
+                ..binding.clone()
+            },
+            DraftBinding {
+                presentation: 10,
+                ..binding.clone()
+            },
+        ] {
+            assert!(!ticket.matches(9, Some(&other), &text));
+        }
+    }
+
+    #[test]
+    fn reload_decodes_new_format_without_inventing_a_missing_baseline() {
+        let wire = "\u{feff}第一行\r\n第二行\r\n";
+        let loaded = Reloaded::decode(TextSnapshot {
+            text: wire.into(),
+            baseline: None,
+        })
+        .unwrap();
+        assert_eq!(loaded.saved, "第一行\n第二行\n");
+        assert_eq!(loaded.format.encode(&loaded.saved).unwrap(), wire);
+        assert!(loaded.baseline.is_none());
+        for invalid in ["a\r\nb\nc", "a\0b", "a\rb"] {
+            assert!(
+                Reloaded::decode(TextSnapshot {
+                    text: invalid.into(),
+                    baseline: None
+                })
+                .is_err()
+            );
         }
     }
 }
