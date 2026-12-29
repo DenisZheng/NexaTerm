@@ -26,6 +26,19 @@ struct TargetRow {
     label: String,
 }
 
+/// One frozen active connected SSH pane. Command library never broadens this
+/// into a roster or re-resolves by title/profile after review.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct SingleCommandTarget {
+    origin: Origin,
+    row: TargetRow,
+}
+impl SingleCommandTarget {
+    pub(super) fn label(&self) -> &str {
+        &self.row.label
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 struct Snapshot {
     revision: u64,
@@ -153,6 +166,39 @@ impl Workspace {
                 })
             })
             .collect()
+    }
+
+    pub(super) fn active_single_command_target(&self, cx: &App) -> Option<SingleCommandTarget> {
+        let origin = self.multi_exec_origin(cx);
+        let tab = origin.tab?;
+        let (owner, generation) = origin.pane?;
+        let row = self
+            .multi_exec_roster(cx)
+            .into_iter()
+            .find(|r| r.tab == tab && r.owner == owner && r.generation == generation)?;
+        Some(SingleCommandTarget { origin, row })
+    }
+
+    /// Same queue admission used by MultiExec, but exactly the reviewed active
+    /// live pane only. All higher-level dialog/row checks precede this call.
+    pub(super) fn queue_single_command(
+        &mut self,
+        target: &SingleCommandTarget,
+        command: &CommandText,
+        cx: &mut Context<Self>,
+    ) -> QueueReceipt {
+        if self.active_single_command_target(cx).as_ref() != Some(target) {
+            return QueueReceipt::Stale;
+        }
+        let Some(pane) = self.active_pane() else {
+            return QueueReceipt::Stale;
+        };
+        if pane.entity_id() != target.row.owner {
+            return QueueReceipt::Stale;
+        }
+        pane.update(cx, |pane, cx| {
+            pane.queue_multi_exec(target.row.generation, command, cx)
+        })
     }
 
     pub(super) fn can_open_multi_exec(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -547,7 +593,7 @@ impl SenderView {
     }
 }
 
-fn receipt_label(receipt: QueueReceipt) -> &'static str {
+pub(super) fn receipt_label(receipt: QueueReceipt) -> &'static str {
     match receipt {
         QueueReceipt::Queued => "已入队（远端结果未知）",
         QueueReceipt::Stale => "未入队：代次已变化",
@@ -791,6 +837,61 @@ mod tests {
             generation,
             label: "same profile / identical label".into(),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn library_single_target_binds_active_pane_generation_and_origin() {
+        let origin = Origin {
+            tab: Some(TabId(4)),
+            pane: Some((EntityId::from(1), 5)),
+            files_context: 6,
+            close_epoch: 7,
+        };
+        let target = SingleCommandTarget {
+            origin: origin.clone(),
+            row: row(1, 4, 5),
+        };
+        assert!(target == target.clone());
+        assert!(
+            target
+                != SingleCommandTarget {
+                    origin: Origin {
+                        pane: Some((EntityId::from(2), 5)),
+                        ..origin.clone()
+                    },
+                    row: row(2, 4, 5)
+                }
+        );
+        assert!(
+            target
+                != SingleCommandTarget {
+                    origin: Origin {
+                        pane: Some((EntityId::from(1), 6)),
+                        ..origin.clone()
+                    },
+                    row: row(1, 4, 6)
+                }
+        );
+        assert!(
+            target
+                != SingleCommandTarget {
+                    origin: Origin {
+                        files_context: 8,
+                        ..origin.clone()
+                    },
+                    row: row(1, 4, 5)
+                }
+        );
+        assert!(
+            target
+                != SingleCommandTarget {
+                    origin: Origin {
+                        close_epoch: 8,
+                        ..origin
+                    },
+                    row: row(1, 4, 5)
+                }
+        );
     }
 
     #[::core::prelude::v1::test]

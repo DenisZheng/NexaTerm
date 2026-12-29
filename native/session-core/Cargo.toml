@@ -23,6 +23,9 @@ rand = "0.10"
 tempfile = "3"
 zeroize = "=1.9.2"
 base64 = "=0.22.1"
+# Existing lockfile crypto versions; explicit zeroization features for native vault.
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] }
 # russh 0.61.1 Debug can print the encoded USERAUTH_REQUEST.
 # Keep Debug/Trace compiled out for the native workspace in both profiles.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }

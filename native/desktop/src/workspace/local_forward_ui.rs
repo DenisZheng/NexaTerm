@@ -6,15 +6,15 @@ use gpui_kit::component::{
     input::{Input, InputEvent},
 };
 use session_core::{
-    KeyPassphrase, SshPassword,
+    AttemptInputs, KeyPassphrase, SshPassword,
     local_forward::{
-        DynamicForwardSpec, ForwardSecret, LocalForward, LocalForwardSpec, LocalForwardState,
-        RemoteForwardSpec,
+        DynamicForwardSpec, LocalForward, LocalForwardSpec, LocalForwardState, RemoteForwardSpec,
     },
     profiles::{
         SavedProfile,
         forward_rules::{ForwardRuleDocument, ForwardRuleSpec, StoredRule},
     },
+    proxy::{ProxyAuthMode, ProxyCredential},
 };
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -62,8 +62,8 @@ struct Draft {
 }
 
 impl Draft {
-    fn current(&self, cx: &App) -> Option<Reviewed> {
-        if [
+    fn composing(&self, cx: &App) -> bool {
+        [
             &self.search,
             &self.label,
             &self.listen_port,
@@ -72,7 +72,9 @@ impl Draft {
         ]
         .iter()
         .any(|i| i.read(cx).is_composing())
-        {
+    }
+    fn current(&self, cx: &App) -> Option<Reviewed> {
+        if self.composing(cx) {
             return None;
         }
         let listen_port = self
@@ -123,12 +125,15 @@ impl Draft {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PromptKind {
+    Proxy,
     Password,
     Passphrase,
 }
 impl PromptKind {
     fn from_state(state: &LocalForwardState) -> Option<Self> {
         match state {
+            LocalForwardState::ProxyCredentialRequired
+            | LocalForwardState::ProxyCredentialRejected => Some(Self::Proxy),
             LocalForwardState::PasswordRequired | LocalForwardState::PasswordRejected => {
                 Some(Self::Password)
             }
@@ -140,19 +145,83 @@ impl PromptKind {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct RuleSource {
+    id: String,
+    document: ForwardRuleDocument,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct PromptOrigin {
+    draft: Rc<()>,
+    tab: Option<TabId>,
+    pane: Option<(EntityId, u64)>,
+    files_context: u64,
+    close_epoch: u64,
+}
+impl PromptOrigin {
+    fn matches(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.draft, &other.draft) && self == other
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct InputPlan {
+    proxy: bool,
+    ssh: Option<PromptKind>,
+}
+impl InputPlan {
+    fn for_state(kind: PromptKind, authenticated_proxy: bool) -> Option<Self> {
+        match kind {
+            PromptKind::Proxy if authenticated_proxy => Some(Self {
+                proxy: true,
+                ssh: None,
+            }),
+            PromptKind::Proxy => None,
+            PromptKind::Password | PromptKind::Passphrase => Some(Self {
+                proxy: authenticated_proxy,
+                ssh: Some(kind),
+            }),
+        }
+    }
+}
+fn needs_proxy(profile: &SavedProfile) -> bool {
+    profile
+        .profile
+        .proxy
+        .as_ref()
+        .is_some_and(|r| r.auth_mode == ProxyAuthMode::UserPassword)
+}
 struct Prompt {
     token: Rc<()>,
     source: u64,
     kind: PromptKind,
+    plan: InputPlan,
     reviewed: Reviewed,
-    field: Entity<InputState>,
+    rule_source: Option<RuleSource>,
+    origin: PromptOrigin,
+    proxy_user: Option<Entity<InputState>>,
+    proxy_password: Option<Entity<InputState>>,
+    ssh: Option<Entity<InputState>>,
     scope: FocusHandle,
     _leave: Subscription,
+}
+impl Prompt {
+    fn fields(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        self.proxy_user
+            .iter()
+            .chain(self.proxy_password.iter())
+            .chain(self.ssh.iter())
+    }
+    fn composing(&self, cx: &App) -> bool {
+        self.fields().any(|f| f.read(cx).is_composing())
+    }
 }
 
 struct Run {
     id: u64,
     reviewed: Reviewed,
+    rule_source: Option<RuleSource>,
     task: LocalForward,
     state: LocalForwardState,
     stopping: bool,
@@ -239,6 +308,7 @@ impl ForwardUi {
 impl Workspace {
     fn forward_surface_clear(&self) -> bool {
         self.closing.is_none()
+            && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
             && self.quick_search.is_none()
@@ -274,19 +344,24 @@ impl Workspace {
         let remote_port = cx.new(|cx| InputState::new(window, cx).placeholder("远端端口"));
         for input in [&search, &label, &listen_port, &remote_host, &remote_port] {
             let ticket = ticket.clone();
-            cx.subscribe(input, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change)
-                    && let Some(d) = this
-                        .forwarding
-                        .draft
-                        .as_mut()
-                        .filter(|d| Rc::ptr_eq(&d.ticket, &ticket))
-                {
-                    d.review = None;
-                    this.forwarding.notice = None;
-                    cx.notify();
-                }
-            })
+            cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(d) = this
+                            .forwarding
+                            .draft
+                            .as_mut()
+                            .filter(|d| Rc::ptr_eq(&d.ticket, &ticket))
+                    {
+                        d.review = None;
+                        this.forwarding.notice = None;
+                        this.clear_forward_secret(window, cx);
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
         }
         self.forwarding.draft = Some(Draft {
@@ -303,7 +378,7 @@ impl Workspace {
             review: None,
         });
         self.forwarding.notice = None;
-        self.reload_rules(cx);
+        self.reload_rules(window, cx);
         cx.notify();
     }
 
@@ -311,8 +386,10 @@ impl Workspace {
         &mut self,
         ticket: &Rc<()>,
         profile: &SavedProfile,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_forward_secret(window, cx);
         if let Some(d) = self
             .forwarding
             .draft
@@ -327,7 +404,10 @@ impl Workspace {
     }
 
     fn forward_action_allowed(&self, window: &mut Window, cx: &mut App) -> bool {
-        self.forwarding.panel_open()
+        self.forwarding
+            .draft
+            .as_ref()
+            .is_some_and(|d| !d.composing(cx))
             && self.forward_surface_clear()
             && self.close_notice.is_none()
             && window.is_window_active()
@@ -336,6 +416,7 @@ impl Workspace {
     }
 
     fn review_forward(&mut self, ticket: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_forward_secret(window, cx);
         if !self.forward_action_allowed(window, cx) {
             return;
         }
@@ -396,8 +477,17 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let source = d.selected_rule.as_ref().and_then(|id| {
+            self.forwarding.rules.as_ref().map(|doc| RuleSource {
+                id: id.clone(),
+                document: doc.clone(),
+            })
+        });
+        if d.selected_rule.is_some() && source.is_none() {
+            return;
+        }
         self.clear_forward_secret(window, cx);
-        if self.launch_forward(reviewed.clone(), None, cx) {
+        if self.launch_forward(reviewed.clone(), source, AttemptInputs::new(), cx) {
             self.forwarding.draft.as_mut().unwrap().review = None;
         }
         cx.notify();
@@ -406,9 +496,15 @@ impl Workspace {
     fn launch_forward(
         &mut self,
         reviewed: Reviewed,
-        secret: Option<ForwardSecret>,
+        rule_source: Option<RuleSource>,
+        credentials: AttemptInputs,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.verify_forward_source(&reviewed, rule_source.as_ref()) {
+            self.forwarding.notice = Some("原连接或规则已变化，请重新审核。".into());
+            cx.notify();
+            return false;
+        }
         if !self.forwarding.room() {
             self.forwarding.notice =
                 Some("最多 8 个在途转发、32 条回执；先停止或清理结束的回执。".into());
@@ -426,7 +522,7 @@ impl Workspace {
                         listen,
                         remote_host,
                         remote_port,
-                    } => LocalForward::start(
+                    } => LocalForward::start_with_inputs(
                         store,
                         &reviewed.profile,
                         LocalForwardSpec {
@@ -434,25 +530,25 @@ impl Workspace {
                             remote_host: remote_host.clone(),
                             remote_port: *remote_port,
                         },
-                        secret,
+                        credentials,
                     ),
-                    ForwardRuleSpec::Dynamic { listen } => LocalForward::start_dynamic(
+                    ForwardRuleSpec::Dynamic { listen } => LocalForward::start_dynamic_with_inputs(
                         store,
                         &reviewed.profile,
                         DynamicForwardSpec { listen: *listen },
-                        secret,
+                        credentials,
                     ),
                     ForwardRuleSpec::Remote {
                         listen,
                         destination,
-                    } => LocalForward::start_remote(
+                    } => LocalForward::start_remote_with_inputs(
                         store,
                         &reviewed.profile,
                         RemoteForwardSpec {
                             listen: *listen,
                             destination: *destination,
                         },
-                        secret,
+                        credentials,
                     ),
                 });
         match result {
@@ -462,6 +558,7 @@ impl Workspace {
                 self.forwarding.runs.push(Run {
                     id,
                     reviewed,
+                    rule_source,
                     task,
                     state,
                     stopping: false,
@@ -481,6 +578,31 @@ impl Workspace {
         }
     }
 
+    fn forward_prompt_origin(&self, cx: &App) -> Option<PromptOrigin> {
+        Some(PromptOrigin {
+            draft: self.forwarding.draft.as_ref()?.ticket.clone(),
+            tab: self.active_tab,
+            pane: self
+                .active_pane()
+                .map(|p| (p.entity_id(), p.read(cx).quick_search_generation())),
+            files_context: self.files_context,
+            close_epoch: self.close_epoch,
+        })
+    }
+    fn verify_forward_source(&self, reviewed: &Reviewed, source: Option<&RuleSource>) -> bool {
+        self.profiles
+            .verify_profile_selection(std::slice::from_ref(&reviewed.profile))
+            .is_ok()
+            && source.is_none_or(|r| {
+                r.document.rules().iter().any(|row| row.id() == r.id)
+                    && self
+                        .profiles
+                        .snapshot_profile_store()
+                        .and_then(|p| p.forward_rule_store())
+                        .and_then(|store| store.verify_loaded(Some(&r.document)))
+                        .is_ok()
+            })
+    }
     fn begin_forward_secret(
         &mut self,
         id: u64,
@@ -491,6 +613,7 @@ impl Workspace {
         if !self.forward_action_allowed(window, cx) {
             return;
         }
+        self.clear_forward_secret(window, cx);
         let Some(run) = self
             .forwarding
             .runs
@@ -502,18 +625,50 @@ impl Workspace {
         let Some(kind) = PromptKind::from_state(&run.task.snapshot()) else {
             return;
         };
-        self.clear_forward_secret(window, cx);
+        let Some(plan) = InputPlan::for_state(kind, needs_proxy(&reviewed.profile)) else {
+            return;
+        };
+        let rule_source = run.rule_source.clone();
+        if !self.verify_forward_source(reviewed, rule_source.as_ref()) {
+            self.forwarding.notice = Some("原连接或规则已变化，请重新审核。".into());
+            cx.notify();
+            return;
+        }
+        let Some(origin) = self.forward_prompt_origin(cx) else {
+            return;
+        };
         let token = Rc::new(());
-        let field = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .context_menu(false)
-                .placeholder(if kind == PromptKind::Password {
-                    "本次 SSH 密码"
-                } else {
-                    "本次私钥口令"
-                })
+        let proxy_user = plan.proxy.then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .context_menu(false)
+                    .placeholder("本次代理用户名")
+            })
         });
+        let proxy_password = plan.proxy.then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .context_menu(false)
+                    .placeholder("本次代理密码")
+            })
+        });
+        let ssh = plan.ssh.map(|kind| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .context_menu(false)
+                    .placeholder(if kind == PromptKind::Password {
+                        "本次 SSH 密码"
+                    } else {
+                        "本次私钥口令"
+                    })
+            })
+        });
+        let Some(field) = proxy_user.as_ref().or(ssh.as_ref()).cloned() else {
+            return;
+        };
         let scope = cx.focus_handle();
         let leave = token.clone();
         let subscription = cx.on_focus_out(&scope, window, move |this, _, window, cx| {
@@ -527,17 +682,22 @@ impl Workspace {
             }
         });
         let focus_token = token.clone();
+        let poll_token = token.clone();
         let workspace = cx.weak_entity();
         self.forwarding.prompt = Some(Prompt {
             token,
             source: id,
             kind,
+            plan,
             reviewed: reviewed.clone(),
-            field: field.clone(),
+            rule_source,
+            origin,
+            proxy_user,
+            proxy_password,
+            ssh,
             scope,
             _leave: subscription,
         });
-        // Defer focus until the rendering tracks this scope.
         window.defer(cx, move |window, cx| {
             if window.is_window_active()
                 && workspace.upgrade().is_some_and(|w| {
@@ -551,14 +711,46 @@ impl Workspace {
                 field.read(cx).focus_handle(cx).focus(window, cx);
             }
         });
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                executor.timer(Duration::from_millis(100)).await;
+                if !this
+                    .update_in(cx, |this, window, cx| {
+                        let Some(prompt) = this
+                            .forwarding
+                            .prompt
+                            .as_ref()
+                            .filter(|p| Rc::ptr_eq(&p.token, &poll_token))
+                        else {
+                            return false;
+                        };
+                        let current = this.forward_prompt_origin(cx);
+                        if !window.is_window_active()
+                            || !current.as_ref().is_some_and(|o| prompt.origin.matches(o))
+                            || !this.forward_surface_clear()
+                            || this.close_notice.is_some()
+                            || window.has_active_dialog(cx)
+                        {
+                            this.clear_forward_secret(window, cx);
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.notify();
     }
-
     pub(super) fn clear_forward_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = self.forwarding.prompt.take() {
-            prompt
-                .field
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            for field in prompt.fields() {
+                field.update(cx, |i, cx| i.set_value("", window, cx));
+            }
             cx.notify();
         }
     }
@@ -589,37 +781,68 @@ impl Workspace {
         else {
             return;
         };
-        if !prompt.scope.contains_focused(window, cx) || prompt.field.read(cx).is_composing() {
+        if !prompt.scope.contains_focused(window, cx) || prompt.composing(cx) {
             return;
         }
+        let valid_origin = self
+            .forward_prompt_origin(cx)
+            .is_some_and(|o| prompt.origin.matches(&o));
         let source = prompt.source;
         let reviewed = prompt.reviewed.clone();
+        let rule_source = prompt.rule_source.clone();
         let kind = prompt.kind;
-        if !self.forwarding.runs.iter().any(|r| {
-            r.id == source
-                && !r.retried
-                && r.reviewed == reviewed
-                && PromptKind::from_state(&r.task.snapshot()) == Some(kind)
-        }) {
+        let plan = prompt.plan;
+        if !valid_origin
+            || !self.verify_forward_source(&reviewed, rule_source.as_ref())
+            || InputPlan::for_state(kind, needs_proxy(&reviewed.profile)) != Some(plan)
+            || !self.forwarding.runs.iter().any(|r| {
+                r.id == source
+                    && !r.retried
+                    && r.reviewed == reviewed
+                    && r.rule_source == rule_source
+                    && PromptKind::from_state(&r.task.snapshot()) == Some(kind)
+            })
+        {
             self.clear_forward_secret(window, cx);
+            self.forwarding.notice = Some("凭据来源失效，请重新审核。".into());
+            cx.notify();
             return;
         }
-        let input = prompt.field.read(cx).text().to_string();
-        let secret = match kind {
-            PromptKind::Password => SshPassword::new(input).map(ForwardSecret::Password),
-            PromptKind::Passphrase => KeyPassphrase::new(input).map(ForwardSecret::Passphrase),
-        };
+        // Construct one move-only bundle. Never fetch an SSH field until the
+        // source task actually returned its pin-verified SSH prompt.
+        let inputs = (|| {
+            let mut inputs = AttemptInputs::new();
+            if plan.proxy {
+                let user_field = prompt.proxy_user.as_ref()?;
+                let password_field = prompt.proxy_password.as_ref()?;
+                let user = user_field.read(cx).text().to_string();
+                let password = password_field.read(cx).text().to_string();
+                inputs = inputs.with_proxy(ProxyCredential::new(user, password).ok()?);
+            }
+            if let Some(kind) = plan.ssh {
+                let value = prompt.ssh.as_ref()?.read(cx).text().to_string();
+                inputs = match kind {
+                    PromptKind::Password => inputs.with_password(SshPassword::new(value)?),
+                    PromptKind::Passphrase => inputs.with_passphrase(KeyPassphrase::new(value)?),
+                    PromptKind::Proxy => return None,
+                };
+            }
+            Some(inputs)
+        })();
         self.clear_forward_secret(window, cx);
-        let Some(secret) = secret else {
-            self.forwarding.notice = Some("凭据为空或超出单次输入的 4096 字节上限。".into());
+        let Some(inputs) = inputs else {
+            self.forwarding.notice =
+                Some("请输入有效本次凭据（代理各1–255字节；SSH 1–4096字节）。".into());
             cx.notify();
             return;
         };
-        if self.launch_forward(reviewed, Some(secret), cx)
-            && let Some(run) = self.forwarding.runs.iter_mut().find(|r| r.id == source)
-        {
-            run.retried = true;
-        }
+        // Retire prior exact source before starting even if startup fails.
+        // Another explicit reviewed start is needed; never cache/reuse input.
+        let Some(run) = self.forwarding.runs.iter_mut().find(|r| r.id == source) else {
+            return;
+        };
+        run.retried = true;
+        self.launch_forward(reviewed, rule_source, inputs, cx);
         cx.notify();
     }
 
@@ -719,8 +942,8 @@ impl Workspace {
                                     p.profile.label.escape_debug(),
                                     p.profile.address.escape_debug()
                                 ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_forward_profile(&token, &profile, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_forward_profile(&token, &profile, window, cx)
                                 }))
                         }),
                 )
@@ -737,7 +960,8 @@ impl Workspace {
                                 } else {
                                     "✓ 127.0.0.1"
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_forward_secret(window,cx);
                                     if let Some(d) = this
                                         .forwarding
                                         .draft
@@ -754,7 +978,8 @@ impl Workspace {
                             Button::new("forward-ipv6")
                                 .small()
                                 .label(if draft.ipv6 { "✓ ::1" } else { "::1" })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_forward_secret(window,cx);
                                     if let Some(d) = this
                                         .forwarding
                                         .draft
@@ -781,7 +1006,8 @@ impl Workspace {
                                     if draft.mode == mode { "✓ " } else { "" },
                                     mode.label()
                                 ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_forward_secret(window,cx);
                                     if let Some(d) = this
                                         .forwarding
                                         .draft
@@ -890,7 +1116,8 @@ impl Workspace {
                                     "停止"
                                 })
                                 .disabled(r.stopping)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.clear_forward_secret(window,cx);
                                     if let Some(run) =
                                         this.forwarding.runs.iter_mut().find(|run| {
                                             run.id == id && !run.task.snapshot().terminal()
@@ -907,7 +1134,7 @@ impl Workspace {
                                 .then(|| {
                                     Button::new(("forward-auth", id))
                                         .small()
-                                        .label("输入一次凭据并新尝试")
+                                        .label(if PromptKind::from_state(&r.state)==Some(PromptKind::Proxy){"输入本次代理凭据"}else if needs_proxy(&r.reviewed.profile){"重新输入代理及 SSH 凭据"}else{"输入本次 SSH 凭据"})
                                         .disabled(self.close_notice.is_some())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.begin_forward_secret(id, &reviewed, window, cx)
@@ -920,14 +1147,7 @@ impl Workspace {
                                 .ghost()
                                 .label(if matches!(r.state, LocalForwardState::RemoteCancelUnconfirmed(_)) { "已知悉远端撤销未确认" } else { "清除回执" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this
-                                        .forwarding
-                                        .prompt
-                                        .as_ref()
-                                        .is_some_and(|p| p.source == id)
-                                    {
-                                        this.clear_forward_secret(window, cx);
-                                    }
+                                    this.clear_forward_secret(window, cx);
                                     this.forwarding.runs.retain(|run| {
                                         run.id != id || !run.task.snapshot().terminal()
                                     });
@@ -956,13 +1176,15 @@ impl Workspace {
                             p.source,
                             rule_description(&p.reviewed)
                         )))
-                        .child(Input::new(&p.field).small())
+                        .children(p.plan.proxy.then(||div().text_xs().child("HTTP Basic/SOCKS5 用户名密码在可信代理链路上是明文等价凭据；仅用于本次，不保存。")))
+                        .children(p.plan.ssh.is_some().then(||div().text_xs().child("来源任务已核对 SSH 主机指纹；新尝试仍会重新核对。请重新输入所需凭据。")))
+                        .children(p.fields().map(|f|Input::new(f).small()))
                         .child(
                             Button::new("forward-secret-submit")
                                 .small()
                                 .primary()
                                 .label("确认本次凭据并连接")
-                                .disabled(p.field.read(cx).is_composing())
+                                .disabled(p.composing(cx))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.submit_forward_secret(&submit, window, cx)
                                 })),
@@ -989,7 +1211,8 @@ impl Workspace {
                     Button::new("forward-stop-all")
                         .small()
                         .label("停止所有 SSH 转发")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.clear_forward_secret(window,cx);
                             this.stop_all_forwarding(&expected, cx)
                         }))
                 }))
@@ -1073,9 +1296,11 @@ fn state_description(state: &LocalForwardState, stopping: bool, remote: bool) ->
         }
         LocalForwardState::PasswordRejected => "密码未通过；原尝试已结束。".into(),
         LocalForwardState::ProxyCredentialRequired => {
-            "需要代理用户名和密码；当前隧道面板尚未接入单次代理输入。未建立直连。".into()
+            "需要本次代理用户名和密码；原尝试已结束，未打开代理连接或建立直连。".into()
         }
-        LocalForwardState::ProxyCredentialRejected => "代理认证被拒；未尝试直连。".into(),
+        LocalForwardState::ProxyCredentialRejected => {
+            "代理认证被拒；原尝试已结束，可明确输入新的单次代理凭据；未尝试直连。".into()
+        }
         LocalForwardState::Stopped => if remote {
             "反向任务已停止；若已注册，远端撤销已确认。"
         } else {
@@ -1091,7 +1316,8 @@ fn state_description(state: &LocalForwardState, stopping: bool, remote: bool) ->
 }
 
 impl Workspace {
-    fn reload_rules(&mut self, cx: &mut Context<Self>) {
+    fn reload_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_forward_secret(window, cx);
         self.forwarding.confirm_remove = None;
         match self
             .profiles
@@ -1140,6 +1366,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_forward_secret(window, cx);
         if !self.forward_action_allowed(window, cx)
             || !self
                 .forwarding
@@ -1224,6 +1451,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_forward_secret(window, cx);
         if !self.forward_action_allowed(window, cx) || !self.forwarding.rules_readable {
             return;
         }
@@ -1275,6 +1503,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_forward_secret(window, cx);
         if !self.forward_action_allowed(window, cx)
             || !self
                 .forwarding
@@ -1332,14 +1561,14 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label("重新读取")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this
                             .forwarding
                             .draft
                             .as_ref()
                             .is_some_and(|d| Rc::ptr_eq(&d.ticket, &reload))
                         {
-                            this.reload_rules(cx);
+                            this.reload_rules(window, cx);
                         }
                     })),
             )
@@ -1441,7 +1670,8 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label("脱离旧规则（新规则）")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.clear_forward_secret(window, cx);
                         if let Some(d) = this
                             .forwarding
                             .draft
@@ -1547,6 +1777,81 @@ mod tests {
         );
         let f = ForwardUi::default();
         assert!(f.room() && !f.has_active() && f.active_ids().is_empty() && !f.panel_open());
+    }
+    #[::core::prelude::v1::test]
+    fn proxy_prompt_plan_never_collects_ssh_before_pin_verified_state() {
+        for state in [
+            LocalForwardState::ProxyCredentialRequired,
+            LocalForwardState::ProxyCredentialRejected,
+        ] {
+            let kind = PromptKind::from_state(&state).unwrap();
+            assert!(kind == PromptKind::Proxy);
+            assert!(
+                InputPlan::for_state(kind, true)
+                    == Some(InputPlan {
+                        proxy: true,
+                        ssh: None
+                    })
+            );
+            assert!(InputPlan::for_state(kind, false).is_none());
+            assert!(state_description(&state, false, false).contains("代理"));
+            assert!(!state_description(&state, false, false).contains("尚未接入"));
+        }
+        for (state, kind) in [
+            (LocalForwardState::PasswordRequired, PromptKind::Password),
+            (LocalForwardState::PasswordRejected, PromptKind::Password),
+            (
+                LocalForwardState::PassphraseRequired,
+                PromptKind::Passphrase,
+            ),
+            (
+                LocalForwardState::PassphraseRejected,
+                PromptKind::Passphrase,
+            ),
+        ] {
+            assert!(PromptKind::from_state(&state) == Some(kind));
+            assert!(
+                InputPlan::for_state(kind, true)
+                    == Some(InputPlan {
+                        proxy: true,
+                        ssh: Some(kind)
+                    })
+            );
+            assert!(
+                InputPlan::for_state(kind, false)
+                    == Some(InputPlan {
+                        proxy: false,
+                        ssh: Some(kind)
+                    })
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn credential_prompt_does_not_retarget_reopened_or_reconnected_surface() {
+        let initial = PromptOrigin {
+            draft: Rc::new(()),
+            tab: Some(TabId(1)),
+            pane: Some((EntityId::from(1), 5)),
+            files_context: 3,
+            close_epoch: 4,
+        };
+        assert!(initial.matches(&initial.clone()));
+        let mut changed = initial.clone();
+        changed.draft = Rc::new(());
+        assert!(!initial.matches(&changed));
+        let mut changed = initial.clone();
+        changed.pane = Some((EntityId::from(1), 6));
+        assert!(!initial.matches(&changed));
+        let mut changed = initial.clone();
+        changed.pane = Some((EntityId::from(2), 5));
+        assert!(!initial.matches(&changed));
+        let mut changed = initial.clone();
+        changed.close_epoch += 1;
+        assert!(!initial.matches(&changed));
+        let mut changed = initial.clone();
+        changed.files_context += 1;
+        assert!(!initial.matches(&changed));
     }
     #[::core::prelude::v1::test]
     fn unknown_forward_ack_requires_the_exact_displayed_nonempty_set() {

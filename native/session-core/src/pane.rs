@@ -7,13 +7,13 @@ use std::{
 use terminal_runtime::{Frame, MouseInput, MouseKind, Terminal, Viewport};
 
 use crate::{
-    AttemptSecret, Connection, Input, KeyPassphrase, PasteError, RemoteDirectories, SendError,
-    SshPassword, Status, Target, TargetAuth,
+    AttemptInputs, AttemptSecret, Connection, Input, KeyPassphrase, PasteError, RemoteDirectories,
+    SendError, SshPassword, Status, Target, TargetAuth,
 };
 
 const SECRET_LAYOUT_TTL: Duration = Duration::from_secs(20);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneStatus {
     WaitingForLayout,
     Connecting,
@@ -22,6 +22,8 @@ pub enum PaneStatus {
     PassphraseRejected,
     PasswordRequired,
     PasswordRejected,
+    ProxyCredentialRequired,
+    ProxyCredentialRejected,
     Disconnecting,
     Closed(Option<u32>),
     Failed(String),
@@ -38,6 +40,8 @@ impl PaneStatus {
                 | Self::PassphraseRejected
                 | Self::PasswordRequired
                 | Self::PasswordRejected
+                | Self::ProxyCredentialRequired
+                | Self::ProxyCredentialRejected
         )
     }
 
@@ -48,6 +52,8 @@ impl PaneStatus {
                 | Self::PassphraseRejected
                 | Self::PasswordRequired
                 | Self::PasswordRejected
+                | Self::ProxyCredentialRequired
+                | Self::ProxyCredentialRejected
         )
     }
 
@@ -70,7 +76,7 @@ pub struct PaneSession {
     pending_ready: Option<Instant>,
     batch: Option<crate::batch_launch::BatchLaunch>,
     restore_controlled: bool,
-    secret: Option<(Instant, AttemptSecret)>,
+    secret: Option<(Instant, AttemptInputs, PaneStatus)>,
 }
 
 impl PaneSession {
@@ -440,37 +446,72 @@ impl PaneSession {
         self.next_attempt(None)
     }
 
-    /// 接受且消费当前窗格当前代次的一次性口令；只在有效布局后开始新握手。
+    /// Does this frozen target require a fresh proxy username/password on
+    /// every new attempt? The pane exposes method metadata, never a secret.
+    pub fn requires_proxy_credential(&self) -> bool {
+        self.target
+            .as_ref()
+            .and_then(|t| t.proxy.as_ref())
+            .is_some_and(|r| r.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
+    }
+
+    fn inputs_match_prompt(&self, inputs: &AttemptInputs) -> bool {
+        let Some(target) = &self.target else {
+            return false;
+        };
+        if let Some(route) = &target.proxy {
+            if route.validate_credential(inputs.proxy.as_ref()).is_err() {
+                return false;
+            }
+        } else if inputs.proxy.is_some() {
+            return false;
+        }
+        match (&self.state, &inputs.ssh) {
+            (PaneStatus::ProxyCredentialRequired | PaneStatus::ProxyCredentialRejected, None) => {
+                self.requires_proxy_credential()
+            }
+            (
+                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
+                Some(AttemptSecret::KeyPassphrase(_)),
+            ) => matches!(target.auth, TargetAuth::PrivateKey(_)),
+            (
+                PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
+                Some(AttemptSecret::Password(_)),
+            ) => matches!(target.auth, TargetAuth::Password),
+            _ => false,
+        }
+    }
+
+    /// Accept only the current prompt's exact phase. On a proxy-only prompt
+    /// SSH credentials are not accepted because the SSH host pin is unproven.
+    /// A later SSH phase requires BOTH fresh proxy and SSH credentials.
+    pub fn retry_with_inputs(&mut self, expected_generation: u64, inputs: AttemptInputs) -> bool {
+        if self.restore_controlled
+            || self.generation != expected_generation
+            || !self.batch_allows_attempt()
+            || !self.inputs_match_prompt(&inputs)
+        {
+            return false;
+        }
+        self.next_attempt(Some(inputs))
+    }
+
     pub fn retry_with_passphrase(
         &mut self,
         expected_generation: u64,
         passphrase: KeyPassphrase,
     ) -> bool {
-        if self.restore_controlled
-            || self.generation != expected_generation
-            || !self.batch_allows_attempt()
-            || !matches!(
-                self.state,
-                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected
-            )
-        {
-            return false;
-        }
-        self.next_attempt(Some(AttemptSecret::KeyPassphrase(passphrase)))
+        self.retry_with_inputs(
+            expected_generation,
+            AttemptInputs::new().with_passphrase(passphrase),
+        )
     }
 
     pub fn retry_with_password(&mut self, expected_generation: u64, password: SshPassword) -> bool {
-        if self.restore_controlled
-            || self.generation != expected_generation
-            || !self.batch_allows_attempt()
-            || !matches!(
-                self.state,
-                PaneStatus::PasswordRequired | PaneStatus::PasswordRejected
-            )
-        {
-            return false;
-        }
-        self.next_attempt(Some(AttemptSecret::Password(password)))
+        self.retry_with_inputs(
+            expected_generation,
+            AttemptInputs::new().with_password(password),
+        )
     }
 
     pub fn retry_restored_with_passphrase(
@@ -480,11 +521,11 @@ impl PaneSession {
         viewport: Option<Viewport>,
         passphrase: KeyPassphrase,
     ) -> bool {
-        self.retry_restored(
+        self.retry_restored_with_inputs(
             expected_generation,
             gate,
             viewport,
-            AttemptSecret::KeyPassphrase(passphrase),
+            AttemptInputs::new().with_passphrase(passphrase),
         )
     }
 
@@ -495,20 +536,20 @@ impl PaneSession {
         viewport: Option<Viewport>,
         password: SshPassword,
     ) -> bool {
-        self.retry_restored(
+        self.retry_restored_with_inputs(
             expected_generation,
             gate,
             viewport,
-            AttemptSecret::Password(password),
+            AttemptInputs::new().with_password(password),
         )
     }
 
-    fn retry_restored(
+    pub fn retry_restored_with_inputs(
         &mut self,
         generation: u64,
         gate: &crate::batch_launch::BatchLaunch,
         viewport: Option<Viewport>,
-        secret: AttemptSecret,
+        inputs: AttemptInputs,
     ) -> bool {
         use crate::batch_launch::Decision;
         let Some(size) = viewport else {
@@ -521,17 +562,8 @@ impl PaneSession {
             || self.connection.is_some()
             || gate_state.decision != Decision::Pending
             || gate_state.workers != 0
-            || !matches!(
-                (&self.state, &secret),
-                (
-                    PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
-                    AttemptSecret::KeyPassphrase(_)
-                ) | (
-                    PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
-                    AttemptSecret::Password(_)
-                )
-            )
-            || !self.next_attempt(Some(secret))
+            || !self.inputs_match_prompt(&inputs)
+            || !self.next_attempt(Some(inputs))
         {
             return false;
         }
@@ -539,14 +571,20 @@ impl PaneSession {
         true
     }
 
-    fn next_attempt(&mut self, secret: Option<AttemptSecret>) -> bool {
+    fn next_attempt(&mut self, secret: Option<AttemptInputs>) -> bool {
         let Some(generation) = self.generation.checked_add(1) else {
             return false;
         };
         self.generation = generation;
         self.notice = None;
         self.frame = blank(Viewport::new(2, 2));
-        self.secret = secret.map(|secret| (Instant::now() + SECRET_LAYOUT_TTL, secret));
+        self.secret = secret.map(|secret| {
+            (
+                Instant::now() + SECRET_LAYOUT_TTL,
+                secret,
+                self.state.clone(),
+            )
+        });
         self.state = PaneStatus::WaitingForLayout;
         true
     }
@@ -562,7 +600,9 @@ impl PaneSession {
             | PaneStatus::PassphraseRequired
             | PaneStatus::PassphraseRejected
             | PaneStatus::PasswordRequired
-            | PaneStatus::PasswordRejected => {
+            | PaneStatus::PasswordRejected
+            | PaneStatus::ProxyCredentialRequired
+            | PaneStatus::ProxyCredentialRejected => {
                 self.secret = None;
                 self.state = PaneStatus::Closed(None);
             }
@@ -692,24 +732,24 @@ impl PaneSession {
             if self
                 .secret
                 .as_ref()
-                .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+                .is_some_and(|(deadline, _, _)| Instant::now() >= *deadline)
             {
-                self.secret = None;
-                self.state = match self.target.as_ref().map(|target| &target.auth) {
-                    Some(TargetAuth::Password) => PaneStatus::PasswordRequired,
-                    Some(TargetAuth::PrivateKey(_)) => PaneStatus::PassphraseRequired,
-                    None => PaneStatus::Failed("本地终端没有 SSH 认证输入。".into()),
-                };
+                let (_, inputs, phase) = self.secret.take().expect("expired queued attempt");
+                drop(inputs);
+                self.state = phase;
                 return true;
             }
             let Some(size) = viewport else {
                 return false;
             };
             let start = if let Some(target) = self.target.clone() {
-                Connection::start_attempt_with_batch(
+                Connection::start_with_inputs_and_batch(
                     target,
                     size,
-                    self.secret.take().map(|(_, secret)| secret),
+                    self.secret
+                        .take()
+                        .map(|(_, inputs, _)| inputs)
+                        .unwrap_or_default(),
                     self.batch.clone(),
                 )
             } else if let Some(config) = self.serial.clone() {
@@ -801,12 +841,8 @@ impl PaneSession {
                 Status::PassphraseRejected => PaneStatus::PassphraseRejected,
                 Status::PasswordRequired => PaneStatus::PasswordRequired,
                 Status::PasswordRejected => PaneStatus::PasswordRejected,
-                Status::ProxyCredentialRequired => PaneStatus::Failed(
-                    "此连接需要代理用户名和密码；当前窗格尚未接入单次代理输入，未直连。".into(),
-                ),
-                Status::ProxyCredentialRejected => {
-                    PaneStatus::Failed("代理认证被拒；未尝试直连。".into())
-                }
+                Status::ProxyCredentialRequired => PaneStatus::ProxyCredentialRequired,
+                Status::ProxyCredentialRejected => PaneStatus::ProxyCredentialRejected,
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
@@ -931,12 +967,51 @@ mod tests {
         });
         pane.secret = Some((
             Instant::now(),
-            AttemptSecret::KeyPassphrase(KeyPassphrase::new("synthetic".into()).unwrap()),
+            AttemptInputs::new().with_passphrase(KeyPassphrase::new("synthetic".into()).unwrap()),
+            PaneStatus::PassphraseRequired,
         ));
         assert!(pane.poll(None));
         assert!(pane.secret.is_none());
         assert!(pane.connection.is_none());
         assert_eq!(pane.status(), &PaneStatus::PassphraseRequired);
+    }
+
+    #[test]
+    fn expired_compound_proxy_inputs_restore_exact_prompt_and_never_start() {
+        use crate::proxy::{ProxyAuthMode, ProxyCredential, ProxyKind, ProxyRoute};
+        let mut pane = PaneSession::new(Target {
+            address: "never-used.invalid:22".into(),
+            user: "fixture".into(),
+            auth: TargetAuth::Password,
+            host_key: Fingerprint::Sha256([0; 32]),
+            proxy: Some(ProxyRoute {
+                kind: ProxyKind::HttpConnect,
+                address: "proxy.invalid:8080".into(),
+                auth_mode: ProxyAuthMode::UserPassword,
+            }),
+        });
+        let proxy = || ProxyCredential::new("fixture".into(), "synthetic".into()).unwrap();
+        pane.state = PaneStatus::ProxyCredentialRequired;
+        assert!(
+            pane.retry_with_inputs(pane.generation(), AttemptInputs::new().with_proxy(proxy()))
+        );
+        pane.secret.as_mut().unwrap().0 = Instant::now();
+        assert!(pane.poll(None));
+        assert_eq!(pane.status(), &PaneStatus::ProxyCredentialRequired);
+        assert!(pane.secret.is_none() && pane.connection.is_none());
+        pane.state = PaneStatus::PasswordRejected;
+        assert!(
+            pane.retry_with_inputs(
+                pane.generation(),
+                AttemptInputs::new()
+                    .with_proxy(proxy())
+                    .with_password(SshPassword::new("synthetic".into()).unwrap())
+            )
+        );
+        pane.secret.as_mut().unwrap().0 = Instant::now();
+        assert!(pane.poll(None));
+        assert_eq!(pane.status(), &PaneStatus::PasswordRejected);
+        assert!(pane.secret.is_none() && pane.connection.is_none());
     }
 
     // Add to pane.rs's existing #[cfg(test)] module.

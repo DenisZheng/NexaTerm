@@ -8,7 +8,7 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::{KeyPassphrase, PaneStatus, SshPassword};
+use session_core::{AttemptInputs, KeyPassphrase, PaneStatus, SshPassword, proxy::ProxyCredential};
 
 use super::{SshView, ssh_restore::RestoreProof};
 
@@ -19,10 +19,26 @@ struct PromptTicket {
 }
 
 pub(super) struct AuthPrompt {
-    field: Entity<InputState>,
+    proxy_user: Option<Entity<InputState>>,
+    proxy_password: Option<Entity<InputState>>,
+    ssh_field: Option<Entity<InputState>>,
     scope: FocusHandle,
     ticket: PromptTicket,
-    _lifecycle: [Subscription; 3],
+    _lifecycle: Vec<Subscription>,
+}
+impl AuthPrompt {
+    fn fields(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        self.proxy_user
+            .iter()
+            .chain(self.proxy_password.iter())
+            .chain(self.ssh_field.iter())
+    }
+}
+fn proxy_only(state: &PaneStatus) -> bool {
+    matches!(
+        state,
+        PaneStatus::ProxyCredentialRequired | PaneStatus::ProxyCredentialRejected
+    )
 }
 
 fn is_password(state: &PaneStatus) -> bool {
@@ -64,20 +80,47 @@ impl SshView {
             return;
         }
         let password = is_password(self.session.status());
-        let field = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(if password {
-                    "本次 SSH 登录密码"
-                } else {
-                    "本地私钥口令"
-                })
-                .masked(true)
-                .context_menu(false)
+        let needs_proxy = self.session.requires_proxy_credential();
+        let only_proxy = proxy_only(self.session.status());
+        if only_proxy && !needs_proxy {
+            return;
+        }
+        let proxy_user = needs_proxy.then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("本次代理用户名")
+                    .context_menu(false)
+            })
         });
+        let proxy_password = needs_proxy.then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("本次代理密码")
+                    .masked(true)
+                    .context_menu(false)
+            })
+        });
+        let ssh_field = (!only_proxy).then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(if password {
+                        "本次 SSH 登录密码"
+                    } else {
+                        "本地私钥口令"
+                    })
+                    .masked(true)
+                    .context_menu(false)
+            })
+        });
+        let first = proxy_user
+            .as_ref()
+            .or(ssh_field.as_ref())
+            .expect("one prompt field")
+            .clone();
         let scope = cx.focus_handle();
         let ticket = PromptTicket {
             generation,
-            input: field.entity_id().as_u64(),
+            input: first.entity_id().as_u64(),
         };
         let focus_out = cx.on_focus_out(&scope, window, move |pane, _, window, cx| {
             pane.dismiss_matching_prompt(ticket, window, cx);
@@ -87,33 +130,42 @@ impl SshView {
                 pane.dismiss_matching_prompt(ticket, window, cx);
             }
         });
-        let edits = cx.subscribe(&field, move |pane, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change)
-                && pane
-                    .auth_prompt
-                    .as_ref()
-                    .is_some_and(|p| p.ticket == ticket)
-            {
-                cx.notify();
-            }
-        });
+        let mut lifecycle = vec![focus_out, inactive];
+        for field in proxy_user
+            .iter()
+            .chain(proxy_password.iter())
+            .chain(ssh_field.iter())
+        {
+            lifecycle.push(cx.subscribe(field, move |pane, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && pane
+                        .auth_prompt
+                        .as_ref()
+                        .is_some_and(|p| p.ticket == ticket)
+                {
+                    cx.notify();
+                }
+            }));
+        }
         self.notice = None;
         self.auth_prompt = Some(AuthPrompt {
-            field: field.clone(),
+            proxy_user,
+            proxy_password,
+            ssh_field,
             scope,
             ticket,
-            _lifecycle: [focus_out, inactive, edits],
+            _lifecycle: lifecycle,
         });
-        field.focus_handle(cx).focus(window, cx);
+        first.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
     pub(crate) fn clear_auth_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = self.auth_prompt.take() {
             // set_value 重置撤销历史和输入法暂存；replace_all 会保留历史。
-            prompt
-                .field
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            for field in prompt.fields() {
+                field.update(cx, |input, cx| input.set_value("", window, cx));
+            }
             cx.notify();
         }
     }
@@ -169,49 +221,61 @@ impl SshView {
         } else {
             None
         };
-        // Rope 直接生成一份 String，不另建 SharedString 或修剪空格。
-        let value = prompt.field.read(cx).text().to_string();
-        let started = if is_password(self.session.status()) {
-            let password = SshPassword::new(value);
-            self.clear_auth_prompt(window, cx);
-            password.map(|password| {
-                if let Some((gate, viewport)) = &restored {
-                    self.session.retry_restored_with_password(
-                        ticket.generation,
-                        gate,
-                        Some(*viewport),
-                        password,
-                    )
-                } else {
-                    self.session
-                        .retry_with_password(ticket.generation, password)
-                }
-            })
-        } else {
-            let phrase = KeyPassphrase::new(value);
-            self.clear_auth_prompt(window, cx);
-            phrase.map(|phrase| {
-                if let Some((gate, viewport)) = &restored {
-                    self.session.retry_restored_with_passphrase(
-                        ticket.generation,
-                        gate,
-                        Some(*viewport),
-                        phrase,
-                    )
-                } else {
-                    self.session
-                        .retry_with_passphrase(ticket.generation, phrase)
-                }
-            })
-        };
-        let Some(started) = started else {
-            self.notice = Some("输入不能为空或超过 4096 字节，请重新输入。");
-            self.focus.focus(window, cx);
-            cx.notify();
+        // Never consume an unfinished IME composition. On the initial
+        // proxy prompt the SSH field does not exist, so no SSH secret can
+        // be supplied before a successful host-key verification.
+        if prompt.fields().any(|field| field.read(cx).is_composing()) {
             return;
+        }
+        let mut inputs = AttemptInputs::new();
+        if let (Some(user), Some(password)) = (&prompt.proxy_user, &prompt.proxy_password) {
+            let username = user.read(cx).text().to_string();
+            let password = password.read(cx).text().to_string();
+            let Ok(credential) = ProxyCredential::new(username, password) else {
+                self.clear_auth_prompt(window, cx);
+                self.notice = Some("代理用户名及密码必须为 1–255 字节且不含控制字符。");
+                self.focus.focus(window, cx);
+                cx.notify();
+                return;
+            };
+            inputs = inputs.with_proxy(credential);
+        }
+        if let Some(field) = &prompt.ssh_field {
+            let value = field.read(cx).text().to_string();
+            if is_password(self.session.status()) {
+                let Some(password) = SshPassword::new(value) else {
+                    self.clear_auth_prompt(window, cx);
+                    self.notice = Some("SSH 密码不能为空或超过 4096 字节。");
+                    self.focus.focus(window, cx);
+                    cx.notify();
+                    return;
+                };
+                inputs = inputs.with_password(password);
+            } else {
+                let Some(phrase) = KeyPassphrase::new(value) else {
+                    self.clear_auth_prompt(window, cx);
+                    self.notice = Some("私钥口令不能为空或超过 4096 字节。");
+                    self.focus.focus(window, cx);
+                    cx.notify();
+                    return;
+                };
+                inputs = inputs.with_passphrase(phrase);
+            }
+        }
+        self.clear_auth_prompt(window, cx);
+        let started = if let Some((gate, viewport)) = &restored {
+            self.session.retry_restored_with_inputs(
+                ticket.generation,
+                gate,
+                Some(*viewport),
+                inputs,
+            )
+        } else {
+            self.session.retry_with_inputs(ticket.generation, inputs)
         };
-        if !started && restored.is_some() {
-            self.notice = Some("认证未发送，请重新核对当前恢复窗格。");
+        if !started {
+            self.notice = Some("认证方式、代理凭据或窗格已变化，未发送；请重新核对。");
+            self.focus.focus(window, cx);
         }
         if started {
             self.selection = None;
@@ -239,15 +303,14 @@ impl SshView {
         }
         let ticket = prompt.ticket;
         let password = is_password(self.session.status());
-        let empty = prompt.field.read(cx).text().len() == 0;
+        let only_proxy = proxy_only(self.session.status());
+        let empty = prompt
+            .fields()
+            .any(|field| field.read(cx).text().len() == 0 || field.read(cx).is_composing());
         Some(
             div()
                 .id((
-                    if password {
-                        "ssh-password"
-                    } else {
-                        "ssh-key-passphrase"
-                    },
+                    if only_proxy { "ssh-proxy-credentials" } else if password { "ssh-password" } else { "ssh-key-passphrase" },
                     cx.entity_id(),
                 ))
                 .track_focus(&prompt.scope)
@@ -256,28 +319,31 @@ impl SshView {
                 .flex_none()
                 .gap_1()
                 .py_1()
-                .child(div().text_xs().whitespace_normal().child(if password {
-                    "密码仅用于本次 SSH 登录，重连重新核验主机指纹。切离输入区将清空。"
-                } else {
-                    "口令仅用于这次本地解锁。切离输入区将清空。"
+                .children(prompt.proxy_user.as_ref().map(|user| {
+                    div().flex().flex_col().gap_1().child(div().text_xs().whitespace_normal().child(
+                        if only_proxy {
+                            "代理用户名/密码在代理链路中明文发送；只使用可信代理。此步骤不提供 SSH 凭据。"
+                        } else {
+                            "前次代理凭据已消费；新尝试须重新输入代理与 SSH 凭据。SSH 指纹重新核验后才使用 SSH 凭据。"
+                        }
+                    )).child(Input::new(user).small())
                 }))
-                .child(Input::new(&prompt.field).small())
+                .children(prompt.proxy_password.as_ref().map(|field| Input::new(field).small()))
+                .children(prompt.ssh_field.as_ref().map(|field| {
+                    div().flex().flex_col().gap_1().child(div().text_xs().whitespace_normal().child(if password {
+                        "密码仅用于本次 SSH 登录，重连重新核验主机指纹。切离输入区将清空。"
+                    } else {
+                        "口令仅用于这次本地解锁。切离输入区将清空。"
+                    })).child(Input::new(field).small())
+                }))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_1()
                         .child(
-                            Button::new(if password {
-                                "ssh-connect-password"
-                            } else {
-                                "ssh-unlock-key"
-                            })
-                            .label(if password {
-                                "使用密码连接"
-                            } else {
-                                "解锁并连接"
-                            })
+                            Button::new(if only_proxy { "ssh-connect-proxy" } else if password { "ssh-connect-password" } else { "ssh-unlock-key" })
+                            .label(if only_proxy { "通过代理连接" } else if password { "使用密码连接" } else { "解锁并连接" })
                             .small()
                             .primary()
                             .disabled(empty)

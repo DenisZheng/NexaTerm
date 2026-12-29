@@ -644,6 +644,28 @@ impl Workspace {
         }
     }
 
+    fn set_profile_proxy_auth_mode(
+        &mut self,
+        ticket: &Rc<()>,
+        mode: ProxyAuthMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profiles.form.as_ref().is_some_and(|f| {
+            Rc::ptr_eq(&f.ticket, ticket) && f.proxy_kind.is_some() && f.proxy_auth_mode != mode
+        }) {
+            self.invalidate_profile_test(window, cx);
+        }
+        if let Some(form) = &mut self.profiles.form
+            && Rc::ptr_eq(&form.ticket, ticket)
+            && form.proxy_kind.is_some()
+        {
+            form.proxy_auth_mode = mode;
+            self.profiles.message = None;
+            cx.notify();
+        }
+    }
+
     fn save_profile(
         &mut self,
         ticket: &Rc<()>,
@@ -1148,9 +1170,22 @@ impl Workspace {
                         .when(form.proxy_kind == kind, Button::primary)
                         .on_click(cx.listener(move |this, _, window, cx| this.set_profile_proxy(&ticket, kind, window, cx)))
                 })))
-                .children(form.proxy_kind.map(|_| div().text_xs().child(if form.proxy_auth_mode == ProxyAuthMode::UserPassword {
-                    "此配置要求代理用户名和密码。当前表单尚未接入本次凭据输入；不会直接连接。"
-                } else { "使用所选代理，无代理认证；失败不会尝试直连。SSH 指纹与单次认证仍必需。" })))
+                .children(form.proxy_kind.map(|_| {
+                    div().flex().flex_col().gap_1()
+                        .child(div().text_xs().child("代理认证方式"))
+                        .child(div().flex().gap_1().children([
+                            (ProxyAuthMode::NoAuth, "无认证"),
+                            (ProxyAuthMode::UserPassword, "单次用户名/密码"),
+                        ].into_iter().enumerate().map(|(i,(mode,label))| {
+                            let ticket=form.ticket.clone();
+                            Button::new(("profile-proxy-auth",i)).small().label(label)
+                                .when(form.proxy_auth_mode==mode, Button::primary)
+                                .on_click(cx.listener(move|this,_,window,cx| this.set_profile_proxy_auth_mode(&ticket,mode,window,cx)))
+                        })))
+                        .child(div().text_xs().child(if form.proxy_auth_mode==ProxyAuthMode::UserPassword {
+                            "保存认证方式，不保存用户名/密码。普通终端会明确提示；连接测试与隧道输入仍待接入，不会直连或降级。"
+                        } else { "使用所选代理，无代理认证；失败不会尝试直连。SSH 指纹与单次认证仍必需。" }))
+                }))
                 .children(form.fields.iter().enumerate().filter(|(i, _)| (*i != 3 || form.auth == ProfileAuth::PrivateKey) && (*i != 6 || form.proxy_kind.is_some())).map(|(i, field)| {
                     div()
                         .child(div().text_xs().child(FIELDS[i]))

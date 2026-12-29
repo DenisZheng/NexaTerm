@@ -918,6 +918,10 @@ impl Render for SshView {
             PaneStatus::PassphraseRejected => "SSH：无法解锁私钥，请核对口令后再试。".into(),
             PaneStatus::PasswordRequired => "SSH：主机指纹已核验，等待单次密码。".into(),
             PaneStatus::PasswordRejected => "SSH：服务器拒绝密码，可手动重新输入。".into(),
+            PaneStatus::ProxyCredentialRequired => {
+                "SSH：代理需本次用户名和密码；尚未建立 SSH。".into()
+            }
+            PaneStatus::ProxyCredentialRejected => "SSH：代理未通过所选认证；未尝试直连。".into(),
             PaneStatus::Failed(error) => error.clone(),
         };
         let control_style = ButtonCustomVariant::new(cx)
@@ -931,6 +935,14 @@ impl Render for SshView {
                 Button::new("ssh-request-passphrase")
                     .label(
                         if matches!(
+                            state,
+                            PaneStatus::ProxyCredentialRequired
+                                | PaneStatus::ProxyCredentialRejected
+                        ) {
+                            "输入代理凭据…"
+                        } else if self.session.requires_proxy_credential() {
+                            "输入代理及 SSH 凭据…"
+                        } else if matches!(
                             state,
                             PaneStatus::PasswordRequired | PaneStatus::PasswordRejected
                         ) {

@@ -430,7 +430,11 @@ impl Workspace {
                             PaneStatus::PassphraseRequired
                             | PaneStatus::PassphraseRejected
                             | PaneStatus::PasswordRequired
-                            | PaneStatus::PasswordRejected => (Observation::WaitingUser, None),
+                            | PaneStatus::PasswordRejected
+                            | PaneStatus::ProxyCredentialRequired
+                            | PaneStatus::ProxyCredentialRejected => {
+                                (Observation::WaitingUser, None)
+                            }
                             PaneStatus::Disconnecting => (Observation::Stopping, None),
                             PaneStatus::Failed(_) => {
                                 (Observation::Failed, Some("连接失败，请查看原终端。"))

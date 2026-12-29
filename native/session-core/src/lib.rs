@@ -13,6 +13,7 @@ pub mod remote_monitor;
 pub mod serial;
 pub mod sftp;
 mod transport;
+pub mod vault;
 #[cfg(any(windows, test))]
 pub mod wsl;
 

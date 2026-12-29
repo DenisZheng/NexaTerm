@@ -1,9 +1,20 @@
-# 原生命令片段核心（GUI 与命令历史尚未接入）
+# 原生命令片段核心及 GPUI 本地管理（命令历史尚未接入）
 
-`session_core::command_library::CommandLibrary` 是原生独立的本机命令库，默认 `NexaTermNativePreview/command-snippets.json`。只接收用户在「保存命令片段」中明确提供的文本（将来 UI 须显式提示不得保存密码、令牌或私钥；不声称用户自填文本不会含秘密），并不采集 PTY、SSH 历史、认证输入框、AI/MCP、日志、剪贴板或远端文件。库只做本地读写，不含发送、脚本解释或自动执行入口。用户保存内容为本机明文 JSON，不属于凭据库；不做同步、导出或从旧版历史自动迁移。
+`session_core::command_library::CommandLibrary` 是原生独立的本机命令库，默认 `NexaTermNativePreview/command-snippets.json`。只接收用户在「保存命令片段」中明确提供的文本（UI 显式提示不得保存口令；不声称用户自填文本不会含秘密），并不采集 PTY、SSH 历史、认证输入框、AI/MCP、日志、剪贴板或远端文件。库只做本地读写，不含发送、脚本解释或自动执行入口。用户保存内容为本机明文 JSON，不属于凭据库；不做同步、导出或从旧版历史自动迁移。
 
-对照 Tauri 主线 `98fb921` 的 `src-tauri/src/command_library.rs`、`storage_repository.rs`、`CommandLibraryPanel.tsx`，支持标题、原始命令、描述、扁平组、tags、favorite、stable ID、明确增删改，搜索所有这些字段。保留命令首尾空白、CRLF、多行与 Tab（不自动改写），拒绝 NUL/ESC/裸 CR等控制字符。标签去空、去重且保序；空组/旧“未分组”归根组。空组不持久（原 Tauri empty group 本地 UI 临时态）。有内容的组可用 exact `SnippetGroupPlan` 原子改名/删除（根组不可整体删除，删除必须先由 UI 明确显示并确认整组实际成员）。排序用本地单调序号而非时钟；favorite 优先、近期使用/修改。可显式 `mark_used` 更新某个确切已保存片段的计数和顺序（将来仅在用户确认、实际入队成功后调用；并不代表远端已执行或记录 SSH 历史）。
+对照 Tauri 主线 `98fb921` 的 `src-tauri/src/command_library.rs`、`storage_repository.rs`、`CommandLibraryPanel.tsx`，支持标题、原始命令、描述、扁平组、tags、favorite、stable ID、明确增删改，搜索所有这些字段。保留命令首尾空白、CRLF、多行与 Tab（不自动改写），拒绝 NUL/ESC/裸 CR等控制字符。标签去空、去重且保序；空组/旧“未分组”归根组。空组不持久（原 Tauri empty group 本地 UI 临时态）。有内容的组可用 exact `SnippetGroupPlan` 原子改名/删除（根组不可整体删除，删除必须先由 UI 明确显示并确认整组实际成员）。排序用本地单调序号而非时钟；favorite 优先、近期使用/修改。可显式 `mark_used` 更新某个确切已保存片段的计数和顺序（仅在用户确认、实际入队成功后调用；并不代表远端已执行或记录 SSH 历史）。
 
 总文件4MiB，最多512条，命令4000 Unicode字符并限制 UTF-8 字节，标题/组128字符、描述512字符、最多16标签每64字符。独立严格 schema/version/字段、稳定随机目录ID/创建序号/随机nonce；整文件 CAS + 既有 native profile writer lock + bounded ordinary-file read + 同目录私有临时文件同步写入后原子发布，已有文件原子替换，首次使用排他不覆盖发布（晚到的外部文件也不覆盖），Unix 目录 fsync。文件损坏、未知版本、非法字段、链接/特殊文件、陈旧编辑/空库写者和已移除文件拒绝覆盖。末条删除仍保存空目录和新revision，不重建ID；不在打开时写文件。协作锁不能代替 OS 本地信任边界，外部不遵守锁的竞态无法承诺跨最后一次校验/原子替换的完整防护；目录 fsync 失败须重新读取实际结果。Windows/macOS 实际平台验证待后续。
 
-同源 NyaTerm `6475556b` 的 QuickCommand/Category 与 per-session history 独立数据模型作为参考，未复制其变量脚本、分段发送、cloud/import 或自动 shell report reconciliation。Tauri 剩余：GUI 管理、组空态/排序 locale、准确使用回执、命令发送目标选择/宏、已发送命令与真实终端历史（scope/source及隐私限制）、AI/MCP/同步/导入等；不宣称实现。未来历史必须有明确隐私设置及真实来源与实例/代次边界，不能把输入字节/猜出的 shell prompt 当命令，也不能从本片段表推断真实历史。
+同源 NyaTerm `6475556b` 的 QuickCommand/Category 与 per-session history 独立数据模型作为参考，未复制其变量脚本、分段发送、cloud/import 或自动 shell report reconciliation。Tauri 剩余：组空态/排序 locale、更多发送目标选择/宏、已发送命令与真实终端历史（scope/source及隐私限制）、AI/MCP/同步/导入等；不宣称实现。未来历史必须有明确隐私设置及真实来源与实例/代次边界，不能把输入字节/猜出的 shell prompt 当命令，也不能从本片段表推断真实历史。
+
+## GPUI 本地管理面板（第一阶段）
+工作区工具栏「命令库」打开独立的本地模态面板。搜索、全部/未分组/已有组、收藏过滤、新建/编辑/收藏、单条删除、非根组重命名及整组删除；后两类显示实际成员名单及 ID，要求明确复核。输入使用现有 Input/Textarea；打开时不捕获终端内容。复制显示精确 saved row，明确确认后从磁盘重新读取并比对该条完整快照，再将原命令文字写入系统剪贴板（不计使用次数、不发送、不执行）。剪贴板可被其他应用读取；请勿保存或复制秘密。
+
+保存失败保留草稿。重新读取不覆盖草稿；已修改/删除的编辑目标不自动重定向或覆盖，仅能明确另存为新片段或放弃。放弃需两步，窗口关闭先要求处理命令库；离焦/失活废止操作复核、保留草稿。现有空组只在创建片段时形成；没有导入、导出、宏脚本、历史、AI/MCP、跨窗口/跨 pane 插入或执行。这些高级功能仍未接入；下节为新增的单窗格明确发送。真实 Windows/macOS GUI、中文 IME、剪贴板与窗口生命周期必须后续人工验收；本机合成临时库测试覆盖重新读取后旧复制快照拒绝，以及界面未改变命令时保留原始字节。
+
+## 向当前 SSH 窗格发送（明确单次）
+
+打开命令库时冻结实际已连接 SSH 标签/窗格 EntityId、连接代次、实际 user/address、布局与关闭代次；只有这个实例可作为目标。选择其他窗格须先关闭命令库并重新打开，绝不按同名连接或当前焦点自动重选。发送按钮只接受复用 MultiExec `CommandText` 的 4096 字节以内非空单行 UTF-8（禁止控制字符、CR/LF/Unicode 行分隔符），多行片段可保留或复制但此入口拒绝发送。明确选择「发送文本」或「发送并回车」，展示准确接收者、原文转义、是否追加一个 CR，再明确确认。即使没有末尾 CR，远端当前程序仍可能即时处理字节。
+
+确认时消费当前审核、重新读取保存行核验完整版本、检查确切 dialog 实例与焦点、窗口/工作区/连接代次，沿用 MultiExec 的 bounded PTY 入队与 IME/AuthPrompt 拒绝。没有 shell 探针、命令输出判定、实时广播、队列满重试或重连回发。仅真实一次入队成功后尝试使用次数 CAS；若元数据写入失败，仍准确显示已入队、计数失败，不重复发送、不复活已删除行。保留明确的每次实际入队/未入队回执，不把入队当远端执行完成。当前源回归和真实回环 PTY 底层已有；真实 GUI/IME、接收窗口焦点、系统剪贴板及外部主机另行验收。

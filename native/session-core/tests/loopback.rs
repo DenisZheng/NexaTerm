@@ -3,7 +3,10 @@
 mod auth_proxy;
 #[path = "fixtures/files.rs"]
 mod files;
-use auth_proxy::{AuthProxyReply, authenticated_proxy_fixture, synthetic_proxy_credential};
+use auth_proxy::{
+    AuthProxyReply, authenticated_proxy_fixture, authenticated_proxy_fixture_n,
+    synthetic_proxy_credential,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -3105,4 +3108,86 @@ async fn authenticated_saved_proxy_test_api_fixture() {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn pane_proxy_prompt_requires_fresh_pair_and_exact_phase_generation() {
+    use session_core::{AttemptInputs, proxy::ProxyKind};
+    let size = Viewport::new(80, 24);
+    let mut fixture = Fixture::with_password(2, false, PasswordReply::Password).await;
+    let (route, worker) = authenticated_proxy_fixture_n(
+        &fixture.target.address,
+        ProxyKind::HttpConnect,
+        AuthProxyReply::Accept,
+        2,
+    )
+    .await;
+    let mut target = fixture.target.clone();
+    target.proxy = Some(route);
+    let mut pane = PaneSession::new(target);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::ProxyCredentialRequired
+    })
+    .await;
+    assert!(pane.requires_proxy_credential());
+    let generation = pane.generation();
+    assert!(!pane.retry_with_password(generation, password(PASSWORD_SENTINEL)));
+    assert!(
+        !pane.retry_with_inputs(
+            generation,
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL))
+        )
+    );
+    assert!(!pane.retry_with_inputs(
+        generation + 1,
+        AttemptInputs::new().with_proxy(synthetic_proxy_credential())
+    ));
+    assert!(pane.retry_with_inputs(
+        generation,
+        AttemptInputs::new().with_proxy(synthetic_proxy_credential())
+    ));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PasswordRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let generation = pane.generation();
+    assert!(!pane.retry_with_password(generation, password(PASSWORD_SENTINEL)));
+    assert!(!pane.retry_with_inputs(
+        generation,
+        AttemptInputs::new().with_proxy(synthetic_proxy_credential())
+    ));
+    assert!(
+        !pane.retry_with_inputs(
+            generation - 1,
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL))
+        )
+    );
+    assert!(
+        pane.retry_with_inputs(
+            generation,
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL))
+        )
+    );
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+    timeout(Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap();
 }

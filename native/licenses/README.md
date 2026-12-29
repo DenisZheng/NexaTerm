@@ -14,3 +14,5 @@
 - PPK 支持：直接复用 russh 已锁定的 ssh-key 0.7.0-rc.10，启用 `ppk` feature；附上游 Apache-2.0/MIT 许可。测试专用公开示例密钥来源同版本 crate 的 tests/examples，与 Tauri 已收录夹具一致，禁止生产使用。
 
 - 代理 HTTP Basic 单次认证：直接复用 Cargo.lock 已有的 base64 0.22.1，使用预分配零化缓冲区，附该版本许可证原文。
+
+- Native master-password vault core (standalone, not wired to UI or SSH): direct reuse of the already locked RustCrypto aes-gcm 0.11.1 and argon2 0.6.0; explicit zeroize features, no new crate versions. Both are MIT OR Apache-2.0; actual crate license texts included.

@@ -21,6 +21,7 @@ use crate::{
     workspace_profiles::Profiles,
 };
 
+mod command_library_ui;
 mod global_search;
 mod group_connect;
 mod grow_split;
@@ -37,6 +38,7 @@ pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     group_connect: group_connect::BatchUi,
     forwarding: local_forward_ui::ForwardUi,
+    command_panel: Option<command_library_ui::CommandPanel>,
     snapshot_panel: Option<snapshots::SnapshotPanel>,
     snapshot_notice: Option<String>,
     snapshot_recorder: Option<snapshots::AutoRecorder>,
@@ -460,6 +462,7 @@ impl Workspace {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             group_connect: group_connect::BatchUi::default(),
             forwarding: Default::default(),
+            command_panel: None,
             snapshot_panel: None,
             snapshot_notice: None,
             snapshot_recorder: None,
@@ -514,6 +517,7 @@ impl Workspace {
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
                 this.invalidate_multi_exec(cx);
+                this.invalidate_command_review(cx);
                 this.snapshot_panel = None;
                 this.monitor_panel = None;
                 this.clear_forward_secret(window, cx);
@@ -540,6 +544,7 @@ impl Workspace {
                         this.poll_snapshot_recorder(cx);
                         this.poll_monitor(window, cx);
                         this.poll_forwarding(cx);
+                        this.poll_command_library(window, cx);
                     })
                     .is_err()
                 {
@@ -552,6 +557,9 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
+                    if !this.guard_command_library_close(cx) {
+                        return false;
+                    }
                     for pane in this.panes() {
                         pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
                     }
@@ -676,7 +684,8 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        self.snapshot_panel.is_none()
+        self.command_panel.is_none()
+            && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
             && !self.forwarding.panel_open()
             && !self.group_connect.preview_open()
@@ -1386,6 +1395,7 @@ impl Workspace {
 
     pub(crate) fn allows_open_connection(&self) -> bool {
         self.closing.is_none()
+            && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
             && !self.forwarding.panel_open()
@@ -1398,6 +1408,7 @@ impl Workspace {
             && self.moving.is_none()
             && self.serial.is_none()
             && !self.wsl_selecting()
+            && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
             && !self.forwarding.panel_open()
@@ -1533,6 +1544,7 @@ impl Render for Workspace {
         let snapshot_available = self.can_open_snapshots(window, cx);
         let monitor_available = self.can_open_monitor(window, cx);
         let forward_available = self.can_open_forwarding(window, cx);
+        let command_library_available = self.can_open_command_library(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1654,6 +1666,16 @@ impl Render for Workspace {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_forwarding(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("workspace-command-library")
+                            .small()
+                            .ghost()
+                            .label("命令库")
+                            .disabled(!command_library_available)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_command_library(window, cx)
+                            })),
                     )
                     .children(self.snapshot_recording_button(cx))
                     .children(self.wsl_button(cx))
