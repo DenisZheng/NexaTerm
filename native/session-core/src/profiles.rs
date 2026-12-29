@@ -426,7 +426,18 @@ pub(crate) fn ordinary_path(path: &Path, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn writer_lock(path: &Path) -> io::Result<File> {
+// Explicit unlock at the end of the critical section, even if an OS
+// subprocess temporarily inherits a duplicated descriptor before exec.
+// Merely closing our descriptor can otherwise leave an advisory flock held
+// by another open reference to the same file description.
+struct WriterGuard(File);
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn writer_lock(path: &Path) -> io::Result<WriterGuard> {
     let dir = path.parent().expect("绝对文件路径包含父目录");
     ordinary_path(dir, true)?;
     ordinary_path(path, false)?;
@@ -444,8 +455,9 @@ fn writer_lock(path: &Path) -> io::Result<File> {
         .write(true)
         .open(lock_path)?;
     lock.try_lock()?;
+    let guard = WriterGuard(lock);
     ordinary_path(path, false)?;
-    Ok(lock)
+    Ok(guard)
 }
 
 // Call only with writer_lock held.
@@ -1353,6 +1365,30 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         assert!(ProfileStore::at(path.clone()).is_err());
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_guard_unlocks_even_with_inherited_file_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let guard = writer_lock(&path).unwrap();
+        // Simulate a concurrently forked child retaining the same open file
+        // description until exec; the lock must remain while the guard lives.
+        let inherited = guard.0.try_clone().unwrap();
+        assert_eq!(
+            writer_lock(&path).err().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(guard);
+        let next = writer_lock(&path).unwrap();
+        drop(inherited);
+        assert_eq!(
+            writer_lock(&path).err().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(next);
+        assert!(writer_lock(&path).is_ok());
     }
 
     #[test]
