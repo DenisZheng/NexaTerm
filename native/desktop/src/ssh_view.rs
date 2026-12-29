@@ -123,6 +123,7 @@ pub struct SshView {
     #[cfg(windows)]
     last_ime_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
     session: PaneSession,
+    saved_origin: Option<session_core::profiles::SavedProfile>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -223,6 +224,7 @@ impl SshView {
             #[cfg(windows)]
             last_ime_caret: Rc::new(Cell::new(None)),
             session,
+            saved_origin: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -463,6 +465,19 @@ impl SshView {
                 }
             }
         }));
+    }
+
+    pub(crate) fn bind_saved_origin(&mut self, saved: session_core::profiles::SavedProfile) {
+        if self.session.is_ssh() && self.saved_origin.is_none() {
+            self.saved_origin = Some(saved);
+        }
+    }
+
+    pub(crate) fn take_saved_ready(
+        &mut self,
+    ) -> Option<(Instant, session_core::profiles::SavedProfile)> {
+        let saved = self.saved_origin.as_ref()?;
+        Some((self.session.take_ssh_ready()?, saved.clone()))
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {

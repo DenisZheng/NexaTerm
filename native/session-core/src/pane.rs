@@ -66,6 +66,8 @@ pub struct PaneSession {
     stop_error: Option<&'static str>,
     notice: Option<PasteError>,
     generation: u64,
+    observed_ready_generation: Option<u64>,
+    pending_ready: Option<Instant>,
     secret: Option<(Instant, AttemptSecret)>,
 }
 
@@ -115,6 +117,8 @@ impl PaneSession {
             stop_error: None,
             notice: None,
             generation: 0,
+            observed_ready_generation: None,
+            pending_ready: None,
             secret: None,
         }
     }
@@ -133,6 +137,23 @@ impl PaneSession {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// A real SSH shell ACK, once per connection attempt, even if the status
+    /// changed again before the UI polled. Only the latest unconsumed success
+    /// in this pane is needed for the same saved profile's recency.
+    pub fn take_ssh_ready(&mut self) -> Option<Instant> {
+        self.observe_ready();
+        self.pending_ready.take()
+    }
+
+    fn observe_ready(&mut self) {
+        if self.observed_ready_generation != Some(self.generation)
+            && let Some(ready) = self.connection.as_ref().and_then(Connection::shell_ready)
+        {
+            self.observed_ready_generation = Some(self.generation);
+            self.pending_ready = Some(ready);
+        }
     }
 
     pub fn reported_directories(&self) -> RemoteDirectories {
@@ -479,6 +500,12 @@ impl PaneSession {
 
         // 先观察终态后读取最后的完整快照；手动断开时则冻结断开前已显示的画面。
         let (status, frame) = connection.take_update();
+        if self.observed_ready_generation != Some(self.generation)
+            && let Some(ready) = connection.shell_ready()
+        {
+            self.observed_ready_generation = Some(self.generation);
+            self.pending_ready = Some(ready);
+        }
         if stopping {
             if !matches!(
                 status,

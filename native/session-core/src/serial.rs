@@ -167,6 +167,7 @@ impl Connection {
             sizes,
             frames,
             status,
+            shell_ready: None,
             notices,
             cwd,
             cancel: Some(cancel),

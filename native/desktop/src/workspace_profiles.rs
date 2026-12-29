@@ -12,21 +12,27 @@ use gpui_kit::{
 };
 use session_core::{
     migration::Migration,
-    profiles::{PreviewTheme, Profile, ProfileAuth, ProfileStore, quad_targets, split_targets},
+    profiles::{
+        PreviewTheme, Profile, ProfileAuth, ProfileId, ProfileStore, SavedProfile, quad_targets,
+        split_targets,
+    },
 };
 
 use crate::workspace::Workspace;
+mod organizer_ui;
+use organizer_ui::OrganizerUi;
 
 pub(crate) struct Profiles {
     store: Option<ProfileStore>,
     search: Entity<InputState>,
     form: Option<Form>,
     message: Option<String>,
-    pending_delete: Option<String>,
+    pending_delete: Option<SavedProfile>,
     migration: Option<Migration>,
     choosing_migration: bool,
     migration_page: usize,
     split: Option<SplitDraft>,
+    organizer_ui: OrganizerUi,
 }
 
 #[derive(Clone, Copy)]
@@ -49,11 +55,11 @@ impl SplitMode {
 struct SplitDraft {
     mode: SplitMode,
     ticket: Rc<()>,
-    selected: Vec<Profile>,
+    selected: Vec<SavedProfile>,
 }
 
 impl SplitDraft {
-    fn matches(&self, ticket: &Rc<()>, expected: &[Profile]) -> bool {
+    fn matches(&self, ticket: &Rc<()>, expected: &[SavedProfile]) -> bool {
         Rc::ptr_eq(&self.ticket, ticket)
             && expected.len() == self.mode.count()
             && self.selected.as_slice() == expected
@@ -62,8 +68,11 @@ impl SplitDraft {
 
 struct Form {
     fields: [Entity<InputState>; 6],
-    editing: bool,
+    expected: Option<SavedProfile>,
+    duplicate: Option<SavedProfile>,
+    ticket: Rc<()>,
     auth: ProfileAuth,
+    group: Option<Vec<session_core::profiles::Group>>,
 }
 
 const FIELDS: [&str; 6] = [
@@ -76,6 +85,28 @@ const FIELDS: [&str; 6] = [
 ];
 
 impl Profiles {
+    pub(crate) fn record_saved_ready(
+        &mut self,
+        mut receipts: Vec<(std::time::Instant, SavedProfile)>,
+        cx: &mut Context<Workspace>,
+    ) {
+        if receipts.is_empty() {
+            return;
+        }
+        receipts.sort_by_key(|(at, _)| *at);
+        if let Some(store) = &mut self.store {
+            for (_, saved) in receipts {
+                if store.get_by_id(&saved.id) == Some(&saved)
+                    && let Err(error) = store.mark_connected(&saved)
+                {
+                    self.message = Some(format!("最近连接记录未保存：{error}"));
+                    break;
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn new(
         store: io::Result<ProfileStore>,
         window: &mut Window,
@@ -116,6 +147,7 @@ impl Profiles {
             choosing_migration: false,
             migration_page: 0,
             split: None,
+            organizer_ui: OrganizerUi::default(),
         }
     }
 
@@ -132,34 +164,61 @@ impl Profiles {
             && self.migration.is_none()
             && !self.choosing_migration
             && self.split.is_none()
+            && self.organizer_ui.idle()
     }
 
     pub(crate) fn grow_search(&self) -> &Entity<InputState> {
         &self.search
     }
 
-    pub(crate) fn grow_profiles(&self, cx: &App) -> Vec<&Profile> {
+    pub(crate) fn grow_profiles(&self, cx: &App) -> Vec<&SavedProfile> {
         self.store
             .as_ref()
-            .map(|store| store.search(&self.search.read(cx).value()))
+            .map(|store| store.search_records(&self.search.read(cx).value()))
             .unwrap_or_default()
     }
 
-    pub(crate) fn current_profile(&self, label: &str) -> Option<&Profile> {
-        self.store.as_ref()?.get(label)
+    pub(crate) fn current_profile(&self, id: &ProfileId) -> Option<&SavedProfile> {
+        self.store.as_ref()?.get_by_id(id)
+    }
+
+    pub(crate) fn verify_profile_selection(&self, rows: &[SavedProfile]) -> io::Result<()> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("连接库无法读取。"))?
+            .verify_records(rows)
     }
 
     pub(crate) fn editing(&self) -> bool {
-        self.form.is_some()
+        self.form.is_some() || !self.organizer_ui.idle()
     }
 }
 
 impl Workspace {
-    fn edit_profile(&mut self, label: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profiles.split.is_some() {
+    fn edit_profile(
+        &mut self,
+        expected: Option<&SavedProfile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.profiles_visible()
+            || !self.profiles.selection_idle()
+            || self.profiles.store.is_none()
+        {
             return;
         }
-        let profile = label.and_then(|label| self.profiles.store.as_ref()?.get(label));
+        if let Some(row) = expected
+            && (self.profiles.current_profile(&row.id) != Some(row)
+                || self
+                    .profiles
+                    .verify_profile_selection(std::slice::from_ref(row))
+                    .is_err())
+        {
+            self.profiles.message = Some("配置已变化，请重新选择。".into());
+            cx.notify();
+            return;
+        }
+        let profile = expected.map(|row| &row.profile);
         let values = profile.map(|profile| {
             [
                 profile.label.clone(),
@@ -174,7 +233,6 @@ impl Workspace {
                 profile.initial_dir.clone().unwrap_or_default(),
             ]
         });
-        let editing = values.is_some();
         let auth = profile.map(|p| p.auth).unwrap_or_default();
         let fields = values
             .unwrap_or_default()
@@ -185,29 +243,43 @@ impl Workspace {
             .expect("固定六个表单字段");
         self.profiles.form = Some(Form {
             fields,
-            editing,
+            expected: expected.cloned(),
+            duplicate: None,
+            ticket: Rc::new(()),
             auth,
+            group: None,
         });
         self.profiles.pending_delete = None;
         self.profiles.message = None;
         cx.notify();
     }
 
-    fn set_profile_auth(&mut self, auth: ProfileAuth, cx: &mut Context<Self>) {
-        if let Some(form) = &mut self.profiles.form {
+    fn set_profile_auth(&mut self, ticket: &Rc<()>, auth: ProfileAuth, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.profiles.form
+            && Rc::ptr_eq(&form.ticket, ticket)
+        {
             form.auth = auth;
             self.profiles.message = None;
             cx.notify();
         }
     }
 
-    fn save_profile(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if connect && !self.allows_open_connection() {
+    fn save_profile(
+        &mut self,
+        ticket: &Rc<()>,
+        connect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.profiles_visible() || (connect && !self.allows_open_connection()) {
             return;
         }
         let (Some(store), Some(form)) = (&mut self.profiles.store, &self.profiles.form) else {
             return;
         };
+        if !Rc::ptr_eq(&form.ticket, ticket) {
+            return;
+        }
         let [label, address, user, identity, host_key, initial_dir] = form
             .fields
             .each_ref()
@@ -223,19 +295,24 @@ impl Workspace {
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         };
         let result = profile.target().and_then(|target| {
-            if form.editing {
-                store.save(profile.clone())?;
+            let id = if let Some(expected) = &form.expected {
+                store.save(expected, profile.clone())?;
+                expected.id.clone()
+            } else if let Some(source) = &form.duplicate {
+                store.duplicate_in_group(source, form.group.as_deref(), profile.clone())?
             } else {
-                store.insert(profile.clone())?;
-            }
-            Ok(target)
+                store.insert_in_group(profile.clone(), form.group.as_deref())?
+            };
+            Ok((target, store.get_by_id(&id).expect("saved profile").clone()))
         });
         match result {
-            Ok(target) => {
+            Ok((target, saved)) => {
                 self.profiles.form = None;
                 self.profiles.message = Some("连接配置已保存。".into());
                 if connect {
+                    let marker = self.saved_launch_marker();
                     self.open(target, profile.label, profile.initial_dir, window, cx);
+                    self.bind_last_saved_launch(marker, &[saved], cx);
                 }
             }
             Err(error) => self.profiles.message = Some(error.to_string()),
@@ -249,18 +326,19 @@ impl Workspace {
             && self.profiles.form.is_none()
             && self.profiles.migration.is_none()
             && !self.profiles.choosing_migration
+            && self.profiles.organizer_ui.idle()
     }
 
     fn choose_split_profile(
         &mut self,
         ticket: &Rc<()>,
-        selected: &Profile,
+        selected: &SavedProfile,
         cx: &mut Context<Self>,
     ) {
         if !self.can_choose_split() {
             return;
         }
-        let valid = self.profiles.current_profile(&selected.label) == Some(selected);
+        let valid = self.profiles.current_profile(&selected.id) == Some(selected);
         let Some(draft) = self
             .profiles
             .split
@@ -275,7 +353,7 @@ impl Workspace {
         } else if let Some(index) = draft
             .selected
             .iter()
-            .position(|item| item.label == selected.label)
+            .position(|item| item.id == selected.id)
         {
             draft.selected.remove(index);
         } else if draft.selected.len() < draft.mode.count() {
@@ -287,7 +365,7 @@ impl Workspace {
     fn open_profile_split(
         &mut self,
         ticket: &Rc<()>,
-        expected: &[Profile],
+        expected: &[SavedProfile],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -305,7 +383,13 @@ impl Workspace {
         let Some(store) = &self.profiles.store else {
             return;
         };
-        let lookup = |label: &str| store.get(label);
+        if let Err(error) = store.verify_records(expected) {
+            self.profiles.message = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        let marker = self.saved_launch_marker();
+        let lookup = |id: &ProfileId| store.get_by_id(id);
         let result = match draft.mode {
             SplitMode::Pair => {
                 split_targets(expected, lookup).map(|plan| self.open_split(plan, window, cx))
@@ -315,7 +399,10 @@ impl Workspace {
             }
         };
         match result {
-            Ok(()) => self.profiles.message = None,
+            Ok(()) => {
+                self.bind_last_saved_launch(marker, expected, cx);
+                self.profiles.message = None;
+            }
             Err(message) => {
                 if let Some(draft) = &mut self.profiles.split {
                     draft.selected.clear();
@@ -326,27 +413,43 @@ impl Workspace {
         }
     }
 
-    fn open_profile(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.allows_open_connection() || self.profiles.split.is_some() {
+    fn open_profile(
+        &mut self,
+        expected: &SavedProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.profiles_visible()
+            || !self.allows_open_connection()
+            || !self.profiles.selection_idle()
+        {
             return;
         }
-        let Some(profile) = self
-            .profiles
-            .store
-            .as_ref()
-            .and_then(|store| store.get(label))
-        else {
+        let valid = self.profiles.current_profile(&expected.id) == Some(expected);
+        if !valid
+            || self
+                .profiles
+                .verify_profile_selection(std::slice::from_ref(expected))
+                .is_err()
+        {
+            self.profiles.message = Some("配置已变化，请重新选择。".into());
+            cx.notify();
             return;
-        };
+        }
         self.profiles.pending_delete = None;
+        let profile = &expected.profile;
         match profile.target() {
-            Ok(target) => self.open(
-                target,
-                profile.label.clone(),
-                profile.initial_dir.clone(),
-                window,
-                cx,
-            ),
+            Ok(target) => {
+                let marker = self.saved_launch_marker();
+                self.open(
+                    target,
+                    profile.label.clone(),
+                    profile.initial_dir.clone(),
+                    window,
+                    cx,
+                );
+                self.bind_last_saved_launch(marker, std::slice::from_ref(expected), cx);
+            }
             Err(error) => {
                 self.profiles.message = Some(error.to_string());
                 cx.notify();
@@ -354,26 +457,30 @@ impl Workspace {
         }
     }
 
-    fn delete_profile(&mut self, label: &str, cx: &mut Context<Self>) {
-        if self.profiles.split.is_some() {
+    fn delete_profile(&mut self, expected: &SavedProfile, cx: &mut Context<Self>) {
+        if !self.profiles_visible() || !self.profiles.selection_idle() {
             return;
         }
-        if self.profiles.pending_delete.as_deref() == Some(label) {
+        if self.profiles.current_profile(&expected.id) != Some(expected) {
+            self.profiles.pending_delete = None;
+            self.profiles.message = Some("配置已变化，请重新选择。".into());
+        } else if self.profiles.pending_delete.as_ref() == Some(expected) {
             if let Some(store) = &mut self.profiles.store {
-                self.profiles.message = Some(match store.remove(label) {
+                self.profiles.message = Some(match store.remove(expected) {
                     Ok(()) => "配置已删除，已打开的终端保持连接。".into(),
                     Err(error) => error.to_string(),
                 });
             }
             self.profiles.pending_delete = None;
         } else {
-            self.profiles.pending_delete = Some(label.to_owned());
+            self.profiles.pending_delete = Some(expected.clone());
         }
         cx.notify();
     }
 
     fn choose_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profiles.store.is_none()
+        if !self.profiles.organizer_ui.idle()
+            || self.profiles.store.is_none()
             || self.profiles.split.is_some()
             || self.profiles.form.is_some()
             || self.profiles.choosing_migration
@@ -524,7 +631,8 @@ impl Workspace {
                             .disabled(
                                 self.profiles.store.is_none()
                                     || self.profiles.form.is_some()
-                                    || self.profiles.split.is_some(),
+                                    || self.profiles.split.is_some()
+                                    || !self.profiles.organizer_ui.idle(),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit_profile(None, window, cx)
@@ -537,7 +645,8 @@ impl Workspace {
                             .disabled(
                                 self.profiles.store.is_none()
                                     || self.profiles.form.is_some()
-                                    || self.profiles.split.is_some(),
+                                    || self.profiles.split.is_some()
+                                    || !self.profiles.organizer_ui.idle(),
                             )
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
@@ -553,30 +662,41 @@ impl Workspace {
                     .cloned()
                     .map(|message| div().py_2().text_sm().child(message)),
             );
+        if let Some(draft) = self.render_organizer_draft(cx) {
+            return base.child(draft).into_any_element();
+        }
         if let Some(form) = &self.profiles.form {
+            let key_ticket = form.ticket.clone();
+            let password_ticket = form.ticket.clone();
+            let save_ticket = form.ticket.clone();
+            let connect_ticket = form.ticket.clone();
+            let cancel_ticket = form.ticket.clone();
+            let editing = form.expected.is_some();
             let fields = div()
                 .p_1()
                 .flex()
                 .flex_col()
                 .gap_2()
+                .when(form.duplicate.is_some(), |panel| panel.child(div().text_sm().child("复制连接（新配置）")))
+                .children(form.group.as_ref().map(|path| div().text_xs().child(format!("分组：{}", path.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" / ")))))
                 .child(div().text_xs().child("SSH 认证方式"))
                 .child(
                     div().flex().gap_1()
                         .child(Button::new("profile-auth-key").small().label("私钥")
                             .when(form.auth == ProfileAuth::PrivateKey, Button::primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_profile_auth(ProfileAuth::PrivateKey, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_profile_auth(&key_ticket, ProfileAuth::PrivateKey, cx);
                             })))
                         .child(Button::new("profile-auth-password").small().label("单次密码")
                             .when(form.auth == ProfileAuth::Password, Button::primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_profile_auth(ProfileAuth::Password, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_profile_auth(&password_ticket, ProfileAuth::Password, cx);
                             }))),
                 )
                 .children(form.fields.iter().enumerate().filter(|(i, _)| *i != 3 || form.auth == ProfileAuth::PrivateKey).map(|(i, field)| {
                     div()
                         .child(div().text_xs().child(FIELDS[i]))
-                        .child(Input::new(field).small().disabled(i == 0 && form.editing))
+                        .child(Input::new(field).small())
                 }))
                 .child(div().text_xs().child(
                     if form.auth == ProfileAuth::Password {
@@ -593,23 +713,23 @@ impl Workspace {
                             Button::new("profile-save")
                                 .label("仅保存")
                                 .small()
-                                .when(form.editing, Button::primary)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_profile(false, window, cx)
+                                .when(editing, Button::primary)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_profile(&save_ticket, false, window, cx)
                                 })),
                         )
                         .child(
                             Button::new("profile-save-open")
-                                .label(if form.editing {
+                                .label(if editing {
                                     "保存并新建连接"
                                 } else {
                                     "保存并连接"
                                 })
                                 .small()
-                                .when(!form.editing, Button::primary)
+                                .when(!editing, Button::primary)
                                 .disabled(!self.allows_open_connection())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_profile(true, window, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_profile(&connect_ticket, true, window, cx)
                                 })),
                         )
                         .child(
@@ -617,10 +737,12 @@ impl Workspace {
                                 .label("返回")
                                 .small()
                                 .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.profiles.form = None;
-                                    this.profiles.message = None;
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.profiles.form.as_ref().is_some_and(|form| Rc::ptr_eq(&form.ticket, &cancel_ticket)) {
+                                        this.profiles.form = None;
+                                        this.profiles.message = None;
+                                        cx.notify();
+                                    }
                                 })),
                         ),
                 );
@@ -631,7 +753,7 @@ impl Workspace {
             .profiles
             .store
             .as_ref()
-            .map(|store| store.search(&query))
+            .map(|store| store.search_records(&query))
             .unwrap_or_default();
         let base =
             if let Some(draft) = &self.profiles.split {
@@ -651,7 +773,10 @@ impl Workspace {
                         .children(PANE_LABELS[..count].iter().enumerate().map(|(i, label)| {
                             div().text_sm().truncate().child(format!(
                                 "{label}：{}",
-                                draft.selected.get(i).map_or("未选择", |p| p.label.as_str())
+                                draft
+                                    .selected
+                                    .get(i)
+                                    .map_or("未选择", |p| p.profile.label.as_str())
                             ))
                         }))
                         .child(
@@ -714,6 +839,11 @@ impl Workspace {
                     ),
                 )
             };
+        if self.profiles.split.is_none() {
+            return base
+                .child(self.render_organizer(&query, &rows, cx))
+                .into_any_element();
+        }
         let empty = if query.is_empty() {
             "还没有保存的连接。"
         } else {
@@ -732,13 +862,10 @@ impl Workspace {
                     if let Some(draft) = &self.profiles.split {
                         let selected = (*profile).clone();
                         let ticket = draft.ticket.clone();
-                        let flag = draft
-                            .selected
-                            .iter()
-                            .position(|item| item.label == profile.label);
+                        let flag = draft.selected.iter().position(|item| item.id == profile.id);
                         let label = match flag {
-                            Some(i) => format!("{} · {}", PANE_LABELS[i], profile.label),
-                            None => profile.label.clone(),
+                            Some(i) => format!("{} · {}", PANE_LABELS[i], profile.profile.label),
+                            None => profile.profile.label.clone(),
                         };
                         return div().child(
                             Button::new(("profile-split-choice", index))
@@ -753,56 +880,7 @@ impl Workspace {
                                 })),
                         );
                     }
-                    let name = profile.label.clone();
-                    let edit = name.clone();
-                    let delete = name.clone();
-                    let pending = self.profiles.pending_delete.as_deref() == Some(&profile.label);
                     div()
-                        .flex()
-                        .flex_col()
-                        .p_1()
-                        .child(div().text_sm().truncate().child(profile.label.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .child(format!("{}@{}", profile.user, profile.address)),
-                        )
-                        .when(profile.auth == ProfileAuth::Password, |row| {
-                            row.child(div().text_xs().child("单次密码"))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1()
-                                .child(
-                                    Button::new(("profile-open", index))
-                                        .label("连接")
-                                        .xsmall()
-                                        .disabled(!self.allows_open_connection())
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_profile(&name, window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("profile-edit", index))
-                                        .label("编辑")
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.edit_profile(Some(&edit), window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("profile-delete", index))
-                                        .label(if pending { "确认删除" } else { "删除" })
-                                        .xsmall()
-                                        .ghost()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_profile(&delete, cx)
-                                        })),
-                                ),
-                        )
                 })),
         )
         .into_any_element()
@@ -811,18 +889,24 @@ impl Workspace {
 
 #[cfg(test)]
 mod split_draft_tests {
-    use super::{Profile, ProfileAuth, Rc, SplitDraft, SplitMode};
+    use super::{Profile, ProfileAuth, ProfileStore, Rc, SplitDraft, SplitMode};
 
     #[test]
     fn split_confirmation_rejects_stale_mode_order_and_reopened_picker() {
-        let rows = ["a", "b", "c", "d"].map(|label| Profile {
-            label: label.into(),
-            address: "fixture.invalid:22".into(),
-            user: "fixture".into(),
-            auth: ProfileAuth::Password,
-            identity: None,
-            host_key: String::new(),
-            initial_dir: None,
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::at(temp.path().join("profiles.json")).unwrap();
+        let rows = ["a", "b", "c", "d"].map(|label| {
+            let profile = Profile {
+                label: label.into(),
+                address: "fixture.invalid:22".into(),
+                user: "fixture".into(),
+                auth: ProfileAuth::Password,
+                identity: None,
+                host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+                initial_dir: None,
+            };
+            let id = store.insert_with_id(profile).unwrap();
+            store.get_by_id(&id).unwrap().clone()
         });
         let ticket = Rc::new(());
         let draft = SplitDraft {

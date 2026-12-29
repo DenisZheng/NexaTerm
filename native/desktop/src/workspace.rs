@@ -207,6 +207,7 @@ impl Workspace {
                     .update_in(cx, |this, window, cx| {
                         this.poll_files(window, cx);
                         this.poll_editors(window, cx);
+                        this.poll_saved_ready(cx);
                     })
                     .is_err()
                 {
@@ -222,6 +223,7 @@ impl Workspace {
                     for pane in this.panes() {
                         pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
                     }
+                    this.poll_saved_ready(cx);
                     if this.closing.is_some() {
                         return false;
                     }
@@ -299,6 +301,39 @@ impl Workspace {
             cx,
         );
         self.tabs.last_mut().expect("刚打开的标签").quad_addresses = Some(addresses);
+    }
+
+    // Bind the snapshot only at a synchronous saved-profile launch; CLI
+    // and unsaved local/serial/WSL starts never have a saved origin.
+    pub(crate) fn saved_launch_marker(&self) -> u64 {
+        self.next_tab
+    }
+
+    pub(crate) fn bind_last_saved_launch(
+        &self,
+        marker: u64,
+        expected: &[session_core::profiles::SavedProfile],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.last().filter(|tab| {
+            tab.id == TabId(marker)
+                && marker.checked_add(1) == Some(self.next_tab)
+                && Some(tab.id) == self.active_tab
+                && tab.panes.len() == expected.len()
+        }) {
+            for (pane, saved) in tab.panes.iter().zip(expected) {
+                pane.update(cx, |pane, _| pane.bind_saved_origin(saved.clone()));
+            }
+        }
+    }
+
+    fn poll_saved_ready(&mut self, cx: &mut Context<Self>) {
+        let receipts = self
+            .panes()
+            .into_iter()
+            .filter_map(|pane| pane.update(cx, |pane, _| pane.take_saved_ready()))
+            .collect();
+        self.profiles.record_saved_ready(receipts, cx);
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
@@ -540,6 +575,7 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        self.poll_saved_ready(cx);
         let tab = self.tabs.remove(index);
         for pane in &tab.panes {
             self.release_pane(pane, window, cx);
@@ -561,6 +597,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(receipt) = pane.update(cx, |pane, _| pane.take_saved_ready()) {
+            self.profiles.record_saved_ready(vec![receipt], cx);
+        }
         pane.update(cx, |pane, cx| pane.retire_from_workspace(window, cx));
         let owner = pane.entity_id();
         self.files.remove(&owner);
@@ -623,6 +662,7 @@ impl Workspace {
         let Some((tab_index, index)) = self.pane_close_slot(target) else {
             return;
         };
+        self.poll_saved_ready(cx);
         let tab = &mut self.tabs[tab_index];
         let previous = tab.active;
         if let TerminalTab::Quad(quad) = &tab.view {
@@ -977,7 +1017,10 @@ impl Workspace {
                             });
                             this.close_pane(target, restore, window, cx)
                         }
-                        Close::Window => window.remove_window(),
+                        Close::Window => {
+                            this.poll_saved_ready(cx);
+                            window.remove_window();
+                        }
                         Close::Editor(_) => unreachable!(),
                     }
                     true

@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -275,6 +275,7 @@ pub(super) struct Inputs {
     pub requests: crate::sftp::Worker,
     pub history: mpsc::Receiver<HistoryReply>,
     pub cwd: watch::Sender<RemoteDirectories>,
+    pub shell_ready: Arc<OnceLock<Instant>>,
 }
 
 pub(super) async fn run(
@@ -310,12 +311,14 @@ pub(super) async fn run(
         requests,
         history,
         cwd,
+        shell_ready,
     } = inputs;
     let mut interactive = Interactive {
         keys,
         history,
         cwd,
         cwd_observer,
+        shell_ready,
     };
     let stop = requests.stop.clone();
     let files = requests.run(&connection);
@@ -362,6 +365,7 @@ struct Interactive {
     history: mpsc::Receiver<HistoryReply>,
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
+    shell_ready: Arc<OnceLock<Instant>>,
 }
 
 async fn pump(
@@ -387,6 +391,7 @@ async fn pump(
                 Some(ChannelMsg::Success) if !ready => {
                     ready = true;
                     initial_cwd_deadline = Some(Instant::now() + INITIAL_CWD_LIMIT);
+                    let _ = interactive.shell_ready.set(Instant::now());
                     status.send_replace(Status::Connected);
                 }
                 Some(ChannelMsg::Failure) if !ready => return Err("服务器拒绝启动 shell。".into()),

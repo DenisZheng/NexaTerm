@@ -14,7 +14,11 @@ pub mod wsl;
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use terminal_runtime::{Frame, MouseInput, MouseKind, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -152,6 +156,7 @@ pub struct Connection {
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
+    shell_ready: Option<Arc<OnceLock<Instant>>>,
     notices: watch::Receiver<Option<PasteError>>,
     cwd: watch::Receiver<RemoteDirectories>,
     // 视图销毁也会撤销连接；无需等 SSH 网络读取返回。
@@ -177,6 +182,8 @@ impl Connection {
         let (notices_tx, notices) = watch::channel(None);
         let (cwd_tx, cwd) = watch::channel(RemoteDirectories::default());
         let (cancel, cancelled) = oneshot::channel();
+        let shell_ready = Arc::new(OnceLock::new());
+        let worker_ready = shell_ready.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -190,6 +197,7 @@ impl Connection {
                         requests,
                         history: history_requests,
                         cwd: cwd_tx,
+                        shell_ready: worker_ready,
                     },
                     size,
                     frames_tx,
@@ -206,10 +214,16 @@ impl Connection {
             sizes,
             frames,
             status,
+            shell_ready: Some(shell_ready),
             notices,
             cwd,
             cancel: Some(cancel),
         })
+    }
+
+    // A separate sticky receipt survives watch status coalescing Connected→Closed.
+    pub(crate) fn shell_ready(&self) -> Option<Instant> {
+        self.shell_ready.as_ref()?.get().copied()
     }
 
     // 触发停止，但保留状态接收端以等待该连接的终态。

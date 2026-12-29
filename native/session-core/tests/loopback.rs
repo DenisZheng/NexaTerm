@@ -36,12 +36,20 @@ enum PasswordReply {
     OtherMethods,
 }
 
+#[derive(Clone, Copy)]
+enum ShellReply {
+    Normal,
+    ImmediateClose,
+    Reject,
+}
+
 struct Peer {
     user_key: PublicKey,
     password_reply: Option<PasswordReply>,
     cwd_reports: Option<bool>,
     seen: mpsc::UnboundedSender<Seen>,
     reject_pty: bool,
+    shell_reply: ShellReply,
     generation: usize,
     channels: HashMap<ChannelId, Channel<Msg>>,
     shell: Option<ChannelId>,
@@ -160,6 +168,16 @@ impl server::Handler for Peer {
         id: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        match self.shell_reply {
+            ShellReply::Reject => return session.channel_failure(id),
+            ShellReply::ImmediateClose => {
+                session.channel_success(id)?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                return session.close(id);
+            }
+            ShellReply::Normal => {}
+        }
         if self.cwd_reports.is_some() {
             session.data(id, b"\x1b]7;file:///before-shell\x07".as_slice())?;
         }
@@ -299,6 +317,27 @@ impl Fixture {
         password_reply: Option<PasswordReply>,
         cwd_reports: Option<bool>,
     ) -> Self {
+        Self::start_with_shell(
+            reject_pty,
+            attempts,
+            rotate_host_key,
+            passphrase,
+            password_reply,
+            cwd_reports,
+            ShellReply::Normal,
+        )
+        .await
+    }
+
+    async fn start_with_shell(
+        reject_pty: bool,
+        attempts: usize,
+        rotate_host_key: bool,
+        passphrase: Option<&str>,
+        password_reply: Option<PasswordReply>,
+        cwd_reports: Option<bool>,
+        shell_reply: ShellReply,
+    ) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -355,6 +394,7 @@ impl Fixture {
                         cwd_reports,
                         seen: seen.clone(),
                         reject_pty,
+                        shell_reply,
                         generation,
                         channels: HashMap::new(),
                         shell: None,
@@ -1181,4 +1221,58 @@ async fn password_mode_cancel_drops_queued_secret_without_authenticating() {
     assert!(matches!(pane.status(), PaneStatus::Closed(None)));
     assert!(!pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
     fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn ssh_ready_receipt_survives_coalesced_close_and_reconnect_but_is_once_per_attempt() {
+    let mut fixture = Fixture::start_with_shell(
+        false,
+        2,
+        false,
+        None,
+        None,
+        None,
+        ShellReply::ImmediateClose,
+    )
+    .await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    let mut last = None;
+    for attempt in 0..2 {
+        assert_eq!(pane.generation(), attempt);
+        assert_eq!(pane.take_ssh_ready(), None);
+        pane.poll(Some(size)); // Launch, then deliberately don't poll until the worker closes.
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+        assert_eq!(fixture.event().await, Seen::Closed);
+        wait_pane(&mut pane, size, |p| {
+            p.status() == &PaneStatus::Closed(Some(0))
+        })
+        .await;
+        let stamp = pane.take_ssh_ready().expect("actual shell ACK");
+        assert!(last.is_none_or(|previous| stamp >= previous));
+        last = Some(stamp);
+        assert_eq!(pane.take_ssh_ready(), None);
+        pane.poll(Some(size));
+        assert_eq!(pane.take_ssh_ready(), None);
+        if attempt == 0 {
+            assert!(pane.reconnect());
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssh_ready_receipt_requires_shell_ack_not_authentication_or_pty() {
+    let mut fixture =
+        Fixture::start_with_shell(false, 1, false, None, None, None, ShellReply::Reject).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Failed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(pane.take_ssh_ready(), None);
+    fixture.done().await;
 }

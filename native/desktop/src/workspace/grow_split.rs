@@ -8,7 +8,7 @@ use gpui_kit::{
     },
     *,
 };
-use session_core::profiles::Profile;
+use session_core::profiles::SavedProfile;
 
 use super::{TabId, TerminalTab, Workspace};
 use crate::{split_view::SplitView, ssh_view::SshView};
@@ -23,7 +23,7 @@ struct Origin {
 pub(super) struct GrowDraft {
     origin: Origin,
     ticket: Rc<()>,
-    selected: Option<Profile>,
+    selected: Option<SavedProfile>,
     message: Option<String>,
 }
 
@@ -78,9 +78,14 @@ impl Workspace {
         )
     }
 
-    fn choose_grow_profile(&mut self, ticket: &Rc<()>, selected: &Profile, cx: &mut Context<Self>) {
+    fn choose_grow_profile(
+        &mut self,
+        ticket: &Rc<()>,
+        selected: &SavedProfile,
+        cx: &mut Context<Self>,
+    ) {
         let origin = self.grow_origin(cx);
-        let valid = self.profiles.current_profile(&selected.label) == Some(selected);
+        let valid = self.profiles.current_profile(&selected.id) == Some(selected);
         if let Some(draft) = &mut self.grow
             && draft.is_current(ticket, origin)
         {
@@ -93,7 +98,7 @@ impl Workspace {
     fn confirm_grow(
         &mut self,
         ticket: &Rc<()>,
-        expected: &Profile,
+        expected: &SavedProfile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -106,7 +111,7 @@ impl Workspace {
         }
         let Some(current) = self
             .profiles
-            .current_profile(&expected.label)
+            .current_profile(&expected.id)
             .filter(|p| *p == expected)
         else {
             draft.selected = None;
@@ -114,7 +119,16 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let target = match current.target() {
+        if let Err(error) = self
+            .profiles
+            .verify_profile_selection(std::slice::from_ref(expected))
+        {
+            draft.selected = None;
+            draft.message = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        let target = match current.profile.target() {
             Ok(value) => value,
             Err(error) => {
                 draft.message = Some(error.to_string());
@@ -122,12 +136,13 @@ impl Workspace {
                 return;
             }
         };
-        let initial_dir = current.initial_dir.clone();
-        let right_title = current.label.clone();
+        let initial_dir = current.profile.initial_dir.clone();
+        let right_title = current.profile.label.clone();
         let tab_id = draft.origin.tab;
         let left = self.active_pane().expect("已核对原窗格").clone();
         let ime = left.read(cx).shared_ime();
         let right = cx.new(|cx| SshView::new(target, "窗格 B · ", false, ime, window, cx));
+        right.update(cx, |pane, _| pane.bind_saved_origin(expected.clone()));
         let hook = self.register_pane(tab_id, &right, initial_dir, window, cx);
         let split = cx.new(|cx| SplitView::from_panes(left.clone(), right.clone(), cx));
         let tab = self
@@ -149,7 +164,7 @@ impl Workspace {
         let valid = self.grow_origin(cx) == Some(draft.origin);
         let ticket = draft.ticket.clone();
         let picked = draft.selected.clone();
-        let selected_label = picked.as_ref().map(|p| p.label.clone());
+        let selected_id = picked.as_ref().map(|p| p.id.clone());
         let confirm_ticket = ticket.clone();
         let cancel_ticket = ticket.clone();
         let profiles = self.profiles.grow_profiles(cx);
@@ -166,7 +181,9 @@ impl Workspace {
             } else {
                 format!(
                     "B：{}",
-                    picked.as_ref().map_or("未选择", |p| p.label.as_str())
+                    picked
+                        .as_ref()
+                        .map_or("未选择", |p| p.profile.label.as_str())
                 )
             }))
             .children(
@@ -215,19 +232,17 @@ impl Workspace {
                     .child(
                         Button::new(("native-grow-profile", index))
                             .small()
-                            .label(profile.label.clone())
-                            .selected(selected_label.as_deref() == Some(profile.label.as_str()))
+                            .label(profile.profile.label.clone())
+                            .selected(selected_id.as_ref() == Some(&profile.id))
                             .disabled(!valid)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.choose_grow_profile(&row_ticket, &snapshot, cx);
                             })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .truncate()
-                            .child(format!("{}@{}", profile.user, profile.address)),
-                    )
+                    .child(div().text_xs().truncate().child(format!(
+                        "{}@{}",
+                        profile.profile.user, profile.profile.address
+                    )))
             }))
             .into_any_element()
     }
