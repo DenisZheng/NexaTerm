@@ -879,8 +879,16 @@ mod tests {
         assert!(path.is_dir());
         fs::remove_dir(&path).unwrap();
         {
-            use rustix::fs::{CWD, Mode, mkfifoat};
-            mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+            use std::os::unix::fs::FileTypeExt;
+            // The POSIX utility is available on Linux and macOS; rustix
+            // does not expose mkfifoat on Apple targets. No shell is involved.
+            let status = std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(path.symlink_metadata().unwrap().file_type().is_fifo());
             assert!(CommandLibrary::at(path.clone()).is_err());
             assert!(store.create(draft("title", "cmd", "")).is_err());
             assert!(path.symlink_metadata().is_ok());
