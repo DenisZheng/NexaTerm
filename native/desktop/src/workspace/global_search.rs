@@ -21,7 +21,7 @@ struct Origin {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Candidate {
-    Saved(SearchEntry),
+    Saved(Box<SearchEntry>),
     Temporary(QuickTarget),
 }
 
@@ -46,7 +46,7 @@ impl Displayed {
             self.rows
                 .get(index)
                 .cloned()
-                .map(|r| (Candidate::Saved(r), Some(index)))
+                .map(|r| (Candidate::Saved(Box::new(r)), Some(index)))
         }
     }
     fn verifies(&self, new: &Self, candidate: &Candidate, rank: Option<usize>) -> bool {
@@ -350,7 +350,7 @@ impl SearchView {
             d.rows
                 .get(n - 1)
                 .cloned()
-                .map(|r| (Candidate::Saved(r), Some(n - 1)))
+                .map(|r| (Candidate::Saved(Box::new(r)), Some(n - 1)))
         } else {
             d.candidate(self.selected)
         };
@@ -493,7 +493,10 @@ impl Render for SearchView {
                                     move |this, _, window, cx| {
                                         this.finish(
                                             &shown,
-                                            Some((Candidate::Saved(saved.clone()), Some(i))),
+                                            Some((
+                                                Candidate::Saved(Box::new(saved.clone())),
+                                                Some(i),
+                                            )),
                                             window,
                                             cx,
                                         )
