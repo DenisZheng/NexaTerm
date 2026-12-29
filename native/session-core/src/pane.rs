@@ -62,8 +62,15 @@ impl PaneStatus {
     }
 }
 
+// No raw final Target can be used by the ordinary poll/reconnect path.
+struct SavedJumpPane {
+    target: crate::profiles::SavedProfile,
+    review: Option<crate::profiles::ReviewedKeyJump>,
+}
+
 pub struct PaneSession {
     target: Option<Target>,
+    saved_jump: Option<Box<SavedJumpPane>>,
     local_program: crate::local::LocalProgram,
     serial: Option<crate::serial::SerialConfig>,
     state: PaneStatus,
@@ -82,6 +89,80 @@ pub struct PaneSession {
 impl PaneSession {
     pub fn new(target: Target) -> Self {
         Self::with_target(Some(target))
+    }
+
+    /// Inert ordinary single pane. Only a matching consumed reviewed route,
+    /// supplied with a real visible viewport by the owner, can admit it.
+    pub fn new_parked_saved_jump(review: crate::profiles::ReviewedKeyJump) -> Self {
+        let mut pane = Self::with_target(None);
+        pane.saved_jump = Some(Box::new(SavedJumpPane {
+            target: review.target().clone(),
+            review: Some(review),
+        }));
+        pane.state = PaneStatus::Closed(None);
+        pane
+    }
+
+    pub fn is_saved_jump(&self) -> bool {
+        self.saved_jump.is_some()
+    }
+    pub fn pending_saved_jump(&self) -> bool {
+        self.saved_jump
+            .as_ref()
+            .is_some_and(|jump| jump.review.is_some())
+    }
+    pub fn cancel_pending_saved_jump(&mut self) -> bool {
+        let removed = self
+            .saved_jump
+            .as_mut()
+            .is_some_and(|jump| jump.review.take().is_some());
+        if removed {
+            self.state = PaneStatus::Closed(None);
+        }
+        removed
+    }
+
+    /// No delayed waiting-for-layout or direct fallback. Even a failed or
+    /// stale admission retires the one-shot pane; a fresh explicit selection
+    /// must create a new pane and review ticket.
+    pub fn admit_saved_key_jump(
+        &mut self,
+        expected_generation: u64,
+        store: &crate::profiles::ProfileStore,
+        viewport: Option<Viewport>,
+    ) -> bool {
+        let Some(review) = self.saved_jump.as_mut().and_then(|jump| jump.review.take()) else {
+            return false;
+        };
+        let valid = self.generation == expected_generation
+            && self.state == PaneStatus::Closed(None)
+            && self.connection.is_none()
+            && self.batch.is_none()
+            && !self.restore_controlled;
+        let Some(size) = viewport.filter(|_| valid) else {
+            self.state = PaneStatus::Failed("跳板窗格或审核已变化，请重新选择保存连接。".into());
+            return false;
+        };
+        let Some(generation) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("跳板窗格代次已耗尽。".into());
+            return false;
+        };
+        // The core holds the catalog guard through fresh whole-catalog CAS
+        // and worker admission, and never returns a raw final target.
+        match Connection::start_saved_key_jump(store, review, size) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = generation;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(error) => {
+                self.state = PaneStatus::Failed(error.to_string());
+                false
+            }
+        }
     }
 
     /// A restored layout is inert. Only a new, explicitly authorized
@@ -157,16 +238,20 @@ impl PaneSession {
     }
 
     pub fn may_reconnect(&self) -> bool {
-        !self.restore_controlled && !self.is_serial() && self.state.can_reconnect()
+        !self.restore_controlled
+            && !self.is_saved_jump()
+            && !self.is_serial()
+            && self.state.can_reconnect()
     }
 
     pub fn is_ssh(&self) -> bool {
-        self.target.is_some()
+        self.target.is_some() || self.is_saved_jump()
     }
 
     fn with_target(target: Option<Target>) -> Self {
         Self {
             target,
+            saved_jump: None,
             local_program: crate::local::LocalProgram::default(),
             serial: None,
             state: PaneStatus::WaitingForLayout,
@@ -185,6 +270,7 @@ impl PaneSession {
 
     pub fn bind_batch_launch(&mut self, batch: crate::batch_launch::BatchLaunch) -> bool {
         if !self.is_ssh()
+            || self.is_saved_jump()
             || self.state != PaneStatus::WaitingForLayout
             || self.generation != 0
             || self.connection.is_some()
@@ -590,6 +676,9 @@ impl PaneSession {
     }
 
     pub fn disconnect(&mut self) -> bool {
+        if self.cancel_pending_saved_jump() {
+            return true;
+        }
         if (self.state.can_disconnect() || self.state.awaits_secret())
             && let Some(batch) = &self.batch
         {
@@ -623,7 +712,7 @@ impl PaneSession {
         if self.generation != expected_generation {
             return Err(Admission::Stale);
         }
-        if !self.is_ssh() || self.state != PaneStatus::Connected {
+        if self.is_saved_jump() || !self.is_ssh() || self.state != PaneStatus::Connected {
             return Err(Admission::NotConnected);
         }
         let connection = self.connection.as_ref().ok_or(Admission::NotConnected)?;
@@ -643,6 +732,14 @@ impl PaneSession {
         self.target
             .as_ref()
             .map(|target| (target.user.as_str(), target.address.as_str()))
+            .or_else(|| {
+                self.saved_jump.as_ref().map(|jump| {
+                    (
+                        jump.target.profile.user.as_str(),
+                        jump.target.profile.address.as_str(),
+                    )
+                })
+            })
     }
 
     /// One synchronous admission into this generation's real bounded PTY input
@@ -657,7 +754,7 @@ impl PaneSession {
         if self.generation != expected_generation {
             return QueueReceipt::Stale;
         }
-        if !self.is_ssh() || self.state != PaneStatus::Connected {
+        if self.is_saved_jump() || !self.is_ssh() || self.state != PaneStatus::Connected {
             return QueueReceipt::NotConnected;
         }
         let Some(connection) = self.connection.as_ref() else {
@@ -715,6 +812,13 @@ impl PaneSession {
 
     fn poll_impl(&mut self, viewport: Option<Viewport>, restore_authorized: bool) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            // A jump is never an ordinary waiting pane (and must never fall
+            // through to a local shell when its direct Target is absent).
+            if self.is_saved_jump() {
+                self.cancel_pending_saved_jump();
+                self.state = PaneStatus::Failed("跳板必须由可见窗格单次明确审核启动。".into());
+                return true;
+            }
             // Ordinary paint/poll can never launch a restored session.
             if self.restore_controlled && !restore_authorized {
                 self.secret = None;
@@ -781,6 +885,7 @@ impl PaneSession {
         }
 
         let local = !self.is_ssh();
+        let saved_jump = self.is_saved_jump();
         let Some(connection) = self.connection.as_mut() else {
             return false;
         };
@@ -845,6 +950,11 @@ impl PaneSession {
                 Status::ProxyCredentialRejected => PaneStatus::ProxyCredentialRejected,
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
+            };
+            let next = if saved_jump && next.awaits_secret() {
+                PaneStatus::Failed("单跳仅支持两节点无口令私钥，请重新选择。".into())
+            } else {
+                next
             };
             changed |= self.state != next;
             self.state = next;

@@ -47,6 +47,9 @@ impl Workspace {
         let TerminalTab::One(pane) = &tab.view else {
             return None;
         };
+        if pane.read(cx).is_saved_jump() {
+            return None;
+        }
         if self.close_state(Close::Tab(id), cx).0.is_some() {
             return None;
         }

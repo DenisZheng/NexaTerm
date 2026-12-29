@@ -251,7 +251,7 @@ fn read_catalog(path: &Path) -> io::Result<Option<Catalog>> {
 
 // Publish an already synced complete file. For the initial creation, an
 // uncooperative writer that appears after the CAS read must not be overwritten.
-fn publish(tmp: NamedTempFile, path: &Path, existed: bool) -> io::Result<()> {
+pub(super) fn publish(tmp: NamedTempFile, path: &Path, existed: bool) -> io::Result<()> {
     let result = if existed {
         tmp.persist(path)
     } else {

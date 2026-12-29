@@ -23,6 +23,10 @@ use terminal_runtime::{CellPoint, Viewport};
 mod ssh_restore;
 pub(crate) use ssh_restore::{RestoreLane, RestoreLink};
 
+#[path = "ssh_jump.rs"]
+mod ssh_jump;
+use ssh_jump::JumpLink;
+
 #[path = "ssh_passphrase.rs"]
 mod ssh_passphrase;
 
@@ -131,6 +135,7 @@ pub struct SshView {
     saved_origin: Option<session_core::profiles::SavedProfile>,
     temporary_origin: Option<session_core::profiles::TemporaryOrigin>,
     restore: Option<RestoreLink>,
+    jump: Option<Box<JumpLink>>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -182,6 +187,27 @@ impl SshView {
         );
         view.bind_saved_origin(saved);
         view.restore = Some(link);
+        view
+    }
+
+    pub(crate) fn new_parked_saved_jump(
+        review: session_core::profiles::ReviewedKeyJump,
+        workspace: WeakEntity<crate::workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let parent = review.parent().clone();
+        let saved = review.target().clone();
+        let mut view = Self::build(
+            PaneSession::new_parked_saved_jump(review),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        );
+        view.bind_saved_origin(saved.clone());
+        view.jump = Some(Box::new(JumpLink::new(workspace, parent, saved, window)));
         view
     }
 
@@ -256,6 +282,7 @@ impl SshView {
             saved_origin: None,
             temporary_origin: None,
             restore: None,
+            jump: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -299,6 +326,7 @@ impl SshView {
     }
 
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_jump(cx);
         self.clear_auth_prompt(window, cx);
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
@@ -310,11 +338,20 @@ impl SshView {
         self.session.is_ssh()
     }
 
+    pub(crate) fn is_saved_jump(&self) -> bool {
+        self.session.is_saved_jump()
+    }
+
     fn connected_generation(&self) -> Option<u64> {
         (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
     }
 
     pub(crate) fn multi_exec_endpoint(&self) -> Option<(u64, &str, &str)> {
+        // Advanced owner reviews currently bind only one endpoint, not the
+        // entire frozen approved hop chain.
+        if self.is_saved_jump() {
+            return None;
+        }
         let generation = self.connected_generation()?;
         let (user, address) = self.session.ssh_endpoint()?;
         Some((generation, user, address))
@@ -363,6 +400,29 @@ impl SshView {
             return Err(session_core::remote_exec::Admission::NotConnected);
         }
         request.start(&self.session, generation)
+    }
+
+    pub(crate) fn docker_inventory_route_supported(&self) -> bool {
+        !self.is_saved_jump()
+            && self
+                .saved_origin
+                .as_ref()
+                .is_none_or(|s| s.profile.jump_profile_id.is_none())
+            && self
+                .temporary_origin
+                .as_ref()
+                .is_none_or(|t| t.profile().jump_profile_id.is_none())
+    }
+
+    pub(crate) fn request_docker_inventory(
+        &self,
+        generation: u64,
+        kind: session_core::docker_inventory::Kind,
+    ) -> Result<session_core::docker_inventory::Task, session_core::remote_exec::Admission> {
+        if !self.quick_search_allowed() || !self.docker_inventory_route_supported() {
+            return Err(session_core::remote_exec::Admission::NotConnected);
+        }
+        kind.start(&self.session, generation)
     }
 
     pub(crate) fn file_generation(&self) -> Option<u64> {
@@ -900,7 +960,10 @@ impl Render for SshView {
             "○ "
         };
         let restore_proof = self.restore_render(window, cx);
-        let restore_canvas = self.restore_canvas(restore_proof);
+        let jump_proof = self.jump_render(window, cx);
+        let admission_canvas = self
+            .restore_canvas(restore_proof)
+            .or_else(|| self.jump_canvas(jump_proof));
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
@@ -921,6 +984,12 @@ impl Render for SshView {
             PaneStatus::Connected => "SSH：已连接".into(),
             PaneStatus::Disconnecting => "SSH：正在断开…".into(),
             PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
+            PaneStatus::Closed(None) if self.session.pending_saved_jump() => {
+                "SSH 跳板：等待明确审核，尚未连接".into()
+            }
+            PaneStatus::Closed(None) if self.session.is_saved_jump() => {
+                "SSH 跳板：已关闭/取消，请重新选择保存连接".into()
+            }
             PaneStatus::Closed(None) if self.session.is_restore_controlled() => {
                 "SSH：已恢复布局，等待手动连接".into()
             }
@@ -940,7 +1009,17 @@ impl Render for SshView {
             .foreground(rgb(TEXT).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action = if state.awaits_secret() && self.auth_prompt.is_none() {
+        let action = if self.session.pending_saved_jump() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("ssh-saved-jump-connect")
+                    .label("确认两节点并连接")
+                    .disabled(jump_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.start_reviewed_jump(generation, jump_proof, window, cx)
+                    })),
+            )
+        } else if state.awaits_secret() && self.auth_prompt.is_none() {
             let generation = self.session.generation();
             Some(
                 Button::new("ssh-request-passphrase")
@@ -1031,6 +1110,14 @@ impl Render for SshView {
                     }
                 }))
         });
+        let cancel_jump = self.session.pending_saved_jump().then(|| {
+            Button::new("ssh-saved-jump-cancel")
+                .label("取消审核")
+                .xsmall()
+                .compact()
+                .flex_none()
+                .on_click(cx.listener(|pane, _, _, cx| pane.cancel_pending_jump(cx)))
+        });
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -1073,8 +1160,10 @@ impl Render for SshView {
                             .child(format!("{focus_marker}{}{status}", self.label)),
                     )
                     .children(action)
-                    .children(cancel_restored_auth),
+                    .children(cancel_restored_auth)
+                    .children(cancel_jump),
             )
+            .children(self.jump_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(
                 div()
@@ -1112,7 +1201,7 @@ impl Render for SshView {
                         canvas(
                             move |bounds, _, _| {
                                 grid_bounds.set(Some(bounds));
-                                if let Some((stamp, proof)) = &restore_canvas {
+                                if let Some((stamp, proof)) = &admission_canvas {
                                     stamp.measure(*proof, bounds.size);
                                 }
                             },

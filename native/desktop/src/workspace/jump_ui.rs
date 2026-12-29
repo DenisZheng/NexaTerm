@@ -1,0 +1,60 @@
+//! Ordinary single saved jump tab. Opening review is inert; launch happens
+//! exclusively from a currently visible measured canvas and explicit review.
+use super::{RestoreScope, TerminalTab, Workspace};
+use crate::ssh_view::SshView;
+use gpui_kit::*;
+use session_core::profiles::{ProfileStore, ReviewedKeyJump};
+use std::io;
+
+impl Workspace {
+    pub(crate) fn jump_scope(&self, owner: EntityId) -> Option<RestoreScope> {
+        // No split, hidden/editor/file layout, or competing panel admission.
+        let tab = self.active()?;
+        if !self.profiles_visible()
+            || tab.panes.len() != 1
+            || !matches!(&tab.view, TerminalTab::One(pane) if pane.entity_id() == owner)
+        {
+            return None;
+        }
+        self.restored_scope(owner)
+    }
+
+    pub(crate) fn jump_store(&self, scope: RestoreScope) -> io::Result<&ProfileStore> {
+        if self.jump_scope(scope.owner) != Some(scope) {
+            return Err(io::Error::other("跳板窗格或布局已变化，请重新选择。"));
+        }
+        self.profiles.snapshot_profile_store()
+    }
+
+    pub(super) fn cancel_pending_jump_reviews(&self, cx: &mut Context<Self>) {
+        for pane in self.panes() {
+            pane.update(cx, |pane, cx| pane.cancel_pending_jump(cx));
+        }
+    }
+
+    pub(crate) fn open_saved_jump_review(
+        &mut self,
+        review: ReviewedKeyJump,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || !self.profiles_visible()
+            || !self.allows_open_connection()
+            || !self.profiles.selection_idle()
+        {
+            return;
+        }
+        self.cancel_pending_jump_reviews(cx);
+        let target = review.target();
+        let title = format!("{} · SSH 跳板", target.profile.label);
+        let initial = target.profile.initial_dir.clone();
+        let workspace = cx.weak_entity();
+        let pane = cx.new(|cx| SshView::new_parked_saved_jump(review, workspace, window, cx));
+        self.add(title, TerminalTab::One(pane.clone()), initial, window, cx);
+        // Scope is captured after the ordinary tab has an actual stable ID
+        // and owner. No background polling or fallback starts a worker.
+        let scope = self.jump_scope(pane.entity_id());
+        pane.update(cx, |pane, cx| pane.bind_jump_scope(scope, cx));
+    }
+}

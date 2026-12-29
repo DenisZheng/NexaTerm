@@ -219,6 +219,7 @@ const LEGACY_ID_VERSION: u32 = 4;
 const ID_VERSION: u32 = 5;
 
 mod batch_plan;
+pub mod command_history;
 pub mod command_library;
 pub mod forward_rules;
 pub mod workspace_snapshot;

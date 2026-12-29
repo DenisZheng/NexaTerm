@@ -22,9 +22,11 @@ use crate::{
 };
 
 mod command_library_ui;
+mod docker_inventory_ui;
 mod global_search;
 mod group_connect;
 mod grow_split;
+mod jump_ui;
 mod local_forward_ui;
 mod monitor;
 mod move_split;
@@ -45,6 +47,7 @@ pub(crate) struct Workspace {
     snapshot_recorder: Option<snapshots::AutoRecorder>,
     monitor_panel: Option<monitor::MonitorPanel>,
     network_diagnostic: network_diagnostic_ui::DiagnosticUi,
+    docker_inventory: docker_inventory_ui::DockerUi,
     restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
     multi_exec: Option<multi_exec::Draft>,
@@ -470,6 +473,7 @@ impl Workspace {
             snapshot_recorder: None,
             monitor_panel: None,
             network_diagnostic: Default::default(),
+            docker_inventory: Default::default(),
             restore_lane: Default::default(),
             quick_search: None,
             multi_exec: None,
@@ -519,11 +523,13 @@ impl Workspace {
             if !window.is_window_active() {
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
+                this.cancel_pending_jump_reviews(cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);
                 this.snapshot_panel = None;
                 this.monitor_panel = None;
                 this.suspend_network_diagnostic(cx);
+                this.suspend_docker_inventory(cx);
                 this.clear_forward_secret(window, cx);
                 cx.notify();
             }
@@ -548,6 +554,7 @@ impl Workspace {
                         this.poll_snapshot_recorder(cx);
                         this.poll_monitor(window, cx);
                         this.poll_network_diagnostic(window, cx);
+                        this.poll_docker_inventory(window, cx);
                         this.poll_forwarding(cx);
                         this.poll_command_library(window, cx);
                     })
@@ -575,6 +582,7 @@ impl Workspace {
                     this.snapshot_panel = None;
                     this.monitor_panel = None;
                     this.suspend_network_diagnostic(cx);
+                    this.suspend_docker_inventory(cx);
                     this.clear_forward_secret(window, cx);
                     this.pause_group_on_window_close(window, cx);
                     if this.closing.is_some() {
@@ -690,7 +698,8 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.network_diagnostic.panel_open()
+        !self.docker_inventory.panel_open()
+            && !self.network_diagnostic.panel_open()
             && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
@@ -843,6 +852,7 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
+            self.cancel_pending_jump_reviews(cx);
             self.grow = None;
             self.moving = None;
             self.advance_files_context();
@@ -1402,6 +1412,7 @@ impl Workspace {
 
     pub(crate) fn allows_open_connection(&self) -> bool {
         self.closing.is_none()
+            && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
@@ -1416,6 +1427,7 @@ impl Workspace {
             && self.moving.is_none()
             && self.serial.is_none()
             && !self.wsl_selecting()
+            && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
@@ -1550,15 +1562,21 @@ impl Render for Workspace {
         }
         let quick_search_available = self.can_open_global_search(window, cx);
         let multi_exec_available = self.can_open_multi_exec(window, cx);
-        let snapshot_available =
-            !self.network_diagnostic.panel_open() && self.can_open_snapshots(window, cx);
-        let monitor_available =
-            !self.network_diagnostic.panel_open() && self.can_open_monitor(window, cx);
-        let diagnostic_available = self.can_open_network_diagnostic(window, cx);
-        let forward_available =
-            !self.network_diagnostic.panel_open() && self.can_open_forwarding(window, cx);
-        let command_library_available =
-            !self.network_diagnostic.panel_open() && self.can_open_command_library(window, cx);
+        let snapshot_available = !self.docker_inventory.panel_open()
+            && !self.network_diagnostic.panel_open()
+            && self.can_open_snapshots(window, cx);
+        let monitor_available = !self.docker_inventory.panel_open()
+            && !self.network_diagnostic.panel_open()
+            && self.can_open_monitor(window, cx);
+        let diagnostic_available =
+            !self.docker_inventory.panel_open() && self.can_open_network_diagnostic(window, cx);
+        let docker_available = self.can_open_docker_inventory(window, cx);
+        let forward_available = !self.docker_inventory.panel_open()
+            && !self.network_diagnostic.panel_open()
+            && self.can_open_forwarding(window, cx);
+        let command_library_available = !self.docker_inventory.panel_open()
+            && !self.network_diagnostic.panel_open()
+            && self.can_open_command_library(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1658,7 +1676,9 @@ impl Render for Workspace {
                             .label("工作区快照")
                             .disabled(!snapshot_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.network_diagnostic.panel_open() {
+                                if !this.docker_inventory.panel_open()
+                                    && !this.network_diagnostic.panel_open()
+                                {
                                     this.open_snapshots(window, cx);
                                 }
                             })),
@@ -1670,7 +1690,9 @@ impl Render for Workspace {
                             .label("主机监控")
                             .disabled(!monitor_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.network_diagnostic.panel_open() {
+                                if !this.docker_inventory.panel_open()
+                                    && !this.network_diagnostic.panel_open()
+                                {
                                     this.open_monitor(window, cx);
                                 }
                             })),
@@ -1682,7 +1704,28 @@ impl Render for Workspace {
                             .label("网络诊断")
                             .disabled(!diagnostic_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_network_diagnostic(window, cx)
+                                if !this.docker_inventory.panel_open() {
+                                    this.open_network_diagnostic(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("workspace-docker-inventory")
+                            .small()
+                            .ghost()
+                            .label(
+                                if self
+                                    .active_pane()
+                                    .is_some_and(|p| !p.read(cx).docker_inventory_route_supported())
+                                {
+                                    "Docker（跳板待支持）"
+                                } else {
+                                    "Docker"
+                                },
+                            )
+                            .disabled(!docker_available)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_docker_inventory(window, cx)
                             })),
                     )
                     .child(
@@ -1692,7 +1735,9 @@ impl Render for Workspace {
                             .label(format!("隧道 ({})", self.forwarding.active_count()))
                             .disabled(!forward_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.network_diagnostic.panel_open() {
+                                if !this.docker_inventory.panel_open()
+                                    && !this.network_diagnostic.panel_open()
+                                {
                                     this.open_forwarding(window, cx);
                                 }
                             })),
@@ -1704,7 +1749,9 @@ impl Render for Workspace {
                             .label("命令库")
                             .disabled(!command_library_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.network_diagnostic.panel_open() {
+                                if !this.docker_inventory.panel_open()
+                                    && !this.network_diagnostic.panel_open()
+                                {
                                     this.open_command_library(window, cx);
                                 }
                             })),
@@ -1719,7 +1766,9 @@ impl Render for Workspace {
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
             .children(self.render_group_connect_run(cx))
-            .child(if let Some(panel) = self.render_network_diagnostic(cx) {
+            .child(if let Some(panel) = self.render_docker_inventory(cx) {
+                panel
+            } else if let Some(panel) = self.render_network_diagnostic(cx) {
                 panel
             } else if let Some(panel) = self.render_forwarding(cx) {
                 panel

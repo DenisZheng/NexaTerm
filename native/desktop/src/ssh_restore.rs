@@ -40,7 +40,7 @@ pub(super) struct LayoutStamp {
 }
 
 impl LayoutStamp {
-    fn next(&self, scope: Option<RestoreScope>) -> Option<RestoreProof> {
+    pub(super) fn next(&self, scope: Option<RestoreScope>) -> Option<RestoreProof> {
         self.measured.set(None);
         let epoch = self.epoch.get().checked_add(1)?;
         self.epoch.set(epoch);
@@ -57,7 +57,7 @@ impl LayoutStamp {
         }
     }
 
-    fn viewport(&self, proof: RestoreProof) -> Option<Viewport> {
+    pub(super) fn viewport(&self, proof: RestoreProof) -> Option<Viewport> {
         self.measured
             .get()
             .filter(|(actual, _)| *actual == proof && self.epoch.get() == proof.render)

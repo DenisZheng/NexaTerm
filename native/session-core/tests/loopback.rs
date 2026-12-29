@@ -3763,3 +3763,88 @@ async fn saved_key_jump_exact_review_aba_rejects_before_socket_then_actual_trans
     jump.done().await;
     jump.assert_counts(1, 1);
 }
+
+#[tokio::test]
+async fn saved_jump_pane_requires_explicit_viewport_ticket_never_reconnects() {
+    let mut child = Fixture::new(false).await;
+    let mut jump = JumpFixture::new(&child.target.address, "child-fixture.invalid", false).await;
+    let (_tmp, mut store, parent, destination) =
+        jump_profiles(&jump, &child, "child-fixture.invalid", false, false);
+    let mut routed = destination.profile.clone();
+    routed.jump_profile_id = Some(Box::new(parent.id.clone()));
+    store.save(&destination, routed).unwrap();
+    let destination = store.get_by_id(&destination.id).unwrap().clone();
+    let size = Viewport::new(97, 31);
+
+    let review = store.review_saved_key_jump(&destination).unwrap();
+    let mut cancelled = PaneSession::new_parked_saved_jump(review);
+    assert!(cancelled.is_ssh() && cancelled.is_saved_jump());
+    assert!(!cancelled.poll(Some(size)) && !cancelled.reconnect());
+    assert!(cancelled.cancel_pending_saved_jump());
+    assert!(!cancelled.admit_saved_key_jump(0, &store, Some(size)));
+    assert!(!cancelled.poll(Some(size)));
+
+    let review = store.review_saved_key_jump(&destination).unwrap();
+    let mut hidden = PaneSession::new_parked_saved_jump(review);
+    assert!(!hidden.admit_saved_key_jump(0, &store, None));
+    assert!(!hidden.admit_saved_key_jump(0, &store, Some(size)));
+    assert!(!hidden.reconnect());
+
+    let review = store.review_saved_key_jump(&destination).unwrap();
+    let mut stale = PaneSession::new_parked_saved_jump(review);
+    let mut edited = parent.profile.clone();
+    edited.label = "parent review invalidated".into();
+    store.save(&parent, edited).unwrap();
+    let changed = store.get_by_id(&parent.id).unwrap().clone();
+    store.save(&changed, parent.profile.clone()).unwrap(); // cooperating ABA
+    assert!(!stale.admit_saved_key_jump(0, &store, Some(size)));
+    assert!(matches!(stale.status(), PaneStatus::Failed(_)));
+    assert!(!stale.reconnect());
+    jump.assert_counts(0, 0);
+    assert!(
+        timeout(Duration::from_millis(100), child.events.recv())
+            .await
+            .is_err()
+    );
+
+    let review = store.review_saved_key_jump(&destination).unwrap();
+    let mut pane = PaneSession::new_parked_saved_jump(review);
+    assert!(pane.pending_saved_jump() && !pane.poll(Some(size)));
+    assert!(pane.admit_saved_key_jump(0, &store, Some(size)));
+    assert!(!pane.pending_saved_jump());
+    assert_eq!(child.event().await, Seen::Auth);
+    assert_eq!(child.event().await, Seen::Pty(97, 31));
+    assert_eq!(child.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(
+        pane.ssh_endpoint(),
+        Some((
+            destination.profile.user.as_str(),
+            destination.profile.address.as_str()
+        ))
+    );
+    jump.assert_counts(1, 1);
+    assert_eq!(
+        pane.queue_ssh_command(
+            pane.generation(),
+            &session_core::multi_exec::CommandText::new("fixture", false).unwrap()
+        ),
+        session_core::multi_exec::QueueReceipt::NotConnected
+    );
+    assert!(matches!(
+        pane.exec_reviewed(pane.generation(), session_core::remote_monitor::command()),
+        Err(session_core::remote_exec::Admission::NotConnected)
+    ));
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(child.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(child.event().await, Seen::Closed);
+    assert!(!pane.reconnect() && !pane.may_reconnect());
+    assert!(!pane.admit_saved_key_jump(pane.generation(), &store, Some(size)));
+    child.done_with_all_events_drained().await;
+    jump.done().await;
+    jump.assert_counts(1, 1);
+}

@@ -71,6 +71,20 @@ impl SplitDraft {
     }
 }
 
+#[derive(Clone)]
+enum JumpChoice {
+    Selected(Box<SavedProfile>),
+    Unresolved(ProfileId),
+}
+impl JumpChoice {
+    fn id(&self) -> &ProfileId {
+        match self {
+            Self::Selected(row) => &row.id,
+            Self::Unresolved(id) => id,
+        }
+    }
+}
+
 struct Form {
     fields: [Entity<InputState>; 7],
     expected: Option<SavedProfile>,
@@ -80,6 +94,9 @@ struct Form {
     auth: ProfileAuth,
     proxy_kind: Option<ProxyKind>,
     proxy_auth_mode: ProxyAuthMode,
+    jump: Option<JumpChoice>,
+    jump_picker: bool,
+    jump_picker_ticket: Rc<()>,
     group: Option<Vec<session_core::profiles::Group>>,
     _test_edits: Vec<Subscription>,
 }
@@ -134,6 +151,7 @@ impl Form {
             .as_ref()
             .and_then(|p| p.profile.proxy.as_ref().map(|r| r.auth_mode))
             .unwrap_or_default();
+        let jump = preserved_jump_id(expected.as_ref(), None).map(JumpChoice::Unresolved);
         Self {
             fields,
             expected,
@@ -143,14 +161,19 @@ impl Form {
             auth,
             proxy_kind,
             proxy_auth_mode,
+            jump,
+            jump_picker: false,
+            jump_picker_ticket: Rc::new(()),
             group: None,
             _test_edits: test_edits,
         }
     }
-    // Selected jump ID is metadata only in B1; editing/duplicating must
-    // preserve it. There is intentionally no selector or implicit unlink.
     fn jump_profile_id(&self) -> Option<ProfileId> {
-        preserved_jump_id(self.expected.as_ref(), self.duplicate.as_ref())
+        self.jump.as_ref().map(|choice| choice.id().clone())
+    }
+
+    fn can_choose_jump(&self) -> bool {
+        !self.temporary && self.auth == ProfileAuth::PrivateKey && self.proxy_kind.is_none()
     }
 
     fn profile(&self, cx: &App) -> Profile {
@@ -195,9 +218,47 @@ fn preserved_jump_id(
         .and_then(|row| row.profile.jump_profile_id.as_deref().cloned())
 }
 
+// Metadata-only eligibility. Encrypted keys are never opened at selection;
+// the real worker rejects extra authentication only after each node pin.
+fn eligible_jump_parent(
+    parent: &SavedProfile,
+    target_id: Option<&ProfileId>,
+    target: &Profile,
+) -> bool {
+    target.auth == ProfileAuth::PrivateKey
+        && target.proxy.is_none()
+        && target_id != Some(&parent.id)
+        && parent.profile.auth == ProfileAuth::PrivateKey
+        && parent.profile.proxy.is_none()
+        && parent.profile.jump_profile_id.is_none()
+        && parent.profile.validate().is_ok()
+        && !parent.profile.address.eq_ignore_ascii_case(&target.address)
+}
+fn verify_jump_choice(
+    store: &ProfileStore,
+    choice: Option<&JumpChoice>,
+    target_id: Option<&ProfileId>,
+    profile: &Profile,
+) -> io::Result<()> {
+    match (choice, profile.jump_profile_id.as_deref()) {
+        (None, None) => Ok(()),
+        (Some(JumpChoice::Selected(parent)), Some(id))
+            if &parent.id == id
+                && eligible_jump_parent(parent, target_id, profile)
+                && store.get_by_id(id) == Some(parent.as_ref()) =>
+        {
+            store.verify_records(std::slice::from_ref(parent.as_ref()))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "跳板关系或父连接已变化；请明确重新选择或解除跳板。",
+        )),
+    }
+}
+
 pub(crate) fn profile_route_suffix(profile: &Profile) -> String {
     if profile.jump_profile_id.is_some() {
-        return " · SSH 跳板（本界面未接入连接）".into();
+        return " · SSH 单跳（需单独审核）".into();
     }
     profile.proxy.as_ref().map_or_else(String::new, |p| {
         format!(
@@ -441,14 +502,24 @@ impl Workspace {
         });
         let auth = profile.map(|p| p.auth).unwrap_or_default();
         self.profiles.invalidate_organizer_drag();
-        self.profiles.form = Some(Form::new(
+        let mut form = Form::new(
             values.unwrap_or_default(),
             expected.cloned(),
             auth,
             false,
             window,
             cx,
-        ));
+        );
+        if let Some(id) = form.jump_profile_id()
+            && let Some(parent) = self.profiles.current_profile(&id)
+            && self
+                .profiles
+                .verify_profile_selection(std::slice::from_ref(parent))
+                .is_ok()
+        {
+            form.jump = Some(JumpChoice::Selected(Box::new(parent.clone())));
+        }
+        self.profiles.form = Some(form);
         self.profiles.pending_delete = None;
         self.profiles.message = None;
         cx.notify();
@@ -638,7 +709,15 @@ impl Workspace {
         if let Some(form) = &mut self.profiles.form
             && Rc::ptr_eq(&form.ticket, ticket)
         {
+            if form.jump.is_some() && auth != ProfileAuth::PrivateKey {
+                self.profiles.message = Some("请先明确解除跳板关联，再改为密码认证。".into());
+                cx.notify();
+                return;
+            }
             form.auth = auth;
+            if auth != ProfileAuth::PrivateKey {
+                form.jump_picker = false;
+            }
             self.profiles.message = None;
             cx.notify();
         }
@@ -662,7 +741,15 @@ impl Workspace {
         if let Some(form) = &mut self.profiles.form
             && Rc::ptr_eq(&form.ticket, ticket)
         {
+            if form.jump.is_some() && kind.is_some() {
+                self.profiles.message = Some("请先明确解除跳板关联，再配置代理。".into());
+                cx.notify();
+                return;
+            }
             form.proxy_kind = kind;
+            if kind.is_some() {
+                form.jump_picker = false;
+            }
             self.profiles.message = None;
             cx.notify();
         }
@@ -686,6 +773,96 @@ impl Workspace {
         {
             form.proxy_auth_mode = mode;
             self.profiles.message = None;
+            cx.notify();
+        }
+    }
+
+    fn toggle_jump_picker(&mut self, ticket: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles_visible() {
+            return;
+        }
+        let allowed = self
+            .profiles
+            .form
+            .as_ref()
+            .is_some_and(|f| Rc::ptr_eq(&f.ticket, ticket) && f.can_choose_jump());
+        if !allowed {
+            return;
+        }
+        self.invalidate_profile_test(window, cx);
+        if let Some(form) = self.profiles.form.as_mut() {
+            form.jump_picker = !form.jump_picker;
+            // Opening/closing the picker invalidates handlers from the previous view.
+            form.jump_picker_ticket = Rc::new(());
+            cx.notify();
+        }
+    }
+
+    fn choose_jump_parent(
+        &mut self,
+        ticket: &Rc<()>,
+        picker: &Rc<()>,
+        parent: &SavedProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.profiles_visible() {
+            return;
+        }
+        let Some(form) = self.profiles.form.as_ref().filter(|f| {
+            Rc::ptr_eq(&f.ticket, ticket)
+                && Rc::ptr_eq(&f.jump_picker_ticket, picker)
+                && f.jump_picker
+                && f.can_choose_jump()
+        }) else {
+            return;
+        };
+        let profile = form.profile(cx);
+        let target_id = form.expected.as_ref().map(|row| &row.id);
+        if !eligible_jump_parent(parent, target_id, &profile)
+            || self.profiles.current_profile(&parent.id) != Some(parent)
+            || self
+                .profiles
+                .verify_profile_selection(std::slice::from_ref(parent))
+                .is_err()
+        {
+            self.profiles.message = Some("跳板配置已变化或不符合单跳私钥限制，请重新选择。".into());
+            cx.notify();
+            return;
+        }
+        self.invalidate_profile_test(window, cx);
+        if let Some(form) = self.profiles.form.as_mut() {
+            form.jump = Some(JumpChoice::Selected(Box::new(parent.clone())));
+            form.jump_picker = false;
+            form.jump_picker_ticket = Rc::new(());
+            self.profiles.message = None;
+            cx.notify();
+        }
+    }
+
+    fn detach_jump_parent(
+        &mut self,
+        ticket: &Rc<()>,
+        expected: &ProfileId,
+        choice_ticket: &Rc<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.profiles_visible()
+            || !self.profiles.form.as_ref().is_some_and(|f| {
+                Rc::ptr_eq(&f.ticket, ticket)
+                    && Rc::ptr_eq(&f.jump_picker_ticket, choice_ticket)
+                    && f.jump.as_ref().is_some_and(|jump| jump.id() == expected)
+            })
+        {
+            return;
+        }
+        self.invalidate_profile_test(window, cx);
+        if let Some(form) = self.profiles.form.as_mut() {
+            form.jump = None;
+            form.jump_picker = false;
+            form.jump_picker_ticket = Rc::new(());
+            self.profiles.message = Some("已明确解除表单跳板关联；仅保存后才生效。".into());
             cx.notify();
         }
     }
@@ -714,6 +891,12 @@ impl Workspace {
         };
         let profile = form.profile(cx);
         let result = (|| {
+            verify_jump_choice(
+                store,
+                form.jump.as_ref(),
+                form.expected.as_ref().map(|r| &r.id),
+                &profile,
+            )?;
             let target = if connect {
                 Some(profile.target()?)
             } else {
@@ -733,7 +916,14 @@ impl Workspace {
         match result {
             Ok((target, saved)) => {
                 self.profiles.form = None;
-                self.profiles.message = Some("连接配置已保存。".into());
+                self.profiles.message = Some(
+                    if profile.jump_profile_id.is_some() {
+                        "跳板配置已保存。请从列表选择该连接，再单独审核父节点和目标。"
+                    } else {
+                        "连接配置已保存。"
+                    }
+                    .into(),
+                );
                 if let Some(target) = target {
                     let marker = self.saved_launch_marker();
                     self.open(target, profile.label, profile.initial_dir, window, cx);
@@ -864,6 +1054,20 @@ impl Workspace {
         }
         self.profiles.pending_delete = None;
         let profile = &expected.profile;
+        if profile.jump_profile_id.is_some() {
+            match self
+                .profiles
+                .snapshot_profile_store()
+                .and_then(|store| store.review_saved_key_jump(expected))
+            {
+                Ok(review) => self.open_saved_jump_review(review, window, cx),
+                Err(error) => {
+                    self.profiles.message = Some(error.to_string());
+                    cx.notify();
+                }
+            }
+            return;
+        }
         match profile.target() {
             Ok(target) => {
                 let marker = self.saved_launch_marker();
@@ -1185,15 +1389,49 @@ impl Workspace {
                             })))
                         .child(Button::new("profile-auth-password").small().label("单次密码")
                             .when(form.auth == ProfileAuth::Password, Button::primary)
+                            .disabled(form.jump.is_some())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_profile_auth(&password_ticket, ProfileAuth::Password, window,cx);
                             }))),
                 )
                 .child(div().text_xs().child("SSH 连接路由"))
-                .children(form.jump_profile_id().map(|id| div().text_xs().child(format!(
-                    "已保存 SSH 跳板 ID：{}。本界面仅保留关联，暂不支持选择、连接或测试此路由。",
-                    id.as_str()
-                ))))
+                .children(form.jump.as_ref().map(|choice| {
+                    let id = choice.id().clone();
+                    let detach = form.ticket.clone();
+                    let choice_ticket = form.jump_picker_ticket.clone();
+                    let description = match choice {
+                        JumpChoice::Selected(parent) => format!("已选跳板：{} · {}@{}（{}）", parent.profile.label.escape_debug(), parent.profile.user.escape_debug(), parent.profile.address.escape_debug(), id.as_str()),
+                        JumpChoice::Unresolved(_) => format!("跳板 ID {} 尚未核对，请重新选择或明确解除关联。", id.as_str()),
+                    };
+                    div().flex().flex_col().gap_1()
+                        .child(div().text_xs().child(description))
+                        .child(Button::new("profile-jump-detach").small().label("明确解除跳板关联")
+                            .on_click(cx.listener(move|this,_,window,cx| this.detach_jump_parent(&detach,&id,&choice_ticket,window,cx))))
+                }))
+                .when(form.can_choose_jump(), |panel| {
+                    let toggle = form.ticket.clone();
+                    panel.child(Button::new("profile-jump-picker").small().ghost()
+                        .label(if form.jump_picker { "关闭跳板选择" } else { "选择已保存 SSH 跳板…" })
+                        .on_click(cx.listener(move|this,_,window,cx| this.toggle_jump_picker(&toggle,window,cx))))
+                })
+                .when(form.can_choose_jump() && form.jump_picker, |panel| {
+                    let profile = form.profile(cx);
+                    let target = form.expected.as_ref().map(|r| &r.id);
+                    let rows = self.profiles.store.as_ref().map(|store| store.search_records(""))
+                        .unwrap_or_default();
+                    let candidates: Vec<_> = rows.into_iter().filter(|parent| eligible_jump_parent(parent,target,&profile)).collect();
+                    panel.child(div().flex().flex_col().gap_1()
+                        .child(div().text_xs().child("只支持已保存直连私钥节点；不读取密钥，密钥须为无口令。"))
+                        .when(candidates.is_empty(), |row| row.child(div().text_xs().child("没有符合条件的保存连接。")))
+                        .children(candidates.into_iter().map(|row| {
+                            let parent = row.clone();
+                            let ticket = form.ticket.clone();
+                            let picker = form.jump_picker_ticket.clone();
+                            Button::new(format!("profile-jump-parent-{}", row.id.as_str())).small().ghost()
+                                .label(format!("{} · {}@{}",row.profile.label.escape_debug(),row.profile.user.escape_debug(),row.profile.address.escape_debug()))
+                                .on_click(cx.listener(move|this,_,window,cx| this.choose_jump_parent(&ticket,&picker,&parent,window,cx)))
+                        })))
+                })
                 .when(form.jump_profile_id().is_none(), |panel| panel.child(div().flex().gap_1().children([
                     (None, "直连"),
                     (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
@@ -1465,7 +1703,10 @@ impl Workspace {
 
 #[cfg(test)]
 mod split_draft_tests {
-    use super::{Profile, ProfileAuth, ProfileStore, Rc, SplitDraft, SplitMode, preserved_jump_id};
+    use super::{
+        JumpChoice, Profile, ProfileAuth, ProfileStore, Rc, SplitDraft, SplitMode,
+        eligible_jump_parent, preserved_jump_id, verify_jump_choice,
+    };
 
     #[test]
     fn split_confirmation_rejects_stale_mode_order_and_reopened_picker() {
@@ -1527,5 +1768,55 @@ mod split_draft_tests {
         assert_eq!(preserved_jump_id(None, Some(target)), Some(id));
         assert!(preserved_jump_id(None, None).is_none());
         assert!(preserved_jump_id(Some(&parent), None).is_none());
+    }
+    #[test]
+    fn explicit_parent_choice_is_exact_and_unresolved_or_stale_never_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let id = store
+            .insert_with_id(Profile {
+                label: "parent".into(),
+                address: "parent.invalid:22".into(),
+                user: "fixture".into(),
+                auth: ProfileAuth::PrivateKey,
+                identity: Some(std::env::temp_dir().join("synthetic-key")),
+                host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                initial_dir: None,
+            })
+            .unwrap();
+        let parent = store.get_by_id(&id).unwrap().clone();
+        let mut target = parent.profile.clone();
+        target.label = "target".into();
+        target.address = "target.invalid:22".into();
+        assert!(eligible_jump_parent(&parent, None, &target));
+        assert!(!eligible_jump_parent(&parent, Some(&id), &target));
+        let mut password = target.clone();
+        password.auth = ProfileAuth::Password;
+        password.identity = None;
+        assert!(!eligible_jump_parent(&parent, None, &password));
+        target.jump_profile_id = Some(Box::new(id.clone()));
+        let selected = JumpChoice::Selected(Box::new(parent.clone()));
+        assert!(verify_jump_choice(&store, Some(&selected), None, &target).is_ok());
+        assert!(
+            verify_jump_choice(
+                &store,
+                Some(&JumpChoice::Unresolved(id.clone())),
+                None,
+                &target
+            )
+            .is_err()
+        );
+        assert!(verify_jump_choice(&store, None, None, &target).is_err());
+        // Edit the parent on a separate catalog owner; exact frozen choice must fail.
+        let mut other = ProfileStore::at(path).unwrap();
+        let mut edited = parent.profile.clone();
+        edited.user = "edited".into();
+        other.save(&parent, edited).unwrap();
+        assert!(verify_jump_choice(&store, Some(&selected), None, &target).is_err());
+        target.jump_profile_id = None;
+        assert!(verify_jump_choice(&store, None, None, &target).is_ok());
     }
 }

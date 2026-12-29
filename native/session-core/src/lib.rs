@@ -17,6 +17,7 @@ pub mod serial;
 pub mod sftp;
 mod transport;
 pub mod vault;
+pub mod vault_worker;
 #[cfg(any(windows, test))]
 pub mod wsl;
 
