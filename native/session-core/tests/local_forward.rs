@@ -568,6 +568,19 @@ async fn socks_reply(client: &mut TcpStream, code: u8) {
     assert_eq!(reply, [5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
 }
 
+async fn socks_rejected_eof(client: &mut TcpStream) {
+    let mut tail = [0; 1];
+    assert_eq!(
+        timeout(WAIT, client.read(&mut tail))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "SOCKS refusal must finish with clean EOF, not reset or trailing bytes"
+    );
+    client.shutdown().await.unwrap();
+}
+
 fn start_dynamic(
     fixture: &Fixture,
     store: &ProfileStore,
@@ -724,7 +737,8 @@ async fn dynamic_protocol_rejects_invalid_greeting_command_address_and_port_with
     let task = start_dynamic(&fixture, &store, &row, &spec);
     wait_state(&task, |s| matches!(s, LocalForwardState::Running { .. })).await;
     // No common authentication, and an empty method list.
-    for greeting in [&[5, 1, 2][..], &[5, 0][..]] {
+    // A pipelined CONNECT following a rejected method must never be forwarded.
+    for greeting in [&[5, 1, 2, 5, 1, 0, 1, 127, 0, 0, 1, 0, 22][..], &[5, 0][..]] {
         let mut client = TcpStream::connect(spec.listen).await.unwrap();
         client.write_all(greeting).await.unwrap();
         let mut reply = [0; 2];
@@ -733,7 +747,7 @@ async fn dynamic_protocol_rejects_invalid_greeting_command_address_and_port_with
             .unwrap()
             .unwrap();
         assert_eq!(reply, [5, 0xff]);
-        wait_closed(&mut client).await;
+        socks_rejected_eof(&mut client).await;
     }
     let mut old = TcpStream::connect(spec.listen).await.unwrap();
     old.write_all(&[4, 1]).await.unwrap();
@@ -744,12 +758,12 @@ async fn dynamic_protocol_rejects_invalid_greeting_command_address_and_port_with
         .unwrap();
     assert!(bytes.is_empty());
     let cases = [
-        (vec![5, 2, 0, 1], 7),    // BIND
-        (vec![5, 3, 0, 1], 7),    // UDP ASSOCIATE
-        (vec![4, 1, 0, 1], 1),    // wrong request version
-        (vec![5, 1, 1, 1], 1),    // reserved byte
-        (vec![5, 1, 0, 0x91], 8), // address type
-        (vec![5, 1, 0, 3, 0], 1), // zero-length domain
+        (vec![5, 2, 0, 1, 127, 0, 0, 1, 0, 22, 99], 7), // BIND + coalesced bytes
+        (vec![5, 3, 0, 1], 7),                          // UDP ASSOCIATE
+        (vec![4, 1, 0, 1], 1),                          // wrong request version
+        (vec![5, 1, 1, 1], 1),                          // reserved byte
+        (vec![5, 1, 0, 0x91], 8),                       // address type
+        (vec![5, 1, 0, 3, 0], 1),                       // zero-length domain
         (socks_ipv4(0), 1),
         (socks_domain(b"bad\r\n", 22), 1),
         (socks_domain(b"host:22", 22), 1),
@@ -762,7 +776,7 @@ async fn dynamic_protocol_rejects_invalid_greeting_command_address_and_port_with
         socks_ready(&mut client).await;
         client.write_all(&request).await.unwrap();
         socks_reply(&mut client, code).await;
-        wait_closed(&mut client).await;
+        socks_rejected_eof(&mut client).await;
     }
     // Incomplete request must close, not invent missing bytes or dial.
     let mut partial = TcpStream::connect(spec.listen).await.unwrap();
@@ -799,10 +813,9 @@ async fn dynamic_success_waits_for_channel_confirmation_and_explicit_denial_is_f
     wait_state(&task, |s| matches!(s, LocalForwardState::Running { .. })).await;
     let mut client = TcpStream::connect(spec.listen).await.unwrap();
     socks_ready(&mut client).await;
-    client
-        .write_all(&socks_ipv4(fixture.remote.port()))
-        .await
-        .unwrap();
+    let mut request = socks_ipv4(fixture.remote.port());
+    request.extend_from_slice(b"early payload that must not be relayed");
+    client.write_all(&request).await.unwrap();
     let mut byte = [0; 1];
     assert!(
         timeout(Duration::from_millis(100), client.read(&mut byte))
@@ -811,7 +824,7 @@ async fn dynamic_success_waits_for_channel_confirmation_and_explicit_denial_is_f
     );
     // russh false channel-open callback returns administratively prohibited.
     socks_reply(&mut client, 2).await;
-    wait_closed(&mut client).await;
+    socks_rejected_eof(&mut client).await;
     wait_state(&task, |s| {
         matches!(
             s,

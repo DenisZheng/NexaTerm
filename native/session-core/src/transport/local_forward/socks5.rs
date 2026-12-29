@@ -16,13 +16,50 @@ use super::validate_remote;
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 const REPLY_LIMIT: Duration = Duration::from_secs(1);
+const REJECT_DRAIN_LIMIT: Duration = Duration::from_millis(250);
+const REJECT_DRAIN_BYTES: usize = 512;
 
 pub(super) async fn request(stream: &mut TcpStream) -> Result<(String, u16), ()> {
     // One total deadline across greeting and entire request, not an
     // independent timer for every byte of a slow client.
-    timeout(HANDSHAKE_LIMIT, parse(stream))
+    let parsed = timeout(HANDSHAKE_LIMIT, parse(stream))
         .await
-        .map_err(|_| ())?
+        .unwrap_or(Err(()));
+    if parsed.is_err() {
+        close_rejected(stream).await;
+    }
+    parsed
+}
+
+// A peer may have coalesced the rejected request with remaining address/port
+// or payload bytes. Half-close the write side after the refusal and consume a
+// bounded amount of remaining ingress without interpreting or forwarding it.
+// In particular an abortive Windows close can otherwise reset the socket
+// before the client receives the RFC1928 failure reply. The original total
+// handshake deadline still controls admission; teardown has its own tiny cap.
+async fn close_rejected(stream: &mut TcpStream) {
+    let _ = timeout(REJECT_DRAIN_LIMIT, async {
+        stream.shutdown().await?;
+        let mut remaining = REJECT_DRAIN_BYTES;
+        let mut scratch = [0u8; 128];
+        while remaining != 0 {
+            let count = remaining.min(scratch.len());
+            let received = stream.read(&mut scratch[..count]).await?;
+            if received == 0 {
+                break;
+            }
+            remaining -= received;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await;
+}
+
+/// Failure only: preserve an exact protocol reply before bounded teardown.
+pub(super) async fn reject_reply(stream: &mut TcpStream, code: u8) {
+    if reply(stream, code).await.is_ok() {
+        close_rejected(stream).await;
+    }
 }
 
 async fn parse(stream: &mut TcpStream) -> Result<(String, u16), ()> {

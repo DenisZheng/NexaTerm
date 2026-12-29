@@ -394,19 +394,19 @@ async fn relay(
                 } else {
                     1
                 };
-                let _ = socks5::reply(&mut local, code).await;
+                socks5::reject_reply(&mut local, code).await;
             }
             return RelayOutcome::Rejected;
         }
         Ok(Err(_)) => {
             if dynamic {
-                let _ = socks5::reply(&mut local, 1).await;
+                socks5::reject_reply(&mut local, 1).await;
             }
             return RelayOutcome::OpenUnknown;
         }
         Err(_) => {
             if dynamic {
-                let _ = socks5::reply(&mut local, 1).await;
+                socks5::reject_reply(&mut local, 1).await;
             }
             return RelayOutcome::OpenTimedOut;
         }
