@@ -16,3 +16,5 @@
 - 代理 HTTP Basic 单次认证：直接复用 Cargo.lock 已有的 base64 0.22.1，使用预分配零化缓冲区，附该版本许可证原文。
 
 - Native master-password vault core (standalone, not wired to UI or SSH): direct reuse of the already locked RustCrypto aes-gcm 0.11.1 and argon2 0.6.0; explicit zeroize features, no new crate versions. Both are MIT OR Apache-2.0; actual crate license texts included.
+
+- Native AI endpoint normalization: directly reuses URL 2.5.9 already in Cargo.lock through GPUI; no new version. The actual MIT and Apache-2.0 license texts are included.

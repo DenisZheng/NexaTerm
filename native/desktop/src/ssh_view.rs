@@ -425,6 +425,16 @@ impl SshView {
         kind.start(&self.session, generation)
     }
 
+    pub(crate) fn request_scheduled_inventory(
+        &self,
+        generation: u64,
+    ) -> Result<session_core::scheduled_inventory::Task, session_core::remote_exec::Admission> {
+        if !self.quick_search_allowed() || !self.docker_inventory_route_supported() {
+            return Err(session_core::remote_exec::Admission::NotConnected);
+        }
+        session_core::scheduled_inventory::start(&self.session, generation)
+    }
+
     pub(crate) fn file_generation(&self) -> Option<u64> {
         self.is_ssh().then(|| self.connected_generation()).flatten()
     }

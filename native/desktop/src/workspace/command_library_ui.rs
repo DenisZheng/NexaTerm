@@ -2,11 +2,13 @@
 //! admission only; no capture, broadcast, automatic shell action or replay.
 use super::multi_exec::{SingleCommandTarget, receipt_label};
 use super::*;
+mod history;
 use gpui_kit::component::{
     WindowExt,
     dialog::{DialogEntrance, DialogId},
     input::{Input, InputEvent, Textarea, TextareaState},
 };
+use history::HistoryPanel;
 use session_core::{
     command_library::{CommandLibrary, SavedSnippet, SnippetGroupPlan, SnippetInput},
     multi_exec::{CommandText, QueueReceipt},
@@ -36,6 +38,7 @@ struct SendReceipt {
     append_enter: bool,
     queue: QueueReceipt,
     usage_saved: Option<bool>,
+    history: Option<&'static str>,
 }
 
 fn record_queued_usage(
@@ -70,6 +73,7 @@ pub(super) struct LibraryView {
     send_target: Option<SingleCommandTarget>,
     last_send: Option<SendReceipt>,
     store: Option<CommandLibrary>,
+    history: Option<HistoryPanel>,
     scope: FocusHandle,
     search: Entity<InputState>,
     title: Entity<InputState>,
@@ -306,6 +310,7 @@ impl LibraryView {
             send_target: None,
             last_send: None,
             store,
+            history: None,
             scope,
             search,
             title,
@@ -327,6 +332,7 @@ impl LibraryView {
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.confirm = None;
+        self.history = None;
         self.discard_review = false;
         cx.notify();
     }
@@ -475,6 +481,7 @@ impl LibraryView {
         row: &SavedSnippet,
         target: &SingleCommandTarget,
         append_enter: bool,
+        record: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -496,11 +503,23 @@ impl LibraryView {
         }
         let source = cx.entity_id();
         let presented = self.presented.clone();
-        let queue = self.owner.upgrade().map_or(QueueReceipt::Stale, |owner| {
-            owner.update(cx, |workspace, cx| {
-                workspace.queue_library_send(source, &presented, target, &command, window, cx)
-            })
-        });
+        let (queue, history) = self
+            .owner
+            .upgrade()
+            .map_or((QueueReceipt::Stale, None), |owner| {
+                owner.update(cx, |workspace, cx| {
+                    let queue = workspace
+                        .queue_library_send(source, &presented, target, &command, window, cx);
+                    let history = target.record_history(
+                        &workspace.command_history_stamp,
+                        record,
+                        &row.content().command,
+                        append_enter,
+                        queue,
+                    );
+                    (queue, history)
+                })
+            });
         let usage_saved = record_queued_usage(store, row, queue);
         self.last_send = Some(SendReceipt {
             target: target.label().into(),
@@ -509,13 +528,21 @@ impl LibraryView {
             append_enter,
             queue,
             usage_saved,
+            history,
         });
         self.notice = None;
     }
 
-    fn execute(&mut self, expected: &Confirm, window: &Window, cx: &mut Context<Self>) {
+    fn execute(
+        &mut self,
+        expected: &Confirm,
+        record: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.live(window, cx)
             || self.editor.is_some()
+            || self.history.is_some()
             || self.confirm.as_ref() != Some(expected)
         {
             return;
@@ -524,7 +551,7 @@ impl LibraryView {
         // duplicate callbacks cannot send twice.
         self.confirm = None;
         if let Confirm::Send(row, target, append_enter) = expected {
-            self.execute_send(row, target, *append_enter, window, cx);
+            self.execute_send(row, target, *append_enter, record, window, cx);
             cx.notify();
             return;
         }
@@ -591,13 +618,22 @@ impl Render for LibraryView {
             .children(self.notice.map(|n|div().text_sm().child(n)))
             .child(div().flex().gap_2()
                 .child(Button::new("cmd-reload").small().label("重新读取").on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx){this.reload(cx);}})))
+                .child(Button::new("cmd-history").small().label(if self.history.is_some() {"返回命令库"} else {"本地发送历史"}).disabled(editing)
+                    .on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx)&&this.editor.is_none(){
+                        let opening=this.history.is_none();this.scope.focus(w,cx);this.changed(cx);
+                        if opening{ this.history=Some(HistoryPanel::open()); } cx.notify();
+                    }})))
                 .child(Button::new("cmd-close").small().label("关闭命令库").disabled(editing).on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx)&&this.editor.is_none(){this.close_requested=true;cx.notify();}}))))
             .children(self.send_target.as_ref().map(|t| div().text_xs().child(format!("已固定发送目标（切换/重连后须重新打开）：{}",t.label()))))
             .children(self.last_send.as_ref().map(|r| div().flex().flex_col().gap_1()
                 .child(div().text_xs().child(format!("片段 {} · {} · {} 字节 · {}",r.title.escape_debug(),r.target,r.byte_count,if r.append_enter {"末尾追加 CR"} else {"不追加 CR"})))
                 .child(div().text_xs().child(receipt_label(r.queue)))
-                .children(r.usage_saved.map(|ok| div().text_xs().child(if ok {"使用次数已更新。"} else {"已入队；使用次数保存失败，绝不重发。"})))))
-            .child(if let Some(editor)=&self.editor {
+                .children(r.usage_saved.map(|ok| div().text_xs().child(if ok {"使用次数已更新。"} else {"已入队；使用次数保存失败，绝不重发。"})))
+                .children(r.history.map(|notice| div().text_xs().child(notice)))))
+
+            .child(if let Some(panel)=&self.history {
+                panel.render(cx).into_any_element()
+            } else if let Some(editor)=&self.editor {
                 div().id("command-editor-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2()
                     .child(Input::new(&self.title)).child(Textarea::new(&self.command)).child(Textarea::new(&self.description))
                     .child(Input::new(&self.group)).child(Textarea::new(&self.tags))
@@ -616,11 +652,20 @@ impl Render for LibraryView {
                     Confirm::Send(r,t,enter)=>format!("明确发送一次到：{}\n片段：{}\n文本（转义显示）：{:?}\n{}\n注意：这是实际终端原始字节，即使不追加CR，远端程序也可能立即处理；入队不代表执行成功。",t.label(),r.content().title.escape_debug(),r.content().command,if *enter {"末尾追加一个 CR"} else {"不追加 CR"}),
                     Confirm::Group(p)|Confirm::Rename(p,_)=>format!("{} · {} 条\n{}",p.name(),p.members().len(),p.members().iter().map(|r|format!("{} (ID={})",r.content().title,r.id().as_str())).collect::<Vec<_>>().join("\n")),
                 };
+                let record_confirm=confirm.clone();
+                let send=matches!(confirm,Confirm::Send(..));
                 let label=match &confirm{Confirm::Copy(_)=>"确认复制",Confirm::Send(..)=>"确认仅向该窗格入队一次",Confirm::Rename(_,_)=>"确认重命名整组",_=>"确认删除"};
                 div().flex_1().flex().flex_col().gap_2()
                     .children(match &confirm{Confirm::Rename(_,n)=>Some(div().child(format!("新组名：{n}"))),_=>None})
                     .child(div().id("cmd-review").flex_1().min_h(px(0.)).overflow_y_scroll().child(text))
-                    .child(Button::new("cmd-accept").small().label(label).on_click(cx.listener(move |this,_,w,cx|this.execute(&confirm,w,cx))))
+                    .child(Button::new("cmd-accept").small().label(label).on_click(cx.listener(move |this,event:&ClickEvent,w,cx|{
+                        if !send || !event.is_keyboard(){this.execute(&confirm,false,w,cx)}
+                    })))
+                    .when(send,|d|d.child(Button::new("cmd-accept-history").small().label("确认入队并保存本地明文历史")
+                        .on_click(cx.listener(move |this,event:&ClickEvent,w,cx|{
+                            if !event.is_keyboard(){ this.execute(&record_confirm,true,w,cx); }
+                        })))
+                        .child(div().text_xs().child("默认不记录；选择明文历史将保存命令和实际入队身份。不要保存密码或令牌。")))
                     .child(Button::new("cmd-cancel").small().label("取消").on_click(cx.listener(|this,_,_,cx|this.changed(cx))))
                     .into_any_element()
             } else {

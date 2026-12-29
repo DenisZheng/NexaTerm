@@ -7,7 +7,13 @@ use gpui_kit::component::{
     dialog::{DialogEntrance, DialogId},
     input::{InputEvent, Textarea, TextareaState},
 };
-use session_core::multi_exec::{CommandText, MAX_COMMAND_BYTES, MAX_TARGETS, QueueReceipt};
+use session_core::{
+    multi_exec::{CommandText, MAX_COMMAND_BYTES, MAX_TARGETS, QueueReceipt},
+    profiles::{
+        ProfileId,
+        command_history::{HistoryStore, SessionStamp, Source, Target},
+    },
+};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Eq, PartialEq)]
@@ -24,6 +30,7 @@ struct TargetRow {
     owner: EntityId,
     generation: u64,
     label: String,
+    saved_profile: Option<ProfileId>,
 }
 
 /// One frozen active connected SSH pane. Command library never broadens this
@@ -36,6 +43,24 @@ pub(super) struct SingleCommandTarget {
 impl SingleCommandTarget {
     pub(super) fn label(&self) -> &str {
         &self.row.label
+    }
+    pub(super) fn record_history(
+        &self,
+        stamp: &SessionStamp,
+        opt_in: bool,
+        text: &str,
+        append_enter: bool,
+        receipt: QueueReceipt,
+    ) -> Option<&'static str> {
+        record_history(
+            stamp,
+            opt_in,
+            Source::LibrarySnippet,
+            text,
+            append_enter,
+            std::slice::from_ref(&(self.row.clone(), receipt)),
+            HistoryStore::open,
+        )
     }
 }
 
@@ -88,6 +113,7 @@ pub(super) struct Receipt {
     deliveries: Vec<(TargetRow, QueueReceipt)>,
     byte_count: usize,
     append_enter: bool,
+    history: Option<&'static str>,
 }
 
 pub(super) struct Draft {
@@ -113,6 +139,45 @@ struct SenderView {
     retired: Rc<Cell<bool>>,
     notice: Option<&'static str>,
     _lifecycle: [Subscription; 2],
+}
+
+fn record_history(
+    stamp: &SessionStamp,
+    opt_in: bool,
+    source: Source,
+    text: &str,
+    append_enter: bool,
+    deliveries: &[(TargetRow, QueueReceipt)],
+    open: impl FnOnce() -> std::io::Result<HistoryStore>,
+) -> Option<&'static str> {
+    if !opt_in {
+        return None;
+    }
+    if !deliveries.iter().any(|(_, r)| *r == QueueReceipt::Queued) {
+        return Some("没有实际入队，未保存历史。");
+    }
+    let result = (|| {
+        let mut store = open()?;
+        let exact = deliveries
+            .iter()
+            .map(|(row, receipt)| {
+                Target::new(
+                    stamp,
+                    row.tab.0,
+                    row.owner.as_u64(),
+                    row.generation,
+                    row.saved_profile.clone(),
+                )
+                .map(|target| (target, *receipt))
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        store.record(true, source, text.to_owned(), append_enter, exact)
+    })();
+    Some(match result {
+        Ok(Some(_)) => "已保存本次实际入队的本地明文记录。",
+        Ok(None) => "没有实际入队，未保存历史。",
+        Err(_) => "入队回执有效；历史保存失败，绝不重新发送。",
+    })
 }
 
 impl Workspace {
@@ -153,6 +218,7 @@ impl Workspace {
                         tab: tab.id,
                         owner: pane.entity_id(),
                         generation,
+                        saved_profile: pane.read(cx).saved_origin().map(|row| row.id.clone()),
                         // Always distinguish same-profile panes and expose the
                         // actual authenticated endpoint, not just a friendly name.
                         label: format!(
@@ -418,6 +484,7 @@ impl Workspace {
         &mut self,
         token: &Rc<()>,
         review: &Review,
+        record: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -464,9 +531,19 @@ impl Workspace {
                 });
                 (row, result)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let history = record_history(
+            &self.command_history_stamp,
+            record,
+            Source::ExplicitSender,
+            &review.snapshot.text,
+            review.append_enter,
+            &deliveries,
+            HistoryStore::open,
+        );
         self.multi_exec_receipt = Some(Rc::new(Receipt {
             deliveries,
+            history,
             byte_count: review.snapshot.text.len() + usize::from(review.append_enter),
             append_enter: review.append_enter,
         }));
@@ -556,7 +633,13 @@ impl SenderView {
         cx.notify();
     }
 
-    fn confirm(&mut self, displayed: &Review, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm(
+        &mut self,
+        displayed: &Review,
+        record: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.live(window, cx)
             || self
                 .review
@@ -573,7 +656,7 @@ impl SenderView {
         self.changed();
         let accepted = self.owner.upgrade().is_some_and(|owner| {
             owner.update(cx, |workspace, cx| {
-                workspace.send_multi_exec(&self.token, displayed, window, cx)
+                workspace.send_multi_exec(&self.token, displayed, record, window, cx)
             })
         });
         if accepted {
@@ -646,6 +729,7 @@ impl Render for SenderView {
                         .text_xs()
                         .child("已入队不代表已经写到远端、命令已执行或执行成功。没有自动重试。"),
                 )
+                .children(receipt.history.map(|notice| div().text_xs().child(notice)))
                 .child(
                     div()
                         .id("multi-exec-receipt-rows")
@@ -749,6 +833,7 @@ impl Render for SenderView {
                 );
             if let Some(review) = self.review.clone() {
                 let exact = review.clone();
+                let record_exact = review.clone();
                 content =
                     content.child(
                         div()
@@ -795,11 +880,18 @@ impl Render for SenderView {
                                             // Enter in the input, held shortcut or keyboard
                                             // activation cannot send. Require a fresh click.
                                             if !event.is_keyboard() {
-                                                this.confirm(&exact, window, cx);
+                                                this.confirm(&exact, false, window, cx);
                                             }
                                         },
                                     )),
-                            ),
+                            )
+                            .child(Button::new("multi-exec-confirm-history").small()
+                                .label("确认入队并保存本地明文历史")
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                    if !event.is_keyboard() { this.confirm(&record_exact, true, window, cx); }
+                                })))
+                            .child(div().text_xs().child("默认不记录。仅另选明文历史按钮保存命令和实际入队身份；不要保存密码、令牌。历史在命令库中管理。")),
                     );
             }
             if self.retired.get() || !scope_live {
@@ -836,6 +928,7 @@ mod tests {
             owner: EntityId::from(owner),
             generation,
             label: "same profile / identical label".into(),
+            saved_profile: None,
         }
     }
 
@@ -894,6 +987,57 @@ mod tests {
         );
     }
 
+    #[::core::prelude::v1::test]
+    fn history_only_opens_on_explicit_click_and_actual_queued_receipt() {
+        let stamp = SessionStamp::new();
+        let results = [
+            (row(1, 4, 6), QueueReceipt::Queued),
+            (row(2, 4, 6), QueueReceipt::Stale),
+        ];
+        assert!(
+            record_history(
+                &stamp,
+                false,
+                Source::ExplicitSender,
+                "echo a",
+                false,
+                &results,
+                || panic!("disabled history opened store")
+            )
+            .is_none()
+        );
+        assert!(
+            record_history(
+                &stamp,
+                true,
+                Source::ExplicitSender,
+                "echo a",
+                false,
+                &results[1..],
+                || panic!("no queue opened store")
+            )
+            .is_some()
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let p = temp.path().join("explicit-command-history.json");
+        assert_eq!(
+            record_history(
+                &stamp,
+                true,
+                Source::ExplicitSender,
+                "echo a",
+                true,
+                &results,
+                || HistoryStore::at(p.clone())
+            ),
+            Some("已保存本次实际入队的本地明文记录。")
+        );
+        let store = HistoryStore::at(p).unwrap();
+        let entry = store.recent(1).next().unwrap();
+        assert!(entry.append_enter);
+        assert_eq!(entry.admitted.len(), 1);
+        assert_eq!(entry.admitted[0].pane, results[0].0.owner.as_u64());
+    }
     #[::core::prelude::v1::test]
     fn exact_set_accepts_same_profile_distinct_panes_but_never_retargets() {
         let a = row(1, 4, 0);
