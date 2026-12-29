@@ -92,6 +92,7 @@ impl Connection {
             history,
             input,
             files: None,
+            exec: None,
             sizes,
             frames,
             status,

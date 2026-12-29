@@ -24,15 +24,22 @@ use crate::{
 mod global_search;
 mod group_connect;
 mod grow_split;
+mod monitor;
 mod move_split;
 mod multi_exec;
 mod serial_terminal;
+mod snapshots;
 #[cfg(windows)]
 mod windows_subsystem;
 
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     group_connect: group_connect::BatchUi,
+    snapshot_panel: Option<snapshots::SnapshotPanel>,
+    snapshot_notice: Option<String>,
+    snapshot_recorder: Option<snapshots::AutoRecorder>,
+    monitor_panel: Option<monitor::MonitorPanel>,
+    restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
     multi_exec: Option<multi_exec::Draft>,
     multi_exec_receipt: Option<std::rc::Rc<multi_exec::Receipt>>,
@@ -89,6 +96,33 @@ enum CloseBlock {
     BatchReceipt,
     TreeReceipt,
     TransferReceipt,
+}
+
+enum ReceiptView {
+    Transfers,
+    Files { tab: TabId, owner: EntityId },
+}
+
+// The close notice is a reviewed action for one exact epoch, target and reason.
+// Resolve the current Files owner only after validating those three fields.
+fn close_receipt_view(
+    expected: (u64, Close, CloseBlock),
+    current: (u64, Option<Close>, Option<CloseBlock>),
+    resolve: impl FnOnce(RemoteChangeBarrier) -> Option<(TabId, EntityId)>,
+) -> Option<ReceiptView> {
+    let (epoch, target, reason) = expected;
+    if current != (epoch, Some(target), Some(reason)) {
+        return None;
+    }
+    let barrier = match reason {
+        CloseBlock::TransferReceipt => return Some(ReceiptView::Transfers),
+        CloseBlock::BatchReceipt => RemoteChangeBarrier::BatchReceipt,
+        CloseBlock::TreeReceipt => RemoteChangeBarrier::TreeReceipt,
+        CloseBlock::RemoteUnknown => RemoteChangeBarrier::Unknown,
+        _ => return None,
+    };
+    let (tab, owner) = resolve(barrier)?;
+    Some(ReceiptView::Files { tab, owner })
 }
 
 // Count is part of the layout snapshot: 4→3 keeps the view entity.
@@ -328,6 +362,70 @@ pub(crate) struct ProfileTestContext {
     files_context: u64,
     close_epoch: u64,
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct RestoreScope {
+    tab: TabId,
+    owner: EntityId,
+    context: u64,
+    close_epoch: u64,
+}
+
+#[cfg(test)]
+impl RestoreScope {
+    pub(crate) fn fixture(tab: u64, owner: u64, context: u64) -> Self {
+        Self {
+            tab: TabId(tab),
+            owner: EntityId::from(owner),
+            context,
+            close_epoch: 0,
+        }
+    }
+}
+
+impl Workspace {
+    pub(crate) fn restored_scope(&self, owner: EntityId) -> Option<RestoreScope> {
+        if !self.allows_open_connection()
+            || self.close_notice.is_some()
+            || self.quick_search.is_some()
+            || self.multi_exec.is_some()
+            || self.group_connect.preview_open()
+            || self.group_connect.has_active_attempt()
+            || self.serial.is_some()
+            || self.wsl_selecting()
+            || self.grow.is_some()
+            || self.moving.is_some()
+            || self.shown_editor.is_some()
+            || self.pending_editor.is_some()
+            || self.choosing_transfer_path
+            || !self.profiles.selection_idle()
+        {
+            return None;
+        }
+        let tab = self.active()?;
+        if tab.active != owner || !tab.panes.iter().any(|p| p.entity_id() == owner) {
+            return None;
+        }
+        Some(RestoreScope {
+            tab: tab.id,
+            owner,
+            context: self.files_context,
+            close_epoch: self.close_epoch,
+        })
+    }
+
+    pub(crate) fn verify_restored_scope(
+        &self,
+        scope: RestoreScope,
+        saved: &session_core::profiles::SavedProfile,
+    ) -> bool {
+        self.restored_scope(scope.owner) == Some(scope)
+            && self
+                .profiles
+                .verify_profile_selection(std::slice::from_ref(saved))
+                .is_ok()
+    }
+}
+
 impl Workspace {
     pub(crate) fn profile_test_context(&self, window: &Window) -> Option<ProfileTestContext> {
         if !window.is_window_active()
@@ -357,6 +455,11 @@ impl Workspace {
         let mut this = Self {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             group_connect: group_connect::BatchUi::default(),
+            snapshot_panel: None,
+            snapshot_notice: None,
+            snapshot_recorder: None,
+            monitor_panel: None,
+            restore_lane: Default::default(),
             quick_search: None,
             multi_exec: None,
             multi_exec_receipt: None,
@@ -391,6 +494,7 @@ impl Workspace {
             close_epoch: 0,
         };
         match launch {
+            Launch::Workspace => this.offer_saved_snapshot(),
             Launch::Ssh(target) => {
                 let title = target.address.clone();
                 this.open(target, title, None, window, cx);
@@ -405,6 +509,8 @@ impl Workspace {
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
                 this.invalidate_multi_exec(cx);
+                this.snapshot_panel = None;
+                this.monitor_panel = None;
                 cx.notify();
             }
         })
@@ -425,6 +531,8 @@ impl Workspace {
                         this.poll_profile_test(window, cx);
                         this.poll_multi_exec(window, cx);
                         this.poll_group_connect(window, cx);
+                        this.poll_snapshot_recorder(cx);
+                        this.poll_monitor(window, cx);
                     })
                     .is_err()
                 {
@@ -444,6 +552,8 @@ impl Workspace {
                     this.close_global_search_on_window_close(window, cx);
                     this.invalidate_profile_test(window, cx);
                     this.close_multi_exec_on_window_close(window, cx);
+                    this.snapshot_panel = None;
+                    this.monitor_panel = None;
                     this.pause_group_on_window_close(window, cx);
                     if this.closing.is_some() {
                         return false;
@@ -558,7 +668,9 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.group_connect.preview_open()
+        self.snapshot_panel.is_none()
+            && self.monitor_panel.is_none()
+            && !self.group_connect.preview_open()
             && !self.show_files
             && self.serial.is_none()
             && !self.wsl_selecting()
@@ -1257,7 +1369,7 @@ impl Workspace {
     }
 
     pub(crate) fn allows_open_connection(&self) -> bool {
-        self.closing.is_none()
+        self.closing.is_none() && self.snapshot_panel.is_none() && self.monitor_panel.is_none()
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
@@ -1267,6 +1379,8 @@ impl Workspace {
             && self.moving.is_none()
             && self.serial.is_none()
             && !self.wsl_selecting()
+            && self.snapshot_panel.is_none()
+            && self.monitor_panel.is_none()
     }
 
     #[cfg(not(windows))]
@@ -1396,6 +1510,8 @@ impl Render for Workspace {
         }
         let quick_search_available = self.can_open_global_search(window, cx);
         let multi_exec_available = self.can_open_multi_exec(window, cx);
+        let snapshot_available = self.can_open_snapshots(window, cx);
+        let monitor_available = self.can_open_monitor(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1488,27 +1604,55 @@ impl Render for Workspace {
                                 this.open_global_search(window, cx)
                             })),
                     )
+                    .child(
+                        Button::new("workspace-snapshot")
+                            .small()
+                            .ghost()
+                            .label("工作区快照")
+                            .disabled(!snapshot_available)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_snapshots(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("workspace-monitor")
+                            .small()
+                            .ghost()
+                            .label("主机监控")
+                            .disabled(!monitor_available)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_monitor(window, cx)),
+                            ),
+                    )
+                    .children(self.snapshot_recording_button(cx))
                     .children(self.wsl_button(cx))
                     .child(self.serial_button(cx)),
             )
+            .children(
+                self.snapshot_notice
+                    .as_ref()
+                    .map(|s| div().p_2().text_sm().child(s.clone())),
+            )
             .children(self.render_group_connect_run(cx))
-            .child(
-                if let Some(preview) = self.render_group_connect_preview(cx) {
-                    preview
-                } else if let Some(panel) = self.serial_panel(cx) {
-                    panel
-                } else if let Some(panel) = self.wsl_panel(cx) {
-                    panel
-                } else if let Some(draft) = &self.moving {
-                    self.render_move_panel(draft, cx)
-                } else if let Some(draft) = &self.grow {
-                    self.render_grow_panel(draft, cx)
-                } else if self.show_files {
-                    self.render_files(cx)
-                } else {
-                    self.render_profiles(cx)
-                },
-            );
+            .child(if let Some(panel) = &self.monitor_panel {
+                self.render_monitor(panel, cx)
+            } else if let Some(panel) = &self.snapshot_panel {
+                self.render_snapshots(panel, cx)
+            } else if let Some(preview) = self.render_group_connect_preview(cx) {
+                preview
+            } else if let Some(panel) = self.serial_panel(cx) {
+                panel
+            } else if let Some(panel) = self.wsl_panel(cx) {
+                panel
+            } else if let Some(draft) = &self.moving {
+                self.render_move_panel(draft, cx)
+            } else if let Some(draft) = &self.grow {
+                self.render_grow_panel(draft, cx)
+            } else if self.show_files {
+                self.render_files(cx)
+            } else {
+                self.render_profiles(cx)
+            });
         let close_epoch = self.close_epoch;
         let confirm = self.closing.map(|close| {
             let destination = match close {
@@ -1705,28 +1849,21 @@ impl Render for Workspace {
                                 .label(if reason != CloseBlock::TransferReceipt { "查看 Files 回执" } else { "查看全部传输记录" })
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.close_epoch != close_epoch
-                                        || this.close_notice != Some(target)
-                                        || this.close_state(target, cx).0
-                                            != Some(reason)
-                                    {
-                                        return;
-                                    }
-                                    if reason != CloseBlock::TransferReceipt {
-                                        let wanted = match reason {
-                                            CloseBlock::BatchReceipt => RemoteChangeBarrier::BatchReceipt,
-                                            CloseBlock::TreeReceipt => RemoteChangeBarrier::TreeReceipt,
-                                            CloseBlock::RemoteUnknown => RemoteChangeBarrier::Unknown,
-                                            _ => return,
-                                        };
-                                        let owner = this.close_owners(target).into_iter().find(|owner| {
-                                            this.files.get(owner).is_some_and(|files|
-                                                files.remote_change_barrier() == Some(wanted))
-                                        });
-                                        let Some(owner) = owner else { return };
-                                        let Some(tab) = this.tabs.iter_mut().find(|tab| tab.panes.iter().any(|pane| pane.entity_id() == owner)) else { return };
+                                    let Some(view) = close_receipt_view(
+                                        (close_epoch, target, reason),
+                                        (this.close_epoch, this.close_notice, this.close_state(target, cx).0),
+                                        |wanted| {
+                                            let owner = this.close_owners(target).into_iter().find(|owner| {
+                                                this.files.get(owner).is_some_and(|files|
+                                                    files.remote_change_barrier() == Some(wanted))
+                                            })?;
+                                            let tab = this.tabs.iter().find(|tab| tab.panes.iter().any(|pane| pane.entity_id() == owner))?;
+                                            Some((tab.id, owner))
+                                        },
+                                    ) else { return };
+                                    if let ReceiptView::Files { tab: tab_id, owner } = view {
+                                        let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.panes.iter().any(|pane| pane.entity_id() == owner)) else { return };
                                         tab.active = owner;
-                                        let tab_id = tab.id;
                                         this.shown_editor = None; // preserve actual draft entity
                                         this.grow = None;
                                         this.moving = None;
@@ -1737,6 +1874,12 @@ impl Render for Workspace {
                                     {
                                         this.wsl = None;
                                     }
+                                    // Retire the overlays before showing the receipt. Dropping
+                                    // a monitor panel cancels its read-only ExecTask, just as
+                                    // its explicit close button does. Files receipts and the
+                                    // snapshot recorder are independent and remain untouched.
+                                    this.snapshot_panel = None;
+                                    this.monitor_panel = None;
                                     this.show_files = true;
                                     this.advance_files_context();
                                     cx.notify();
@@ -1824,6 +1967,51 @@ mod tab_tests {
         assert!(!t.matches_owner(TabId(7), a, 12, 3));
         assert!(!t.matches_owner(TabId(7), a, 10, 4));
     }
+    #[::core::prelude::v1::test]
+    fn close_receipt_navigation_requires_current_notice_and_exact_owner_route() {
+        let owner = EntityId::from(41_u64);
+        let tab = TabId(7);
+        let target = Close::Tab(tab);
+        let expected = (3, target, CloseBlock::TreeReceipt);
+        let current = (3, Some(target), Some(CloseBlock::TreeReceipt));
+        let resolve = |wanted| {
+            assert!(wanted == RemoteChangeBarrier::TreeReceipt);
+            Some((tab, owner))
+        };
+        assert!(matches!(
+            close_receipt_view(expected, current, resolve),
+            Some(ReceiptView::Files { tab: t, owner: o }) if t == tab && o == owner
+        ));
+        assert!(close_receipt_view(expected, current, |_| None).is_none());
+        for stale in [
+            (4, Some(target), Some(CloseBlock::TreeReceipt)),
+            (3, Some(Close::Tab(TabId(8))), Some(CloseBlock::TreeReceipt)),
+            (3, Some(target), Some(CloseBlock::BatchReceipt)),
+            (3, Some(target), None),
+            (3, None, Some(CloseBlock::TreeReceipt)),
+        ] {
+            assert!(
+                close_receipt_view(expected, stale, |_| panic!("stale owner lookup")).is_none()
+            );
+        }
+        assert!(matches!(
+            close_receipt_view(
+                (3, Close::Window, CloseBlock::TransferReceipt),
+                (3, Some(Close::Window), Some(CloseBlock::TransferReceipt)),
+                |_| panic!("global receipt must not choose a pane"),
+            ),
+            Some(ReceiptView::Transfers)
+        ));
+        assert!(
+            close_receipt_view(
+                (3, target, CloseBlock::RemotePending),
+                (3, Some(target), Some(CloseBlock::RemotePending)),
+                |_| panic!("pending operation is not a receipt"),
+            )
+            .is_none()
+        );
+    }
+
     #[::core::prelude::v1::test]
     fn pane_focus_tracks_member_identity_without_accepting_removed_panes() {
         let [a, b, replacement] = [1_u64, 2, 3].map(EntityId::from);

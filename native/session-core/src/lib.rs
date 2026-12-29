@@ -7,6 +7,8 @@ mod pane;
 mod paste;
 pub mod profiles;
 mod remote_cwd;
+pub mod remote_exec;
+pub mod remote_monitor;
 pub mod serial;
 pub mod sftp;
 mod transport;
@@ -156,6 +158,7 @@ pub struct Connection {
     history: mpsc::Sender<transport::HistoryReply>,
     input: mpsc::Sender<Input>,
     files: Option<sftp::Client>,
+    exec: Option<remote_exec::Client>,
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
@@ -197,6 +200,7 @@ impl Connection {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (files, requests) = sftp::pair();
+        let (exec, exec_worker) = remote_exec::pair();
         let (sizes, size) = watch::channel(viewport);
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
@@ -216,6 +220,7 @@ impl Connection {
                     transport::Inputs {
                         keys,
                         requests,
+                        exec: exec_worker,
                         history: history_requests,
                         cwd: cwd_tx,
                         shell_ready: worker_ready,
@@ -234,6 +239,7 @@ impl Connection {
             history,
             input,
             files: Some(files),
+            exec: Some(exec),
             sizes,
             frames,
             status,
@@ -253,6 +259,9 @@ impl Connection {
     pub(crate) fn cancel(&mut self) {
         if let Some(files) = &self.files {
             files.stop();
+        }
+        if let Some(exec) = &self.exec {
+            exec.stop();
         }
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());

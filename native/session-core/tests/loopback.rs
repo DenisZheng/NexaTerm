@@ -24,6 +24,7 @@ enum Seen {
     ShellRequested,
     OtherAuth,
     Pty(u32, u32),
+    Exec(Vec<u8>),
     Bytes(Vec<u8>),
     Resize(u32, u32),
     Closed,
@@ -144,6 +145,107 @@ impl server::Handler for Peer {
         let sftp = files::Backend::new(self.remote.clone(), self.generation);
         russh_sftp::server::run(channel.into_stream(), sftp).await;
         Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Fixture only: never execute arbitrary command text or spawn a process.
+        assert_ne!(self.shell, Some(id));
+        self.channels.remove(&id).expect("separate exec channel");
+        let _ = self.seen.send(Seen::Exec(data.to_vec()));
+        match data {
+            b"fixture-ok" => {
+                session.channel_success(id)?;
+                session.data(id, b"stdout fixture".as_slice())?;
+                session.extended_data(id, 1, b"stderr fixture".as_slice())?;
+                session.exit_status_request(id, 7)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            b"fixture-no-status" => {
+                session.channel_success(id)?;
+                session.data(id, b"partial".as_slice())?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            b"fixture-over-limit" => {
+                session.channel_success(id)?;
+                for _ in 0..9 {
+                    session.data(id, vec![b'x'; 32 * 1024])?;
+                }
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            b"fixture-pre-ack" => {
+                session.data(id, b"not acknowledged".as_slice())?;
+                session.channel_success(id)?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            b"fixture-hold" => session.channel_success(id),
+            data if data.starts_with(b"sh -c 'LC_ALL=C; export LC_ALL") => {
+                // Fixed monitor command is recognized only to return a fully
+                // synthetic sample. Never spawn a shell on the test server.
+                session.channel_success(id)?;
+                session.data(id, b"MXBEGIN\thost\nhostname\tfixture-monitor\nuptime\t12.5\nuname\tLinux 6.1 x86_64\nMXEND\thost\nMXBEGIN\tos_release\nPRETTY_NAME=\"Fixture Linux\"\nMXEND\tos_release\nMXBEGIN\tcpu_stat\ncpu 10 0 10 80\ncpu0 10 0 10 80\nMXEND\tcpu_stat\nMXBEGIN\tloadavg\n0.10 0.20 0.30 1/10 1\nMXEND\tloadavg\nMXBEGIN\tmeminfo\nMemTotal: 1024 kB\nMemAvailable: 512 kB\nMXEND\tmeminfo\n".as_slice())?;
+                if data.windows(b"lscpu".len()).any(|w| w == b"lscpu") {
+                    session.data(id, b"MXBEGIN	lscpu
+Model name: Fixture CPU
+Socket(s): 1
+Core(s) per socket: 1
+MXEND	lscpu
+MXBEGIN	cpuinfo
+MXEND	cpuinfo
+MXBEGIN	cpu_freq
+scaling_cur_freq	0	1500000
+MXEND	cpu_freq
+MXBEGIN	temp
+45000
+MXEND	temp
+MXBEGIN	gpu
+MXEND	gpu
+MXBEGIN	df
+Filesystem 1-blocks Used Available Capacity Mounted on
+/dev/sda1 1000 100 800 12% /
+MXEND	df
+MXBEGIN	lsblk
+NAME=\"sda\" TYPE=\"disk\" SIZE=\"1000\" MODEL=\"Fixture Disk\" TRAN=\"sata\"
+MXEND	lsblk
+MXBEGIN	diskstats
+8 0 sda 1 0 10 3 1 0 20 5 0 10 5
+MXEND	diskstats
+MXBEGIN	net_route
+MXEND	net_route
+MXBEGIN	net_addr
+MXEND	net_addr
+MXBEGIN	net_sys
+en0	2	up	1000
+MXEND	net_sys
+MXBEGIN	net_dev
+Inter-| Receive | Transmit
+ face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed
+en0: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0
+MXEND	net_dev
+MXBEGIN	processes
+100 1 fixture 12.3 2.5 64 S process name
+MXEND	processes
+".as_slice())?;
+                }
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            _ => {
+                session.channel_failure(id)?;
+                session.close(id)
+            }
+        }
     }
 
     async fn pty_request(
@@ -2003,5 +2105,294 @@ async fn restored_encrypted_key_rechecks_pin_before_one_shot_phrase() {
     assert_eq!(fixture.event().await, Seen::Closed);
     assert!(!pane.reconnect());
     assert!(!pane.poll(Some(size)));
+    fixture.done_with_all_events_drained().await;
+}
+
+async fn exec_outcome(
+    task: &mut session_core::remote_exec::ExecTask,
+) -> session_core::remote_exec::Outcome {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(outcome) = task.poll() {
+                return outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reviewed_exec_is_separate_bounded_and_exact_generation() {
+    use session_core::remote_exec::{Admission, IncompleteReason, Outcome, ReviewedCommand};
+    fn cmd(text: &str) -> ReviewedCommand {
+        ReviewedCommand::new(text.into()).unwrap()
+    }
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    assert!(matches!(
+        pane.exec_reviewed(0, cmd("fixture-ok")),
+        Err(Admission::NotConnected)
+    ));
+    assert!(matches!(
+        PaneSession::new_local().exec_reviewed(0, cmd("fixture-ok")),
+        Err(Admission::NotConnected)
+    ));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let generation = pane.generation();
+    assert!(matches!(
+        pane.exec_reviewed(generation + 1, cmd("fixture-ok")),
+        Err(Admission::Stale)
+    ));
+    assert!(fixture.events.try_recv().is_err());
+
+    for (command, expected) in [
+        (
+            "fixture-ok",
+            Outcome::Completed {
+                stdout: b"stdout fixture".to_vec(),
+                stderr: b"stderr fixture".to_vec(),
+                exit_status: 7,
+            },
+        ),
+        ("fixture-reject", Outcome::Rejected),
+        (
+            "fixture-no-status",
+            Outcome::Incomplete {
+                reason: IncompleteReason::Protocol,
+                may_have_run: true,
+            },
+        ),
+        (
+            "fixture-pre-ack",
+            Outcome::Incomplete {
+                reason: IncompleteReason::Protocol,
+                may_have_run: true,
+            },
+        ),
+        (
+            "fixture-over-limit",
+            Outcome::Incomplete {
+                reason: IncompleteReason::OutputLimit,
+                may_have_run: true,
+            },
+        ),
+    ] {
+        let mut job = pane
+            .exec_reviewed(generation, cmd(command))
+            .unwrap_or_else(|e| panic!("{command}: {e:?}"));
+        assert_eq!(
+            fixture.event().await,
+            Seen::Exec(command.as_bytes().to_vec())
+        );
+        assert_eq!(exec_outcome(&mut job).await, expected);
+        assert_eq!(pane.status(), &PaneStatus::Connected);
+        assert!(fixture.events.try_recv().is_err());
+    }
+    let mut task = pane.exec_reviewed(generation, cmd("fixture-hold")).unwrap();
+    assert_eq!(fixture.event().await, Seen::Exec(b"fixture-hold".to_vec()));
+    assert!(matches!(
+        pane.exec_reviewed(generation, cmd("fixture-ok")),
+        Err(Admission::Busy)
+    ));
+    // PTY input and a real SFTP listing complete while an exec has no output.
+    assert!(pane.input(Input::Bytes(b"only-left".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"only-left".to_vec()));
+    let mut listing = pane.list(".").unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(result) = listing.poll() {
+                assert!(result.is_ok());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    task.cancel();
+    assert_eq!(
+        exec_outcome(&mut task).await,
+        Outcome::Incomplete {
+            reason: IncompleteReason::Cancelled,
+            may_have_run: true
+        }
+    );
+    assert_eq!(pane.status(), &PaneStatus::Connected);
+    // This fixture's russh server removes a client-closed channel without
+    // an explicit close reply. The exec lane stays bounded, but PTY remains usable.
+    assert!(matches!(
+        pane.exec_reviewed(generation, cmd("fixture-ok")),
+        Err(Admission::Busy)
+    ));
+    assert!(pane.input(Input::Bytes(b"only-right".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"only-right".to_vec()));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn reviewed_exec_connection_retirement_never_replays_on_fresh_generation() {
+    use session_core::remote_exec::{Admission, Outcome, ReviewedCommand};
+    fn cmd(text: &str) -> ReviewedCommand {
+        ReviewedCommand::new(text.into()).unwrap()
+    }
+    let mut fixture = Fixture::with_attempts(false, 2, false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let old = pane.generation();
+    let mut task = pane.exec_reviewed(old, cmd("fixture-hold")).unwrap();
+    assert_eq!(fixture.event().await, Seen::Exec(b"fixture-hold".to_vec()));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(matches!(
+        exec_outcome(&mut task).await,
+        Outcome::Incomplete {
+            may_have_run: true,
+            ..
+        }
+    ));
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert!(matches!(fixture.event().await, Seen::Bytes(_)));
+    assert!(matches!(
+        pane.exec_reviewed(old, cmd("fixture-ok")),
+        Err(Admission::Stale)
+    ));
+    assert!(fixture.events.try_recv().is_err());
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn reviewed_exec_absolute_timeout_does_not_stop_pty() {
+    use session_core::remote_exec::{IncompleteReason, Outcome, ReviewedCommand};
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let now = std::time::Instant::now();
+    let mut task = pane
+        .exec_reviewed(
+            pane.generation(),
+            ReviewedCommand::new("fixture-hold".into()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(fixture.event().await, Seen::Exec(b"fixture-hold".to_vec()));
+    let outcome = timeout(Duration::from_secs(13), async {
+        loop {
+            if let Some(outcome) = task.poll() {
+                return outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Incomplete {
+            reason: IncompleteReason::TimedOut,
+            may_have_run: true
+        }
+    );
+    assert!(now.elapsed() >= Duration::from_secs(9));
+    assert_eq!(pane.status(), &PaneStatus::Connected);
+    assert!(pane.input(Input::Bytes(b"only-left".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"only-left".to_vec()));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn fixed_host_monitor_uses_live_exec_channel_and_returns_synthetic_metrics() {
+    use session_core::remote_monitor::{command, from_outcome};
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let mut task = pane.exec_reviewed(pane.generation(), command()).unwrap();
+    let Seen::Exec(actual) = fixture.event().await else {
+        panic!("Expected independent exec")
+    };
+    let text = std::str::from_utf8(&actual).unwrap();
+    assert!(text.starts_with("sh -c 'LC_ALL=C; export LC_ALL"));
+    for file in [
+        "/proc/stat",
+        "/proc/loadavg",
+        "/proc/meminfo",
+        "/etc/os-release",
+    ] {
+        assert!(text.contains(file));
+    }
+    let data = from_outcome(exec_outcome(&mut task).await).unwrap();
+    assert_eq!(data.hostname.as_deref(), Some("fixture-monitor"));
+    assert_eq!(data.os.as_deref(), Some("Fixture Linux"));
+    assert_eq!(data.cpu.unwrap().logical_cores(), 1);
+    assert_eq!(data.memory.unwrap().used_bytes(), Some(512 * 1024));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn detailed_monitor_reads_synthetic_sections_on_same_authenticated_connection() {
+    use session_core::remote_monitor::{detailed_command, from_detailed_outcome};
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let mut task = pane
+        .exec_reviewed(pane.generation(), detailed_command())
+        .unwrap();
+    let Seen::Exec(actual) = fixture.event().await else {
+        panic!("Expected detailed exec")
+    };
+    let text = std::str::from_utf8(&actual).unwrap();
+    assert!(
+        text.contains("/proc/diskstats")
+            && text.contains("/proc/net/dev")
+            && text.contains("ps -eo pid=")
+    );
+    assert!(!text.contains("args=") && !text.contains("kill ") && !text.contains("ip route get"));
+    let d = from_detailed_outcome(exec_outcome(&mut task).await).unwrap();
+    assert_eq!(d.host.hostname.as_deref(), Some("fixture-monitor"));
+    assert_eq!(d.cpu_model.as_deref(), Some("Fixture CPU"));
+    assert_eq!(d.current_frequency_mhz, Some(1500.));
+    assert_eq!(d.mounts[0].mount_point, "/");
+    assert_eq!(d.network[0].rx_bytes, Some(1000));
+    assert_eq!(d.processes[0].command, "process name");
+    assert!(d.section_errors.is_empty());
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
     fixture.done_with_all_events_drained().await;
 }

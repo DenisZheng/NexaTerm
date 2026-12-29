@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use session_core::{KeyPassphrase, PaneStatus, SshPassword};
 
-use super::SshView;
+use super::{SshView, ssh_restore::RestoreProof};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PromptTicket {
@@ -48,12 +48,18 @@ impl SshView {
     pub(super) fn open_auth_prompt(
         &mut self,
         generation: u64,
+        proof: Option<RestoreProof>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.session.status().awaits_secret()
             || generation != self.session.generation()
             || self.auth_prompt.is_some()
+        {
+            return;
+        }
+        if self.session.is_restore_controlled()
+            && self.verified_restore_viewport(proof, window, cx).is_none()
         {
             return;
         }
@@ -130,6 +136,7 @@ impl SshView {
     fn submit_auth_prompt(
         &mut self,
         ticket: PromptTicket,
+        proof: Option<RestoreProof>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -147,21 +154,54 @@ impl SshView {
             self.dismiss_matching_prompt(ticket, window, cx);
             return;
         }
+        let restored = if self.session.is_restore_controlled() {
+            let Some(viewport) = self.verified_restore_viewport(proof, window, cx) else {
+                self.clear_auth_prompt(window, cx);
+                self.notice = Some("恢复窗格布局或连接配置已变化，未发送认证信息。");
+                cx.notify();
+                return;
+            };
+            let Some(gate) = self.restored_retry_gate() else {
+                self.clear_auth_prompt(window, cx);
+                return;
+            };
+            Some((gate, viewport))
+        } else {
+            None
+        };
         // Rope 直接生成一份 String，不另建 SharedString 或修剪空格。
         let value = prompt.field.read(cx).text().to_string();
         let started = if is_password(self.session.status()) {
             let password = SshPassword::new(value);
             self.clear_auth_prompt(window, cx);
             password.map(|password| {
-                self.session
-                    .retry_with_password(ticket.generation, password)
+                if let Some((gate, viewport)) = &restored {
+                    self.session.retry_restored_with_password(
+                        ticket.generation,
+                        gate,
+                        Some(*viewport),
+                        password,
+                    )
+                } else {
+                    self.session
+                        .retry_with_password(ticket.generation, password)
+                }
             })
         } else {
             let phrase = KeyPassphrase::new(value);
             self.clear_auth_prompt(window, cx);
             phrase.map(|phrase| {
-                self.session
-                    .retry_with_passphrase(ticket.generation, phrase)
+                if let Some((gate, viewport)) = &restored {
+                    self.session.retry_restored_with_passphrase(
+                        ticket.generation,
+                        gate,
+                        Some(*viewport),
+                        phrase,
+                    )
+                } else {
+                    self.session
+                        .retry_with_passphrase(ticket.generation, phrase)
+                }
             })
         };
         let Some(started) = started else {
@@ -170,6 +210,9 @@ impl SshView {
             cx.notify();
             return;
         };
+        if !started && restored.is_some() {
+            self.notice = Some("认证未发送，请重新核对当前恢复窗格。");
+        }
         if started {
             self.selection = None;
             self.notice = None;
@@ -180,7 +223,11 @@ impl SshView {
         cx.notify();
     }
 
-    pub(super) fn render_auth_prompt(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_auth_prompt(
+        &self,
+        proof: Option<RestoreProof>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let prompt = self.auth_prompt.as_ref()?;
         if !keeps_prompt(
             prompt.ticket,
@@ -236,7 +283,7 @@ impl SshView {
                             .disabled(empty)
                             .on_click(cx.listener(
                                 move |pane, _, window, cx| {
-                                    pane.submit_auth_prompt(ticket, window, cx)
+                                    pane.submit_auth_prompt(ticket, proof, window, cx)
                                 },
                             )),
                         )

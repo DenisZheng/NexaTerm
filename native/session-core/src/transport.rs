@@ -287,6 +287,7 @@ pub(super) type HistoryReply = oneshot::Sender<Option<terminal_runtime::HistoryT
 pub(super) struct Inputs {
     pub keys: mpsc::Receiver<Input>,
     pub requests: crate::sftp::Worker,
+    pub exec: crate::remote_exec::Worker,
     pub history: mpsc::Receiver<HistoryReply>,
     pub cwd: watch::Sender<RemoteDirectories>,
     pub shell_ready: Arc<OnceLock<Instant>>,
@@ -324,6 +325,7 @@ pub(super) async fn run(
     let Inputs {
         keys,
         requests,
+        exec,
         history,
         cwd,
         shell_ready,
@@ -338,13 +340,18 @@ pub(super) async fn run(
         batch,
     };
     let stop = requests.stop.clone();
+    let exec_stop = exec.stop.clone();
+    let exec = exec.run(&connection);
+    tokio::pin!(exec);
     let files = requests.run(&connection);
     tokio::pin!(files);
     let (outcome, files_done) = tokio::select! {
         _ = &mut cancelled => (Ok(None), false),
         result = pump(&mut channel, &mut terminal, &mut interactive, &mut sizes, &frames, status, notices) => (result, false),
         () = &mut files => (Ok(None), true),
+        () = &mut exec => (Ok(None), false),
     };
+    exec_stop.cancel();
     frames.send_replace(Some(Arc::new(terminal.frame())));
     if !files_done {
         stop.cancel();

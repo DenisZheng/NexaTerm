@@ -572,6 +572,31 @@ impl PaneSession {
         true
     }
 
+    /// One reviewed exec on this exact live SSH generation. No PTY bytes or
+    /// independently authenticated transport; stale and local panes refuse.
+    pub fn exec_reviewed(
+        &self,
+        expected_generation: u64,
+        command: crate::remote_exec::ReviewedCommand,
+    ) -> Result<crate::remote_exec::ExecTask, crate::remote_exec::Admission> {
+        use crate::remote_exec::Admission;
+        if self.generation != expected_generation {
+            return Err(Admission::Stale);
+        }
+        if !self.is_ssh() || self.state != PaneStatus::Connected {
+            return Err(Admission::NotConnected);
+        }
+        let connection = self.connection.as_ref().ok_or(Admission::NotConnected)?;
+        if *connection.status.borrow() != Status::Connected {
+            return Err(Admission::Closed);
+        }
+        connection
+            .exec
+            .as_ref()
+            .ok_or(Admission::NotConnected)?
+            .request(command)
+    }
+
     /// Only display the actual SSH endpoint; never expose the key path or
     /// any authentication secret to the command sender.
     pub fn ssh_endpoint(&self) -> Option<(&str, &str)> {
@@ -834,6 +859,7 @@ mod tests {
             history,
             input,
             files: Some(files),
+            exec: None,
             sizes,
             frames,
             status,

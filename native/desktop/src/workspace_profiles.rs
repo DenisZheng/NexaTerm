@@ -308,6 +308,12 @@ impl Profiles {
             .verify_group_connect_plan(expected)
     }
 
+    pub(crate) fn snapshot_profile_store(&self) -> io::Result<&ProfileStore> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("连接库无法读取。"))
+    }
+
     pub(crate) fn current_profile(&self, id: &ProfileId) -> Option<&SavedProfile> {
         self.store.as_ref()?.get_by_id(id)
     }

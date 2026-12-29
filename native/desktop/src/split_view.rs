@@ -89,6 +89,10 @@ impl SplitView {
         self.divider_focus.is_focused(window)
     }
 
+    pub(crate) fn snapshot_ratio(&self) -> f32 {
+        self.ratio
+    }
+
     pub(crate) fn stacked(&self) -> bool {
         self.stacked
     }
@@ -320,6 +324,28 @@ pub(crate) struct QuadView {
 const COLUMN_INDICES: [[usize; 2]; 2] = [[0, 2], [1, 3]];
 
 impl QuadView {
+    pub(crate) fn snapshot_layout(&self) -> ([Option<EntityId>; 4], [f32; 3]) {
+        (
+            self.panes
+                .each_ref()
+                .map(|p| p.as_ref().map(Entity::entity_id)),
+            self.ratios,
+        )
+    }
+
+    pub(crate) fn from_parked_slots(
+        panes: [Option<Entity<SshView>>; 4],
+        ratios: [f32; 3],
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            panes,
+            ratios,
+            layout_epoch: 0,
+            divider_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        }
+    }
+
     pub(crate) fn new(targets: [Target; 4], window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ime = crate::ssh_view::SharedIme::default();
         let [a, b, c, d] = targets;

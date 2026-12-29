@@ -8,7 +8,7 @@ use std::{
 
 use gpui_kit::{
     component::{
-        Sizable,
+        Disableable, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
         menu::{ContextMenuExt, PopupMenuItem},
     },
@@ -18,6 +18,10 @@ use session_core::{
     Fingerprint, Input, PaneSession, PaneStatus, Paste, PasteError, Target, TargetAuth,
 };
 use terminal_runtime::{CellPoint, Viewport};
+
+#[path = "ssh_restore.rs"]
+mod ssh_restore;
+pub(crate) use ssh_restore::{RestoreLane, RestoreLink};
 
 #[path = "ssh_passphrase.rs"]
 mod ssh_passphrase;
@@ -125,6 +129,7 @@ pub struct SshView {
     session: PaneSession,
     saved_origin: Option<session_core::profiles::SavedProfile>,
     temporary_origin: Option<session_core::profiles::TemporaryOrigin>,
+    restore: Option<RestoreLink>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -155,6 +160,28 @@ impl SshView {
             window,
             cx,
         )
+    }
+
+    pub(crate) fn new_parked_ssh(
+        target: Target,
+        saved: session_core::profiles::SavedProfile,
+        label: &'static str,
+        ime: SharedIme,
+        link: RestoreLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::build(
+            PaneSession::new_parked_ssh(target),
+            label,
+            false,
+            ime,
+            window,
+            cx,
+        );
+        view.bind_saved_origin(saved);
+        view.restore = Some(link);
+        view
     }
 
     pub(crate) fn new_local(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -227,6 +254,7 @@ impl SshView {
             session,
             saved_origin: None,
             temporary_origin: None,
+            restore: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -274,6 +302,7 @@ impl SshView {
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
         self.session.disconnect();
+        self.finish_restore_attempt();
     }
 
     pub(crate) fn is_ssh(&self) -> bool {
@@ -309,6 +338,19 @@ impl SshView {
             cx.notify();
         }
         result
+    }
+
+    pub(crate) fn request_host_monitor(
+        &self,
+        generation: u64,
+        detailed: bool,
+    ) -> Result<session_core::remote_exec::ExecTask, session_core::remote_exec::Admission> {
+        let command = if detailed {
+            session_core::remote_monitor::detailed_command()
+        } else {
+            session_core::remote_monitor::command()
+        };
+        self.session.exec_reviewed(generation, command)
     }
 
     pub(crate) fn file_generation(&self) -> Option<u64> {
@@ -615,6 +657,9 @@ impl SshView {
             }
             cx.notify();
         }
+        if self.session.status().can_reconnect() {
+            self.finish_restore_attempt();
+        }
         !self.session.status().can_reconnect() && !self.session.status().awaits_secret()
     }
 
@@ -842,6 +887,8 @@ impl Render for SshView {
         } else {
             "○ "
         };
+        let restore_proof = self.restore_render(window, cx);
+        let restore_canvas = self.restore_canvas(restore_proof);
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
@@ -862,6 +909,9 @@ impl Render for SshView {
             PaneStatus::Connected => "SSH：已连接".into(),
             PaneStatus::Disconnecting => "SSH：正在断开…".into(),
             PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
+            PaneStatus::Closed(None) if self.session.is_restore_controlled() => {
+                "SSH：已恢复布局，等待手动连接".into()
+            }
             PaneStatus::Closed(None) => "SSH：已断开".into(),
             PaneStatus::PassphraseRequired => "SSH：加密私钥需要口令。".into(),
             PaneStatus::PassphraseRejected => "SSH：无法解锁私钥，请核对口令后再试。".into(),
@@ -888,12 +938,23 @@ impl Render for SshView {
                             "输入口令…"
                         },
                     )
+                    .disabled(self.session.is_restore_controlled() && restore_proof.is_none())
                     .on_click(cx.listener(move |pane, _, window, cx| {
-                        pane.open_auth_prompt(generation, window, cx)
+                        pane.open_auth_prompt(generation, restore_proof, window, cx)
                     })),
             )
         } else if state.awaits_secret() {
             None
+        } else if self.session.is_restore_controlled() && state.can_reconnect() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("ssh-restored-connect")
+                    .label("连接恢复窗格")
+                    .disabled(restore_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.start_restored(generation, restore_proof, window, cx)
+                    })),
+            )
         } else if self.session.may_reconnect() {
             Some(
                 Button::new("ssh-reconnect")
@@ -925,6 +986,27 @@ impl Render for SshView {
         } else {
             status
         };
+        let cancel_restored_auth = (self.session.is_restore_controlled()
+            && state.awaits_secret()
+            && self.auth_prompt.is_none())
+        .then(|| {
+            let generation = self.session.generation();
+            Button::new("cancel-restored-waiting")
+                .label("取消连接")
+                .xsmall()
+                .compact()
+                .flex_none()
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    if pane.session.generation() == generation
+                        && pane.session.status().awaits_secret()
+                    {
+                        pane.clear_auth_prompt(window, cx);
+                        pane.session.disconnect();
+                        pane.finish_restore_attempt();
+                        cx.notify();
+                    }
+                }))
+        });
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -966,9 +1048,10 @@ impl Render for SshView {
                             .overflow_hidden()
                             .child(format!("{focus_marker}{}{status}", self.label)),
                     )
-                    .children(action),
+                    .children(action)
+                    .children(cancel_restored_auth),
             )
-            .children(self.render_auth_prompt(cx))
+            .children(self.render_auth_prompt(restore_proof, cx))
             .child(
                 div()
                     .id(("ssh-grid", cx.entity_id()))
@@ -1003,7 +1086,12 @@ impl Render for SshView {
                     })
                     .child(
                         canvas(
-                            move |bounds, _, _| grid_bounds.set(Some(bounds)),
+                            move |bounds, _, _| {
+                                grid_bounds.set(Some(bounds));
+                                if let Some((stamp, proof)) = &restore_canvas {
+                                    stamp.measure(*proof, bounds.size);
+                                }
+                            },
                             move |bounds, (), window, _cx| {
                                 #[cfg(windows)]
                                 if let Some((focus, pane, ticket, cursor, last, marked)) =

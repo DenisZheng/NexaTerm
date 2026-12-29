@@ -79,6 +79,12 @@ struct BatchRun {
 }
 
 impl BatchUi {
+    pub(super) fn has_active_attempt(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.model.rows.iter().any(|r| r.state.active()))
+    }
+
     pub(super) fn preview_open(&self) -> bool {
         self.preview.is_some()
     }
@@ -91,6 +97,7 @@ impl Workspace {
             return false;
         }
         self.quick_search.is_none()
+            && !self.restore_lane.busy()
             && self.multi_exec.is_none()
             && !self.show_files
             && self.serial.is_none()
