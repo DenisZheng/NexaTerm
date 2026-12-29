@@ -2,8 +2,8 @@
 use super::*;
 use crate::workspace::ProfileTestContext;
 use session_core::{
-    Fingerprint, KeyPassphrase, SshPassword, TestOutcome, TestSecret, TestTask, discover_host,
-    test_login, verify_host,
+    Fingerprint, KeyPassphrase, SshPassword, TestOutcome, TestSecret, TestTask,
+    discover_host_routed, test_login, verify_host_routed,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,8 +14,16 @@ enum Mode {
 }
 #[derive(Clone, Eq, PartialEq)]
 enum Reviewed {
-    Discover { address: String, pin: String },
-    Verify { address: String, pin: String },
+    Discover {
+        address: String,
+        pin: String,
+        proxy: Option<ProxyRoute>,
+    },
+    Verify {
+        address: String,
+        pin: String,
+        proxy: Option<ProxyRoute>,
+    },
     Login(Profile),
 }
 impl Reviewed {
@@ -25,10 +33,12 @@ impl Reviewed {
             Mode::Discover => Self::Discover {
                 address: profile.address,
                 pin: profile.host_key,
+                proxy: profile.proxy.map(|p| *p),
             },
             Mode::Verify => Self::Verify {
                 address: profile.address,
                 pin: profile.host_key,
+                proxy: profile.proxy.map(|p| *p),
             },
             Mode::Login => Self::Login(profile),
         }
@@ -46,17 +56,29 @@ impl Reviewed {
             Self::Login(p) => &p.address,
         }
     }
+    fn proxy(&self) -> Option<&ProxyRoute> {
+        match self {
+            Self::Discover { proxy, .. } | Self::Verify { proxy, .. } => proxy.as_ref(),
+            Self::Login(p) => p.proxy.as_deref(),
+        }
+    }
     fn start(&self, secret: Option<TestSecret>) -> io::Result<TestTask> {
         match self {
-            Self::Discover { address, .. } if secret.is_none() => discover_host(address),
-            Self::Verify { address, pin } if secret.is_none() => {
+            Self::Discover { address, proxy, .. } if secret.is_none() => {
+                discover_host_routed(address, proxy.as_ref())
+            }
+            Self::Verify {
+                address,
+                pin,
+                proxy,
+            } if secret.is_none() => {
                 let pin = pin.parse::<Fingerprint>().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "请填写从可信渠道核对的 SHA256 主机指纹。",
                     )
                 })?;
-                verify_host(address, pin)
+                verify_host_routed(address, pin, proxy.as_ref())
             }
             Self::Login(p) => test_login(p, secret),
             _ => Err(io::Error::new(
@@ -380,6 +402,13 @@ impl Workspace {
         };
         panel = panel
             .child(div().text_xs().child(draft.reviewed.address().to_owned()))
+            .children(draft.reviewed.proxy().map(|p| {
+                div().text_xs().child(format!(
+                    "代理 {:?} {}；无直连回退",
+                    p.kind,
+                    p.address.escape_debug()
+                ))
+            }))
             .child(div().text_xs().child(status))
             .children(
                 draft

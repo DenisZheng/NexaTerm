@@ -1,6 +1,9 @@
 //! 只监听回环地址。运行时生成密钥；服务端没有执行系统命令的能力。
+#[path = "fixtures/auth_proxy.rs"]
+mod auth_proxy;
 #[path = "fixtures/files.rs"]
 mod files;
+use auth_proxy::{AuthProxyReply, authenticated_proxy_fixture, synthetic_proxy_credential};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -527,6 +530,7 @@ impl Fixture {
                 TargetAuth::PrivateKey(identity)
             },
             host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
+            proxy: None,
         };
         let cfg = Arc::new(server::Config {
             keys: vec![host_key],
@@ -1558,6 +1562,7 @@ async fn temporary_origin_promotion_saves_exact_target_without_reconnecting_or_r
         auth: ProfileAuth::PrivateKey,
         identity: Some(fixture.identity().to_path_buf()),
         host_key: fixture.target.host_key.to_string(),
+        proxy: None,
         initial_dir: Some("/fixture".into()),
     };
     let origin = TemporaryOrigin::new(profile.clone()).unwrap();
@@ -1707,6 +1712,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
         auth: ProfileAuth::Password,
         identity: None,
         host_key: expected.to_string(),
+        proxy: None,
         initial_dir: None,
     };
     assert_eq!(
@@ -1775,6 +1781,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
         auth: ProfileAuth::PrivateKey,
         identity: Some(key.identity().to_path_buf()),
         host_key: key.target.host_key.to_string(),
+        proxy: None,
         initial_dir: None,
     };
     assert_eq!(
@@ -1786,6 +1793,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
     assert_eq!(key.channel_count.load(Ordering::Relaxed), 0);
     key.done_with_all_events_drained().await;
     connection_test_through_proxy_fixture().await;
+    authenticated_saved_proxy_test_api_fixture().await;
 }
 
 // Three accepted connections with exactly the same host key, port, username
@@ -1814,6 +1822,7 @@ impl MultiExecFixture {
             user: "fixture".into(),
             auth: TargetAuth::PrivateKey(identity),
             host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
+            proxy: None,
         };
         let cfg = Arc::new(server::Config {
             keys: vec![host_key],
@@ -2581,13 +2590,13 @@ async fn malformed_ppk_cost_is_refused_without_prompt_or_auth() {
 // exercise the actual russh handshake through a disposable local HTTP relay.
 async fn connection_test_through_proxy_fixture() {
     use session_core::{
-        TestOutcome,
+        TestOutcome, discover_host_routed,
         profiles::{Profile, ProfileAuth},
-        proxy::{ProxyEndpoint, ProxyError, ProxyKind},
-        test_login_through_proxy,
+        proxy::{ProxyEndpoint, ProxyError, ProxyKind, ProxyRoute},
+        test_login, test_login_through_proxy, verify_host_routed,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-    async fn proxy(address: String, allow: bool) -> (ProxyEndpoint, JoinHandle<()>) {
+    async fn proxy(address: String, allow: bool) -> (ProxyEndpoint, String, JoinHandle<()>) {
         // Fixture only, never contact an arbitrary peer supplied in CONNECT.
         let destination: std::net::SocketAddr = address.parse().unwrap();
         assert!(destination.ip().is_loopback());
@@ -2617,7 +2626,11 @@ async fn connection_test_through_proxy_fixture() {
                 .unwrap();
             let _ = copy_bidirectional(&mut client, &mut upstream).await;
         });
-        (ProxyEndpoint::new("127.0.0.1", port).unwrap(), task)
+        (
+            ProxyEndpoint::new("127.0.0.1", port).unwrap(),
+            format!("127.0.0.1:{port}"),
+            task,
+        )
     }
     for wrong in [false, true] {
         let mut fixture = Fixture::new(false).await;
@@ -2633,12 +2646,13 @@ async fn connection_test_through_proxy_fixture() {
             } else {
                 fingerprint.to_string()
             },
+            proxy: None,
             initial_dir: None,
         };
         if wrong {
             std::fs::remove_file(fixture.identity()).unwrap();
         }
-        let (endpoint, worker) = proxy(p.address.clone(), true).await;
+        let (endpoint, _, worker) = proxy(p.address.clone(), true).await;
         let outcome = await_connection_test(
             test_login_through_proxy(&p, None, endpoint, ProxyKind::HttpConnect, None).unwrap(),
         )
@@ -2670,9 +2684,10 @@ async fn connection_test_through_proxy_fixture() {
         auth: ProfileAuth::Password,
         identity: None,
         host_key: Fingerprint::Sha256([0; 32]).to_string(),
+        proxy: None,
         initial_dir: None,
     };
-    let (endpoint, worker) = proxy(p.address.clone(), false).await;
+    let (endpoint, _, worker) = proxy(p.address.clone(), false).await;
     assert_eq!(
         await_connection_test(
             test_login_through_proxy(&p, None, endpoint, ProxyKind::HttpConnect, None).unwrap()
@@ -2687,4 +2702,407 @@ async fn connection_test_through_proxy_fixture() {
         "no direct target attempt on proxy rejection"
     );
     worker.await.unwrap();
+
+    // A saved no-auth route is honoured by observation, pin verification,
+    // login and the actual interactive connection. No local target DNS or
+    // bypass to direct socket when the chosen proxy rejects the tunnel.
+    for mode in 0..4 {
+        let mut fixture = Fixture::new(false).await;
+        let fingerprint = fixture.target.host_key;
+        let (_, address, worker) = proxy(fixture.target.address.clone(), true).await;
+        let mut p = Profile {
+            label: "saved proxy".into(),
+            address: fixture.target.address.clone(),
+            user: fixture.target.user.clone(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(fixture.identity().to_path_buf()),
+            host_key: fingerprint.to_string(),
+            proxy: Some(Box::new(ProxyRoute {
+                kind: ProxyKind::HttpConnect,
+                address,
+                auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
+            })),
+            initial_dir: None,
+        };
+        if mode == 3 {
+            p.host_key = Fingerprint::Sha256([0; 32]).to_string();
+            std::fs::remove_file(fixture.identity()).unwrap();
+        }
+        let (task, expected) = match mode {
+            0 => (
+                discover_host_routed(&p.address, p.proxy.as_deref()).unwrap(),
+                TestOutcome::ObservedUnverified(fingerprint),
+            ),
+            1 => (
+                verify_host_routed(&p.address, fingerprint, p.proxy.as_deref()).unwrap(),
+                TestOutcome::PinVerified,
+            ),
+            2 => (test_login(&p, None).unwrap(), TestOutcome::Authenticated),
+            3 => (
+                test_login(&p, None).unwrap(),
+                TestOutcome::PinMismatch(fingerprint),
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(await_connection_test(task).await, expected);
+        if mode == 2 {
+            assert_eq!(fixture.event().await, Seen::Auth);
+        }
+        assert_eq!(fixture.event().await, Seen::Closed);
+        assert_eq!(
+            fixture
+                .channel_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    for wrong in [false, true] {
+        let mut fixture = Fixture::new(false).await;
+        let (_, address, worker) = proxy(fixture.target.address.clone(), true).await;
+        let mut target = fixture.target.clone();
+        target.proxy = Some(ProxyRoute {
+            kind: ProxyKind::HttpConnect,
+            address,
+            auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
+        });
+        if wrong {
+            target.host_key = Fingerprint::Sha256([0; 32]);
+            std::fs::remove_file(fixture.identity()).unwrap();
+        }
+        let mut conn = Connection::start(target, Viewport::new(80, 24)).unwrap();
+        if wrong {
+            assert!(
+                matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await,
+                Status::Failed(s) if s.contains("主机指纹不匹配"))
+            );
+        } else {
+            assert_eq!(fixture.event().await, Seen::Auth);
+            assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+            assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+            assert_eq!(
+                wait_status(&mut conn, |s| *s != Status::Connecting).await,
+                Status::Connected
+            );
+        }
+        drop(conn);
+        assert_eq!(fixture.event().await, Seen::Closed);
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    for interactive in [false, true] {
+        let (_, address, worker) = proxy(p.address.clone(), false).await;
+        let mut routed = p.clone();
+        routed.proxy = Some(Box::new(ProxyRoute {
+            kind: ProxyKind::HttpConnect,
+            address,
+            auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
+        }));
+        if interactive {
+            let mut conn =
+                Connection::start(routed.target().unwrap(), Viewport::new(80, 24)).unwrap();
+            assert!(
+                matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await,
+                Status::Failed(s) if s.contains("未尝试直连"))
+            );
+        } else {
+            assert_eq!(
+                await_connection_test(test_login(&routed, None).unwrap()).await,
+                TestOutcome::ProxyFailed(ProxyError::HttpRejected(403))
+            );
+        }
+        assert!(
+            timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err()
+        );
+        worker.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn authenticated_saved_proxy_requires_exact_method_before_any_socket() {
+    use session_core::{
+        AttemptInputs,
+        proxy::{ProxyAuthMode, ProxyKind, ProxyRoute},
+    };
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let routed = Target {
+        address: target.local_addr().unwrap().to_string(),
+        user: "fixture".into(),
+        auth: TargetAuth::Password,
+        host_key: Fingerprint::Sha256([0; 32]),
+        proxy: Some(ProxyRoute {
+            kind: ProxyKind::HttpConnect,
+            address: proxy.local_addr().unwrap().to_string(),
+            auth_mode: ProxyAuthMode::UserPassword,
+        }),
+    };
+    let viewport = Viewport::new(80, 24);
+    let mut missing = Connection::start(routed.clone(), viewport).unwrap();
+    assert_eq!(
+        wait_status(&mut missing, |s| *s != Status::Connecting).await,
+        Status::ProxyCredentialRequired
+    );
+    let mut noauth = routed.clone();
+    noauth.proxy.as_mut().unwrap().auth_mode = ProxyAuthMode::NoAuth;
+    let mut invalid = Connection::start_with_inputs(
+        noauth,
+        viewport,
+        AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+    )
+    .unwrap();
+    assert!(matches!(
+        wait_status(&mut invalid, |s| *s != Status::Connecting).await,
+        Status::Failed(_)
+    ));
+    let mut direct = routed.clone();
+    direct.proxy = None;
+    let mut invalid = Connection::start_with_inputs(
+        direct,
+        viewport,
+        AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+    )
+    .unwrap();
+    assert!(matches!(
+        wait_status(&mut invalid, |s| *s != Status::Connecting).await,
+        Status::Failed(_)
+    ));
+    let invalid_http =
+        session_core::proxy::ProxyCredential::new("bad:name".into(), "local-test-only".into())
+            .unwrap();
+    let mut invalid = Connection::start_with_inputs(
+        routed,
+        viewport,
+        AttemptInputs::new().with_proxy(invalid_http),
+    )
+    .unwrap();
+    assert!(matches!(
+        wait_status(&mut invalid, |s| *s != Status::Connecting).await,
+        Status::Failed(_)
+    ));
+    assert!(
+        timeout(Duration::from_millis(100), proxy.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn authenticated_saved_proxy_real_ssh_fresh_pair_and_pin_first() {
+    use session_core::{AttemptInputs, proxy::ProxyKind};
+    let viewport = Viewport::new(80, 24);
+    for kind in [ProxyKind::HttpConnect, ProxyKind::Socks5] {
+        let mut fixture = Fixture::with_password(2, false, PasswordReply::Password).await;
+        let (route, worker) =
+            authenticated_proxy_fixture(&fixture.target.address, kind, AuthProxyReply::Accept)
+                .await;
+        let mut first = fixture.target.clone();
+        first.proxy = Some(route);
+        let mut conn = Connection::start_with_inputs(
+            first,
+            viewport,
+            AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+        )
+        .unwrap();
+        assert_eq!(
+            wait_status(&mut conn, |s| *s != Status::Connecting).await,
+            Status::PasswordRequired
+        );
+        assert_eq!(fixture.event().await, Seen::Closed);
+        drop(conn);
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        let (route, worker) =
+            authenticated_proxy_fixture(&fixture.target.address, kind, AuthProxyReply::Accept)
+                .await;
+        let mut second = fixture.target.clone();
+        second.proxy = Some(route);
+        let mut conn = Connection::start_with_inputs(
+            second,
+            viewport,
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL)),
+        )
+        .unwrap();
+        assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+        assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+        assert_eq!(
+            wait_status(&mut conn, |s| *s != Status::Connecting).await,
+            Status::Connected
+        );
+        drop(conn);
+        assert_eq!(fixture.event().await, Seen::Closed);
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut fixture = Fixture::new(false).await;
+        std::fs::remove_file(fixture.identity()).unwrap();
+        let (route, worker) =
+            authenticated_proxy_fixture(&fixture.target.address, kind, AuthProxyReply::Accept)
+                .await;
+        let mut wrong = fixture.target.clone();
+        wrong.proxy = Some(route);
+        wrong.host_key = Fingerprint::Sha256([0; 32]);
+        let mut conn = Connection::start_with_inputs(
+            wrong,
+            viewport,
+            AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+        )
+        .unwrap();
+        assert!(
+            matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await,Status::Failed(s) if s.contains("主机指纹不匹配"))
+        );
+        assert_eq!(fixture.event().await, Seen::Closed);
+        assert_eq!(
+            fixture
+                .channel_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn authenticated_proxy_rejects_and_never_downgrades_or_connects_target() {
+    use session_core::{AttemptInputs, proxy::ProxyKind};
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap().to_string();
+    for (kind, reply) in [
+        (ProxyKind::HttpConnect, AuthProxyReply::Reject),
+        (ProxyKind::Socks5, AuthProxyReply::Reject),
+        (ProxyKind::Socks5, AuthProxyReply::Downgrade),
+    ] {
+        let (route, worker) = authenticated_proxy_fixture(&address, kind, reply).await;
+        let mut conn = Connection::start_with_inputs(
+            Target {
+                address: address.clone(),
+                user: "fixture".into(),
+                auth: TargetAuth::Password,
+                host_key: Fingerprint::Sha256([0; 32]),
+                proxy: Some(route),
+            },
+            Viewport::new(80, 24),
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL)),
+        )
+        .unwrap();
+        assert_eq!(
+            wait_status(&mut conn, |s| *s != Status::Connecting).await,
+            Status::ProxyCredentialRejected
+        );
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+// Called from the existing serialized connection test (single worker permit).
+async fn authenticated_saved_proxy_test_api_fixture() {
+    use session_core::{
+        AttemptInputs, TestOutcome, discover_host_routed_with_credential,
+        profiles::{Profile, ProfileAuth},
+        proxy::ProxyKind,
+        test_login_with_inputs, verify_host_routed_with_credential,
+    };
+    for mode in 0..3 {
+        let mut fixture = Fixture::new(false).await;
+        let pin = fixture.target.host_key;
+        let (route, worker) = authenticated_proxy_fixture(
+            &fixture.target.address,
+            ProxyKind::HttpConnect,
+            AuthProxyReply::Accept,
+        )
+        .await;
+        let p = Profile {
+            label: "auth-proxy-test".into(),
+            address: fixture.target.address.clone(),
+            user: fixture.target.user.clone(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(fixture.identity().to_path_buf()),
+            host_key: pin.to_string(),
+            proxy: Some(Box::new(route)),
+            initial_dir: None,
+        };
+        let (task, expected) = match mode {
+            0 => (
+                discover_host_routed_with_credential(
+                    &p.address,
+                    p.proxy.as_deref(),
+                    Some(synthetic_proxy_credential()),
+                )
+                .unwrap(),
+                TestOutcome::ObservedUnverified(pin),
+            ),
+            1 => (
+                verify_host_routed_with_credential(
+                    &p.address,
+                    pin,
+                    p.proxy.as_deref(),
+                    Some(synthetic_proxy_credential()),
+                )
+                .unwrap(),
+                TestOutcome::PinVerified,
+            ),
+            2 => (
+                test_login_with_inputs(
+                    &p,
+                    AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+                )
+                .unwrap(),
+                TestOutcome::Authenticated,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(await_connection_test(task).await, expected);
+        if mode == 2 {
+            assert_eq!(fixture.event().await, Seen::Auth);
+        }
+        assert_eq!(fixture.event().await, Seen::Closed);
+        assert_eq!(
+            fixture
+                .channel_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

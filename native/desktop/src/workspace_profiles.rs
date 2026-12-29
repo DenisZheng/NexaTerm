@@ -16,6 +16,7 @@ use session_core::{
         PreviewTheme, Profile, ProfileAuth, ProfileId, ProfileStore, QuickError, QuickTarget,
         SavedProfile, offer_quick, parse_quick, quad_targets, split_targets,
     },
+    proxy::{ProxyAuthMode, ProxyKind, ProxyRoute},
 };
 
 use crate::workspace::Workspace;
@@ -71,12 +72,14 @@ impl SplitDraft {
 }
 
 struct Form {
-    fields: [Entity<InputState>; 6],
+    fields: [Entity<InputState>; 7],
     expected: Option<SavedProfile>,
     duplicate: Option<SavedProfile>,
     temporary: bool,
     ticket: Rc<()>,
     auth: ProfileAuth,
+    proxy_kind: Option<ProxyKind>,
+    proxy_auth_mode: ProxyAuthMode,
     group: Option<Vec<session_core::profiles::Group>>,
     _test_edits: Vec<Subscription>,
 }
@@ -89,19 +92,19 @@ struct PromoteDraft {
 
 impl Form {
     fn new(
-        values: [String; 6],
+        values: [String; 7],
         expected: Option<SavedProfile>,
         auth: ProfileAuth,
         temporary: bool,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        let fields: [Entity<InputState>; 6] = values
+        let fields: [Entity<InputState>; 7] = values
             .into_iter()
             .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
             .collect::<Vec<_>>()
             .try_into()
-            .expect("fixed six fields");
+            .expect("fixed seven fields");
         let ticket = Rc::new(());
         let test_edits = fields
             .iter()
@@ -124,6 +127,13 @@ impl Form {
                 )
             })
             .collect();
+        let proxy_kind = expected
+            .as_ref()
+            .and_then(|p| p.profile.proxy.as_ref().map(|r| r.kind));
+        let proxy_auth_mode = expected
+            .as_ref()
+            .and_then(|p| p.profile.proxy.as_ref().map(|r| r.auth_mode))
+            .unwrap_or_default();
         Self {
             fields,
             expected,
@@ -131,12 +141,22 @@ impl Form {
             temporary,
             ticket,
             auth,
+            proxy_kind,
+            proxy_auth_mode,
             group: None,
             _test_edits: test_edits,
         }
     }
     fn profile(&self, cx: &App) -> Profile {
-        let [label, address, user, identity, host_key, initial_dir] = self
+        let [
+            label,
+            address,
+            user,
+            identity,
+            host_key,
+            initial_dir,
+            proxy_address,
+        ] = self
             .fields
             .each_ref()
             .map(|field| field.read(cx).value().to_string());
@@ -147,18 +167,39 @@ impl Form {
             auth: self.auth,
             identity: (self.auth == ProfileAuth::PrivateKey).then(|| PathBuf::from(identity)),
             host_key: host_key.trim().into(),
+            proxy: self.proxy_kind.map(|kind| {
+                Box::new(ProxyRoute {
+                    kind,
+                    address: proxy_address.trim().into(),
+                    auth_mode: self.proxy_auth_mode,
+                })
+            }),
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         }
     }
 }
 
-const FIELDS: [&str; 6] = [
+pub(crate) fn profile_route_suffix(profile: &Profile) -> String {
+    profile.proxy.as_ref().map_or_else(String::new, |p| {
+        format!(
+            " · {} {}",
+            match p.kind {
+                ProxyKind::HttpConnect => "HTTP CONNECT",
+                ProxyKind::Socks5 => "SOCKS5",
+            },
+            p.address.escape_debug()
+        )
+    })
+}
+
+const FIELDS: [&str; 7] = [
     "连接名称",
     "地址:端口",
     "用户名",
     "私钥文件路径",
     "主机 SHA256 指纹",
     "远程 Files 首开目录（可选）",
+    "代理地址:端口（无代理认证）",
 ];
 
 impl Profiles {
@@ -367,6 +408,11 @@ impl Workspace {
                     .unwrap_or_default(),
                 profile.host_key.clone(),
                 profile.initial_dir.clone().unwrap_or_default(),
+                profile
+                    .proxy
+                    .as_ref()
+                    .map(|r| r.address.clone())
+                    .unwrap_or_default(),
             ]
         });
         let auth = profile.map(|p| p.auth).unwrap_or_default();
@@ -397,7 +443,7 @@ impl Workspace {
         if !self.can_quick_connect() {
             return;
         }
-        let mut values: [String; 6] = Default::default();
+        let mut values: [String; 7] = Default::default();
         if let Some(target) = prefill {
             values[0] = target.user.as_ref().map_or_else(
                 || target.address.clone(),
@@ -569,6 +615,30 @@ impl Workspace {
             && Rc::ptr_eq(&form.ticket, ticket)
         {
             form.auth = auth;
+            self.profiles.message = None;
+            cx.notify();
+        }
+    }
+
+    fn set_profile_proxy(
+        &mut self,
+        ticket: &Rc<()>,
+        kind: Option<ProxyKind>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .profiles
+            .form
+            .as_ref()
+            .is_some_and(|f| Rc::ptr_eq(&f.ticket, ticket) && f.proxy_kind != kind)
+        {
+            self.invalidate_profile_test(window, cx);
+        }
+        if let Some(form) = &mut self.profiles.form
+            && Rc::ptr_eq(&form.ticket, ticket)
+        {
+            form.proxy_kind = kind;
             self.profiles.message = None;
             cx.notify();
         }
@@ -894,7 +964,7 @@ impl Workspace {
                     })))))
             .children(plan.profiles().iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).map(|profile| {
                 div().text_xs()
-                    .child(div().child(format!("{} · {}@{}", profile.label, profile.user, profile.address)))
+                    .child(div().child(format!("{} · {}@{}{}", profile.label, profile.user, profile.address, profile_route_suffix(profile))))
                     .child(div().child(profile.host_key.clone()))
                     .children(profile.identity.iter().map(|path| div().child(format!("本地私钥路径：{}", path.display()))))
             }))
@@ -982,11 +1052,12 @@ impl Workspace {
                         .gap_2()
                         .p_1()
                         .child(div().text_sm().child("保存当前临时 SSH"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .child(format!("{}@{}", profile.user, profile.address)),
-                        )
+                        .child(div().text_xs().child(format!(
+                            "{}@{}{}",
+                            profile.user,
+                            profile.address,
+                            profile_route_suffix(profile)
+                        )))
                         .child(div().text_xs().child(profile.host_key.clone()))
                         .child(
                             div().text_xs().child(
@@ -1066,7 +1137,21 @@ impl Workspace {
                                 this.set_profile_auth(&password_ticket, ProfileAuth::Password, window,cx);
                             }))),
                 )
-                .children(form.fields.iter().enumerate().filter(|(i, _)| *i != 3 || form.auth == ProfileAuth::PrivateKey).map(|(i, field)| {
+                .child(div().text_xs().child("SSH 连接路由"))
+                .child(div().flex().gap_1().children([
+                    (None, "直连"),
+                    (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
+                    (Some(ProxyKind::Socks5), "SOCKS5"),
+                ].into_iter().enumerate().map(|(i, (kind, label))| {
+                    let ticket = form.ticket.clone();
+                    Button::new(("profile-route", i)).small().label(label)
+                        .when(form.proxy_kind == kind, Button::primary)
+                        .on_click(cx.listener(move |this, _, window, cx| this.set_profile_proxy(&ticket, kind, window, cx)))
+                })))
+                .children(form.proxy_kind.map(|_| div().text_xs().child(if form.proxy_auth_mode == ProxyAuthMode::UserPassword {
+                    "此配置要求代理用户名和密码。当前表单尚未接入本次凭据输入；不会直接连接。"
+                } else { "使用所选代理，无代理认证；失败不会尝试直连。SSH 指纹与单次认证仍必需。" })))
+                .children(form.fields.iter().enumerate().filter(|(i, _)| (*i != 3 || form.auth == ProfileAuth::PrivateKey) && (*i != 6 || form.proxy_kind.is_some())).map(|(i, field)| {
                     div()
                         .child(div().text_xs().child(FIELDS[i]))
                         .child(Input::new(field).small())
@@ -1325,6 +1410,7 @@ mod split_draft_tests {
                 auth: ProfileAuth::Password,
                 identity: None,
                 host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
                 initial_dir: None,
             };
             let id = store.insert_with_id(profile).unwrap();

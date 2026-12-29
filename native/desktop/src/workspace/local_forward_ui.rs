@@ -9,6 +9,7 @@ use session_core::{
     KeyPassphrase, SshPassword,
     local_forward::{
         DynamicForwardSpec, ForwardSecret, LocalForward, LocalForwardSpec, LocalForwardState,
+        RemoteForwardSpec,
     },
     profiles::{
         SavedProfile,
@@ -30,12 +31,28 @@ struct Reviewed {
     spec: ForwardRuleSpec,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    Local,
+    Dynamic,
+    Remote,
+}
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "本地固定",
+            Self::Dynamic => "SOCKS5",
+            Self::Remote => "远端反向",
+        }
+    }
+}
+
 struct Draft {
     ticket: Rc<()>,
     search: Entity<InputState>,
     label: Entity<InputState>,
     selected_rule: Option<String>,
-    dynamic: bool,
+    mode: Mode,
     listen_port: Entity<InputState>,
     ipv6: bool,
     remote_host: Entity<InputState>,
@@ -71,7 +88,7 @@ impl Draft {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         };
         let listen = SocketAddr::new(ip, listen_port);
-        let spec = if self.dynamic {
+        let spec = if self.mode == Mode::Dynamic {
             ForwardRuleSpec::Dynamic { listen }
         } else {
             let remote_port = self
@@ -82,10 +99,18 @@ impl Draft {
                 .parse::<u16>()
                 .ok()?;
             let remote_host = self.remote_host.read(cx).value().trim().to_owned();
-            ForwardRuleSpec::Local {
-                listen,
-                remote_host,
-                remote_port,
+            if self.mode == Mode::Remote {
+                let ip: IpAddr = remote_host.parse().ok()?;
+                ForwardRuleSpec::Remote {
+                    listen,
+                    destination: SocketAddr::new(ip, remote_port),
+                }
+            } else {
+                ForwardRuleSpec::Local {
+                    listen,
+                    remote_host,
+                    remote_port,
+                }
             }
         };
         spec.validate().ok()?;
@@ -145,6 +170,10 @@ pub(super) struct ForwardUi {
     rules_readable: bool,
     confirm_remove: Option<StoredRule>,
 }
+fn exact_unknown_ack(current: &[u64], expected: &[u64]) -> bool {
+    !current.is_empty() && current == expected
+}
+
 impl ForwardUi {
     pub(super) fn panel_open(&self) -> bool {
         self.draft.is_some()
@@ -158,6 +187,43 @@ impl ForwardUi {
             .filter(|r| !r.task.snapshot().terminal())
             .map(|r| r.id)
             .collect()
+    }
+    pub(super) fn remote_unknown_ids(&self) -> Vec<u64> {
+        self.runs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.task.snapshot(),
+                    LocalForwardState::RemoteCancelUnconfirmed(_)
+                )
+            })
+            .map(|r| r.id)
+            .collect()
+    }
+    pub(super) fn remote_unknown_descriptions(&self) -> Vec<String> {
+        self.runs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.task.snapshot(),
+                    LocalForwardState::RemoteCancelUnconfirmed(_)
+                )
+            })
+            .map(|r| format!("#{} · {}", r.id, rule_description(&r.reviewed)))
+            .collect()
+    }
+    pub(super) fn acknowledge_remote_unknown(&mut self, expected: &[u64]) -> bool {
+        if !exact_unknown_ack(&self.remote_unknown_ids(), expected) {
+            return false;
+        }
+        self.runs.retain(|r| {
+            !expected.contains(&r.id)
+                || !matches!(
+                    r.task.snapshot(),
+                    LocalForwardState::RemoteCancelUnconfirmed(_)
+                )
+        });
+        true
     }
     pub(super) fn active_count(&self) -> usize {
         self.runs
@@ -228,7 +294,7 @@ impl Workspace {
             search,
             label,
             selected_rule: None,
-            dynamic: false,
+            mode: Mode::Local,
             listen_port,
             ipv6: false,
             remote_host,
@@ -376,6 +442,18 @@ impl Workspace {
                         DynamicForwardSpec { listen: *listen },
                         secret,
                     ),
+                    ForwardRuleSpec::Remote {
+                        listen,
+                        destination,
+                    } => LocalForward::start_remote(
+                        store,
+                        &reviewed.profile,
+                        RemoteForwardSpec {
+                            listen: *listen,
+                            destination: *destination,
+                        },
+                        secret,
+                    ),
                 });
         match result {
             Ok(task) => {
@@ -389,8 +467,9 @@ impl Workspace {
                     stopping: false,
                     retried: false,
                 });
-                self.forwarding.notice =
-                    Some(format!("已创建独立转发尝试 #{id}，等待实际认证及监听。"));
+                self.forwarding.notice = Some(format!(
+                    "已创建独立转发尝试 #{id}，等待实际认证及监听确认。"
+                ));
                 cx.notify();
                 true
             }
@@ -611,11 +690,11 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .p_2()
-                .child(div().text_sm().child("本地 SSH 隧道 · 独立连接"))
+                .child(div().text_sm().child("SSH 隧道 · 独立连接"))
                 .child(
                     div()
                         .text_xs()
-                        .child("仅监听回环地址，不受远程终端窗格切换影响。每次启动须审核。"),
+                        .child("仅请求回环地址，不受远程终端窗格切换影响。每次启动须审核。"),
                 )
                 .child(self.render_saved_rules(draft, cx))
                 .child(Input::new(&draft.search).small())
@@ -693,14 +772,14 @@ impl Workspace {
                     div()
                         .flex()
                         .gap_1()
-                        .children([false, true].into_iter().enumerate().map(|(i, dynamic)| {
+                        .children([Mode::Local, Mode::Dynamic, Mode::Remote].into_iter().enumerate().map(|(i, mode)| {
                             let token = ticket.clone();
                             Button::new(("forward-mode", i))
                                 .small()
                                 .label(format!(
                                     "{}{}",
-                                    if draft.dynamic == dynamic { "✓ " } else { "" },
-                                    if dynamic { "SOCKS5" } else { "本地固定" }
+                                    if draft.mode == mode { "✓ " } else { "" },
+                                    mode.label()
                                 ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(d) = this
@@ -709,28 +788,31 @@ impl Workspace {
                                         .as_mut()
                                         .filter(|d| Rc::ptr_eq(&d.ticket, &token))
                                     {
-                                        d.dynamic = dynamic;
+                                        d.mode = mode;
                                         d.review = None;
                                         cx.notify();
                                     }
                                 }))
                         })),
                 )
-                .children(draft.dynamic.then(|| {
+                .children((draft.mode == Mode::Dynamic).then(|| {
                     div()
                         .text_xs()
                         .child("动态 SOCKS5 不要求本地认证；仅回环，但本机其它进程可以使用。")
                 }))
-                .child(div().text_xs().child("本地监听端口"))
+                .children((draft.mode == Mode::Remote).then(|| {
+                    div().text_xs().child("反向：远端进程可访问本机指定服务。服务器 ACK 不证明实际回环绑定范围；请核对 GatewayPorts 等服务端配置。")
+                }))
+                .child(div().text_xs().child(if draft.mode == Mode::Remote { "请求远端监听端口" } else { "本地监听端口" }))
                 .child(Input::new(&draft.listen_port).small())
-                .children((!draft.dynamic).then(|| {
+                .children((draft.mode != Mode::Dynamic).then(|| {
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_xs().child("远端目标主机"))
+                        .child(div().text_xs().child(if draft.mode == Mode::Remote { "本机目标回环 IP（127.0.0.1 或 ::1）" } else { "远端目标主机" }))
                         .child(Input::new(&draft.remote_host).small())
-                        .child(div().text_xs().child("远端目标端口"))
+                        .child(div().text_xs().child(if draft.mode == Mode::Remote { "本机目标端口" } else { "远端目标端口" }))
                         .child(Input::new(&draft.remote_port).small())
                 }))
                 .child(
@@ -797,7 +879,7 @@ impl Workspace {
                         .child(
                             div()
                                 .text_xs()
-                                .child(state_description(&r.state, r.stopping)),
+                                .child(state_description(&r.state, r.stopping, matches!(r.reviewed.spec, ForwardRuleSpec::Remote { .. }))),
                         )
                         .children((!terminal).then(|| {
                             Button::new(("forward-stop", id))
@@ -836,7 +918,7 @@ impl Workspace {
                             Button::new(("forward-dismiss", id))
                                 .small()
                                 .ghost()
-                                .label("清除回执")
+                                .label(if matches!(r.state, LocalForwardState::RemoteCancelUnconfirmed(_)) { "已知悉远端撤销未确认" } else { "清除回执" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this
                                         .forwarding
@@ -849,6 +931,11 @@ impl Workspace {
                                     this.forwarding.runs.retain(|run| {
                                         run.id != id || !run.task.snapshot().terminal()
                                     });
+                                    if this.close_notice == Some(Close::Window)
+                                        && this.close_state(Close::Window, cx).0.is_none()
+                                    {
+                                        this.close_notice = None;
+                                    }
                                     cx.notify();
                                 }))
                         }))
@@ -901,7 +988,7 @@ impl Workspace {
                     let expected = self.forwarding.active_ids();
                     Button::new("forward-stop-all")
                         .small()
-                        .label("停止所有本地转发")
+                        .label("停止所有 SSH 转发")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.stop_all_forwarding(&expected, cx)
                         }))
@@ -929,10 +1016,11 @@ impl Workspace {
 
 fn rule_description(r: &Reviewed) -> String {
     let endpoint = format!(
-        "{} · {}@{}",
+        "{} · {}@{}{}",
         r.profile.profile.label.escape_debug(),
         r.profile.profile.user.escape_debug(),
-        r.profile.profile.address.escape_debug()
+        r.profile.profile.address.escape_debug(),
+        crate::workspace_profiles::profile_route_suffix(&r.profile.profile)
     );
     match &r.spec {
         ForwardRuleSpec::Local {
@@ -946,11 +1034,22 @@ fn rule_description(r: &Reviewed) -> String {
         ForwardRuleSpec::Dynamic { listen } => format!(
             "{endpoint} · {listen} SOCKS5，无本地认证；本机进程可访问该 SSH 服务器允许的目标"
         ),
+        ForwardRuleSpec::Remote {
+            listen,
+            destination,
+        } => format!(
+            "{endpoint} · 请求远端 {listen} → 本机 {destination}；服务器实际监听范围须另行核对"
+        ),
     }
 }
-fn state_description(state: &LocalForwardState, stopping: bool) -> String {
+fn state_description(state: &LocalForwardState, stopping: bool, remote: bool) -> String {
     if stopping && !state.terminal() {
-        return "停止已请求，等待本地收尾…".into();
+        return if remote {
+            "停止已请求，等待远端撤销确认…"
+        } else {
+            "停止已请求，等待本地收尾…"
+        }
+        .into();
     }
     match state {
         LocalForwardState::Starting => "正在启动并校验指纹…".into(),
@@ -960,7 +1059,12 @@ fn state_description(state: &LocalForwardState, stopping: bool) -> String {
             completed_relays,
             failed_relays,
         } => format!(
-            "监听 {bound} · 在途 {active_relays} · 完成 {completed_relays} · 失败 {failed_relays}"
+            "{} {bound} · 在途 {active_relays} · 完成 {completed_relays} · 失败 {failed_relays}",
+            if remote {
+                "服务器已确认监听请求"
+            } else {
+                "监听"
+            }
         ),
         LocalForwardState::PassphraseRequired => "需要单次私钥口令；原尝试已结束。".into(),
         LocalForwardState::PassphraseRejected => "口令未通过；原尝试已结束。".into(),
@@ -968,8 +1072,21 @@ fn state_description(state: &LocalForwardState, stopping: bool) -> String {
             "主机指纹已核对；需要单次密码，新尝试前重新核对。".into()
         }
         LocalForwardState::PasswordRejected => "密码未通过；原尝试已结束。".into(),
-        LocalForwardState::Stopped => "本地监听及转发任务已停止。".into(),
+        LocalForwardState::ProxyCredentialRequired => {
+            "需要代理用户名和密码；当前隧道面板尚未接入单次代理输入。未建立直连。".into()
+        }
+        LocalForwardState::ProxyCredentialRejected => "代理认证被拒；未尝试直连。".into(),
+        LocalForwardState::Stopped => if remote {
+            "反向任务已停止；若已注册，远端撤销已确认。"
+        } else {
+            "本地监听及转发任务已停止。"
+        }
+        .into(),
         LocalForwardState::Failed(e) => format!("失败：{}", e.escape_debug()),
+        LocalForwardState::RemoteCancelUnconfirmed(e) => format!(
+            "远端撤销未确认：{}；请核对服务器监听状态。",
+            e.escape_debug()
+        ),
     }
 }
 
@@ -1071,14 +1188,23 @@ impl Workspace {
                         remote_port,
                         ..
                     } => {
-                        d.dynamic = false;
+                        d.mode = Mode::Local;
                         d.remote_host
                             .update(cx, |input, cx| input.set_value(remote_host, window, cx));
                         d.remote_port.update(cx, |input, cx| {
                             input.set_value(remote_port.to_string(), window, cx)
                         });
                     }
-                    ForwardRuleSpec::Dynamic { .. } => d.dynamic = true,
+                    ForwardRuleSpec::Dynamic { .. } => d.mode = Mode::Dynamic,
+                    ForwardRuleSpec::Remote { destination, .. } => {
+                        d.mode = Mode::Remote;
+                        d.remote_host.update(cx, |input, cx| {
+                            input.set_value(destination.ip().to_string(), window, cx)
+                        });
+                        d.remote_port.update(cx, |input, cx| {
+                            input.set_value(destination.port().to_string(), window, cx)
+                        });
+                    }
                 }
                 d.selected = Some(row);
                 d.selected_rule = Some(expected.id().into());
@@ -1421,5 +1547,17 @@ mod tests {
         );
         let f = ForwardUi::default();
         assert!(f.room() && !f.has_active() && f.active_ids().is_empty() && !f.panel_open());
+    }
+    #[::core::prelude::v1::test]
+    fn unknown_forward_ack_requires_the_exact_displayed_nonempty_set() {
+        assert!(!super::exact_unknown_ack(&[], &[]));
+        assert!(super::exact_unknown_ack(&[1, 9], &[1, 9]));
+        assert!(!super::exact_unknown_ack(&[1, 9, 10], &[1, 9]));
+        assert!(!super::exact_unknown_ack(&[9], &[1, 9]));
+        assert!(!super::exact_unknown_ack(&[1, 9], &[9, 1]));
+        let state = LocalForwardState::RemoteCancelUnconfirmed("fixture".into());
+        assert!(state.terminal());
+        assert!(PromptKind::from_state(&state).is_none());
+        assert!(super::state_description(&state, false, true).contains("撤销未确认"));
     }
 }

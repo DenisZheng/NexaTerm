@@ -1,8 +1,10 @@
-//! Explicit standalone local and dynamic forwarding. One task owns one authenticated SSH
+//! Explicit standalone local, dynamic and remote forwarding. One task owns one authenticated SSH
 //! transport and every relay; there is no shell, SFTP, reconnect, or fallback.
-use super::{CLOSE_LIMIT, START_LIMIT, SshClient, StartError, connect_authenticated};
+use super::{
+    CLOSE_LIMIT, START_LIMIT, SshClient, StartError, connect_authenticated, validate_attempt_inputs,
+};
 use crate::{
-    AttemptSecret, KeyPassphrase, SshPassword, TargetAuth,
+    AttemptInputs, AttemptSecret, KeyPassphrase, SshPassword, TargetAuth,
     profiles::{ProfileId, ProfileStore, SavedProfile, valid_address},
 };
 use russh::Disconnect;
@@ -21,7 +23,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(super) mod remote;
 mod socks5;
+pub use remote::RemoteForwardSpec;
 
 /// Bound pending and active relays together. Accepted clients above the cap
 /// stay in the OS listener backlog until a relay finishes or the task stops.
@@ -84,6 +88,7 @@ fn validate_remote(host: &str, port: u16) -> io::Result<()> {
 enum ForwardMode {
     Local { host: String, port: u16 },
     Dynamic,
+    Remote { destination: SocketAddr },
 }
 
 /// Exactly one secret for the reviewed target and this attempt, never cloned or
@@ -91,6 +96,12 @@ enum ForwardMode {
 pub enum ForwardSecret {
     Passphrase(KeyPassphrase),
     Password(SshPassword),
+}
+fn legacy_inputs(secret: Option<ForwardSecret>) -> AttemptInputs {
+    AttemptInputs::from_ssh(secret.map(|s| match s {
+        ForwardSecret::Passphrase(p) => AttemptSecret::KeyPassphrase(p),
+        ForwardSecret::Password(p) => AttemptSecret::Password(p),
+    }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,8 +117,13 @@ pub enum LocalForwardState {
     PassphraseRejected,
     PasswordRequired,
     PasswordRejected,
+    ProxyCredentialRequired,
+    ProxyCredentialRejected,
     Stopped,
     Failed(String),
+    /// Dedicated SSH owner was closed, but a remote registration may still
+    /// exist; no successful stop receipt or automatic re-registration.
+    RemoteCancelUnconfirmed(String),
 }
 
 impl LocalForwardState {
@@ -120,6 +136,7 @@ pub struct LocalForward {
     profile: ProfileId,
     cancel: CancellationToken,
     state: watch::Receiver<LocalForwardState>,
+    remote: bool,
 }
 
 impl LocalForward {
@@ -132,6 +149,15 @@ impl LocalForward {
         spec: LocalForwardSpec,
         secret: Option<ForwardSecret>,
     ) -> io::Result<Self> {
+        Self::start_with_inputs(store, profile, spec, legacy_inputs(secret))
+    }
+
+    pub fn start_with_inputs(
+        store: &ProfileStore,
+        profile: &SavedProfile,
+        spec: LocalForwardSpec,
+        credentials: AttemptInputs,
+    ) -> io::Result<Self> {
         spec.validate()?;
         Self::start_mode(
             store,
@@ -141,7 +167,7 @@ impl LocalForward {
                 host: spec.remote_host,
                 port: spec.remote_port,
             },
-            secret,
+            credentials,
         )
     }
 
@@ -153,8 +179,52 @@ impl LocalForward {
         spec: DynamicForwardSpec,
         secret: Option<ForwardSecret>,
     ) -> io::Result<Self> {
+        Self::start_dynamic_with_inputs(store, profile, spec, legacy_inputs(secret))
+    }
+
+    pub fn start_dynamic_with_inputs(
+        store: &ProfileStore,
+        profile: &SavedProfile,
+        spec: DynamicForwardSpec,
+        credentials: AttemptInputs,
+    ) -> io::Result<Self> {
         spec.validate()?;
-        Self::start_mode(store, profile, spec.listen, ForwardMode::Dynamic, secret)
+        Self::start_mode(
+            store,
+            profile,
+            spec.listen,
+            ForwardMode::Dynamic,
+            credentials,
+        )
+    }
+
+    /// Standalone reverse forwarding. Exact reviewed remote listener and local
+    /// destination are frozen; neither may expose a non-loopback address.
+    pub fn start_remote(
+        store: &ProfileStore,
+        profile: &SavedProfile,
+        spec: RemoteForwardSpec,
+        secret: Option<ForwardSecret>,
+    ) -> io::Result<Self> {
+        Self::start_remote_with_inputs(store, profile, spec, legacy_inputs(secret))
+    }
+
+    pub fn start_remote_with_inputs(
+        store: &ProfileStore,
+        profile: &SavedProfile,
+        spec: RemoteForwardSpec,
+        credentials: AttemptInputs,
+    ) -> io::Result<Self> {
+        spec.validate()?;
+        Self::start_mode(
+            store,
+            profile,
+            spec.listen,
+            ForwardMode::Remote {
+                destination: spec.destination,
+            },
+            credentials,
+        )
     }
 
     fn start_mode(
@@ -162,25 +232,21 @@ impl LocalForward {
         profile: &SavedProfile,
         listen: SocketAddr,
         mode: ForwardMode,
-        secret: Option<ForwardSecret>,
+        credentials: AttemptInputs,
     ) -> io::Result<Self> {
         let target = profile.profile.target()?;
         store.verify_records(std::slice::from_ref(profile))?;
-        let secret = match (&target.auth, secret) {
-            (TargetAuth::PrivateKey(_), Some(ForwardSecret::Passphrase(p))) => {
-                Some(AttemptSecret::KeyPassphrase(p))
-            }
-            (TargetAuth::Password, Some(ForwardSecret::Password(p))) => {
-                Some(AttemptSecret::Password(p))
-            }
-            (_, None) => None,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "认证方式已变化，请重新审核转发连接。",
-                ));
-            }
-        };
+        if matches!(
+            (&target.auth, &credentials.ssh),
+            (TargetAuth::PrivateKey(_), Some(AttemptSecret::Password(_)))
+                | (TargetAuth::Password, Some(AttemptSecret::KeyPassphrase(_)))
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "认证方式已变化，请重新审核转发连接。",
+            ));
+        }
+        let remote = matches!(&mode, ForwardMode::Remote { .. });
         let cancel = CancellationToken::new();
         let worker_cancel = cancel.clone();
         let (tx, state) = watch::channel(LocalForwardState::Starting);
@@ -198,7 +264,7 @@ impl LocalForward {
                     }
                 };
                 let final_state =
-                    runtime.block_on(run(listen, mode, target, secret, &worker_cancel, &tx));
+                    runtime.block_on(run(listen, mode, target, credentials, &worker_cancel, &tx));
                 // Drop remaining russh tasks/sockets even if the server never
                 // answers disconnect. Don't block UI on the SSH thread.
                 runtime.shutdown_timeout(CLOSE_LIMIT);
@@ -208,6 +274,7 @@ impl LocalForward {
             profile: profile.id.clone(),
             cancel,
             state,
+            remote,
         })
     }
 
@@ -218,7 +285,13 @@ impl LocalForward {
     pub fn snapshot(&self) -> LocalForwardState {
         let result = self.state.borrow().clone();
         if !result.terminal() && self.state.has_changed().is_err() {
-            LocalForwardState::Failed("转发任务异常结束，未收到最终回执。".into())
+            if self.remote {
+                LocalForwardState::RemoteCancelUnconfirmed(
+                    "反向转发任务异常结束，远端撤销未确认。".into(),
+                )
+            } else {
+                LocalForwardState::Failed("转发任务异常结束，未收到最终回执。".into())
+            }
         } else {
             result
         }
@@ -241,14 +314,35 @@ impl Drop for LocalForward {
     }
 }
 
+pub(super) fn start_error_state(error: StartError) -> LocalForwardState {
+    match error {
+        StartError::PassphraseRequired => LocalForwardState::PassphraseRequired,
+        StartError::PassphraseRejected => LocalForwardState::PassphraseRejected,
+        StartError::PasswordRequired => LocalForwardState::PasswordRequired,
+        StartError::PasswordRejected => LocalForwardState::PasswordRejected,
+        StartError::ProxyCredentialRequired => LocalForwardState::ProxyCredentialRequired,
+        StartError::ProxyCredentialRejected => LocalForwardState::ProxyCredentialRejected,
+        StartError::Failed(error) => LocalForwardState::Failed(error),
+    }
+}
+
 async fn run(
     listen: SocketAddr,
     mode: ForwardMode,
     target: crate::Target,
-    secret: Option<AttemptSecret>,
+    credentials: AttemptInputs,
     cancel: &CancellationToken,
     state: &watch::Sender<LocalForwardState>,
 ) -> LocalForwardState {
+    if cancel.is_cancelled() {
+        return LocalForwardState::Stopped;
+    }
+    if let Err(error) = validate_attempt_inputs(&target, &credentials) {
+        return start_error_state(error);
+    }
+    if let ForwardMode::Remote { destination } = mode {
+        return remote::run(listen, destination, target, credentials, cancel, state).await;
+    }
     let listener = tokio::select! {
         biased;
         _ = cancel.cancelled() => return LocalForwardState::Stopped,
@@ -266,13 +360,9 @@ async fn run(
     let connection = tokio::select! {
         biased;
         _ = cancel.cancelled() => return LocalForwardState::Stopped,
-        opened = timeout(START_LIMIT, connect_authenticated(target, secret)) => match opened {
+        opened = timeout(START_LIMIT, connect_authenticated(target, credentials, cancel)) => match opened {
             Ok(Ok(connection)) => Arc::new(connection),
-            Ok(Err(StartError::PassphraseRequired)) => return LocalForwardState::PassphraseRequired,
-            Ok(Err(StartError::PassphraseRejected)) => return LocalForwardState::PassphraseRejected,
-            Ok(Err(StartError::PasswordRequired)) => return LocalForwardState::PasswordRequired,
-            Ok(Err(StartError::PasswordRejected)) => return LocalForwardState::PasswordRejected,
-            Ok(Err(StartError::Failed(error))) => return LocalForwardState::Failed(error),
+            Ok(Err(error)) => return start_error_state(error),
             Err(_) => return LocalForwardState::Failed("转发连接或认证超时。".into()),
         }
     };
@@ -373,9 +463,10 @@ async fn relay(
             Ok(target) => target,
             Err(()) => return RelayOutcome::Rejected,
         },
+        ForwardMode::Remote { .. } => unreachable!("remote mode owns a separate registration loop"),
     };
     // Copy only bytes of this accepted client, never a PTY or another pane.
-    let mut channel = match timeout(
+    let channel = match timeout(
         CHANNEL_OPEN_LIMIT,
         connection.channel_open_direct_tcpip(
             host,
@@ -416,20 +507,30 @@ async fn relay(
     // slot. This avoids an unbounded backlog of detached close tasks.
     // Success means the SSH channel really opened, not just accepted TCP or
     // parsed SOCKS. No payload is relayed if the reply could not be written.
-    let result = if dynamic && socks5::reply(&mut local, 0).await.is_err() {
-        Err(io::Error::other("SOCKS client disconnected"))
-    } else {
+    if dynamic && socks5::reply(&mut local, 0).await.is_err() {
+        return finish_channel(channel, false).await;
+    }
+    copy_relay(channel, local).await
+}
+
+async fn copy_relay(mut channel: super::SshChannel, mut local: TcpStream) -> RelayOutcome {
+    // Retain Channel ownership rather than into_stream's async close-on-drop.
+    let result = {
         let writer = channel.make_writer();
         let mut remote = tokio::io::join(channel.make_reader(), writer);
         copy_bidirectional(&mut local, &mut remote).await
     };
     let _ = timeout(CLOSE_LIMIT, local.shutdown()).await;
+    finish_channel(channel, result.is_ok()).await
+}
+
+async fn finish_channel(channel: super::SshChannel, complete: bool) -> RelayOutcome {
     // The close receipt is local queue admission, not remote acknowledgement.
     // If it cannot be enqueued, retire the entire dedicated transport.
     if !matches!(timeout(CLOSE_LIMIT, channel.close()).await, Ok(Ok(()))) {
         return RelayOutcome::CloseUnknown;
     }
-    if result.is_ok() {
+    if complete {
         RelayOutcome::Complete
     } else {
         RelayOutcome::Rejected

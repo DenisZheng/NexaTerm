@@ -39,6 +39,8 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<PathBuf>,
     pub host_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<Box<crate::proxy::ProxyRoute>>,
     /// 仅用于 SFTP 首次定位；None 由服务器解析 "."，不向交互终端发送命令。
     pub initial_dir: Option<String>,
 }
@@ -103,6 +105,13 @@ impl Profile {
         if !valid_address(&self.address) {
             return Err(invalid("请输入主机:端口或 [IPv6]:端口，端口范围 1–65535。"));
         }
+        if self
+            .proxy
+            .as_ref()
+            .is_some_and(|route| route.validate().is_err())
+        {
+            return Err(invalid("请输入有效的代理主机:端口或 [IPv6]:端口。"));
+        }
         if self.user.is_empty()
             || self.user.contains([':', '/'])
             || self
@@ -145,6 +154,7 @@ impl Profile {
     pub fn target(&self) -> io::Result<Target> {
         Ok(Target {
             host_key: self.checked_pin()?,
+            proxy: self.proxy.as_deref().cloned(),
             address: self.address.clone(),
             user: self.user.clone(),
             auth: match self.auth {
@@ -180,6 +190,7 @@ const LEGACY_ID_VERSION: u32 = 4;
 const ID_VERSION: u32 = 5;
 
 mod batch_plan;
+pub mod command_library;
 pub mod forward_rules;
 pub mod workspace_snapshot;
 pub use batch_plan::{GroupConnectPlan, MAX_BATCH_ACTIVE, MAX_BATCH_NEW};
@@ -843,8 +854,80 @@ mod tests {
             auth: ProfileAuth::PrivateKey,
             identity: Some(std::env::temp_dir().join("虚拟测试密钥")),
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            proxy: None,
             initial_dir: None,
         }
+    }
+
+    #[test]
+    fn proxy_route_roundtrips_without_credentials_and_rejects_invalid_shape() {
+        use crate::proxy::{ProxyKind, ProxyRoute};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let mut p = profile("proxy");
+        let old_json = serde_json::to_value(&p).unwrap();
+        assert!(old_json.get("proxy").is_none());
+        assert!(
+            serde_json::from_value::<Profile>(old_json)
+                .unwrap()
+                .proxy
+                .is_none()
+        );
+        p.proxy = Some(Box::new(ProxyRoute {
+            kind: ProxyKind::Socks5,
+            address: "[::1]:1080".into(),
+            auth_mode: crate::proxy::ProxyAuthMode::NoAuth,
+        }));
+        let id = store.insert_with_id(p.clone()).unwrap();
+        let stored = ProfileStore::at(path).unwrap();
+        assert!(stored.get_by_id(&id).unwrap().profile == p);
+        assert_eq!(p.target().unwrap().proxy.as_ref(), p.proxy.as_deref());
+        let legacy = serde_json::to_value(&p).unwrap();
+        assert!(legacy["proxy"].get("auth_mode").is_none());
+        assert_eq!(
+            serde_json::from_value::<Profile>(legacy)
+                .unwrap()
+                .proxy
+                .unwrap()
+                .auth_mode,
+            crate::proxy::ProxyAuthMode::NoAuth
+        );
+        let mut authenticated = p.clone();
+        authenticated.proxy.as_mut().unwrap().auth_mode = crate::proxy::ProxyAuthMode::UserPassword;
+        let reviewed = store.get_by_id(&id).unwrap().clone();
+        store.save(&reviewed, authenticated.clone()).unwrap();
+        let saved = store.get_by_id(&id).unwrap();
+        assert!(saved.profile == authenticated);
+        let new_json = serde_json::to_value(&saved.profile).unwrap();
+        assert_eq!(new_json["proxy"]["auth_mode"], "user_password");
+        assert!(
+            new_json["proxy"].get("password").is_none()
+                && new_json["proxy"].get("username").is_none()
+        );
+        assert_eq!(
+            serde_json::from_value::<Profile>(new_json)
+                .unwrap()
+                .proxy
+                .unwrap()
+                .auth_mode,
+            crate::proxy::ProxyAuthMode::UserPassword
+        );
+        for invalid in [
+            "user:password@proxy:1080",
+            "proxy:0",
+            "http://proxy:80",
+            "proxy:65536",
+            "proxy:80\n",
+            "::1:1080",
+        ] {
+            let mut bad = p.clone();
+            bad.proxy.as_mut().unwrap().address = invalid.into();
+            assert!(bad.validate().is_err(), "{invalid:?}");
+        }
+        let mut unknown = serde_json::to_value(&p).unwrap();
+        unknown["proxy"]["password"] = "must reject".into();
+        assert!(serde_json::from_value::<Profile>(unknown).is_err());
     }
 
     #[test]
@@ -1614,6 +1697,7 @@ mod split_tests {
             auth: ProfileAuth::Password,
             identity: None,
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            proxy: None,
             initial_dir: Some(dir.into()),
         };
         let mut catalog = Catalog::empty();

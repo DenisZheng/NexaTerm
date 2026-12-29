@@ -110,7 +110,7 @@ impl Layout {
 pub(super) fn binding(row: &SavedProfile) -> io::Result<String> {
     row.profile.validate()?;
     let p = &row.profile;
-    let material = serde_json::to_vec(&(
+    let base = serde_json::to_vec(&(
         "nexaterm-native-snapshot-binding-v1",
         &row.id,
         &p.address,
@@ -121,6 +121,12 @@ pub(super) fn binding(row: &SavedProfile) -> io::Result<String> {
         &p.initial_dir,
     ))
     .map_err(|_| invalid())?;
+    let material = if let Some(proxy) = &p.proxy {
+        serde_json::to_vec(&("nexaterm-native-proxy-binding-v1", base, proxy))
+            .map_err(|_| invalid())?
+    } else {
+        base
+    };
     Ok(format!("{:x}", Sha256::digest(material)))
 }
 
@@ -567,6 +573,7 @@ mod tests {
             auth: ProfileAuth::Password,
             identity: None,
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            proxy: None,
             initial_dir: None,
         }
     }
@@ -598,6 +605,33 @@ mod tests {
             files_visible: true,
         }
     }
+    #[test]
+    fn changing_proxy_route_invalidates_snapshot_and_forward_rule_binding() {
+        use crate::proxy::{ProxyKind, ProxyRoute};
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, mut row, _) = create_profiles(&tmp);
+        let direct = binding(&row).unwrap();
+        row.profile.label = "renamed".into();
+        assert_eq!(binding(&row).unwrap(), direct);
+        row.profile.proxy = Some(Box::new(ProxyRoute {
+            kind: ProxyKind::HttpConnect,
+            address: "proxy.invalid:8080".into(),
+            auth_mode: crate::proxy::ProxyAuthMode::NoAuth,
+        }));
+        let proxy = binding(&row).unwrap();
+        assert_ne!(proxy, direct);
+        row.profile.label = "renamed again".into();
+        assert_eq!(binding(&row).unwrap(), proxy);
+        row.profile.proxy.as_mut().unwrap().auth_mode = crate::proxy::ProxyAuthMode::UserPassword;
+        assert_ne!(binding(&row).unwrap(), proxy);
+        row.profile.proxy.as_mut().unwrap().auth_mode = crate::proxy::ProxyAuthMode::NoAuth;
+        assert_eq!(binding(&row).unwrap(), proxy);
+        row.profile.proxy.as_mut().unwrap().kind = ProxyKind::Socks5;
+        assert_ne!(binding(&row).unwrap(), proxy);
+        row.profile.proxy = None;
+        assert_eq!(binding(&row).unwrap(), direct);
+    }
+
     #[test]
     fn atomic_reopen_backup_and_cas_tombstone() {
         let tmp = tempfile::tempdir().unwrap();

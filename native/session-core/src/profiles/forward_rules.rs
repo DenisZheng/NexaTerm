@@ -5,7 +5,7 @@ use super::{
     workspace_snapshot::{binding, valid_id},
     writer_lock,
 };
-use crate::local_forward::{DynamicForwardSpec, LocalForwardSpec};
+use crate::local_forward::{DynamicForwardSpec, LocalForwardSpec, RemoteForwardSpec};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -49,11 +49,17 @@ pub enum ForwardRuleSpec {
     Dynamic {
         listen: std::net::SocketAddr,
     },
+    Remote {
+        listen: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    },
 }
 impl ForwardRuleSpec {
     pub fn listen(&self) -> std::net::SocketAddr {
         match self {
-            Self::Local { listen, .. } | Self::Dynamic { listen } => *listen,
+            Self::Local { listen, .. } | Self::Dynamic { listen } | Self::Remote { listen, .. } => {
+                *listen
+            }
         }
     }
     pub fn validate(&self) -> io::Result<()> {
@@ -69,6 +75,14 @@ impl ForwardRuleSpec {
             }
             .validate(),
             Self::Dynamic { listen } => DynamicForwardSpec { listen: *listen }.validate(),
+            Self::Remote {
+                listen,
+                destination,
+            } => RemoteForwardSpec {
+                listen: *listen,
+                destination: *destination,
+            }
+            .validate(),
         }
     }
 }
@@ -327,6 +341,7 @@ mod tests {
                 auth: ProfileAuth::Password,
                 identity: None,
                 host_key: Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
                 initial_dir: None,
             })
             .unwrap();
@@ -432,5 +447,29 @@ mod tests {
         std::fs::write(&path, &tampered).unwrap();
         assert!(p.forward_rule_store().unwrap().remove(&doc, &id).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), tampered);
+    }
+    #[test]
+    fn remote_rule_roundtrip_and_nonloopback_reject() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        let a = create(&mut p);
+        let spec = ForwardRuleSpec::Remote {
+            listen: "[::1]:8080".parse().unwrap(),
+            destination: "127.0.0.1:9000".parse().unwrap(),
+        };
+        let (doc, id) = p
+            .save_forward_rule(None, None, "reverse", &a, &spec)
+            .unwrap();
+        let loaded = p.forward_rule_store().unwrap().load().unwrap().unwrap();
+        assert_eq!(loaded, doc);
+        assert_eq!(loaded.rules()[0].spec().unwrap(), spec);
+        assert_eq!(p.resolve_forward_rule(&loaded.rules()[0]).unwrap().id, a.id);
+        let path = tmp.path().join("forward-rules.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let changed = raw.replace("127.0.0.1:9000", "0.0.0.0:9000");
+        assert_ne!(raw, changed);
+        std::fs::write(&path, &changed).unwrap();
+        assert!(p.forward_rule_store().unwrap().remove(&doc, &id).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
     }
 }

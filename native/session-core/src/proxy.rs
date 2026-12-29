@@ -1,6 +1,7 @@
 //! One-shot, bounded HTTP CONNECT / SOCKS5 negotiation.
 //! Only a validated proxy endpoint is resolved locally. No direct fallback.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
     fmt,
@@ -22,6 +23,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 pub enum ProxyError {
     InvalidEndpoint,
     InvalidCredential,
+    CredentialRequired,
     ProxyUnavailable,
     Io,
     UnexpectedEof,
@@ -39,7 +41,8 @@ impl fmt::Display for ProxyError {
         // No proxy address, response text, credential, or underlying I/O error.
         match self {
             Self::InvalidEndpoint => f.write_str("代理或目的端点格式无效。"),
-            Self::InvalidCredential => f.write_str("代理凭据格式无效。"),
+            Self::InvalidCredential => f.write_str("代理凭据格式或方式无效。"),
+            Self::CredentialRequired => f.write_str("此代理需要本次用户名和密码。"),
             Self::ProxyUnavailable => f.write_str("无法连接指定代理。"),
             Self::Io => f.write_str("代理协商通信未完成。"),
             Self::UnexpectedEof => f.write_str("代理在协商完成前关闭连接。"),
@@ -107,6 +110,16 @@ impl ProxyEndpoint {
         Ok(Self { host, port })
     }
 
+    pub(crate) fn from_address(address: &str) -> Result<Self, ProxyError> {
+        if !crate::profiles::valid_address(address) {
+            return Err(ProxyError::InvalidEndpoint);
+        }
+        let (host, port) = address
+            .rsplit_once(':')
+            .ok_or(ProxyError::InvalidEndpoint)?;
+        Self::new(host, port.parse().map_err(|_| ProxyError::InvalidEndpoint)?)
+    }
+
     fn authority(&self) -> String {
         match &self.host {
             Host::Ip(IpAddr::V6(ip)) => format!("[{ip}]:{}", self.port),
@@ -116,10 +129,68 @@ impl ProxyEndpoint {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProxyKind {
     HttpConnect,
     Socks5,
+}
+
+/// Explicit selected method. Missing legacy JSON means NoAuth; no mode
+/// negotiation or downgrade occurs on a rejected method.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyAuthMode {
+    #[default]
+    NoAuth,
+    UserPassword,
+}
+impl ProxyAuthMode {
+    fn is_default(value: &Self) -> bool {
+        *value == Self::NoAuth
+    }
+}
+
+/// Saved route deliberately has no credential field. A configured route
+/// never falls back to a direct SSH socket or auto-selects authentication.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyRoute {
+    pub kind: ProxyKind,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "ProxyAuthMode::is_default")]
+    pub auth_mode: ProxyAuthMode,
+}
+
+impl ProxyRoute {
+    pub fn validate(&self) -> Result<(), ProxyError> {
+        ProxyEndpoint::from_address(&self.address).map(|_| ())
+    }
+
+    pub(crate) fn validate_credential(
+        &self,
+        credential: Option<&ProxyCredential>,
+    ) -> Result<(), ProxyError> {
+        self.validate()?;
+        match (self.auth_mode, credential) {
+            (ProxyAuthMode::NoAuth, None) => Ok(()),
+            (ProxyAuthMode::UserPassword, Some(credential)) => credential.validate_for(self.kind),
+            (ProxyAuthMode::UserPassword, None) => Err(ProxyError::CredentialRequired),
+            (ProxyAuthMode::NoAuth, Some(_)) => Err(ProxyError::InvalidCredential),
+        }
+    }
+
+    pub(crate) async fn stream(
+        &self,
+        target: &str,
+        credential: Option<ProxyCredential>,
+        cancel: &CancellationToken,
+    ) -> Result<TcpStream, ProxyError> {
+        self.validate_credential(credential.as_ref())?;
+        let proxy = ProxyEndpoint::from_address(&self.address)?;
+        let target = ProxyEndpoint::from_address(target)?;
+        connect_proxy(&proxy, &target, self.kind, credential, cancel).await
+    }
 }
 
 /// For exactly one explicit proxy attempt. No Clone/Debug/serialization.

@@ -99,6 +99,7 @@ enum CloseBlock {
     TreeReceipt,
     TransferReceipt,
     ForwardActive,
+    ForwardUnknown,
 }
 
 enum ReceiptView {
@@ -1240,8 +1241,12 @@ impl Workspace {
         {
             blocked = Some(CloseBlock::TransferReceipt);
         }
-        if blocked.is_none() && target == Close::Window && self.forwarding.has_active() {
-            blocked = Some(CloseBlock::ForwardActive);
+        if blocked.is_none() && target == Close::Window {
+            if self.forwarding.has_active() {
+                blocked = Some(CloseBlock::ForwardActive);
+            } else if !self.forwarding.remote_unknown_ids().is_empty() {
+                blocked = Some(CloseBlock::ForwardUnknown);
+            }
         }
         (blocked, dirty, uploads)
     }
@@ -1854,7 +1859,10 @@ impl Render for Workspace {
                     #[cfg(windows)]
                     CloseBlock::ExternalCopy => "请等待本地文本副本操作结束后再关闭。",
                     CloseBlock::EditorSave => "等待另存为结果后再关闭，以免丢失写入状态。",
-                    CloseBlock::ForwardActive => "本窗口有独立 SSH 转发，先停止并等待本地收尾。",
+                    CloseBlock::ForwardActive => "本窗口有独立 SSH 转发，先停止并等待结束回执。",
+                    CloseBlock::ForwardUnknown => {
+                        "远端反向监听撤销未确认；核对服务器状态或明确知悉后才能关闭。"
+                    }
                     CloseBlock::RemotePending => "正在等待远端文件操作，请等待结果后再关闭。",
                     CloseBlock::RemoteUnknown => {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
@@ -1877,7 +1885,7 @@ impl Render for Workspace {
                         row.child(
                             Button::new("close-stop-forward-all")
                                 .small()
-                                .label("停止全部本地转发")
+                                .label("停止全部 SSH 转发")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.close_epoch == close_epoch
                                         && this.close_notice == Some(target)
@@ -1885,6 +1893,40 @@ impl Render for Workspace {
                                             == Some(CloseBlock::ForwardActive)
                                     {
                                         this.stop_all_forwarding(&expected, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(reason == CloseBlock::ForwardUnknown, |row| {
+                        let expected = self.forwarding.remote_unknown_ids();
+                        row.child(
+                            div()
+                                .id("close-forward-unknown-list")
+                                .max_h(px(120.))
+                                .max_w(px(420.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .children(
+                                    self.forwarding
+                                        .remote_unknown_descriptions()
+                                        .into_iter()
+                                        .map(|description| div().text_xs().child(description)),
+                                ),
+                        )
+                        .child(
+                            Button::new("close-acknowledge-forward-unknown")
+                                .small()
+                                .label(format!("已知悉 {} 项远端撤销未确认", expected.len()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.close_epoch == close_epoch
+                                        && this.close_notice == Some(target)
+                                        && this.close_state(target, cx).0
+                                            == Some(CloseBlock::ForwardUnknown)
+                                        && this.forwarding.acknowledge_remote_unknown(&expected)
+                                    {
+                                        this.close_notice = None;
+                                        cx.notify();
                                     }
                                 })),
                         )
@@ -2005,6 +2047,7 @@ mod tab_tests {
                 auth: session_core::profiles::ProfileAuth::Password,
                 identity: None,
                 host_key: session_core::Fingerprint::Sha256([3; 32]).to_string(),
+                proxy: None,
                 initial_dir: None,
             },
         };

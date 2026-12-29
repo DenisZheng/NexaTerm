@@ -114,6 +114,7 @@ fn parse_target(args: &mut impl Iterator<Item = OsString>) -> Result<Target, &'s
         user,
         auth: TargetAuth::PrivateKey(PathBuf::from(key)),
         host_key,
+        proxy: None,
     })
 }
 

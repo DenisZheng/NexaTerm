@@ -1,8 +1,8 @@
 use super::{CLOSE_LIMIT, Pin, StartError};
 use crate::{
-    AttemptSecret, Fingerprint, KeyPassphrase, SshPassword, Target, TargetAuth,
+    AttemptInputs, AttemptSecret, Fingerprint, KeyPassphrase, SshPassword, Target, TargetAuth,
     profiles::Profile,
-    proxy::{ProxyCredential, ProxyEndpoint, ProxyError, ProxyKind, connect_proxy},
+    proxy::{ProxyCredential, ProxyEndpoint, ProxyError, ProxyKind, ProxyRoute, connect_proxy},
 };
 use russh::{
     Disconnect, client,
@@ -50,9 +50,14 @@ impl TestSecret {
     }
 }
 enum Request {
-    Discover(String),
-    Verify(String, Fingerprint),
-    Login(Target, Option<AttemptSecret>),
+    Discover(String, Option<ProxyRoute>, Option<ProxyCredential>),
+    Verify(
+        String,
+        Fingerprint,
+        Option<ProxyRoute>,
+        Option<ProxyCredential>,
+    ),
+    Login(Target, AttemptInputs),
     ProxyLogin(Target, Option<AttemptSecret>, Box<ProxyLoginRoute>),
 }
 struct ProxyLoginRoute {
@@ -77,15 +82,40 @@ fn config() -> Arc<client::Config> {
         ..Default::default()
     })
 }
-async fn stream(address: &str) -> Result<TcpStream, TestOutcome> {
+async fn stream(
+    address: &str,
+    proxy: Option<&ProxyRoute>,
+    credential: Option<ProxyCredential>,
+    gate: &TestGate,
+) -> Result<TcpStream, TestOutcome> {
+    if let Some(proxy) = proxy {
+        return proxy
+            .stream(address, credential, &gate.token)
+            .await
+            .map_err(|e| match e {
+                ProxyError::Cancelled => TestOutcome::Cancelled,
+                error => TestOutcome::ProxyFailed(error),
+            });
+    }
+    if credential.is_some() {
+        return Err(TestOutcome::ProxyFailed(ProxyError::InvalidCredential));
+    }
+    if gate.token.is_cancelled() {
+        return Err(TestOutcome::Cancelled);
+    }
     let s = TcpStream::connect(address)
         .await
         .map_err(|_| TestOutcome::TcpFailed)?;
     let _ = s.set_nodelay(true);
     Ok(s)
 }
-async fn discover(address: String) -> TestOutcome {
-    let s = match stream(&address).await {
+async fn discover(
+    address: String,
+    proxy: Option<ProxyRoute>,
+    credential: Option<ProxyCredential>,
+    gate: &TestGate,
+) -> TestOutcome {
+    let s = match stream(&address, proxy.as_ref(), credential, gate).await {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -111,9 +141,11 @@ async fn pinned(
     address: String,
     expected: Fingerprint,
     login: Option<(String, TargetAuth, Option<AttemptSecret>)>,
+    proxy: Option<ProxyRoute>,
+    credential: Option<ProxyCredential>,
     gate: &TestGate,
 ) -> TestOutcome {
-    let s = match stream(&address).await {
+    let s = match stream(&address, proxy.as_ref(), credential, gate).await {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -130,6 +162,7 @@ async fn pinned_stream(
     let pin = Pin {
         expected,
         rejected: rejected.clone(),
+        remote_forward: None,
     };
     let mut client = match client::connect_stream(config(), s, pin).await {
         Ok(c) => c,
@@ -150,6 +183,12 @@ async fn pinned_stream(
             Err(StartError::PasswordRejected) => TestOutcome::PasswordRejected,
             Err(StartError::PassphraseRequired) => TestOutcome::PassphraseRequired,
             Err(StartError::PassphraseRejected) => TestOutcome::PassphraseRejected,
+            Err(StartError::ProxyCredentialRequired) => {
+                TestOutcome::ProxyFailed(ProxyError::CredentialRequired)
+            }
+            Err(StartError::ProxyCredentialRejected) => {
+                TestOutcome::ProxyFailed(ProxyError::AuthenticationRejected)
+            }
             Err(StartError::Failed(e)) => TestOutcome::AuthFailed(e),
         }
     } else {
@@ -164,10 +203,20 @@ async fn pinned_stream(
 }
 async fn perform(req: Request, gate: &TestGate) -> TestOutcome {
     match req {
-        Request::Discover(a) => discover(a).await,
-        Request::Verify(address, pin) => pinned(address, pin, None, gate).await,
-        Request::Login(t, s) => {
-            pinned(t.address, t.host_key, Some((t.user, t.auth, s)), gate).await
+        Request::Discover(a, proxy, credential) => discover(a, proxy, credential, gate).await,
+        Request::Verify(address, pin, proxy, credential) => {
+            pinned(address, pin, None, proxy, credential, gate).await
+        }
+        Request::Login(t, inputs) => {
+            pinned(
+                t.address,
+                t.host_key,
+                Some((t.user, t.auth, inputs.ssh)),
+                t.proxy,
+                inputs.proxy,
+                gate,
+            )
+            .await
         }
         Request::ProxyLogin(t, s, route) => {
             match connect_proxy(
@@ -303,22 +352,62 @@ fn begin(req: Request) -> io::Result<TestTask> {
     })
 }
 pub fn discover_host(address: &str) -> io::Result<TestTask> {
-    if !crate::profiles::valid_address(address) {
+    discover_host_routed(address, None)
+}
+
+pub fn discover_host_routed(address: &str, proxy: Option<&ProxyRoute>) -> io::Result<TestTask> {
+    discover_host_routed_with_credential(address, proxy, None)
+}
+
+pub fn discover_host_routed_with_credential(
+    address: &str,
+    proxy: Option<&ProxyRoute>,
+    credential: Option<ProxyCredential>,
+) -> io::Result<TestTask> {
+    if !crate::profiles::valid_address(address) || proxy.is_some_and(|p| p.validate().is_err()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "请输入主机:端口或 [IPv6]:端口。",
         ));
     }
-    begin(Request::Discover(address.into()))
+    begin(Request::Discover(
+        address.into(),
+        proxy.cloned(),
+        credential,
+    ))
 }
 pub fn verify_host(address: &str, pin: Fingerprint) -> io::Result<TestTask> {
-    if !crate::profiles::valid_address(address) || !pin.is_sha256() {
+    verify_host_routed(address, pin, None)
+}
+
+pub fn verify_host_routed(
+    address: &str,
+    pin: Fingerprint,
+    proxy: Option<&ProxyRoute>,
+) -> io::Result<TestTask> {
+    verify_host_routed_with_credential(address, pin, proxy, None)
+}
+pub fn verify_host_routed_with_credential(
+    address: &str,
+    pin: Fingerprint,
+    proxy: Option<&ProxyRoute>,
+    credential: Option<ProxyCredential>,
+) -> io::Result<TestTask> {
+    if !crate::profiles::valid_address(address)
+        || !pin.is_sha256()
+        || proxy.is_some_and(|p| p.validate().is_err())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "请输入有效地址及可信 SHA256 主机指纹。",
         ));
     }
-    begin(Request::Verify(address.into(), pin))
+    begin(Request::Verify(
+        address.into(),
+        pin,
+        proxy.cloned(),
+        credential,
+    ))
 }
 fn login_target(profile: &Profile, secret: &Option<TestSecret>) -> io::Result<Target> {
     let target = profile.target()?;
@@ -337,7 +426,24 @@ fn login_target(profile: &Profile, secret: &Option<TestSecret>) -> io::Result<Ta
 
 pub fn test_login(profile: &Profile, secret: Option<TestSecret>) -> io::Result<TestTask> {
     let target = login_target(profile, &secret)?;
-    begin(Request::Login(target, secret.map(TestSecret::into_attempt)))
+    begin(Request::Login(
+        target,
+        AttemptInputs::from_ssh(secret.map(TestSecret::into_attempt)),
+    ))
+}
+pub fn test_login_with_inputs(profile: &Profile, inputs: AttemptInputs) -> io::Result<TestTask> {
+    let target = profile.target()?;
+    if matches!(
+        (&target.auth, &inputs.ssh),
+        (TargetAuth::PrivateKey(_), Some(AttemptSecret::Password(_)))
+            | (TargetAuth::Password, Some(AttemptSecret::KeyPassphrase(_)))
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "认证方式已变化。",
+        ));
+    }
+    begin(Request::Login(target, inputs))
 }
 
 /// Explicit single proxy handshake then the same trusted host pin and
@@ -350,14 +456,13 @@ pub fn test_login_through_proxy(
     credential: Option<ProxyCredential>,
 ) -> io::Result<TestTask> {
     let target = login_target(profile, &secret)?;
-    let (host, port) = target
-        .address
-        .rsplit_once(':')
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "目标地址格式无效。"))?;
-    let port = port
-        .parse::<u16>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "目标端口格式无效。"))?;
-    let destination = ProxyEndpoint::new(host, port)
+    if target.proxy.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "连接已配置代理，不能静默覆盖。",
+        ));
+    }
+    let destination = ProxyEndpoint::from_address(&target.address)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     begin(Request::ProxyLogin(
         target,

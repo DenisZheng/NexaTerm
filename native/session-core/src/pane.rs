@@ -767,6 +767,8 @@ impl PaneSession {
                         | Status::PassphraseRejected
                         | Status::PasswordRequired
                         | Status::PasswordRejected
+                        | Status::ProxyCredentialRequired
+                        | Status::ProxyCredentialRejected
                 )
             ) {
                 return false;
@@ -799,6 +801,12 @@ impl PaneSession {
                 Status::PassphraseRejected => PaneStatus::PassphraseRejected,
                 Status::PasswordRequired => PaneStatus::PasswordRequired,
                 Status::PasswordRejected => PaneStatus::PasswordRejected,
+                Status::ProxyCredentialRequired => PaneStatus::Failed(
+                    "此连接需要代理用户名和密码；当前窗格尚未接入单次代理输入，未直连。".into(),
+                ),
+                Status::ProxyCredentialRejected => {
+                    PaneStatus::Failed("代理认证被拒；未尝试直连。".into())
+                }
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
@@ -843,6 +851,7 @@ mod tests {
             user: "fixture".into(),
             auth: TargetAuth::PrivateKey("never-opened".into()),
             host_key: Fingerprint::Sha256([0; 32]),
+            proxy: None,
         });
         let (input, mut keys) = mpsc::channel(64);
         let (history, _history_rx) = mpsc::channel(1);
@@ -918,6 +927,7 @@ mod tests {
             user: "fixture".into(),
             auth: TargetAuth::PrivateKey("never-opened".into()),
             host_key: Fingerprint::Sha256([0; 32]),
+            proxy: None,
         });
         pane.secret = Some((
             Instant::now(),

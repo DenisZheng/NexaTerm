@@ -18,16 +18,19 @@ use tokio::{
 };
 
 use crate::{
-    AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, RemoteDirectories, Status,
-    Target, TargetAuth, remote_cwd::Observer,
+    AttemptInputs, AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, RemoteDirectories,
+    Status, Target, TargetAuth,
+    proxy::{ProxyAuthMode, ProxyError},
+    remote_cwd::Observer,
 };
 
 pub mod local_forward;
 mod private_key;
 mod test_connection;
 pub use test_connection::{
-    TestOutcome, TestSecret, TestTask, discover_host, test_login, test_login_through_proxy,
-    verify_host,
+    TestOutcome, TestSecret, TestTask, discover_host, discover_host_routed,
+    discover_host_routed_with_credential, test_login, test_login_through_proxy,
+    test_login_with_inputs, verify_host, verify_host_routed, verify_host_routed_with_credential,
 };
 
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -38,6 +41,7 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 struct Pin {
     expected: Fingerprint,
     rejected: Arc<Mutex<Option<Fingerprint>>>,
+    remote_forward: Option<local_forward::remote::RemoteDispatch>,
 }
 
 impl client::Handler for Pin {
@@ -55,6 +59,24 @@ impl client::Handler for Pin {
             Ok(false)
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        // russh 0.61.1 emits channel-open-confirmation before invoking this
+        // callback. Invalid/unregistered channels must therefore be closed
+        // here synchronously, before any local TCP connection can occur.
+        match &self.remote_forward {
+            Some(dispatch) => dispatch.offer(channel, connected_address, connected_port, session),
+            None => session.close(channel.id()),
+        }
+    }
 }
 
 type SshChannel = Channel<client::Msg>;
@@ -66,6 +88,8 @@ enum StartError {
     PassphraseRejected,
     PasswordRequired,
     PasswordRejected,
+    ProxyCredentialRequired,
+    ProxyCredentialRejected,
     Failed(String),
 }
 
@@ -215,11 +239,63 @@ fn password_result(result: AuthResult) -> std::result::Result<(), StartError> {
     }
 }
 
+fn proxy_start_error(mode: ProxyAuthMode, error: ProxyError) -> StartError {
+    match error {
+        ProxyError::CredentialRequired => StartError::ProxyCredentialRequired,
+        ProxyError::AuthenticationRejected
+        | ProxyError::MethodRejected
+        | ProxyError::HttpRejected(407)
+            if mode == ProxyAuthMode::UserPassword =>
+        {
+            StartError::ProxyCredentialRejected
+        }
+        e => StartError::Failed(format!("代理连接失败：{e}；未尝试直连。")),
+    }
+}
+
+/// Validate method/credential presence without touching sockets, file paths,
+/// credentials from another owner, or a local forwarding listener.
+fn validate_attempt_inputs(
+    target: &Target,
+    inputs: &AttemptInputs,
+) -> std::result::Result<(), StartError> {
+    if matches!(
+        (&target.auth, &inputs.ssh),
+        (TargetAuth::Password, Some(AttemptSecret::KeyPassphrase(_)))
+            | (TargetAuth::PrivateKey(_), Some(AttemptSecret::Password(_)))
+    ) {
+        return Err("SSH 认证方式已变化。".into());
+    }
+    if let Some(route) = &target.proxy {
+        route
+            .validate_credential(inputs.proxy.as_ref())
+            .map_err(|e| proxy_start_error(route.auth_mode, e))?;
+    } else if inputs.proxy.is_some() {
+        return Err("直连不接受代理凭据；未发起连接。".into());
+    }
+    Ok(())
+}
+
 // Authenticated transport without any PTY, shell, SFTP or exec channels.
 async fn connect_authenticated(
     target: Target,
-    secret: Option<AttemptSecret>,
+    inputs: AttemptInputs,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<SshClient, StartError> {
+    connect_authenticated_with_remote(target, inputs, None, cancel).await
+}
+
+async fn connect_authenticated_with_remote(
+    target: Target,
+    inputs: AttemptInputs,
+    remote_forward: Option<local_forward::remote::RemoteDispatch>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<SshClient, StartError> {
+    validate_attempt_inputs(&target, &inputs)?;
+    if cancel.is_cancelled() {
+        return Err("连接已取消。".into());
+    }
+    let AttemptInputs { proxy, ssh } = inputs;
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         nodelay: true,
@@ -229,16 +305,25 @@ async fn connect_authenticated(
     let pin = Pin {
         expected: target.host_key,
         rejected: rejected.clone(),
+        remote_forward,
     };
-    let mut connection = client::connect(Arc::new(config), target.address.as_str(), pin)
-        .await
-        .map_err(|_| match rejected.lock().unwrap().as_ref() {
-            Some(actual) => format!("主机指纹不匹配，已拒绝登录。服务器返回：{actual}"),
-            None => "SSH 握手失败，请核对地址、端口和服务器算法。".into(),
-        })?;
+    let config = Arc::new(config);
+    let result = if let Some(route) = target.proxy.as_ref() {
+        let stream = route
+            .stream(&target.address, proxy, cancel)
+            .await
+            .map_err(|e| proxy_start_error(route.auth_mode, e))?;
+        client::connect_stream(config, stream, pin).await
+    } else {
+        client::connect(config, target.address.as_str(), pin).await
+    };
+    let mut connection = result.map_err(|_| match rejected.lock().unwrap().as_ref() {
+        Some(actual) => format!("主机指纹不匹配，已拒绝登录。服务器返回：{actual}"),
+        None => "SSH 握手失败，请核对地址、端口和服务器算法。".into(),
+    })?;
 
     // 每次握手的可信指纹核验均先于读取私钥或消费密码。
-    if let Err(error) = authenticate(&mut connection, target.user, target.auth, secret).await {
+    if let Err(error) = authenticate(&mut connection, target.user, target.auth, ssh).await {
         let _ = timeout(
             CLOSE_LIMIT,
             connection.disconnect(Disconnect::ByApplication, "", ""),
@@ -252,11 +337,12 @@ async fn connect_authenticated(
 
 async fn connect(
     target: Target,
-    secret: Option<AttemptSecret>,
+    credentials: AttemptInputs,
     sizes: &mut watch::Receiver<Viewport>,
     cwd_observer: &mut Observer,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
-    let connection = connect_authenticated(target, secret).await?;
+    let connection = connect_authenticated(target, credentials, cancel).await?;
     let mut channel = connection
         .channel_open_session()
         .await
@@ -310,7 +396,7 @@ pub(super) struct Inputs {
 }
 
 pub(super) async fn run(
-    attempt: (Target, Option<AttemptSecret>),
+    attempt: (Target, AttemptInputs),
     inputs: Inputs,
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -318,12 +404,16 @@ pub(super) async fn run(
     notices: &watch::Sender<Option<PasteError>>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
-    let (target, secret) = attempt;
+    let (target, credentials) = attempt;
     let mut cwd_observer = Observer::default();
+    let cancel = tokio_util::sync::CancellationToken::new();
     let started = tokio::select! {
         biased;
-        _ = &mut cancelled => return Status::Closed(None),
-        result = timeout(START_LIMIT, connect(target, secret, &mut sizes, &mut cwd_observer)) => result,
+        _ = &mut cancelled => {
+            cancel.cancel();
+            return Status::Closed(None);
+        },
+        result = timeout(START_LIMIT, connect(target, credentials, &mut sizes, &mut cwd_observer, &cancel)) => result,
     };
     let (connection, mut channel, mut terminal) = match started {
         Ok(Ok(open)) => open,
@@ -331,6 +421,8 @@ pub(super) async fn run(
         Ok(Err(StartError::PassphraseRejected)) => return Status::PassphraseRejected,
         Ok(Err(StartError::PasswordRequired)) => return Status::PasswordRequired,
         Ok(Err(StartError::PasswordRejected)) => return Status::PasswordRejected,
+        Ok(Err(StartError::ProxyCredentialRequired)) => return Status::ProxyCredentialRequired,
+        Ok(Err(StartError::ProxyCredentialRejected)) => return Status::ProxyCredentialRejected,
         Ok(Err(StartError::Failed(error))) => return Status::Failed(error),
         Err(_) => return Status::Failed("连接、认证或 PTY 请求超时。".into()),
     };

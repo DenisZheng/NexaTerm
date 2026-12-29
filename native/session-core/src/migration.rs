@@ -156,6 +156,7 @@ impl LegacyConnection {
             auth: ProfileAuth::PrivateKey,
             identity: Some(self.identity),
             host_key: self.key.fingerprint,
+            proxy: None,
             initial_dir: None,
         };
         entry.validate().ok()?;

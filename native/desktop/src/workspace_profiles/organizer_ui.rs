@@ -639,8 +639,10 @@ impl Workspace {
             .p_1()
             .child(self.drag_label(projection, profile, cx))
             .child(div().text_xs().truncate().child(format!(
-                "{}@{}",
-                profile.profile.user, profile.profile.address
+                "{}@{}{}",
+                profile.profile.user,
+                profile.profile.address,
+                super::profile_route_suffix(&profile.profile)
             )))
             .when(profile.profile.auth == ProfileAuth::Password, |row| {
                 row.child(div().text_xs().child("单次密码"))

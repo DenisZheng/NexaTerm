@@ -1,4 +1,7 @@
 //! Loopback-only real SSH direct-tcpip and TCP fixtures. No shell is available.
+#[path = "fixtures/auth_proxy.rs"]
+mod auth_proxy;
+use auth_proxy::{AuthProxyReply, authenticated_proxy_fixture, synthetic_proxy_credential};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
@@ -213,6 +216,7 @@ impl Fixture {
                 auth: ProfileAuth::Password,
                 identity: None,
                 host_key: pin.to_string(),
+                proxy: None,
                 initial_dir: None,
             })
             .unwrap();
@@ -982,4 +986,120 @@ async fn dynamic_wrong_pin_never_accepts_proxy_clients_or_credentials() {
     assert_eq!(fixture.counts.direct.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.counts.session.load(Ordering::SeqCst), 0);
     assert!(TcpStream::connect(spec.listen).await.is_err());
+}
+
+#[tokio::test]
+async fn authenticated_proxy_forwarding_validates_before_bind_and_routes_actual_bytes() {
+    use session_core::{
+        AttemptInputs,
+        proxy::{ProxyAuthMode, ProxyKind, ProxyRoute},
+    };
+    for dynamic in [false, true] {
+        let fixture = Fixture::new(false).await;
+        let (mut store, row) = fixture.profile(fixture.pin);
+        // A held listener would fail binding if missing credentials were
+        // checked after local network admission. No proxy/SSH connection either.
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = row.profile.clone();
+        profile.proxy = Some(Box::new(ProxyRoute {
+            kind: ProxyKind::HttpConnect,
+            address: proxy_listener.local_addr().unwrap().to_string(),
+            auth_mode: ProxyAuthMode::UserPassword,
+        }));
+        store.save(&row, profile).unwrap();
+        let row = store.get_by_id(&row.id).unwrap().clone();
+        let mut spec = fixture.spec().await;
+        spec.listen = held.local_addr().unwrap();
+        let task = if dynamic {
+            LocalForward::start_dynamic(
+                &store,
+                &row,
+                DynamicForwardSpec {
+                    listen: spec.listen,
+                },
+                None,
+            )
+            .unwrap()
+        } else {
+            LocalForward::start(&store, &row, spec.clone(), None).unwrap()
+        };
+        assert_eq!(
+            wait_state(&task, LocalForwardState::terminal).await,
+            LocalForwardState::ProxyCredentialRequired
+        );
+        assert!(
+            timeout(Duration::from_millis(100), proxy_listener.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.counts.auth.load(Ordering::SeqCst), 0);
+        drop(task);
+        drop(held);
+        drop(proxy_listener);
+
+        let (route, worker) = authenticated_proxy_fixture(
+            &fixture.ssh.to_string(),
+            if dynamic {
+                ProxyKind::Socks5
+            } else {
+                ProxyKind::HttpConnect
+            },
+            AuthProxyReply::Accept,
+        )
+        .await;
+        let mut profile = row.profile.clone();
+        profile.proxy = Some(Box::new(route));
+        store.save(&row, profile).unwrap();
+        let row = store.get_by_id(&row.id).unwrap().clone();
+        let spec = fixture.spec().await;
+        let inputs = AttemptInputs::new()
+            .with_proxy(synthetic_proxy_credential())
+            .with_password(SshPassword::new(PASSWORD.into()).unwrap());
+        let task = if dynamic {
+            LocalForward::start_dynamic_with_inputs(
+                &store,
+                &row,
+                DynamicForwardSpec {
+                    listen: spec.listen,
+                },
+                inputs,
+            )
+            .unwrap()
+        } else {
+            LocalForward::start_with_inputs(&store, &row, spec.clone(), inputs).unwrap()
+        };
+        wait_state(&task, |s| matches!(s, LocalForwardState::Running { .. })).await;
+        let mut client = TcpStream::connect(spec.listen).await.unwrap();
+        if dynamic {
+            socks_ready(&mut client).await;
+            client
+                .write_all(&socks_ipv4(fixture.remote.port()))
+                .await
+                .unwrap();
+            socks_reply(&mut client, 0).await;
+        }
+        let mut banner = [0; 14];
+        timeout(WAIT, client.read_exact(&mut banner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&banner, b"fixture\0banner");
+        client.write_all(b"auth-proxy\0data").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut output = Vec::new();
+        timeout(WAIT, client.read_to_end(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&output, b"auth-proxy\0data\0EOF");
+        assert_eq!(fixture.counts.auth.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.counts.session.load(Ordering::SeqCst), 0);
+        task.stop();
+        assert_eq!(
+            wait_state(&task, LocalForwardState::terminal).await,
+            LocalForwardState::Stopped
+        );
+        timeout(WAIT, worker).await.unwrap().unwrap();
+    }
 }

@@ -329,6 +329,7 @@ mod tests {
                     auth: ProfileAuth::Password,
                     identity: None,
                     host_key: Fingerprint::Sha256([1; 32]).to_string(),
+                    proxy: None,
                     initial_dir: None,
                 },
                 Some(&path),

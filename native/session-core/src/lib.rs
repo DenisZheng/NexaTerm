@@ -18,10 +18,12 @@ pub mod wsl;
 
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
+pub use profiles::command_library;
 pub use transport::local_forward;
 pub use transport::{
-    TestOutcome, TestSecret, TestTask, discover_host, test_login, test_login_through_proxy,
-    verify_host,
+    TestOutcome, TestSecret, TestTask, discover_host, discover_host_routed,
+    discover_host_routed_with_credential, test_login, test_login_through_proxy,
+    test_login_with_inputs, verify_host, verify_host_routed, verify_host_routed_with_credential,
 };
 
 use std::{
@@ -64,6 +66,36 @@ pub(crate) enum AttemptSecret {
     Password(SshPassword),
 }
 
+/// Move-only, per-attempt credentials. Proxy and SSH secrets are distinct:
+/// neither is stored in the Clone-able Target. Existing SSH-only callers
+/// use from_ssh; new reviewed callers explicitly supply both as needed.
+#[derive(Default)]
+pub struct AttemptInputs {
+    pub(crate) proxy: Option<proxy::ProxyCredential>,
+    pub(crate) ssh: Option<AttemptSecret>,
+}
+
+impl AttemptInputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_proxy(mut self, credential: proxy::ProxyCredential) -> Self {
+        self.proxy = Some(credential);
+        self
+    }
+    pub fn with_password(mut self, secret: SshPassword) -> Self {
+        self.ssh = Some(AttemptSecret::Password(secret));
+        self
+    }
+    pub fn with_passphrase(mut self, secret: KeyPassphrase) -> Self {
+        self.ssh = Some(AttemptSecret::KeyPassphrase(secret));
+        self
+    }
+    pub(crate) fn from_ssh(ssh: Option<AttemptSecret>) -> Self {
+        Self { proxy: None, ssh }
+    }
+}
+
 #[derive(Clone)]
 pub enum TargetAuth {
     PrivateKey(PathBuf),
@@ -76,6 +108,7 @@ pub struct Target {
     pub user: String,
     pub auth: TargetAuth,
     pub host_key: Fingerprint,
+    pub proxy: Option<proxy::ProxyRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +119,8 @@ pub enum Status {
     PassphraseRejected,
     PasswordRequired,
     PasswordRejected,
+    ProxyCredentialRequired,
+    ProxyCredentialRejected,
     Closed(Option<u32>),
     Failed(String),
 }
@@ -193,6 +228,23 @@ impl Connection {
         secret: Option<AttemptSecret>,
         batch: Option<batch_launch::BatchLaunch>,
     ) -> std::io::Result<Self> {
+        Self::start_with_inputs_and_batch(target, viewport, AttemptInputs::from_ssh(secret), batch)
+    }
+
+    pub fn start_with_inputs(
+        target: Target,
+        viewport: Viewport,
+        inputs: AttemptInputs,
+    ) -> std::io::Result<Self> {
+        Self::start_with_inputs_and_batch(target, viewport, inputs, None)
+    }
+
+    pub(crate) fn start_with_inputs_and_batch(
+        target: Target,
+        viewport: Viewport,
+        inputs: AttemptInputs,
+        batch: Option<batch_launch::BatchLaunch>,
+    ) -> std::io::Result<Self> {
         let guard = match batch.as_ref() {
             Some(launch) => Some(launch.start_worker().ok_or_else(|| {
                 std::io::Error::new(
@@ -221,7 +273,7 @@ impl Connection {
             .name("nexaterm-ssh".into())
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
-                    (target, secret),
+                    (target, inputs),
                     transport::Inputs {
                         keys,
                         requests,
