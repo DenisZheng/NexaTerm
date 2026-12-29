@@ -1,9 +1,11 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
+pub mod ai_http;
 pub mod ai_protocol;
 pub mod batch_launch;
 pub mod docker_inventory;
 mod local;
 pub mod migration;
+pub mod mobaxterm_import;
 pub mod multi_exec;
 pub mod network_diagnostic;
 mod pane;
@@ -16,6 +18,9 @@ pub mod remote_monitor;
 pub mod scheduled_inventory;
 pub mod serial;
 pub mod sftp;
+pub mod telnet_protocol;
+#[cfg(test)]
+mod tls_fixture;
 mod transport;
 pub mod vault;
 pub mod vault_worker;

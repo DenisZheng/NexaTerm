@@ -18,3 +18,8 @@
 - Native master-password vault core (standalone, not wired to UI or SSH): direct reuse of the already locked RustCrypto aes-gcm 0.11.1 and argon2 0.6.0; explicit zeroize features, no new crate versions. Both are MIT OR Apache-2.0; actual crate license texts included.
 
 - Native AI endpoint normalization: directly reuses URL 2.5.9 already in Cargo.lock through GPUI; no new version. The actual MIT and Apache-2.0 license texts are included.
+
+- MobaXterm preview: reuse existing Cargo.lock encoding_rs 0.8.44; the upstream copyright and Apache/MIT/WHATWG license texts are included. No new crate version.
+
+- Native AI transport: directly reuses the locked hyper 1.13.1, hyper-util 0.1.22, http-body-util 0.1.5, hyper-rustls 0.27.10 and rustls 0.23.49, with ring, native root trust and HTTP/1. The actual crate licenses, including existing tokio-rustls 0.26.6 and rustls-native-certs 0.8.5 (the latter is Apache-2.0 OR MIT OR ISC at your option), are preserved; no new versions or system proxy dependency.
+- TLS regression fixture identities are generated in test memory using pinned dev-only rcgen 0.13.2 (MIT OR Apache-2.0) and yasna 0.5.2 (MIT OR Apache-2.0). Registry archive checksums matched Cargo.lock. rcgen LICENSE copied from the checked archive; yasna archive lacks standalone notices, copied exact published commit `b7e65f9a4c317494cce2d18ea02b3d6eaaea7985` LICENSE-APACHE blob `16fe87b06e802f094b3fbb0894b137bca2b16ef1` and LICENSE-MIT blob `eaa67b3cb827ab4ece77b37e2de875657fc3cdee`. Notices normalized only for trailing whitespace and line endings. No production trust override or stored key.

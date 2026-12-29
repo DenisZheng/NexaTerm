@@ -53,6 +53,15 @@ fn row_is_current(store: &CommandLibrary, row: &SavedSnippet) -> bool {
     store.get(row.id()) == Some(row)
 }
 
+// GPUI's platform clipboard write API returns no OS write receipt.
+fn operation_notice(copy_requested: bool, completed: bool) -> &'static str {
+    match (copy_requested, completed) {
+        (_, false) => "操作未完成；请重新读取后再审核。",
+        (true, true) => "已请求复制；请先核对粘贴内容，未更新时重新确认复制。不执行命令。",
+        (false, true) => "操作成功。",
+    }
+}
+
 struct Editor {
     expected: Option<SavedSnippet>,
     conflict: bool,
@@ -577,11 +586,10 @@ impl LibraryView {
         if result.is_ok() && matches!(expected, Confirm::Group(_) | Confirm::Rename(_, _)) {
             self.filter = None;
         }
-        self.notice = Some(if result.is_ok() {
-            "操作成功。复制仅写入剪贴板，不执行。"
-        } else {
-            "操作未完成；请重新读取后再审核。"
-        });
+        self.notice = Some(operation_notice(
+            matches!(expected, Confirm::Copy(_)),
+            result.is_ok(),
+        ));
         cx.notify();
     }
 }
@@ -711,6 +719,22 @@ impl Render for LibraryView {
 #[cfg(test)]
 mod tests {
     use super::{CommandLibrary, SnippetInput, row_is_current};
+    #[test]
+    fn clipboard_dispatch_is_not_a_confirmed_system_write() {
+        assert_eq!(
+            super::operation_notice(true, true),
+            "已请求复制；请先核对粘贴内容，未更新时重新确认复制。不执行命令。"
+        );
+        assert_ne!(
+            super::operation_notice(true, true),
+            super::operation_notice(false, true)
+        );
+        assert_eq!(
+            super::operation_notice(true, false),
+            super::operation_notice(false, false)
+        );
+    }
+
     #[test]
     fn unchanged_widget_text_preserves_exact_original() {
         let original = ("  foo\n".to_owned(), "  foo\r\n".to_owned());
