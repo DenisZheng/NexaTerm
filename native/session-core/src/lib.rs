@@ -25,11 +25,13 @@ pub mod wsl;
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
 pub use profiles::command_library;
+pub use profiles::terminal_display;
 pub use transport::local_forward;
 pub use transport::{
-    TestOutcome, TestSecret, TestTask, discover_host, discover_host_routed,
+    TestOutcome, TestSecret, TestTask, VaultPasswordOutcome, discover_host, discover_host_routed,
     discover_host_routed_with_credential, test_login, test_login_through_proxy,
-    test_login_with_inputs, verify_host, verify_host_routed, verify_host_routed_with_credential,
+    test_login_with_inputs, test_saved_vault_password, verify_host, verify_host_routed,
+    verify_host_routed_with_credential,
 };
 
 use std::{

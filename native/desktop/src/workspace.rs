@@ -35,6 +35,8 @@ mod network_diagnostic_ui;
 mod scheduled_inventory_ui;
 mod serial_terminal;
 mod snapshots;
+mod terminal_display_ui;
+mod vault_ui;
 #[cfg(windows)]
 mod windows_subsystem;
 
@@ -50,6 +52,8 @@ pub(crate) struct Workspace {
     network_diagnostic: network_diagnostic_ui::DiagnosticUi,
     docker_inventory: docker_inventory_ui::DockerUi,
     scheduled_inventory: scheduled_inventory_ui::ScheduledUi,
+    vault_ui: vault_ui::VaultUi,
+    display_settings: terminal_display_ui::DisplayUi,
     restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
     multi_exec: Option<multi_exec::Draft>,
@@ -478,6 +482,8 @@ impl Workspace {
             network_diagnostic: Default::default(),
             docker_inventory: Default::default(),
             scheduled_inventory: Default::default(),
+            vault_ui: Default::default(),
+            display_settings: Default::default(),
             restore_lane: Default::default(),
             quick_search: None,
             multi_exec: None,
@@ -528,6 +534,7 @@ impl Workspace {
             if !window.is_window_active() {
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
+                this.retire_vault_window(window, cx);
                 this.cancel_pending_jump_reviews(cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);
@@ -564,6 +571,7 @@ impl Workspace {
                         this.poll_scheduled_inventory(window, cx);
                         this.poll_forwarding(cx);
                         this.poll_command_library(window, cx);
+                        this.poll_vault(window, cx);
                     })
                     .is_err()
                 {
@@ -576,7 +584,12 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
-                    if !this.guard_command_library_close(cx) {
+                    if !this.guard_vault_close(window, cx) {
+                        return false;
+                    }
+                    if !this.guard_display_settings_close(cx)
+                        || !this.guard_command_library_close(cx)
+                    {
                         return false;
                     }
                     for pane in this.panes() {
@@ -706,7 +719,9 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.scheduled_inventory.panel_open()
+        !self.display_settings.panel_open()
+            && !self.vault_ui.panel_open()
+            && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.command_panel.is_none()
@@ -1420,7 +1435,9 @@ impl Workspace {
     }
 
     pub(crate) fn allows_open_connection(&self) -> bool {
-        self.closing.is_none()
+        !self.display_settings.panel_open()
+            && !self.vault_ui.panel_open()
+            && self.closing.is_none()
             && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
@@ -1431,7 +1448,9 @@ impl Workspace {
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
-        self.show_files
+        !self.display_settings.panel_open()
+            && !self.vault_ui.panel_open()
+            && self.show_files
             && self.closing.is_none()
             && self.grow.is_none()
             && self.moving.is_none()
@@ -1571,27 +1590,44 @@ impl Render for Workspace {
         if !self.profiles_visible() || !self.profiles.selection_idle() {
             self.profiles.invalidate_active_organizer_drag();
         }
+        let vault_available = self.can_open_vault(window, cx);
+        let vault_open = self.vault_ui.panel_open();
+        let display_available = self.can_open_display_settings(window, cx);
+        let display_open = self.display_settings.panel_open();
         let quick_search_available = self.can_open_global_search(window, cx);
         let multi_exec_available = self.can_open_multi_exec(window, cx);
-        let snapshot_available = !self.scheduled_inventory.panel_open()
+        let snapshot_available = !display_open
+            && !vault_open
+            && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.can_open_snapshots(window, cx);
-        let monitor_available = !self.scheduled_inventory.panel_open()
+        let monitor_available = !display_open
+            && !vault_open
+            && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.can_open_monitor(window, cx);
-        let diagnostic_available = !self.scheduled_inventory.panel_open()
+        let diagnostic_available = !display_open
+            && !vault_open
+            && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && self.can_open_network_diagnostic(window, cx);
-        let docker_available =
-            !self.scheduled_inventory.panel_open() && self.can_open_docker_inventory(window, cx);
-        let scheduled_available = self.can_open_scheduled_inventory(window, cx);
-        let forward_available = !self.scheduled_inventory.panel_open()
+        let docker_available = !display_open
+            && !vault_open
+            && !self.scheduled_inventory.panel_open()
+            && self.can_open_docker_inventory(window, cx);
+        let scheduled_available =
+            !display_open && !vault_open && self.can_open_scheduled_inventory(window, cx);
+        let forward_available = !display_open
+            && !vault_open
+            && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.can_open_forwarding(window, cx);
-        let command_library_available = !self.scheduled_inventory.panel_open()
+        let command_library_available = !display_open
+            && !vault_open
+            && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
             && !self.network_diagnostic.panel_open()
             && self.can_open_command_library(window, cx);
@@ -1618,10 +1654,15 @@ impl Render for Workspace {
                             .label("会话")
                             .small()
                             .ghost()
+                            .disabled(vault_open || display_open)
                             .selected(
                                 !self.show_files && !self.wsl_selecting() && self.serial.is_none(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.vault_ui.panel_open() || this.display_settings.panel_open()
+                                {
+                                    return;
+                                }
                                 let had_grow = this.grow.take().is_some();
                                 if this.moving.take().is_some() || had_grow {
                                     cx.notify();
@@ -1645,9 +1686,13 @@ impl Render for Workspace {
                             .label("远程文件")
                             .small()
                             .ghost()
-                            .disabled(!has_remote_files)
+                            .disabled(vault_open || display_open || !has_remote_files)
                             .selected(self.show_files)
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if this.vault_ui.panel_open() || this.display_settings.panel_open()
+                                {
+                                    return;
+                                }
                                 let had_grow = this.grow.take().is_some();
                                 if this.moving.take().is_some() || had_grow {
                                     cx.notify();
@@ -1694,7 +1739,9 @@ impl Render for Workspace {
                             .label("工作区快照")
                             .disabled(!snapshot_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.scheduled_inventory.panel_open()
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                    && !this.scheduled_inventory.panel_open()
                                     && !this.docker_inventory.panel_open()
                                     && !this.network_diagnostic.panel_open()
                                 {
@@ -1709,7 +1756,9 @@ impl Render for Workspace {
                             .label("主机监控")
                             .disabled(!monitor_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.scheduled_inventory.panel_open()
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                    && !this.scheduled_inventory.panel_open()
                                     && !this.docker_inventory.panel_open()
                                     && !this.network_diagnostic.panel_open()
                                 {
@@ -1724,7 +1773,9 @@ impl Render for Workspace {
                             .label("网络诊断")
                             .disabled(!diagnostic_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.scheduled_inventory.panel_open()
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                    && !this.scheduled_inventory.panel_open()
                                     && !this.docker_inventory.panel_open()
                                 {
                                     this.open_network_diagnostic(window, cx);
@@ -1747,7 +1798,10 @@ impl Render for Workspace {
                             )
                             .disabled(!docker_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.scheduled_inventory.panel_open() {
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                    && !this.scheduled_inventory.panel_open()
+                                {
                                     this.open_docker_inventory(window, cx);
                                 }
                             })),
@@ -1768,7 +1822,11 @@ impl Render for Workspace {
                             )
                             .disabled(!scheduled_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_scheduled_inventory(window, cx)
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                {
+                                    this.open_scheduled_inventory(window, cx)
+                                }
                             })),
                     )
                     .child(
@@ -1778,7 +1836,9 @@ impl Render for Workspace {
                             .label(format!("隧道 ({})", self.forwarding.active_count()))
                             .disabled(!forward_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.scheduled_inventory.panel_open()
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                    && !this.scheduled_inventory.panel_open()
                                     && !this.docker_inventory.panel_open()
                                     && !this.network_diagnostic.panel_open()
                                 {
@@ -1793,13 +1853,37 @@ impl Render for Workspace {
                             .label("命令库")
                             .disabled(!command_library_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.scheduled_inventory.panel_open()
+                                if !this.display_settings.panel_open()
+                                    && !this.vault_ui.panel_open()
+                                    && !this.scheduled_inventory.panel_open()
                                     && !this.docker_inventory.panel_open()
                                     && !this.network_diagnostic.panel_open()
                                 {
                                     this.open_command_library(window, cx);
                                 }
                             })),
+                    )
+                    .child(
+                        Button::new("workspace-display-settings")
+                            .small()
+                            .ghost()
+                            .label("终端显示")
+                            .disabled(!display_available)
+                            .selected(display_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_display_settings(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("workspace-vault")
+                            .small()
+                            .ghost()
+                            .label("凭据库")
+                            .disabled(!vault_available)
+                            .selected(vault_open)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_vault(window, cx)),
+                            ),
                     )
                     .children(self.snapshot_recording_button(cx))
                     .children(self.wsl_button(cx))
@@ -1811,7 +1895,11 @@ impl Render for Workspace {
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
             .children(self.render_group_connect_run(cx))
-            .child(if let Some(panel) = self.render_scheduled_inventory(cx) {
+            .child(if let Some(panel) = self.render_vault_panel(cx) {
+                panel
+            } else if let Some(panel) = self.render_display_settings(cx) {
+                panel
+            } else if let Some(panel) = self.render_scheduled_inventory(cx) {
                 panel
             } else if let Some(panel) = self.render_docker_inventory(cx) {
                 panel

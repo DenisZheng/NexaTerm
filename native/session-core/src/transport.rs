@@ -28,11 +28,13 @@ mod jump;
 pub mod local_forward;
 mod private_key;
 mod test_connection;
+mod vault_password;
 pub use test_connection::{
     TestOutcome, TestSecret, TestTask, discover_host, discover_host_routed,
     discover_host_routed_with_credential, test_login, test_login_through_proxy,
     test_login_with_inputs, verify_host, verify_host_routed, verify_host_routed_with_credential,
 };
+pub use vault_password::{VaultPasswordOutcome, test_saved_vault_password};
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);

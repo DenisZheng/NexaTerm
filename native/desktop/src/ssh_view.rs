@@ -35,10 +35,12 @@ mod ssh_pointer;
 
 use crate::ime_state::{ImeState, ImeTicket};
 use crate::ssh_selection::Selection;
-use crate::{CELL_WIDTH, LINE_HEIGHT, TERMINAL_LINE, TEXT, render_rows, terminal_surface};
+use crate::{TERMINAL_LINE, render_rows, terminal_foreground, terminal_surface};
 #[cfg(windows)]
 use crate::{
+    cell_width,
     ime_state::{Preedit, committed_bytes},
+    line_height,
     ssh_ime::{TerminalInput, caret_bounds},
 };
 
@@ -1016,7 +1018,7 @@ impl Render for SshView {
         };
         let control_style = ButtonCustomVariant::new(cx)
             .color(rgb(TERMINAL_LINE).into())
-            .foreground(rgb(TEXT).into())
+            .foreground(rgb(terminal_foreground()).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
         let action = if self.session.pending_saved_jump() {
@@ -1161,7 +1163,9 @@ impl Render for SshView {
                     .items_center()
                     .gap(px(8.0))
                     .flex_none()
-                    .h(px(LINE_HEIGHT))
+                    .h(px(24.0))
+                    .text_size(px(16.0))
+                    .line_height(px(24.0))
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -1196,9 +1200,9 @@ impl Render for SshView {
                         let overlay = preedit.map(|(cursor, text)| {
                             div()
                                 .absolute()
-                                .left(px(cursor.col as f32 * CELL_WIDTH))
-                                .top(px(cursor.row as f32 * LINE_HEIGHT))
-                                .h(px(LINE_HEIGHT))
+                                .left(px(cursor.col as f32 * cell_width()))
+                                .top(px(cursor.row as f32 * line_height()))
+                                .h(px(line_height()))
                                 .bg(rgb(TERMINAL_LINE))
                                 .underline()
                                 .child(text)
@@ -1288,8 +1292,14 @@ impl Render for SshView {
 }
 
 fn grid_size(size: Size<Pixels>) -> Option<Viewport> {
-    let columns = (f32::from(size.width) / CELL_WIDTH) as u16;
-    let rows = (f32::from(size.height) / LINE_HEIGHT) as u16;
+    grid_size_for(size, terminal_runtime::display::process_display().metrics())
+}
+fn grid_size_for(
+    size: Size<Pixels>,
+    metrics: terminal_runtime::display::Metrics,
+) -> Option<Viewport> {
+    let columns = (f32::from(size.width) / f32::from(metrics.width)) as u16;
+    let rows = (f32::from(size.height) / f32::from(metrics.height)) as u16;
     (columns >= 2 && rows >= 2).then(|| Viewport::new(columns, rows))
 }
 
@@ -1397,6 +1407,17 @@ mod tests {
         assert_eq!(cells(506.0, 0.0), None);
     }
 
+    #[test]
+    fn display_scale_controls_both_grid_dimensions() {
+        use gpui_kit::{px, size};
+        use terminal_runtime::display::{CursorMode, DisplayConfig, Scheme};
+        let metrics = DisplayConfig::new(12, CursorMode::Bar, Scheme::NexaTerm)
+            .unwrap()
+            .metrics();
+        let v = super::grid_size_for(size(px(310.), px(251.)), metrics).unwrap();
+        assert_eq!((v.columns(), v.rows()), (44, 13));
+        assert!(super::grid_size_for(size(px(13.), px(100.)), metrics).is_none());
+    }
     #[test]
     fn explicit_launch_requires_valid_address_and_pin() {
         let parse = |args: &[&str]| super::parse(args.iter().copied().map(OsString::from));

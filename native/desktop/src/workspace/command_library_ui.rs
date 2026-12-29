@@ -95,6 +95,9 @@ pub(super) struct LibraryView {
 
 impl Workspace {
     pub(super) fn can_open_command_library(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.vault_ui.panel_open() || self.display_settings.panel_open() {
+            return false;
+        }
         if let Some(panel) = &self.command_panel {
             // Recover the existing local draft even if an unrelated terminal
             // has changed state while its modal was dismissed. No new session

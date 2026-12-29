@@ -22,60 +22,103 @@ use std::process::ExitCode;
 
 // 与 src/styles/tokens.css 的 --mx-terminal、--mx-terminal-text 对齐。
 const APP_ID: &str = "com.nexaterm.native.preview";
-const SURFACE: u32 = 0x111827;
-const TEXT: u32 = 0xf8fafc;
 const TERMINAL_LINE: u32 = 0x263241;
-const CELL_WIDTH: f32 = 9.0;
-const LINE_HEIGHT: f32 = 24.0;
 const PADDING: f32 = 24.0;
 
-fn render_run(run: &Run) -> Div {
-    let foreground = run.foreground.map(color).unwrap_or(TEXT);
-    let element = div()
-        .flex_none()
-        .w(px(run.columns as f32 * CELL_WIDTH))
-        .h(px(LINE_HEIGHT))
-        .child(run.text.clone());
-    if run.cursor {
-        element
-            .bg(rgb(foreground))
-            .text_color(rgb(run.background.map(color).unwrap_or(SURFACE)))
-    } else {
-        let element = element.text_color(rgb(foreground));
-        if let Some(background) = run.background {
-            element.bg(rgb(color(background)))
-        } else {
-            element
-        }
-    }
+fn cell_width() -> f32 {
+    f32::from(terminal_runtime::display::process_display().metrics().width)
+}
+fn line_height() -> f32 {
+    f32::from(
+        terminal_runtime::display::process_display()
+            .metrics()
+            .height,
+    )
+}
+fn terminal_foreground() -> u32 {
+    terminal_runtime::display::process_display().foreground()
 }
 
+fn render_run(frame: &Frame, run: &Run) -> Div {
+    use terminal_runtime::display::RenderCursorShape;
+    let foreground = color(run.foreground.unwrap_or(frame.default_foreground));
+    let background = color(run.background.unwrap_or(frame.default_background));
+    let cursor = frame.cursor_color.map(color).unwrap_or(foreground);
+    let element = div()
+        .flex_none()
+        .relative()
+        .w(px(run.columns as f32 * cell_width()))
+        .h(px(line_height()))
+        .child(run.text.clone());
+    if run.cursor && frame.cursor_shape == RenderCursorShape::Block {
+        return element.bg(rgb(cursor)).text_color(rgb(background));
+    }
+    let element = element.text_color(rgb(foreground));
+    let element = if run.background.is_some() {
+        element.bg(rgb(background))
+    } else {
+        element
+    };
+    if !run.cursor {
+        return element;
+    }
+    match frame.cursor_shape {
+        RenderCursorShape::Beam => element.child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(2.))
+                .h_full()
+                .bg(rgb(cursor)),
+        ),
+        RenderCursorShape::Underline => element.child(
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .w_full()
+                .h(px(2.))
+                .bg(rgb(cursor)),
+        ),
+        RenderCursorShape::HollowBlock => element.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .border_1()
+                .border_color(rgb(cursor)),
+        ),
+        RenderCursorShape::Block | RenderCursorShape::Hidden => element,
+    }
+}
 fn color([r, g, b]: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, r, g, b])
 }
 
 fn terminal_surface() -> Div {
+    let display = terminal_runtime::display::process_display();
     div()
         .size_full()
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(SURFACE))
-        .text_color(rgb(TEXT))
+        .bg(rgb(display.background()))
+        .text_color(rgb(display.foreground()))
         .font_family("Consolas")
-        .text_size(px(16.0))
-        .line_height(px(LINE_HEIGHT))
+        .text_size(px(f32::from(display.font_size())))
+        .line_height(px(line_height()))
         .whitespace_nowrap()
         .p(px(PADDING))
 }
-
 fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
-    frame.rows.iter().map(|runs| {
+    frame.rows.iter().map(move |runs| {
         div()
             .flex()
             .flex_none()
-            .h(px(LINE_HEIGHT))
-            .children(runs.iter().map(render_run))
+            .h(px(line_height()))
+            .children(runs.iter().map(|run| render_run(frame, run)))
     })
 }
 
@@ -94,6 +137,14 @@ fn main() -> ExitCode {
         assert!(frame.rows[4][1].cursor);
         return ExitCode::SUCCESS;
     }
+
+    // Set one immutable display geometry before any pane, worker, replay
+    // frame or GPUI input handler exists. Missing/invalid persistence never
+    // gets written here; settings panel reports errors on explicit open.
+    let config = session_core::terminal_display::DisplayStore::open()
+        .and_then(|s| s.settings().runtime())
+        .unwrap_or_default();
+    let _ = terminal_runtime::display::install_process_display(config);
 
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let startup_failed = failed.clone();

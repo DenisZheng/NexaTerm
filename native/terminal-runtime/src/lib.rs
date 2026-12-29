@@ -1,5 +1,7 @@
 //! 每个流独占解析器和网格，只导出有所有权的画面。
 
+pub mod display;
+
 mod history;
 pub use history::HistoryText;
 mod mouse;
@@ -71,6 +73,10 @@ pub struct Run {
 pub struct Frame {
     pub rows: Vec<Vec<Run>>,
     pub cursor_cell: CellPoint,
+    pub cursor_shape: display::RenderCursorShape,
+    pub cursor_color: Option<[u8; 3]>,
+    pub default_foreground: [u8; 3],
+    pub default_background: [u8; 3],
     pub display_offset: usize,
     pub remote_mouse: bool,
     copy_rows: Vec<CopyRow>,
@@ -95,17 +101,26 @@ pub struct Terminal {
     parser: Processor,
     term: Term<TerminalEvents>,
     viewport: Viewport,
+    display: display::DisplayConfig,
     events: TerminalEvents,
     mouse_pressed: Option<CellPoint>,
 }
 
 impl Terminal {
     pub fn new(viewport: Viewport) -> Self {
+        Self::with_display(viewport, display::process_display())
+    }
+    fn with_display(viewport: Viewport, display: display::DisplayConfig) -> Self {
         let events = TerminalEvents::default();
+        let config = Config {
+            default_cursor_style: display.cursor.default_style(),
+            ..Config::default()
+        };
         Self {
             parser: Processor::new(),
-            term: Term::new(Config::default(), &viewport, events.clone()),
+            term: Term::new(config, &viewport, events.clone()),
             viewport,
+            display,
             events,
             mouse_pressed: None,
         }
@@ -147,11 +162,12 @@ impl Terminal {
                 Event::TextAreaSizeRequest(encode) => Some(encode(WindowSize {
                     num_lines: self.viewport.rows,
                     num_cols: self.viewport.columns,
-                    cell_width: 9,
-                    cell_height: 24,
+                    cell_width: self.display.metrics().width,
+                    cell_height: self.display.metrics().height,
                 })),
                 Event::ColorRequest(index, encode) => {
-                    let rgb = self.term.colors()[index].unwrap_or_else(|| palette(index));
+                    let rgb =
+                        self.term.colors()[index].unwrap_or_else(|| self.display.palette(index));
                     Some(encode(rgb))
                 }
                 _ => None,
@@ -173,7 +189,7 @@ impl Terminal {
     }
 
     pub fn frame(&self) -> Frame {
-        frame(&self.term)
+        frame(&self.term, self.display)
     }
 }
 
@@ -185,34 +201,11 @@ pub fn replay<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Frame {
     terminal.frame()
 }
 
-const PALETTE: [u32; 16] = [
-    0x111827, 0xf87171, 0x57d8ae, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe5e7eb, 0x6b7280,
-    0xfca5a5, 0x86efac, 0xfde68a, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
-];
-
-fn palette(index: usize) -> Rgb {
-    let [_, r, g, b] = match index {
-        0..=15 => PALETTE[index].to_be_bytes(),
-        16..=231 => {
-            let i = index - 16;
-            let level = |n| if n == 0 { 0 } else { (55 + 40 * n) as u8 };
-            [0, level(i / 36), level(i / 6 % 6), level(i % 6)]
-        }
-        232..=255 => {
-            let level = (8 + (index - 232) * 10) as u8;
-            [0, level, level, level]
-        }
-        257 => 0x111827_u32.to_be_bytes(),
-        259..=266 => PALETTE[index - 259].to_be_bytes(),
-        _ => 0xf8fafc_u32.to_be_bytes(),
-    };
-    Rgb { r, g, b }
-}
-
 fn resolve_color(
     terminal: &Term<TerminalEvents>,
     color: Color,
     default: NamedColor,
+    display: display::DisplayConfig,
 ) -> Option<[u8; 3]> {
     let index = match color {
         Color::Spec(rgb) => return Some([rgb.r, rgb.g, rgb.b]),
@@ -222,12 +215,12 @@ fn resolve_color(
     let rgb = match terminal.colors()[index] {
         Some(rgb) => rgb,
         None if index == default as usize => return None,
-        None => palette(index),
+        None => display.palette(index),
     };
     Some([rgb.r, rgb.g, rgb.b])
 }
 
-fn frame(terminal: &Term<TerminalEvents>) -> Frame {
+fn frame(terminal: &Term<TerminalEvents>, display: display::DisplayConfig) -> Frame {
     let grid = terminal.grid();
     let cursor = terminal.renderable_content().cursor;
     let display_offset = grid.display_offset();
@@ -253,8 +246,8 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
             } else {
                 (cell.fg, cell.bg)
             };
-            let foreground = resolve_color(terminal, fg, NamedColor::Foreground);
-            let background = resolve_color(terminal, bg, NamedColor::Background);
+            let foreground = resolve_color(terminal, fg, NamedColor::Foreground, display);
+            let background = resolve_color(terminal, bg, NamedColor::Background, display);
             let at_cursor =
                 display_offset == 0 && cursor.shape != CursorShape::Hidden && cursor.point == point;
             let run = match row.last_mut() {
@@ -297,9 +290,24 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
         rows.push(row);
         copy_rows.push(copy);
     }
+    let as_rgb = |rgb: Rgb| [rgb.r, rgb.g, rgb.b];
+    let named = |n: NamedColor| {
+        as_rgb(terminal.colors()[n as usize].unwrap_or_else(|| display.palette(n as usize)))
+    };
+    let cursor_color = terminal.colors()[NamedColor::Cursor as usize]
+        .map(as_rgb)
+        .or_else(|| {
+            display
+                .cursor_color()
+                .map(|_| as_rgb(display.palette(NamedColor::Cursor as usize)))
+        });
     Frame {
         rows,
         copy_rows,
+        cursor_shape: cursor.shape,
+        cursor_color,
+        default_foreground: named(NamedColor::Foreground),
+        default_background: named(NamedColor::Background),
         display_offset,
         remote_mouse: mouse::reporting(*terminal.mode(), display_offset),
         cursor_cell: CellPoint {
@@ -312,6 +320,52 @@ fn frame(terminal: &Term<TerminalEvents>) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_display_profile_drives_palette_reports_geometry_and_actual_cursor_shape() {
+        use display::{CursorMode, DisplayConfig, RenderCursorShape, Scheme};
+        let config = DisplayConfig::new(12, CursorMode::Bar, Scheme::NexaTerm).unwrap();
+        let mut terminal = Terminal::with_display(Viewport::new(20, 5), config);
+        let frame = terminal.frame();
+        assert_eq!(frame.cursor_shape, RenderCursorShape::Beam);
+        assert_eq!(frame.default_foreground, [0xd1, 0xd5, 0xdb]);
+        assert_eq!(frame.default_background, [0x11, 0x18, 0x27]);
+        assert_eq!(frame.cursor_color, Some([0xf9, 0xfa, 0xfb]));
+        assert_eq!(terminal.feed(b"[14t"), vec!["[4;90;140t"]);
+        terminal.feed(b"[31mX");
+        assert_eq!(
+            terminal.frame().rows[0][0].foreground,
+            Some([0xef, 0x44, 0x44])
+        );
+        assert_eq!(
+            terminal.feed(b"]4;1;?"),
+            vec!["]4;1;rgb:efef/4444/4444"]
+        );
+        assert_eq!(terminal.feed(b"]10;?"), vec!["]10;rgb:d1d1/d5d5/dbdb"]);
+        terminal.feed(b"]4;1;rgb:11/22/33Y");
+        assert!(
+            terminal.frame().rows[0]
+                .iter()
+                .any(|run| run.text.contains('Y') && run.foreground == Some([0x11, 0x22, 0x33]))
+        );
+        assert_eq!(
+            terminal.feed(b"]4;1;?"),
+            vec!["]4;1;rgb:1111/2222/3333"]
+        );
+        terminal.feed(b"]11;rgb:33/44/55]12;rgb:aa/bb/cc");
+        assert_eq!(terminal.frame().default_background, [0x33, 0x44, 0x55]);
+        assert_eq!(terminal.frame().cursor_color, Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(terminal.feed(b"]12;?"), vec!["]12;rgb:aaaa/bbbb/cccc"]);
+        terminal.feed(b"[4 q");
+        assert_eq!(terminal.frame().cursor_shape, RenderCursorShape::Underline);
+        terminal.feed(b"[?25l");
+        assert_eq!(terminal.frame().cursor_shape, RenderCursorShape::Hidden);
+        assert!(!terminal.frame().rows.iter().flatten().any(|run| run.cursor));
+        terminal.feed(b"[?25h[0 q");
+        assert_eq!(terminal.frame().cursor_shape, RenderCursorShape::Beam);
+        terminal.resize(Viewport::new(40, 7));
+        assert_eq!(terminal.feed(b"[14t"), vec!["[4;126;280t"]);
+    }
 
     #[test]
     fn oscillating_frames_keep_disjoint_rows_and_never_respond_to_clipboard() {

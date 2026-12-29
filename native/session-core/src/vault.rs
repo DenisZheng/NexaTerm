@@ -55,6 +55,10 @@ type Result<T> = std::result::Result<T, VaultError>;
 
 pub struct MasterPassword(Zeroizing<Vec<u8>>);
 impl MasterPassword {
+    /// Consume the GUI's one owned UTF-8 buffer without cloning.
+    pub fn from_string(value: String) -> Result<Self> {
+        Self::new(Zeroizing::new(value.into_bytes()))
+    }
     pub fn new(bytes: Zeroizing<Vec<u8>>) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_MASTER {
             return Err(VaultError::InvalidInput);
@@ -64,6 +68,10 @@ impl MasterPassword {
 }
 pub struct SecretValue(Zeroizing<Vec<u8>>);
 impl SecretValue {
+    /// Consume the GUI's one owned UTF-8 buffer without cloning.
+    pub fn from_string(value: String) -> Result<Self> {
+        Self::new(Zeroizing::new(value.into_bytes()))
+    }
     pub fn new(bytes: Zeroizing<Vec<u8>>) -> Result<Self> {
         if bytes.is_empty() || bytes.len() > MAX_SECRET {
             return Err(VaultError::InvalidInput);
@@ -100,6 +108,17 @@ pub struct SecretRef {
     id: [u8; 16],
     revision: u64,
     kind: SecretKind,
+}
+impl SecretRef {
+    pub fn kind(&self) -> SecretKind {
+        self.kind
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn id_hex(&self) -> String {
+        self.id.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretMetadata {
@@ -225,6 +244,9 @@ impl VaultLease {
     // Hold owner lock through disk CAS and secret access. Lock waits for any
     // admitted read; it cannot revoke copies that were already returned.
     fn with<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        self.with_guard(|state, _guard| f(state))
+    }
+    fn with_guard<T>(&self, f: impl FnOnce(&mut State, VaultWriteGuard) -> Result<T>) -> Result<T> {
         let owner = self.owner.upgrade().ok_or(VaultError::Revoked)?;
         let mut state = state_lock(&owner)?;
         if state.generation != self.generation || state.unlocked.is_none() {
@@ -243,7 +265,30 @@ impl VaultLease {
             state.unlocked = None;
             return Err(VaultError::Stale);
         }
-        f(&mut state)
+        f(&mut state, _guard)
+    }
+    /// Worker-only retrieval; keep the cooperating writer CAS lock for the
+    /// authentication attempt. The caller's short permit closure runs only
+    /// after the bounded disk check, immediately before copying plaintext.
+    pub(crate) fn read_for_auth<T>(
+        &self,
+        reference: SecretRef,
+        admit: impl FnOnce(&SecretValue, VaultWriteGuard) -> Result<T>,
+    ) -> Result<T> {
+        if reference.kind != SecretKind::SshPassword {
+            return Err(VaultError::InvalidInput);
+        }
+        self.with_guard(|state, guard| {
+            let entry = state
+                .unlocked
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.metadata.reference == reference)
+                .ok_or(VaultError::Stale)?;
+            admit(&entry.value, guard)
+        })
     }
     pub fn list(&self) -> Result<Vec<SecretMetadata>> {
         self.with(|s| {
@@ -603,11 +648,17 @@ fn open_regular(path: &Path, lock: bool) -> Result<File> {
     check_regular(&file.metadata().map_err(io_error)?)?;
     Ok(file)
 }
-fn writer_lock(dir: &Path) -> Result<File> {
+pub(crate) struct VaultWriteGuard(File);
+impl Drop for VaultWriteGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+fn writer_lock(dir: &Path) -> Result<VaultWriteGuard> {
     check_dir(dir)?;
     let lock = open_regular(&dir.join(LOCK), true)?;
     lock.try_lock().map_err(|_| VaultError::Busy)?;
-    Ok(lock)
+    Ok(VaultWriteGuard(lock))
 }
 fn read_wire(dir: &Path) -> Result<Option<Vec<u8>>> {
     check_dir(dir)?;

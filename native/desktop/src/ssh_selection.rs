@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use terminal_runtime::{CellPoint, Frame};
 
-use crate::{CELL_WIDTH, LINE_HEIGHT};
+use crate::{cell_width, line_height};
 
 #[derive(Clone)]
 pub struct Selection {
@@ -38,13 +38,16 @@ impl Selection {
                 let rect = Bounds {
                     origin: bounds.origin
                         + point(
-                            px(columns.start as f32 * CELL_WIDTH),
-                            px(row as f32 * LINE_HEIGHT),
+                            px(columns.start as f32 * cell_width()),
+                            px(row as f32 * line_height()),
                         ),
-                    size: size(px(columns.len() as f32 * CELL_WIDTH), px(LINE_HEIGHT)),
+                    size: size(px(columns.len() as f32 * cell_width()), px(line_height())),
                 };
                 // 使用终端蓝色 ANSI 色阶，保留底层字形可读性。
-                window.paint_quad(fill(rect, rgba(0x60a5fa55)));
+                window.paint_quad(fill(
+                    rect,
+                    rgba(terminal_runtime::display::process_display().selection_overlay()),
+                ));
             }
         }
     }
@@ -55,15 +58,58 @@ pub fn cell_at(
     bounds: Bounds<Pixels>,
     position: Point<Pixels>,
 ) -> Option<CellPoint> {
+    cell_at_for(
+        frame,
+        bounds,
+        position,
+        terminal_runtime::display::process_display().metrics(),
+    )
+}
+fn cell_at_for(
+    frame: &Frame,
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+    metrics: terminal_runtime::display::Metrics,
+) -> Option<CellPoint> {
     let (columns, rows) = frame.grid_dimensions();
-    let columns = columns.min((f32::from(bounds.size.width) / CELL_WIDTH) as usize);
-    let rows = rows.min((f32::from(bounds.size.height) / LINE_HEIGHT) as usize);
+    let width = f32::from(metrics.width);
+    let height = f32::from(metrics.height);
+    let columns = columns.min((f32::from(bounds.size.width) / width) as usize);
+    let rows = rows.min((f32::from(bounds.size.height) / height) as usize);
     if columns == 0 || rows == 0 {
         return None;
     }
     let offset = position - bounds.origin;
     Some(CellPoint {
-        row: ((f32::from(offset.y) / LINE_HEIGHT) as usize).min(rows - 1),
-        col: ((f32::from(offset.x) / CELL_WIDTH) as usize).min(columns - 1),
+        row: ((f32::from(offset.y) / height) as usize).min(rows - 1),
+        col: ((f32::from(offset.x) / width) as usize).min(columns - 1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use terminal_runtime::{
+        Terminal, Viewport,
+        display::{CursorMode, DisplayConfig, Scheme},
+    };
+    #[::core::prelude::v1::test]
+    fn pointer_cell_mapping_follows_configured_grid_metrics() {
+        let metrics = DisplayConfig::new(12, CursorMode::Block, Scheme::Native)
+            .unwrap()
+            .metrics();
+        let frame = Terminal::new(Viewport::new(20, 4)).frame();
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(140.), px(72.)),
+        };
+        assert_eq!(
+            cell_at_for(&frame, bounds, point(px(80.), px(56.)), metrics),
+            Some(CellPoint { row: 2, col: 10 })
+        );
+        assert_eq!(
+            cell_at_for(&frame, bounds, point(px(79.9), px(55.9)), metrics),
+            Some(CellPoint { row: 1, col: 9 })
+        );
+    }
 }

@@ -307,7 +307,9 @@ impl ForwardUi {
 
 impl Workspace {
     fn forward_surface_clear(&self) -> bool {
-        self.closing.is_none()
+        !self.display_settings.panel_open()
+            && !self.vault_ui.panel_open()
+            && self.closing.is_none()
             && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()

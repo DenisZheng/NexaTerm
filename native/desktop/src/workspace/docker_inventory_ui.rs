@@ -277,7 +277,9 @@ fn page_rows(rows: &Rows, page: usize) -> Vec<Vec<(&'static str, String)>> {
 
 impl Workspace {
     fn docker_surface_clear(&self, cx: &App) -> bool {
-        !(self.closing.is_some()
+        !(self.display_settings.panel_open()
+            || self.vault_ui.panel_open()
+            || self.closing.is_some()
             || self.close_notice.is_some()
             || self.monitor_panel.is_some()
             || self.snapshot_panel.is_some()

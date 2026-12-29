@@ -4,7 +4,7 @@ use terminal_runtime::{CellPoint, MouseInput, MouseKind, Viewport};
 
 use super::SshView;
 use crate::{
-    CELL_WIDTH, LINE_HEIGHT,
+    cell_width, line_height,
     ssh_selection::{Selection, cell_at},
 };
 
@@ -54,8 +54,8 @@ impl SshView {
             && self.session.status() == &PaneStatus::Connected
             && let Some(bounds) = self.grid_bounds.get()
             && let Some(at) = self.remote_cell(event.position)
-            && event.position.x - bounds.origin.x < px((at.col + 1) as f32 * CELL_WIDTH)
-            && event.position.y - bounds.origin.y < px((at.row + 1) as f32 * LINE_HEIGHT)
+            && event.position.x - bounds.origin.x < px((at.col + 1) as f32 * cell_width())
+            && event.position.y - bounds.origin.y < px((at.row + 1) as f32 * line_height())
         {
             self.selection = None;
             self.remote_drag = self.send_mouse(at, MouseKind::PrimaryDown, event.modifiers, false);
@@ -156,14 +156,14 @@ impl SshView {
         if self.wheel_local.replace(local) != Some(local) {
             self.wheel_remainder = 0.0;
         }
-        let delta = event.delta.pixel_delta(px(LINE_HEIGHT));
+        let delta = event.delta.pixel_delta(px(line_height()));
         // Windows GPUI 把 Shift+竖向滚轮转到 x；本地回看恢复竖直解释。
         let y = if cfg!(windows) && event.modifiers.shift && delta.y == px(0.0) {
             delta.x
         } else {
             delta.y
         };
-        let dy = f32::from(y) / LINE_HEIGHT / if local { 1.0 } else { 3.0 };
+        let dy = f32::from(y) / line_height() / if local { 1.0 } else { 3.0 };
         self.wheel_remainder = (self.wheel_remainder + dy).clamp(-12.0, 12.0);
         let steps = self.wheel_remainder.trunc() as i8;
         if steps != 0 {

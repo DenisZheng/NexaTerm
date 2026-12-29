@@ -3,11 +3,11 @@
 //! results contain metadata/reference identities, never raw secret values.
 use crate::vault::{
     MasterPassword, SecretKind, SecretMetadata, SecretRef, SecretValue, Vault, VaultError,
-    VaultLease,
+    VaultLease, VaultWriteGuard,
 };
 use std::{
-    io,
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -148,6 +148,7 @@ struct Active {
     id: u64,
     epoch: u64,
     cancel: Arc<AtomicBool>,
+    wake: Option<tokio_util::sync::CancellationToken>,
 }
 struct State {
     epoch: u64,
@@ -158,6 +159,8 @@ struct State {
 struct Control {
     state: Mutex<State>,
     stop: AtomicBool,
+    #[cfg(test)]
+    auth_reads: std::sync::atomic::AtomicUsize,
 }
 struct Job {
     id: u64,
@@ -166,9 +169,132 @@ struct Job {
     cancel: Arc<AtomicBool>,
     reply: mpsc::Sender<Receipt>,
 }
+struct AuthJob {
+    id: u64,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+    reference: SecretRef,
+    reply: tokio::sync::oneshot::Sender<Result<AuthMaterial, VaultError>>,
+}
 enum Message {
     Job(Job),
+    Auth(AuthJob),
     Wake,
+}
+/// Only the transport can consume this non-cloneable reviewed reservation.
+/// Creating it never reads a credential. No raw-secret API exists on it.
+pub(crate) struct PasswordPermit {
+    send: SyncSender<Message>,
+    control: Arc<Control>,
+    id: u64,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+    reference: SecretRef,
+    requested: bool,
+    revoke_token: tokio_util::sync::CancellationToken,
+}
+/// One explicit saved destination and vault reservation, sealed together.
+/// No caller can substitute a different profile with the same credential.
+pub struct ReviewedPasswordAttempt {
+    review: crate::profiles::ReviewedVaultPassword,
+    permit: PasswordPermit,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PasswordReviewError {
+    ProfileChangedOrUnsupported,
+    Vault(Admission),
+}
+impl ReviewedPasswordAttempt {
+    pub fn profile(&self) -> &crate::profiles::SavedProfile {
+        self.review.profile()
+    }
+    pub fn reference(&self) -> SecretRef {
+        self.review.reference()
+    }
+    pub(crate) fn into_parts(self) -> (crate::profiles::ReviewedVaultPassword, PasswordPermit) {
+        (self.review, self.permit)
+    }
+}
+pub(crate) struct AuthMaterial {
+    pub(crate) password: crate::SshPassword,
+    // Keep the cooperating writer CAS lock until the protocol attempt ends.
+    pub(crate) _guard: VaultWriteGuard,
+}
+impl PasswordPermit {
+    pub fn reference(&self) -> SecretRef {
+        self.reference
+    }
+    pub(crate) fn revoked(&self) -> tokio_util::sync::CancellationToken {
+        self.revoke_token.clone()
+    }
+    fn matches(&self, state: &State) -> bool {
+        auth_current(state, &self.control, self.id, self.epoch, &self.cancel)
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.control
+            .state
+            .lock()
+            .is_ok_and(|state| self.matches(&state))
+    }
+    // Serialized against request_lock and worker retirement, never hold
+    // this mutex across an await. A poll may enqueue an irreversible request.
+    pub(crate) fn while_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let state = self.control.state.lock().ok()?;
+        self.matches(&state).then(f)
+    }
+    pub(crate) async fn after_pin(&mut self) -> Result<AuthMaterial, VaultError> {
+        if self.requested {
+            return Err(VaultError::Revoked);
+        }
+        self.requested = true;
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.while_current(|| {
+            self.send
+                .try_send(Message::Auth(AuthJob {
+                    id: self.id,
+                    epoch: self.epoch,
+                    cancel: self.cancel.clone(),
+                    reference: self.reference,
+                    reply,
+                }))
+                .map_err(|_| VaultError::Busy)
+        })
+        .ok_or(VaultError::Revoked)??;
+        let material = receive.await.map_err(|_| VaultError::Revoked)??;
+        if !self.current() {
+            return Err(VaultError::Revoked);
+        }
+        Ok(material)
+    }
+}
+impl Drop for PasswordPermit {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Ok(mut state) = self.control.state.lock()
+            && state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == self.id && active.epoch == self.epoch)
+        {
+            state.active = None;
+        }
+        let _ = self.send.try_send(Message::Wake);
+    }
+}
+fn auth_current(
+    state: &State,
+    control: &Control,
+    id: u64,
+    epoch: u64,
+    cancel: &Arc<AtomicBool>,
+) -> bool {
+    !control.stop.load(Ordering::Acquire)
+        && state.status == Status::Unlocked
+        && state.epoch == epoch
+        && !cancel.load(Ordering::Acquire)
+        && state.active.as_ref().is_some_and(|active| {
+            active.id == id && active.epoch == epoch && Arc::ptr_eq(&active.cancel, cancel)
+        })
 }
 /// Unique owner. Drop retires all pending input and requests lock/worker
 /// shutdown without blocking the render thread on KDF/IO.
@@ -181,8 +307,23 @@ impl VaultWorker {
     pub fn start(directory: PathBuf) -> io::Result<Self> {
         Self::start_inner(directory, None)
     }
+    /// Explicit native-only vault UI startup. Directory creation/validation
+    /// is done on the worker, never on a render or click callback.
+    pub fn start_default() -> io::Result<Self> {
+        let directory = dirs::data_local_dir()
+            .ok_or_else(|| io::Error::other("找不到本机用户数据目录。"))?
+            .join("NexaTermNativeVault");
+        Self::start_configured(directory, true, None)
+    }
     fn start_inner(
         directory: PathBuf,
+        after_operation: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> io::Result<Self> {
+        Self::start_configured(directory, false, after_operation)
+    }
+    fn start_configured(
+        directory: PathBuf,
+        prepare_private: bool,
         after_operation: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> io::Result<Self> {
         let (send, receive) = mpsc::sync_channel(1);
@@ -194,12 +335,18 @@ impl VaultWorker {
                 active: None,
             }),
             stop: AtomicBool::new(false),
+            #[cfg(test)]
+            auth_reads: std::sync::atomic::AtomicUsize::new(0),
         });
         let worker = control.clone();
         thread::Builder::new()
             .name("nexaterm-native-vault".into())
-            .spawn(move || run(directory, receive, worker, after_operation))?;
+            .spawn(move || run(directory, prepare_private, receive, worker, after_operation))?;
         Ok(Self { send, control })
+    }
+    #[cfg(test)]
+    pub(crate) fn auth_read_count(&self) -> usize {
+        self.control.auth_reads.load(Ordering::Relaxed)
     }
     pub fn snapshot(&self) -> Snapshot {
         match self.control.state.lock() {
@@ -214,6 +361,69 @@ impl VaultWorker {
                 busy: false,
             },
         }
+    }
+    /// Freeze one exact saved direct password destination and reserve the
+    /// current vault owner/epoch/reference. Caller explicitly reviews the
+    /// resulting nonsecret metadata before consuming this one-shot ticket.
+    pub fn review_saved_password(
+        &self,
+        store: &crate::profiles::ProfileStore,
+        profile: &crate::profiles::SavedProfile,
+        epoch: u64,
+        reference: SecretRef,
+    ) -> Result<ReviewedPasswordAttempt, PasswordReviewError> {
+        let review = store
+            .review_saved_vault_password(profile, reference)
+            .map_err(|_| PasswordReviewError::ProfileChangedOrUnsupported)?;
+        let permit = self
+            .review_password(epoch, reference)
+            .map_err(PasswordReviewError::Vault)?;
+        Ok(ReviewedPasswordAttempt { review, permit })
+    }
+    /// Reserve one exact current password reference without retrieving it.
+    /// Caller must review metadata and destination first. The transport will
+    /// consume the reservation only after a successful host-key pin check.
+    pub(crate) fn review_password(
+        &self,
+        expected_epoch: u64,
+        reference: SecretRef,
+    ) -> Result<PasswordPermit, Admission> {
+        let mut state = self.control.state.lock().map_err(|_| Admission::Closed)?;
+        if self.control.stop.load(Ordering::Acquire) {
+            return Err(Admission::Closed);
+        }
+        if state.epoch != expected_epoch {
+            return Err(Admission::Stale);
+        }
+        if state.active.is_some() {
+            return Err(Admission::Busy);
+        }
+        if state.status != Status::Unlocked
+            || reference.kind() != SecretKind::SshPassword
+            || reference.revision() == 0
+        {
+            return Err(Admission::InvalidState);
+        }
+        let id = state.next_id.checked_add(1).ok_or(Admission::Closed)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let revoke_token = tokio_util::sync::CancellationToken::new();
+        state.next_id = id;
+        state.active = Some(Active {
+            id,
+            epoch: expected_epoch,
+            cancel: cancel.clone(),
+            wake: Some(revoke_token.clone()),
+        });
+        Ok(PasswordPermit {
+            send: self.send.clone(),
+            control: self.control.clone(),
+            id,
+            epoch: expected_epoch,
+            cancel,
+            reference,
+            requested: false,
+            revoke_token,
+        })
     }
     pub fn submit(&self, expected_epoch: u64, op: Operation) -> Result<Task, Admission> {
         let mut state = self.control.state.lock().map_err(|_| Admission::Closed)?;
@@ -250,6 +460,7 @@ impl VaultWorker {
                     id,
                     epoch: expected_epoch,
                     cancel: cancel.clone(),
+                    wake: None,
                 });
             }
             Err(mpsc::TrySendError::Full(_)) => return Err(Admission::Busy),
@@ -294,6 +505,9 @@ impl Drop for VaultWorker {
 fn retire(state: &mut State, control: &Control) {
     if let Some(active) = &state.active {
         active.cancel.store(true, Ordering::Release);
+        if let Some(wake) = &active.wake {
+            wake.cancel();
+        }
     }
     if let Some(epoch) = state.epoch.checked_add(1) {
         state.epoch = epoch;
@@ -377,14 +591,52 @@ impl Drop for WorkerExit {
         }
     }
 }
+fn prepare_private_directory(dir: &Path) -> Result<(), VaultError> {
+    if !dir.is_absolute() || dir.file_name().is_none() {
+        return Err(VaultError::InvalidInput);
+    }
+    // Do not follow or chmod an unexpected pre-existing file/symlink.
+    crate::profiles::ordinary_path(dir, true).map_err(|_| VaultError::InvalidFile)?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .recursive(true)
+        .create(dir)
+        .map_err(|_| VaultError::Io)?;
+    crate::profiles::ordinary_path(dir, true).map_err(|_| VaultError::InvalidFile)?;
+    let meta = dir.symlink_metadata().map_err(|_| VaultError::Io)?;
+    if !meta.is_dir() {
+        return Err(VaultError::InvalidFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(VaultError::InvalidFile);
+        }
+    }
+    Ok(())
+}
+
 fn run(
     directory: PathBuf,
+    prepare_private: bool,
     receive: Receiver<Message>,
     control: Arc<Control>,
     after_operation: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let _exit = WorkerExit(control.clone());
-    let vault = match Vault::at(directory) {
+    let vault = match (if prepare_private {
+        prepare_private_directory(&directory)
+    } else {
+        Ok(())
+    })
+    .and_then(|_| Vault::at(directory))
+    {
         Ok(vault) => vault,
         Err(error) => {
             if let Ok(mut s) = control.state.lock()
@@ -419,8 +671,42 @@ fn run(
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let Message::Job(job) = message else {
-            continue;
+        let job = match message {
+            Message::Job(job) => job,
+            Message::Wake => continue,
+            Message::Auth(job) => {
+                let result = lease.as_ref().ok_or(VaultError::Locked).and_then(|lease| {
+                    lease.read_for_auth(job.reference, |value, guard| {
+                        // The bounded disk check just completed. Copy only
+                        // under exact active/epoch guard, serial with lock.
+                        let state = control.state.lock().map_err(|_| VaultError::Revoked)?;
+                        if !auth_current(&state, &control, job.id, job.epoch, &job.cancel) {
+                            return Err(VaultError::Revoked);
+                        }
+                        let text = std::str::from_utf8(value.expose())
+                            .map_err(|_| VaultError::InvalidInput)?;
+                        let password = crate::SshPassword::new(text.to_owned())
+                            .ok_or(VaultError::InvalidInput)?;
+                        #[cfg(test)]
+                        control.auth_reads.fetch_add(1, Ordering::Relaxed);
+                        Ok(AuthMaterial {
+                            password,
+                            _guard: guard,
+                        })
+                    })
+                });
+                if matches!(
+                    result,
+                    Err(VaultError::Stale | VaultError::InvalidFile | VaultError::Locked)
+                ) && let Ok(mut state) = control.state.lock()
+                    && auth_current(&state, &control, job.id, job.epoch, &job.cancel)
+                {
+                    retire(&mut state, &control);
+                    state.status = revoke(&vault, &mut lease);
+                }
+                let _ = job.reply.send(result);
+                continue;
+            }
         };
         let admitted = control
             .state
@@ -685,5 +971,41 @@ mod tests {
         wait_status(&w, Status::Unlocked);
         w.request_lock();
         wait_status(&w, Status::Locked);
+    }
+    #[test]
+    fn explicit_private_directory_worker_setup_uses_only_fixture_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("native-vault-fixture");
+        assert!(!path.exists());
+        prepare_private_directory(&path).unwrap();
+        assert!(path.is_dir());
+        assert!(prepare_private_directory(&path).is_ok());
+        let vault = Vault::at(path.clone()).unwrap();
+        assert!(!vault.exists().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(
+                prepare_private_directory(&path),
+                Err(VaultError::InvalidFile)
+            ));
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0o055);
+            let link = parent.path().join("link");
+            symlink(&path, &link).unwrap();
+            assert!(matches!(
+                prepare_private_directory(&link),
+                Err(VaultError::InvalidFile)
+            ));
+        }
+    }
+    #[test]
+    fn string_input_consumes_validates_and_preserves_exact_utf8() {
+        assert!(MasterPassword::from_string("  fixture  ".into()).is_ok());
+        assert!(MasterPassword::from_string(String::new()).is_err());
+        let value = SecretValue::from_string("  测试  ".into()).unwrap();
+        assert_eq!(value.expose(), "  测试  ".as_bytes());
+        assert!(SecretValue::from_string("x".repeat(4097)).is_err());
     }
 }

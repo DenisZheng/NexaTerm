@@ -222,6 +222,7 @@ mod batch_plan;
 pub mod command_history;
 pub mod command_library;
 pub mod forward_rules;
+pub mod terminal_display;
 pub mod workspace_snapshot;
 pub use batch_plan::{GroupConnectPlan, MAX_BATCH_ACTIVE, MAX_BATCH_NEW};
 mod temporary;
@@ -461,6 +462,39 @@ impl ReviewedKeyJump {
     }
 }
 
+/// Exact one-shot review for a direct password profile and a native vault
+/// metadata reference, without introducing a persistent profile field yet.
+/// No secret in this ticket; only this transport may consume it.
+pub(crate) struct ReviewedVaultPassword {
+    path: PathBuf,
+    catalog: Catalog,
+    target: SavedProfile,
+    reference: crate::vault::SecretRef,
+}
+impl ReviewedVaultPassword {
+    pub fn profile(&self) -> &SavedProfile {
+        &self.target
+    }
+    pub fn reference(&self) -> crate::vault::SecretRef {
+        self.reference
+    }
+    pub(crate) fn guarded_target(&self) -> io::Result<(Target, WriterGuard)> {
+        let guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("原生连接配置已变化。"));
+        };
+        if current != self.catalog {
+            return Err(invalid("原生连接配置已变化。"));
+        }
+        verify_exact_profile(&current, &self.target)?;
+        let target = self.target.profile.target()?;
+        if !matches!(target.auth, TargetAuth::Password) || target.proxy.is_some() {
+            return Err(invalid("凭据库试验入口仅支持直连 SSH 密码。"));
+        }
+        Ok((target, guard))
+    }
+}
+
 enum DiskDocument {
     Missing,
     Legacy(LegacyDocument),
@@ -561,7 +595,7 @@ pub(crate) fn ordinary_path(path: &Path, directory: bool) -> io::Result<()> {
 // subprocess temporarily inherits a duplicated descriptor before exec.
 // Merely closing our descriptor can otherwise leave an advisory flock held
 // by another open reference to the same file description.
-struct WriterGuard(File);
+pub(crate) struct WriterGuard(File);
 impl Drop for WriterGuard {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -695,6 +729,32 @@ impl ProfileStore {
 
     /// Resolve a saved target's configured parent by stable ID from a fresh
     /// atomic catalog. The caller reviews both returned rows before admission.
+    pub(crate) fn review_saved_vault_password(
+        &self,
+        expected: &SavedProfile,
+        reference: crate::vault::SecretRef,
+    ) -> io::Result<ReviewedVaultPassword> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
+            return Err(invalid("原生连接配置已变化。"));
+        };
+        verify_exact_profile(&catalog, expected)?;
+        let target = expected.profile.target()?;
+        if !matches!(target.auth, TargetAuth::Password)
+            || target.proxy.is_some()
+            || reference.kind() != crate::vault::SecretKind::SshPassword
+            || reference.revision() == 0
+        {
+            return Err(invalid("凭据库试验入口仅支持直连 SSH 密码。"));
+        }
+        Ok(ReviewedVaultPassword {
+            path: self.path.clone(),
+            catalog,
+            target: expected.clone(),
+            reference,
+        })
+    }
+
     pub fn review_saved_key_jump(&self, expected: &SavedProfile) -> io::Result<ReviewedKeyJump> {
         let _lock = writer_lock(&self.path)?;
         let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {

@@ -5,7 +5,6 @@ use std::ops::Range;
 use gpui_kit::*;
 
 use crate::{
-    CELL_WIDTH, LINE_HEIGHT,
     ime_state::{ImeTicket, utf16_slice},
     ssh_view::SshView,
 };
@@ -18,13 +17,44 @@ pub struct TerminalInput {
 }
 
 pub fn caret_bounds(bounds: Bounds<Pixels>, cursor: CellPoint) -> Bounds<Pixels> {
-    let x =
-        px(cursor.col as f32 * CELL_WIDTH).min((bounds.size.width - px(CELL_WIDTH)).max(px(0.0)));
-    let y = px(cursor.row as f32 * LINE_HEIGHT)
-        .min((bounds.size.height - px(LINE_HEIGHT)).max(px(0.0)));
+    caret_bounds_for(
+        bounds,
+        cursor,
+        terminal_runtime::display::process_display().metrics(),
+    )
+}
+fn caret_bounds_for(
+    bounds: Bounds<Pixels>,
+    cursor: CellPoint,
+    metrics: terminal_runtime::display::Metrics,
+) -> Bounds<Pixels> {
+    let width = f32::from(metrics.width);
+    let height = f32::from(metrics.height);
+    let x = px(cursor.col as f32 * width).min((bounds.size.width - px(width)).max(px(0.0)));
+    let y = px(cursor.row as f32 * height).min((bounds.size.height - px(height)).max(px(0.0)));
     Bounds {
         origin: bounds.origin + point(x, y),
-        size: size(px(CELL_WIDTH), px(LINE_HEIGHT)),
+        size: size(px(width), px(height)),
+    }
+}
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn ime_caret_uses_scaled_grid_and_clamps_to_visible_bounds() {
+        let metrics = terminal_runtime::display::Metrics {
+            width: 7,
+            height: 18,
+        };
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(140.), px(72.)),
+        };
+        let rect = caret_bounds_for(bounds, CellPoint { row: 2, col: 10 }, metrics);
+        assert_eq!(rect.origin, point(px(80.), px(56.)));
+        assert_eq!(rect.size, size(px(7.), px(18.)));
+        let rect = caret_bounds_for(bounds, CellPoint { row: 99, col: 99 }, metrics);
+        assert_eq!(rect.origin, point(px(143.), px(74.)));
     }
 }
 
