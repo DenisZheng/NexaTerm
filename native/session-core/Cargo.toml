@@ -12,6 +12,8 @@ tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "fs"
 terminal-runtime = { path = "../terminal-runtime" }
 
 russh-sftp = "=2.4.0"
+# Same ssh-key identity already pinned by russh; enable only the PPK decoder.
+ssh-key = { version = "=0.7.0-rc.10", default-features = false, features = ["ppk"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,6 +22,7 @@ dirs = "6"
 rand = "0.10"
 tempfile = "3"
 zeroize = "=1.9.2"
+base64 = "=0.22.1"
 # russh 0.61.1 Debug can print the encoded USERAUTH_REQUEST.
 # Keep Debug/Trace compiled out for the native workspace in both profiles.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
@@ -29,3 +32,11 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_IO", "Wdk_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Test-only ephemeral PPK envelope generation; all versions already locked
+# transitively by ssh-key's PPK decoder. No production dependency expansion.
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc"] }
+hmac = "=0.13.0"
+sha1 = "=0.11.0"
+sha2-fixture = { package = "sha2", version = "=0.11.3" }

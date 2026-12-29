@@ -1,6 +1,8 @@
 use super::{CLOSE_LIMIT, Pin, StartError};
 use crate::{
-    AttemptSecret, Fingerprint, KeyPassphrase, SshPassword, Target, TargetAuth, profiles::Profile,
+    AttemptSecret, Fingerprint, KeyPassphrase, SshPassword, Target, TargetAuth,
+    profiles::Profile,
+    proxy::{ProxyCredential, ProxyEndpoint, ProxyError, ProxyKind, connect_proxy},
 };
 use russh::{
     Disconnect, client,
@@ -28,6 +30,7 @@ pub enum TestOutcome {
     PassphraseRequired,
     PassphraseRejected,
     TcpFailed,
+    ProxyFailed(ProxyError),
     HandshakeFailed,
     AuthFailed(String),
     TimedOut,
@@ -50,7 +53,15 @@ enum Request {
     Discover(String),
     Verify(String, Fingerprint),
     Login(Target, Option<AttemptSecret>),
+    ProxyLogin(Target, Option<AttemptSecret>, Box<ProxyLoginRoute>),
 }
+struct ProxyLoginRoute {
+    proxy: ProxyEndpoint,
+    destination: ProxyEndpoint,
+    kind: ProxyKind,
+    credential: Option<ProxyCredential>,
+}
+
 #[derive(Clone, Default)]
 struct Observe(Arc<Mutex<Option<Fingerprint>>>);
 impl client::Handler for Observe {
@@ -106,6 +117,15 @@ async fn pinned(
         Ok(s) => s,
         Err(e) => return e,
     };
+    pinned_stream(s, expected, login, gate).await
+}
+
+async fn pinned_stream(
+    s: TcpStream,
+    expected: Fingerprint,
+    login: Option<(String, TargetAuth, Option<AttemptSecret>)>,
+    gate: &TestGate,
+) -> TestOutcome {
     let rejected = Arc::new(Mutex::new(None));
     let pin = Pin {
         expected,
@@ -148,6 +168,23 @@ async fn perform(req: Request, gate: &TestGate) -> TestOutcome {
         Request::Verify(address, pin) => pinned(address, pin, None, gate).await,
         Request::Login(t, s) => {
             pinned(t.address, t.host_key, Some((t.user, t.auth, s)), gate).await
+        }
+        Request::ProxyLogin(t, s, route) => {
+            match connect_proxy(
+                &route.proxy,
+                &route.destination,
+                route.kind,
+                route.credential,
+                &gate.token,
+            )
+            .await
+            {
+                Ok(stream) => {
+                    pinned_stream(stream, t.host_key, Some((t.user, t.auth, s)), gate).await
+                }
+                Err(ProxyError::Cancelled) => TestOutcome::Cancelled,
+                Err(error) => TestOutcome::ProxyFailed(error),
+            }
         }
     }
 }
@@ -283,10 +320,10 @@ pub fn verify_host(address: &str, pin: Fingerprint) -> io::Result<TestTask> {
     }
     begin(Request::Verify(address.into(), pin))
 }
-pub fn test_login(profile: &Profile, secret: Option<TestSecret>) -> io::Result<TestTask> {
+fn login_target(profile: &Profile, secret: &Option<TestSecret>) -> io::Result<Target> {
     let target = profile.target()?;
     if matches!(
-        (&target.auth, &secret),
+        (&target.auth, secret),
         (TargetAuth::PrivateKey(_), Some(TestSecret::Password(_)))
             | (TargetAuth::Password, Some(TestSecret::Passphrase(_)))
     ) {
@@ -295,7 +332,43 @@ pub fn test_login(profile: &Profile, secret: Option<TestSecret>) -> io::Result<T
             "认证方式已变化。",
         ));
     }
+    Ok(target)
+}
+
+pub fn test_login(profile: &Profile, secret: Option<TestSecret>) -> io::Result<TestTask> {
+    let target = login_target(profile, &secret)?;
     begin(Request::Login(target, secret.map(TestSecret::into_attempt)))
+}
+
+/// Explicit single proxy handshake then the same trusted host pin and
+/// selected SSH auth. No direct fallback, PTY, SFTP, exec, or persisted secret.
+pub fn test_login_through_proxy(
+    profile: &Profile,
+    secret: Option<TestSecret>,
+    proxy: ProxyEndpoint,
+    kind: ProxyKind,
+    credential: Option<ProxyCredential>,
+) -> io::Result<TestTask> {
+    let target = login_target(profile, &secret)?;
+    let (host, port) = target
+        .address
+        .rsplit_once(':')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "目标地址格式无效。"))?;
+    let port = port
+        .parse::<u16>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "目标端口格式无效。"))?;
+    let destination = ProxyEndpoint::new(host, port)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    begin(Request::ProxyLogin(
+        target,
+        secret.map(TestSecret::into_attempt),
+        Box::new(ProxyLoginRoute {
+            proxy,
+            destination,
+            kind,
+            credential,
+        }),
+    ))
 }
 
 #[cfg(test)]

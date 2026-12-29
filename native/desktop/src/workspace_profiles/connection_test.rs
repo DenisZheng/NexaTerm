@@ -369,6 +369,7 @@ impl Workspace {
                 Some(TestOutcome::PassphraseRequired) => "加密私钥需要本次口令。".into(),
                 Some(TestOutcome::PassphraseRejected) => "私钥口令错误，可重新输入。".into(),
                 Some(TestOutcome::TcpFailed) => "TCP 连接失败。".into(),
+                Some(TestOutcome::ProxyFailed(e)) => e.to_string(),
                 Some(TestOutcome::HandshakeFailed) => "SSH 握手失败。".into(),
                 Some(TestOutcome::AuthFailed(reason)) => reason.clone(),
                 Some(TestOutcome::TimedOut) => "测试超时；若请求已发送，无法撤回。".into(),

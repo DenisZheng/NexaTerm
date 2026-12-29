@@ -450,11 +450,60 @@ impl Fixture {
         cwd_reports: Option<bool>,
         shell_reply: ShellReply,
     ) -> Self {
+        Self::start_with_identity(
+            reject_pty,
+            attempts,
+            rotate_host_key,
+            passphrase,
+            password_reply,
+            cwd_reports,
+            shell_reply,
+            None,
+        )
+        .await
+    }
+
+    async fn with_ppk(
+        attempts: usize,
+        rotate_host_key: bool,
+        encoded: &str,
+        public_example: &str,
+    ) -> Self {
+        Self::start_with_identity(
+            false,
+            attempts,
+            rotate_host_key,
+            None,
+            None,
+            None,
+            ShellReply::Normal,
+            Some((encoded, public_example)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_identity(
+        reject_pty: bool,
+        attempts: usize,
+        rotate_host_key: bool,
+        passphrase: Option<&str>,
+        password_reply: Option<PasswordReply>,
+        cwd_reports: Option<bool>,
+        shell_reply: ShellReply,
+        ppk: Option<(&str, &str)>,
+    ) -> Self {
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let user_key = if let Some((_, public_example)) = ppk {
+            PrivateKey::from_ppk(public_example, None).unwrap()
+        } else {
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+        };
         let tmp = tempfile::tempdir().unwrap();
         let identity = tmp.path().join("test-key");
-        if let Some(phrase) = passphrase {
+        if let Some((encoded, _)) = ppk {
+            std::fs::write(&identity, encoded).unwrap();
+        } else if let Some(phrase) = passphrase {
             user_key
                 .encrypt(&mut rand::rng(), phrase)
                 .unwrap()
@@ -465,7 +514,9 @@ impl Fixture {
                 .write_openssh_file(&identity, LineEnding::LF)
                 .unwrap();
         }
-        let user_key = user_key.public_key().clone();
+        let mut user_key = user_key.public_key().clone();
+        // SSH wire public keys carry only key data, never the source comment.
+        user_key.set_comment("");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = Target {
             address: listener.local_addr().unwrap().to_string(),
@@ -1734,6 +1785,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
     assert_eq!(key.event().await, Seen::Closed);
     assert_eq!(key.channel_count.load(Ordering::Relaxed), 0);
     key.done_with_all_events_drained().await;
+    connection_test_through_proxy_fixture().await;
 }
 
 // Three accepted connections with exactly the same host key, port, username
@@ -2395,4 +2447,244 @@ async fn detailed_monitor_reads_synthetic_sections_on_same_authenticated_connect
     wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
     assert_eq!(fixture.event().await, Seen::Closed);
     fixture.done_with_all_events_drained().await;
+}
+
+#[path = "support/ppk_runtime.rs"]
+mod ppk_runtime;
+
+// Existing tracked Tauri fixtures, not newly copied key files.
+const PPK_CLEAR: &str = include_str!("../../../src-tauri/src/terminal/fixtures/id_ed25519.ppk");
+const PPK_RSA_V2: &str = include_str!("../../../src-tauri/src/terminal/fixtures/id_rsa_3072.ppk2");
+
+async fn wait_ppk_pane(
+    pane: &mut PaneSession,
+    size: Viewport,
+    ready: impl Fn(&PaneSession) -> bool,
+) {
+    // Native handshake has its own 20s cap; allow debug-build scheduling margin.
+    timeout(Duration::from_secs(25), async {
+        while !ready(pane) {
+            pane.poll(Some(size));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "PPK pane did not enter expected status: {:?}",
+            pane.status()
+        )
+    });
+}
+
+#[tokio::test]
+async fn ppk_v2_rsa_and_v3_ed25519_authenticate_on_actual_ssh() {
+    let size = Viewport::new(80, 24);
+    for text in [PPK_RSA_V2, PPK_CLEAR] {
+        let mut fixture = Fixture::with_ppk(1, false, text, text).await;
+        let mut pane = PaneSession::new(fixture.target.clone());
+        wait_ppk_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+        assert!(pane.disconnect());
+        wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+        fixture.done().await;
+    }
+}
+
+#[tokio::test]
+async fn ppk_encrypted_wrong_then_correct_one_shot() {
+    let (clear, encrypted) = ppk_runtime::ed25519_pair();
+    let mut fixture = Fixture::with_ppk(3, false, &encrypted, &clear).await;
+    let size = Viewport::new(80, 24);
+    let mut pane = PaneSession::new(fixture.target.clone());
+    wait_ppk_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.retry_with_passphrase(pane.generation(), phrase("wrong")));
+    wait_ppk_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRejected
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.retry_with_passphrase(pane.generation(), phrase("123")));
+    wait_ppk_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn ppk_retry_rechecks_rotated_pin_before_key_read_and_rejects_plaintext_replacement() {
+    let size = Viewport::new(80, 24);
+    for rotated in [true, false] {
+        let (clear, encrypted) = ppk_runtime::ed25519_pair();
+        let mut fixture = Fixture::with_ppk(2, rotated, &encrypted, &clear).await;
+        let mut pane = PaneSession::new(fixture.target.clone());
+        wait_ppk_pane(&mut pane, size, |p| {
+            p.status() == &PaneStatus::PassphraseRequired
+        })
+        .await;
+        assert_eq!(fixture.event().await, Seen::Closed);
+        let reason = if rotated {
+            std::fs::remove_file(fixture.identity()).unwrap();
+            "主机指纹不匹配"
+        } else {
+            std::fs::write(fixture.identity(), clear.as_bytes()).unwrap();
+            "私钥已变更"
+        };
+        assert!(pane.retry_with_passphrase(pane.generation(), phrase("123")));
+        wait_ppk_pane(
+            &mut pane,
+            size,
+            |p| matches!(p.status(),PaneStatus::Failed(message) if message.contains(reason)),
+        )
+        .await;
+        // No auth, channel, PTY, or other protocol events.
+        assert_eq!(fixture.event().await, Seen::Closed);
+        fixture.done_with_all_events_drained().await;
+    }
+}
+
+#[tokio::test]
+async fn malformed_ppk_cost_is_refused_without_prompt_or_auth() {
+    let (clear, encrypted) = ppk_runtime::ed25519_pair();
+    let text = zeroize::Zeroizing::new(
+        encrypted.replace("Argon2-Memory: 64", "Argon2-Memory: 4294967295"),
+    );
+    let mut fixture = Fixture::with_ppk(1, false, &text, &clear).await;
+    let size = Viewport::new(80, 24);
+    let mut pane = PaneSession::new(fixture.target.clone());
+    wait_ppk_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(),PaneStatus::Failed(message) if message.contains("加密参数")),
+    )
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(
+        fixture
+            .channel_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    fixture.done_with_all_events_drained().await;
+}
+
+// In the same serialized connection-test function (shared one-worker permit),
+// exercise the actual russh handshake through a disposable local HTTP relay.
+async fn connection_test_through_proxy_fixture() {
+    use session_core::{
+        TestOutcome,
+        profiles::{Profile, ProfileAuth},
+        proxy::{ProxyEndpoint, ProxyError, ProxyKind},
+        test_login_through_proxy,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+    async fn proxy(address: String, allow: bool) -> (ProxyEndpoint, JoinHandle<()>) {
+        // Fixture only, never contact an arbitrary peer supplied in CONNECT.
+        let destination: std::net::SocketAddr = address.parse().unwrap();
+        assert!(destination.ip().is_loopback());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                assert!(header.len() < 8192);
+                header.push(client.read_u8().await.unwrap());
+            }
+            let text = std::str::from_utf8(&header).unwrap();
+            assert!(text.starts_with(&format!("CONNECT {destination} HTTP/1.1\r\n")));
+            assert!(!text.contains("Proxy-Authorization:"));
+            if !allow {
+                client
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                    .await
+                    .unwrap();
+                return;
+            }
+            let mut upstream = tokio::net::TcpStream::connect(destination).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = copy_bidirectional(&mut client, &mut upstream).await;
+        });
+        (ProxyEndpoint::new("127.0.0.1", port).unwrap(), task)
+    }
+    for wrong in [false, true] {
+        let mut fixture = Fixture::new(false).await;
+        let fingerprint = fixture.target.host_key;
+        let p = Profile {
+            label: "proxy fixture".into(),
+            address: fixture.target.address.clone(),
+            user: fixture.target.user.clone(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(fixture.identity().to_path_buf()),
+            host_key: if wrong {
+                Fingerprint::Sha256([0; 32]).to_string()
+            } else {
+                fingerprint.to_string()
+            },
+            initial_dir: None,
+        };
+        if wrong {
+            std::fs::remove_file(fixture.identity()).unwrap();
+        }
+        let (endpoint, worker) = proxy(p.address.clone(), true).await;
+        let outcome = await_connection_test(
+            test_login_through_proxy(&p, None, endpoint, ProxyKind::HttpConnect, None).unwrap(),
+        )
+        .await;
+        if wrong {
+            assert_eq!(outcome, TestOutcome::PinMismatch(fingerprint));
+        } else {
+            assert_eq!(outcome, TestOutcome::Authenticated);
+            assert_eq!(fixture.event().await, Seen::Auth);
+        }
+        assert_eq!(fixture.event().await, Seen::Closed);
+        assert_eq!(
+            fixture
+                .channel_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = Profile {
+        label: "proxy rejection".into(),
+        address: target.local_addr().unwrap().to_string(),
+        user: "fixture".into(),
+        auth: ProfileAuth::Password,
+        identity: None,
+        host_key: Fingerprint::Sha256([0; 32]).to_string(),
+        initial_dir: None,
+    };
+    let (endpoint, worker) = proxy(p.address.clone(), false).await;
+    assert_eq!(
+        await_connection_test(
+            test_login_through_proxy(&p, None, endpoint, ProxyKind::HttpConnect, None).unwrap()
+        )
+        .await,
+        TestOutcome::ProxyFailed(ProxyError::HttpRejected(403))
+    );
+    assert!(
+        timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err(),
+        "no direct target attempt on proxy rejection"
+    );
+    worker.await.unwrap();
 }

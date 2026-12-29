@@ -107,7 +107,7 @@ impl Layout {
 /// Binding detects target changes while permitting a label-only rename.
 /// Profile.validate guarantees no password, passphrase or key bytes exist
 /// in these fields. Digest is not authentication/encryption of local data.
-fn binding(row: &SavedProfile) -> io::Result<String> {
+pub(super) fn binding(row: &SavedProfile) -> io::Result<String> {
     row.profile.validate()?;
     let p = &row.profile;
     let material = serde_json::to_vec(&(
@@ -124,7 +124,7 @@ fn binding(row: &SavedProfile) -> io::Result<String> {
     Ok(format!("{:x}", Sha256::digest(material)))
 }
 
-fn valid_id(id: &ProfileId) -> bool {
+pub(super) fn valid_id(id: &ProfileId) -> bool {
     id.as_str().split_once('-').and_then(|(ns, tail)| {
         let (seq, nonce) = tail.split_once('-')?;
         Some(

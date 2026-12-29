@@ -180,6 +180,7 @@ const LEGACY_ID_VERSION: u32 = 4;
 const ID_VERSION: u32 = 5;
 
 mod batch_plan;
+pub mod forward_rules;
 pub mod workspace_snapshot;
 pub use batch_plan::{GroupConnectPlan, MAX_BATCH_ACTIVE, MAX_BATCH_NEW};
 mod temporary;

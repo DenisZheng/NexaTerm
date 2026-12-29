@@ -67,6 +67,7 @@ impl Workspace {
         if self.closing.is_some()
             || self.close_notice.is_some()
             || self.snapshot_panel.is_some()
+            || self.forwarding.panel_open()
             || self.quick_search.is_some()
             || self.multi_exec.is_some()
             || self.group_connect.preview_open()

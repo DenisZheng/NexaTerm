@@ -6,6 +6,7 @@ pub mod multi_exec;
 mod pane;
 mod paste;
 pub mod profiles;
+pub mod proxy;
 mod remote_cwd;
 pub mod remote_exec;
 pub mod remote_monitor;
@@ -17,7 +18,11 @@ pub mod wsl;
 
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
-pub use transport::{TestOutcome, TestSecret, TestTask, discover_host, test_login, verify_host};
+pub use transport::local_forward;
+pub use transport::{
+    TestOutcome, TestSecret, TestTask, discover_host, test_login, test_login_through_proxy,
+    verify_host,
+};
 
 use std::{
     path::PathBuf,

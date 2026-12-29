@@ -36,7 +36,8 @@
 以 [Tauri 的认证实现](https://github.com/DenisZheng/NexaTerm/blob/98fb921538c98163c545f67cdf0bb770ae5327be/src-tauri/src/terminal/session.rs#L1988-L2032) 对照密码与私钥两种方式。参考 [NyaTerm 的认证分层](https://github.com/nyakang/nyaterm/blob/6475556b04626acc5d33ef460af134be4e57b7ac/crates/nyaterm-transport/src/ssh_auth.rs#L77-L94)，不照搬其自动选法、交互认证或 Agent。
 
 - 连接配置显式选择「单次密码」；未标记的历史配置仍按私钥处理。输入绑定当前窗格和连接代次。每次握手先核验主机指纹，密码不会在连接前作为探测发送，也不进入配置、旧库、命令行或诊断。
-- 只支持 `password`，不回退到其他 SSH 认证。继续验证或附加认证均不打开 PTY 或 SFTP。Windows 真机按 [原生预览验收](../README.md) 执行。旧迁移只接收私钥路径。
+- 私钥另支持已限定参数的 PuTTY PPK v2/v3，参见 [PPK 安全边界](NATIVE-PPK.md)。
+- 密码方式只支持 `password`，不回退到其他 SSH 认证。继续验证或附加认证均不打开 PTY 或 SFTP。Windows 真机按 [原生预览验收](../README.md) 执行。旧迁移只接收私钥路径。
 
 ## P7-C：登录时定位一次与按需定位
 

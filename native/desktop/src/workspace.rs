@@ -24,6 +24,7 @@ use crate::{
 mod global_search;
 mod group_connect;
 mod grow_split;
+mod local_forward_ui;
 mod monitor;
 mod move_split;
 mod multi_exec;
@@ -35,6 +36,7 @@ mod windows_subsystem;
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     group_connect: group_connect::BatchUi,
+    forwarding: local_forward_ui::ForwardUi,
     snapshot_panel: Option<snapshots::SnapshotPanel>,
     snapshot_notice: Option<String>,
     snapshot_recorder: Option<snapshots::AutoRecorder>,
@@ -96,6 +98,7 @@ enum CloseBlock {
     BatchReceipt,
     TreeReceipt,
     TransferReceipt,
+    ForwardActive,
 }
 
 enum ReceiptView {
@@ -455,6 +458,7 @@ impl Workspace {
         let mut this = Self {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             group_connect: group_connect::BatchUi::default(),
+            forwarding: Default::default(),
             snapshot_panel: None,
             snapshot_notice: None,
             snapshot_recorder: None,
@@ -511,6 +515,7 @@ impl Workspace {
                 this.invalidate_multi_exec(cx);
                 this.snapshot_panel = None;
                 this.monitor_panel = None;
+                this.clear_forward_secret(window, cx);
                 cx.notify();
             }
         })
@@ -533,6 +538,7 @@ impl Workspace {
                         this.poll_group_connect(window, cx);
                         this.poll_snapshot_recorder(cx);
                         this.poll_monitor(window, cx);
+                        this.poll_forwarding(cx);
                     })
                     .is_err()
                 {
@@ -554,6 +560,7 @@ impl Workspace {
                     this.close_multi_exec_on_window_close(window, cx);
                     this.snapshot_panel = None;
                     this.monitor_panel = None;
+                    this.clear_forward_secret(window, cx);
                     this.pause_group_on_window_close(window, cx);
                     if this.closing.is_some() {
                         return false;
@@ -670,6 +677,7 @@ impl Workspace {
     pub(crate) fn profiles_visible(&self) -> bool {
         self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
+            && !self.forwarding.panel_open()
             && !self.group_connect.preview_open()
             && !self.show_files
             && self.serial.is_none()
@@ -1232,6 +1240,9 @@ impl Workspace {
         {
             blocked = Some(CloseBlock::TransferReceipt);
         }
+        if blocked.is_none() && target == Close::Window && self.forwarding.has_active() {
+            blocked = Some(CloseBlock::ForwardActive);
+        }
         (blocked, dirty, uploads)
     }
 
@@ -1369,7 +1380,10 @@ impl Workspace {
     }
 
     pub(crate) fn allows_open_connection(&self) -> bool {
-        self.closing.is_none() && self.snapshot_panel.is_none() && self.monitor_panel.is_none()
+        self.closing.is_none()
+            && self.snapshot_panel.is_none()
+            && self.monitor_panel.is_none()
+            && !self.forwarding.panel_open()
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
@@ -1381,6 +1395,7 @@ impl Workspace {
             && !self.wsl_selecting()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
+            && !self.forwarding.panel_open()
     }
 
     #[cfg(not(windows))]
@@ -1512,6 +1527,7 @@ impl Render for Workspace {
         let multi_exec_available = self.can_open_multi_exec(window, cx);
         let snapshot_available = self.can_open_snapshots(window, cx);
         let monitor_available = self.can_open_monitor(window, cx);
+        let forward_available = self.can_open_forwarding(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1624,6 +1640,16 @@ impl Render for Workspace {
                                 cx.listener(|this, _, window, cx| this.open_monitor(window, cx)),
                             ),
                     )
+                    .child(
+                        Button::new("workspace-forwarding")
+                            .small()
+                            .ghost()
+                            .label(format!("隧道 ({})", self.forwarding.active_count()))
+                            .disabled(!forward_available)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_forwarding(window, cx)),
+                            ),
+                    )
                     .children(self.snapshot_recording_button(cx))
                     .children(self.wsl_button(cx))
                     .child(self.serial_button(cx)),
@@ -1634,7 +1660,9 @@ impl Render for Workspace {
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
             .children(self.render_group_connect_run(cx))
-            .child(if let Some(panel) = &self.monitor_panel {
+            .child(if let Some(panel) = self.render_forwarding(cx) {
+                panel
+            } else if let Some(panel) = &self.monitor_panel {
                 self.render_monitor(panel, cx)
             } else if let Some(panel) = &self.snapshot_panel {
                 self.render_snapshots(panel, cx)
@@ -1826,6 +1854,7 @@ impl Render for Workspace {
                     #[cfg(windows)]
                     CloseBlock::ExternalCopy => "请等待本地文本副本操作结束后再关闭。",
                     CloseBlock::EditorSave => "等待另存为结果后再关闭，以免丢失写入状态。",
+                    CloseBlock::ForwardActive => "本窗口有独立 SSH 转发，先停止并等待本地收尾。",
                     CloseBlock::RemotePending => "正在等待远端文件操作，请等待结果后再关闭。",
                     CloseBlock::RemoteUnknown => {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
@@ -1843,6 +1872,23 @@ impl Render for Workspace {
                     .px_2()
                     .py_1()
                     .child(message)
+                    .when(reason == CloseBlock::ForwardActive, |row| {
+                        let expected = self.forwarding.active_ids();
+                        row.child(
+                            Button::new("close-stop-forward-all")
+                                .small()
+                                .label("停止全部本地转发")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.close_epoch == close_epoch
+                                        && this.close_notice == Some(target)
+                                        && this.close_state(target, cx).0
+                                            == Some(CloseBlock::ForwardActive)
+                                    {
+                                        this.stop_all_forwarding(&expected, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .when(matches!(reason, CloseBlock::TransferReceipt | CloseBlock::BatchReceipt | CloseBlock::TreeReceipt | CloseBlock::RemoteUnknown), |row| {
                         row.child(
                             Button::new("close-view-transfer-receipts")
@@ -1880,6 +1926,7 @@ impl Render for Workspace {
                                     // snapshot recorder are independent and remain untouched.
                                     this.snapshot_panel = None;
                                     this.monitor_panel = None;
+                                    this.retire_forwarding_panel(window, cx);
                                     this.show_files = true;
                                     this.advance_files_context();
                                     cx.notify();

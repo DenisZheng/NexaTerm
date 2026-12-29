@@ -10,3 +10,7 @@
 - 此目录不等于完整传递依赖许可清单；公共发布前须按 Cargo.lock 补齐。
 
 - 工作区快照：直接复用现有 Cargo.lock 已包含的 sha2 0.10.9，保存非秘密连接字段绑定摘要，不新增版本。附该 crate 实际随包许可证原文。
+
+- PPK 支持：直接复用 russh 已锁定的 ssh-key 0.7.0-rc.10，启用 `ppk` feature；附上游 Apache-2.0/MIT 许可。测试专用公开示例密钥来源同版本 crate 的 tests/examples，与 Tauri 已收录夹具一致，禁止生产使用。
+
+- 代理 HTTP Basic 单次认证：直接复用 Cargo.lock 已有的 base64 0.22.1，使用预分配零化缓冲区，附该版本许可证原文。

@@ -22,9 +22,12 @@ use crate::{
     Target, TargetAuth, remote_cwd::Observer,
 };
 
+pub mod local_forward;
+mod private_key;
 mod test_connection;
 pub use test_connection::{
-    TestOutcome, TestSecret, TestTask, discover_host, test_login, verify_host,
+    TestOutcome, TestSecret, TestTask, discover_host, test_login, test_login_through_proxy,
+    verify_host,
 };
 
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -97,6 +100,9 @@ async fn load_key(
     .map_err(|_| unreadable())?
     .map_err(|_| unreadable())?;
     let contents = std::str::from_utf8(&bytes).map_err(|_| unreadable())?;
+    if private_key::looks_like_ppk(contents) {
+        return private_key::load_ppk(contents, passphrase);
+    }
     if let Ok(key) = PrivateKey::from_openssh(contents.trim()) {
         return match (key.is_encrypted(), passphrase) {
             (false, None) => Ok(key),
@@ -125,7 +131,7 @@ async fn load_key(
     }
     // 既有的其它无口令格式仍使用 russh 的读取规则。
     decode_secret_key(contents, None)
-        .map_err(|_| StartError::from("无法读取私钥。仅 OpenSSH 格式的加密私钥支持单次口令。"))
+        .map_err(|_| StartError::from("无法读取私钥。仅支持已知 OpenSSH/PPK 格式的单次口令。"))
 }
 
 async fn authenticate(
@@ -209,12 +215,11 @@ fn password_result(result: AuthResult) -> std::result::Result<(), StartError> {
     }
 }
 
-async fn connect(
+// Authenticated transport without any PTY, shell, SFTP or exec channels.
+async fn connect_authenticated(
     target: Target,
     secret: Option<AttemptSecret>,
-    sizes: &mut watch::Receiver<Viewport>,
-    cwd_observer: &mut Observer,
-) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
+) -> std::result::Result<SshClient, StartError> {
     let config = client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         nodelay: true,
@@ -242,6 +247,16 @@ async fn connect(
         return Err(error);
     }
 
+    Ok(connection)
+}
+
+async fn connect(
+    target: Target,
+    secret: Option<AttemptSecret>,
+    sizes: &mut watch::Receiver<Viewport>,
+    cwd_observer: &mut Observer,
+) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
+    let connection = connect_authenticated(target, secret).await?;
     let mut channel = connection
         .channel_open_session()
         .await
