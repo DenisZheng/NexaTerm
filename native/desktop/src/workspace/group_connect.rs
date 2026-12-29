@@ -1035,6 +1035,7 @@ mod tests {
                         identity: None,
                         host_key: Fingerprint::Sha256([2; 32]).to_string(),
                         proxy: None,
+                        jump_profile_id: None,
                         initial_dir: None,
                     },
                     Some(&path),

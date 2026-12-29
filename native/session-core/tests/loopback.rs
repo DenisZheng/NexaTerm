@@ -195,6 +195,59 @@ impl server::Handler for Peer {
                 session.close(id)
             }
             b"fixture-hold" => session.channel_success(id),
+            data if data == session_core::scheduled_inventory::READ_COMMAND.as_bytes() => {
+                // Synthetic managed metadata only; never invoke crontab.
+                use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+                let body = format!(
+                    "# unmanaged\n# MXTERM-SCHEDULE-BEGIN\n# id=fixture\n# name={}\n# cron={}\n# command={}\n# enabled=true\n# updated_at=2026-12-28T00:00:00Z\n*/5 * * * * fixture-wrapper\n# MXTERM-SCHEDULE-END\n",
+                    URL_SAFE_NO_PAD.encode(b"fixture"),
+                    URL_SAFE_NO_PAD.encode(b"*/5 * * * *"),
+                    URL_SAFE_NO_PAD.encode(b"echo synthetic")
+                );
+                session.channel_success(id)?;
+                session.data(id, body.into_bytes())?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            data if data
+                == session_core::docker_inventory::Kind::Containers
+                    .command_preview()
+                    .as_bytes() =>
+            {
+                // Synthetic output only. Never run Docker or any shell.
+                session.channel_success(id)?;
+                session.data(id, br#"{"ID":"0123456789ab","Names":"fixture","Image":"fixture:latest","State":"running","Status":"Up","Ports":"","CreatedAt":"today","RunningFor":"1h"}"#.as_slice())?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            data if data
+                == session_core::docker_inventory::Kind::Images
+                    .command_preview()
+                    .as_bytes() =>
+            {
+                session.channel_success(id)?;
+                session.data(id, br#"{"ID":"sha256:0123456789abcdef","Repository":"fixture","Tag":"latest","CreatedAt":"today","CreatedSince":"1h","Size":"12MB"}"#.as_slice())?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+            data if data
+                == session_core::docker_inventory::Kind::Networks
+                    .command_preview()
+                    .as_bytes() =>
+            {
+                session.channel_success(id)?;
+                session.data(
+                    id,
+                    br#"{"ID":"0123456789ab","Name":"fixture","Driver":"bridge","Scope":"local"}"#
+                        .as_slice(),
+                )?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
             data if data.starts_with(b"sh -c 'LC_ALL=C; export LC_ALL") => {
                 // Fixed monitor command is recognized only to return a fully
                 // synthetic sample. Never spawn a shell on the test server.
@@ -1566,6 +1619,7 @@ async fn temporary_origin_promotion_saves_exact_target_without_reconnecting_or_r
         identity: Some(fixture.identity().to_path_buf()),
         host_key: fixture.target.host_key.to_string(),
         proxy: None,
+        jump_profile_id: None,
         initial_dir: Some("/fixture".into()),
     };
     let origin = TemporaryOrigin::new(profile.clone()).unwrap();
@@ -1716,6 +1770,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
         identity: None,
         host_key: expected.to_string(),
         proxy: None,
+        jump_profile_id: None,
         initial_dir: None,
     };
     assert_eq!(
@@ -1785,6 +1840,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
         identity: Some(key.identity().to_path_buf()),
         host_key: key.target.host_key.to_string(),
         proxy: None,
+        jump_profile_id: None,
         initial_dir: None,
     };
     assert_eq!(
@@ -2650,6 +2706,7 @@ async fn connection_test_through_proxy_fixture() {
                 fingerprint.to_string()
             },
             proxy: None,
+            jump_profile_id: None,
             initial_dir: None,
         };
         if wrong {
@@ -2688,6 +2745,7 @@ async fn connection_test_through_proxy_fixture() {
         identity: None,
         host_key: Fingerprint::Sha256([0; 32]).to_string(),
         proxy: None,
+        jump_profile_id: None,
         initial_dir: None,
     };
     let (endpoint, _, worker) = proxy(p.address.clone(), false).await;
@@ -2725,6 +2783,7 @@ async fn connection_test_through_proxy_fixture() {
                 address,
                 auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
             })),
+            jump_profile_id: None,
             initial_dir: None,
         };
         if mode == 3 {
@@ -3059,6 +3118,7 @@ async fn authenticated_saved_proxy_test_api_fixture() {
             identity: Some(fixture.identity().to_path_buf()),
             host_key: pin.to_string(),
             proxy: Some(Box::new(route)),
+            jump_profile_id: None,
             initial_dir: None,
         };
         let (task, expected) = match mode {
@@ -3190,4 +3250,516 @@ async fn pane_proxy_prompt_requires_fresh_pair_and_exact_phase_generation() {
         .await
         .unwrap()
         .unwrap();
+}
+
+// Independent pinned jump fixture. Parent direct-tcpip maps only an exact
+// reviewed hostname/port to a known synthetic loopback SSH endpoint.
+#[derive(Default)]
+struct JumpCounts {
+    auth: std::sync::atomic::AtomicUsize,
+    direct: std::sync::atomic::AtomicUsize,
+    session: std::sync::atomic::AtomicUsize,
+}
+struct JumpPeer {
+    key: PublicKey,
+    counts: Arc<JumpCounts>,
+    expected_host: String,
+    child: std::net::SocketAddr,
+    deny: bool,
+}
+impl server::Handler for JumpPeer {
+    type Error = russh::Error;
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        key: &PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        self.counts
+            .auth
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(if user == "jumper" && key == &self.key {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+        Ok(if user == "jumper" && key == &self.key {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.counts
+            .session
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(false)
+    }
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _origin: &str,
+        _origin_port: u32,
+        _: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.counts
+            .direct
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.deny || host != self.expected_host || port != u32::from(self.child.port()) {
+            return Ok(false);
+        }
+        let target = self.child;
+        tokio::spawn(async move {
+            if let Ok(mut socket) = tokio::net::TcpStream::connect(target).await {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+            }
+        });
+        Ok(true)
+    }
+}
+struct JumpFixture {
+    target: Target,
+    counts: Arc<JumpCounts>,
+    task: JoinHandle<()>,
+    _tmp: tempfile::TempDir,
+}
+impl JumpFixture {
+    async fn new(child: &str, host: &str, deny: bool) -> Self {
+        let child: std::net::SocketAddr = child.parse().unwrap();
+        assert!(child.ip().is_loopback());
+        let tmp = tempfile::tempdir().unwrap();
+        let identity = tmp.path().join("jump-key");
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        user_key
+            .write_openssh_file(&identity, LineEnding::LF)
+            .unwrap();
+        let mut user_key = user_key.public_key().clone();
+        user_key.set_comment("");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target {
+            address: listener.local_addr().unwrap().to_string(),
+            user: "jumper".into(),
+            auth: TargetAuth::PrivateKey(identity),
+            host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
+            proxy: None,
+        };
+        let counts = Arc::new(JumpCounts::default());
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let handler = JumpPeer {
+            key: user_key,
+            counts: counts.clone(),
+            expected_host: host.into(),
+            child,
+            deny,
+        };
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(session) = server::run_stream(config, stream, handler).await {
+                let _ = session.await;
+            }
+        });
+        Self {
+            target,
+            counts,
+            task,
+            _tmp: tmp,
+        }
+    }
+    async fn done(&mut self) {
+        timeout(Duration::from_secs(5), &mut self.task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    fn assert_counts(&self, auth: usize, direct: usize) {
+        use std::sync::atomic::Ordering;
+        assert_eq!(self.counts.auth.load(Ordering::SeqCst), auth);
+        assert_eq!(self.counts.direct.load(Ordering::SeqCst), direct);
+        assert_eq!(self.counts.session.load(Ordering::SeqCst), 0);
+    }
+}
+impl Drop for JumpFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn jump_profiles(
+    jump: &JumpFixture,
+    child: &Fixture,
+    alias: &str,
+    wrong_parent: bool,
+    wrong_child: bool,
+) -> (
+    tempfile::TempDir,
+    session_core::profiles::ProfileStore,
+    session_core::profiles::SavedProfile,
+    session_core::profiles::SavedProfile,
+) {
+    use session_core::profiles::{Profile, ProfileAuth, ProfileStore};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+    let TargetAuth::PrivateKey(hop_key) = &jump.target.auth else {
+        unreachable!()
+    };
+    let child_port = child
+        .target
+        .address
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+    let parent = Profile {
+        label: "jump fixture".into(),
+        address: jump.target.address.clone(),
+        user: jump.target.user.clone(),
+        auth: ProfileAuth::PrivateKey,
+        identity: Some(hop_key.clone()),
+        host_key: if wrong_parent {
+            Fingerprint::Sha256([0; 32])
+        } else {
+            jump.target.host_key
+        }
+        .to_string(),
+        proxy: None,
+        jump_profile_id: None,
+        initial_dir: None,
+    };
+    let destination = Profile {
+        label: "target fixture".into(),
+        address: format!("{alias}:{child_port}"),
+        user: child.target.user.clone(),
+        auth: ProfileAuth::PrivateKey,
+        identity: Some(child.identity().to_path_buf()),
+        host_key: if wrong_child {
+            Fingerprint::Sha256([0; 32])
+        } else {
+            child.target.host_key
+        }
+        .to_string(),
+        proxy: None,
+        jump_profile_id: None,
+        initial_dir: None,
+    };
+    let parent_id = store.insert_with_id(parent).unwrap();
+    let child_id = store.insert_with_id(destination).unwrap();
+    let parent = store.get_by_id(&parent_id).unwrap().clone();
+    let destination = store.get_by_id(&child_id).unwrap().clone();
+    (tmp, store, parent, destination)
+}
+
+#[tokio::test]
+async fn key_jump_actual_pinned_parent_and_final_pty_no_local_dns() {
+    let mut child = Fixture::new(false).await;
+    let mut jump = JumpFixture::new(&child.target.address, "child-fixture.invalid", false).await;
+    let (_tmp, store, parent, destination) =
+        jump_profiles(&jump, &child, "child-fixture.invalid", false, false);
+    let mut conn =
+        Connection::start_key_jump(&store, &parent, &destination, Viewport::new(80, 24)).unwrap();
+    assert_eq!(child.event().await, Seen::Auth);
+    assert_eq!(child.event().await, Seen::Pty(80, 24));
+    assert_eq!(child.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert_eq!(
+        wait_status(&mut conn, |s| *s != Status::Connecting).await,
+        Status::Connected
+    );
+    jump.assert_counts(1, 1);
+    // Only the final peer sees PTY data. Keep parent alive for the whole session.
+    conn.input(Input::Bytes(b"exit\r".to_vec())).unwrap();
+    assert_eq!(child.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    assert!(matches!(
+        wait_status(&mut conn, |s| matches!(
+            s,
+            Status::Closed(_) | Status::Failed(_)
+        ))
+        .await,
+        Status::Closed(_)
+    ));
+    assert_eq!(child.event().await, Seen::Closed);
+    child.done_with_all_events_drained().await;
+    jump.done().await;
+    jump.assert_counts(1, 1);
+}
+
+#[tokio::test]
+async fn key_jump_parent_pin_and_child_pin_each_gate_private_key_reads() {
+    for wrong_parent in [true, false] {
+        let mut child = Fixture::new(false).await;
+        let mut jump =
+            JumpFixture::new(&child.target.address, "child-fixture.invalid", false).await;
+        let (_tmp, store, parent, destination) = jump_profiles(
+            &jump,
+            &child,
+            "child-fixture.invalid",
+            wrong_parent,
+            !wrong_parent,
+        );
+        let missing = if wrong_parent {
+            parent.profile.identity.as_ref().unwrap()
+        } else {
+            destination.profile.identity.as_ref().unwrap()
+        };
+        std::fs::remove_file(missing).unwrap();
+        let mut conn =
+            Connection::start_key_jump(&store, &parent, &destination, Viewport::new(80, 24))
+                .unwrap();
+        assert!(
+            matches!(wait_status(&mut conn,|s|*s!=Status::Connecting).await,Status::Failed(e) if e.contains("主机指纹不匹配") && e.contains(if wrong_parent{"跳板"}else{"目标"}))
+        );
+        if wrong_parent {
+            jump.assert_counts(0, 0);
+            assert!(
+                timeout(Duration::from_millis(100), child.events.recv())
+                    .await
+                    .is_err()
+            );
+        } else {
+            jump.assert_counts(1, 1);
+            assert_eq!(child.event().await, Seen::Closed);
+            assert_eq!(
+                child
+                    .channel_count
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            child.done_with_all_events_drained().await;
+        }
+        jump.done().await;
+    }
+}
+
+#[tokio::test]
+async fn key_jump_denied_channel_does_not_fall_back_to_reachable_child_and_stale_rows_reject() {
+    let mut child = Fixture::new(false).await;
+    let mut jump = JumpFixture::new(&child.target.address, "127.0.0.1", true).await;
+    let (_tmp, mut store, parent, destination) =
+        jump_profiles(&jump, &child, "127.0.0.1", false, false);
+    assert!(Connection::start_key_jump(&store, &parent, &parent, Viewport::new(80, 24)).is_err());
+    let mut changed = destination.profile.clone();
+    changed.label = "target fixture renamed".into();
+    store.save(&destination, changed).unwrap();
+    assert!(
+        Connection::start_key_jump(&store, &parent, &destination, Viewport::new(80, 24)).is_err()
+    );
+    let destination = store.get_by_id(&destination.id).unwrap().clone();
+    // A stale or unsupported profile must not even connect to the parent.
+    let mut changed = destination.profile.clone();
+    changed.auth = session_core::profiles::ProfileAuth::Password;
+    changed.identity = None;
+    store.save(&destination, changed).unwrap();
+    let password_target = store.get_by_id(&destination.id).unwrap().clone();
+    assert!(
+        Connection::start_key_jump(&store, &parent, &password_target, Viewport::new(80, 24))
+            .is_err()
+    );
+    assert_eq!(
+        jump.counts.auth.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    store
+        .save(&password_target, destination.profile.clone())
+        .unwrap();
+    let destination = store.get_by_id(&destination.id).unwrap().clone();
+    let mut conn =
+        Connection::start_key_jump(&store, &parent, &destination, Viewport::new(80, 24)).unwrap();
+    assert!(
+        matches!(wait_status(&mut conn,|s|*s!=Status::Connecting).await,Status::Failed(e) if e.contains("未尝试直连"))
+    );
+    jump.assert_counts(1, 1);
+    assert!(
+        timeout(Duration::from_millis(100), child.events.recv())
+            .await
+            .is_err()
+    );
+    jump.done().await;
+}
+
+#[tokio::test]
+async fn docker_inventory_actual_reviewed_exec_only_exact_live_pane() {
+    use session_core::{
+        docker_inventory::{Kind, Outcome, Rows},
+        remote_exec::Admission,
+    };
+    let size = Viewport::new(80, 24);
+    for kind in [Kind::Containers, Kind::Images, Kind::Networks] {
+        let mut fixture = Fixture::new(false).await;
+        let mut pane = PaneSession::new(fixture.target.clone());
+        wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+        let generation = pane.generation();
+        assert!(matches!(
+            kind.start(&pane, generation + 1),
+            Err(Admission::Stale)
+        ));
+        let mut task = kind.start(&pane, generation).unwrap();
+        assert_eq!(
+            fixture.event().await,
+            Seen::Exec(kind.command_preview().into_bytes())
+        );
+        let receipt = timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(receipt) = task.poll() {
+                    break receipt;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.kind, kind);
+        assert_eq!(receipt.generation, generation);
+        match (kind, receipt.outcome) {
+            (
+                Kind::Containers,
+                Outcome::Listed {
+                    rows: Rows::Containers(rows),
+                    ..
+                },
+            ) => assert_eq!(rows[0].name, "fixture"),
+            (
+                Kind::Images,
+                Outcome::Listed {
+                    rows: Rows::Images(rows),
+                    ..
+                },
+            ) => assert_eq!(rows[0].repository, "fixture"),
+            (
+                Kind::Networks,
+                Outcome::Listed {
+                    rows: Rows::Networks(rows),
+                    ..
+                },
+            ) => assert_eq!(rows[0].driver, "bridge"),
+            _ => panic!("expected typed synthetic inventory"),
+        }
+        assert!(task.poll().is_none());
+        assert_eq!(pane.status(), &PaneStatus::Connected);
+        assert!(pane.disconnect());
+        wait_pane(&mut pane, size, |p| {
+            matches!(p.status(), PaneStatus::Closed(_))
+        })
+        .await;
+        assert_eq!(fixture.event().await, Seen::Closed);
+        fixture.done_with_all_events_drained().await;
+    }
+}
+
+#[tokio::test]
+async fn scheduled_inventory_actual_reviewed_exec_returns_declared_task_not_execution() {
+    use session_core::{
+        remote_exec::Admission,
+        scheduled_inventory::{self, Outcome},
+    };
+    let size = Viewport::new(80, 24);
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let generation = pane.generation();
+    assert!(matches!(
+        scheduled_inventory::start(&pane, generation + 1),
+        Err(Admission::Stale)
+    ));
+    let mut task = scheduled_inventory::start(&pane, generation).unwrap();
+    assert_eq!(
+        fixture.event().await,
+        Seen::Exec(scheduled_inventory::READ_COMMAND.as_bytes().to_vec())
+    );
+    let receipt = timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(receipt) = task.poll() {
+                break receipt;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.generation, generation);
+    let Outcome::Listed { listing, .. } = receipt.outcome else {
+        panic!("expected synthetic managed list")
+    };
+    assert_eq!(listing.unmanaged_lines, 1);
+    assert_eq!(listing.managed.len(), 1);
+    assert_eq!(listing.managed[0].id, "fixture");
+    assert_eq!(listing.managed[0].command, "echo synthetic");
+    assert!(listing.managed[0].prefix_consistent && listing.managed[0].declared_enabled);
+    assert!(task.poll().is_none());
+    assert_eq!(pane.status(), &PaneStatus::Connected);
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn saved_key_jump_exact_review_aba_rejects_before_socket_then_actual_transport() {
+    let mut child = Fixture::new(false).await;
+    let mut jump = JumpFixture::new(&child.target.address, "child-fixture.invalid", false).await;
+    let (_tmp, mut store, parent, destination) =
+        jump_profiles(&jump, &child, "child-fixture.invalid", false, false);
+    let mut routed = destination.profile.clone();
+    routed.jump_profile_id = Some(Box::new(parent.id.clone()));
+    store.save(&destination, routed).unwrap();
+    let destination = store.get_by_id(&destination.id).unwrap().clone();
+    assert!(destination.profile.target().is_err());
+    assert!(
+        Connection::start_key_jump(&store, &parent, &destination, Viewport::new(80, 24)).is_err()
+    );
+    let review = store.review_saved_key_jump(&destination).unwrap();
+    assert!(review.parent() == &parent && review.target() == &destination);
+    let mut p = parent.profile.clone();
+    p.label = "parent changed".into();
+    store.save(&parent, p).unwrap();
+    let changed = store.get_by_id(&parent.id).unwrap().clone();
+    store.save(&changed, parent.profile.clone()).unwrap();
+    assert!(Connection::start_saved_key_jump(&store, review, Viewport::new(80, 24)).is_err());
+    jump.assert_counts(0, 0);
+    assert!(
+        timeout(Duration::from_millis(100), child.events.recv())
+            .await
+            .is_err()
+    );
+    let review = store.review_saved_key_jump(&destination).unwrap();
+    let mut conn = Connection::start_saved_key_jump(&store, review, Viewport::new(80, 24)).unwrap();
+    assert_eq!(child.event().await, Seen::Auth);
+    assert_eq!(child.event().await, Seen::Pty(80, 24));
+    assert_eq!(child.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert_eq!(
+        wait_status(&mut conn, |s| *s != Status::Connecting).await,
+        Status::Connected
+    );
+    jump.assert_counts(1, 1);
+    conn.input(Input::Bytes(b"exit\r".to_vec())).unwrap();
+    assert_eq!(child.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    assert!(matches!(
+        wait_status(&mut conn, |s| matches!(
+            s,
+            Status::Closed(_) | Status::Failed(_)
+        ))
+        .await,
+        Status::Closed(_)
+    ));
+    assert_eq!(child.event().await, Seen::Closed);
+    child.done_with_all_events_drained().await;
+    jump.done().await;
+    jump.assert_counts(1, 1);
 }

@@ -217,6 +217,7 @@ impl Fixture {
                 identity: None,
                 host_key: pin.to_string(),
                 proxy: None,
+                jump_profile_id: None,
                 initial_dir: None,
             })
             .unwrap();

@@ -29,6 +29,7 @@ mod local_forward_ui;
 mod monitor;
 mod move_split;
 mod multi_exec;
+mod network_diagnostic_ui;
 mod serial_terminal;
 mod snapshots;
 #[cfg(windows)]
@@ -43,6 +44,7 @@ pub(crate) struct Workspace {
     snapshot_notice: Option<String>,
     snapshot_recorder: Option<snapshots::AutoRecorder>,
     monitor_panel: Option<monitor::MonitorPanel>,
+    network_diagnostic: network_diagnostic_ui::DiagnosticUi,
     restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
     multi_exec: Option<multi_exec::Draft>,
@@ -467,6 +469,7 @@ impl Workspace {
             snapshot_notice: None,
             snapshot_recorder: None,
             monitor_panel: None,
+            network_diagnostic: Default::default(),
             restore_lane: Default::default(),
             quick_search: None,
             multi_exec: None,
@@ -520,6 +523,7 @@ impl Workspace {
                 this.invalidate_command_review(cx);
                 this.snapshot_panel = None;
                 this.monitor_panel = None;
+                this.suspend_network_diagnostic(cx);
                 this.clear_forward_secret(window, cx);
                 cx.notify();
             }
@@ -543,6 +547,7 @@ impl Workspace {
                         this.poll_group_connect(window, cx);
                         this.poll_snapshot_recorder(cx);
                         this.poll_monitor(window, cx);
+                        this.poll_network_diagnostic(window, cx);
                         this.poll_forwarding(cx);
                         this.poll_command_library(window, cx);
                     })
@@ -569,6 +574,7 @@ impl Workspace {
                     this.close_multi_exec_on_window_close(window, cx);
                     this.snapshot_panel = None;
                     this.monitor_panel = None;
+                    this.suspend_network_diagnostic(cx);
                     this.clear_forward_secret(window, cx);
                     this.pause_group_on_window_close(window, cx);
                     if this.closing.is_some() {
@@ -684,7 +690,8 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        self.command_panel.is_none()
+        !self.network_diagnostic.panel_open()
+            && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
             && !self.forwarding.panel_open()
@@ -1395,6 +1402,7 @@ impl Workspace {
 
     pub(crate) fn allows_open_connection(&self) -> bool {
         self.closing.is_none()
+            && !self.network_diagnostic.panel_open()
             && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
@@ -1408,6 +1416,7 @@ impl Workspace {
             && self.moving.is_none()
             && self.serial.is_none()
             && !self.wsl_selecting()
+            && !self.network_diagnostic.panel_open()
             && self.command_panel.is_none()
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
@@ -1541,10 +1550,15 @@ impl Render for Workspace {
         }
         let quick_search_available = self.can_open_global_search(window, cx);
         let multi_exec_available = self.can_open_multi_exec(window, cx);
-        let snapshot_available = self.can_open_snapshots(window, cx);
-        let monitor_available = self.can_open_monitor(window, cx);
-        let forward_available = self.can_open_forwarding(window, cx);
-        let command_library_available = self.can_open_command_library(window, cx);
+        let snapshot_available =
+            !self.network_diagnostic.panel_open() && self.can_open_snapshots(window, cx);
+        let monitor_available =
+            !self.network_diagnostic.panel_open() && self.can_open_monitor(window, cx);
+        let diagnostic_available = self.can_open_network_diagnostic(window, cx);
+        let forward_available =
+            !self.network_diagnostic.panel_open() && self.can_open_forwarding(window, cx);
+        let command_library_available =
+            !self.network_diagnostic.panel_open() && self.can_open_command_library(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1643,9 +1657,11 @@ impl Render for Workspace {
                             .ghost()
                             .label("工作区快照")
                             .disabled(!snapshot_available)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_snapshots(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.network_diagnostic.panel_open() {
+                                    this.open_snapshots(window, cx);
+                                }
+                            })),
                     )
                     .child(
                         Button::new("workspace-monitor")
@@ -1653,9 +1669,21 @@ impl Render for Workspace {
                             .ghost()
                             .label("主机监控")
                             .disabled(!monitor_available)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_monitor(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.network_diagnostic.panel_open() {
+                                    this.open_monitor(window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("workspace-network-diagnostic")
+                            .small()
+                            .ghost()
+                            .label("网络诊断")
+                            .disabled(!diagnostic_available)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_network_diagnostic(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("workspace-forwarding")
@@ -1663,9 +1691,11 @@ impl Render for Workspace {
                             .ghost()
                             .label(format!("隧道 ({})", self.forwarding.active_count()))
                             .disabled(!forward_available)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_forwarding(window, cx)),
-                            ),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.network_diagnostic.panel_open() {
+                                    this.open_forwarding(window, cx);
+                                }
+                            })),
                     )
                     .child(
                         Button::new("workspace-command-library")
@@ -1674,7 +1704,9 @@ impl Render for Workspace {
                             .label("命令库")
                             .disabled(!command_library_available)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_command_library(window, cx)
+                                if !this.network_diagnostic.panel_open() {
+                                    this.open_command_library(window, cx);
+                                }
                             })),
                     )
                     .children(self.snapshot_recording_button(cx))
@@ -1687,7 +1719,9 @@ impl Render for Workspace {
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
             .children(self.render_group_connect_run(cx))
-            .child(if let Some(panel) = self.render_forwarding(cx) {
+            .child(if let Some(panel) = self.render_network_diagnostic(cx) {
+                panel
+            } else if let Some(panel) = self.render_forwarding(cx) {
                 panel
             } else if let Some(panel) = &self.monitor_panel {
                 self.render_monitor(panel, cx)
@@ -2070,6 +2104,7 @@ mod tab_tests {
                 identity: None,
                 host_key: session_core::Fingerprint::Sha256([3; 32]).to_string(),
                 proxy: None,
+                jump_profile_id: None,
                 initial_dir: None,
             },
         };

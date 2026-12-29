@@ -1,0 +1,12 @@
+# 原生 SSH 单目标网络诊断（核心切片）
+## 源证据与实现范围
+固定 Tauri 主线 98fb921538c98163c545f67cdf0bb770ae5327be:
+- src-tauri/src/network_tools.rs 的 NetworkDiagnosticKind / build_diagnostic_command / run_diagnostic 实际支持 Ping、Tcp、Dns、Trace、Http；分别使用 timeout/ping、nc（bash /dev/tcp fallback）、dig/nslookup/getent、tracepath/traceroute、curl -I -L。结果含真实 exit_status/stdout/stderr/duration；当前 RemoteExecSessionPool 采用 ReconnectOnce。
+- commands.rs:949、lib.rs:234 和 src/shared/tauri/commands.ts:1117 接线，DockerToolPanel.tsx:1391 的实际表单明确按 connectionId 启动；只有无 Tauri runtime 的预览走 synthetic result。
+- NyaTerm 同类代码固定 6475556b04626acc5d33ef460af134be4e57b7ac：crates/nyaterm-transport/src/ping/platform.rs（Windows IcmpSendEcho，Unix SOCK_DGRAM IPPROTO_ICMP）、ping/sweep.rs（批量/连续 ping）、port_scan.rs（单机多端口扫描）、host_scan/runner.rs（多目标和深度扫描）。这些是本机网络工具；不等于从 SSH 远端视角执行。未移植扫描、主动遍历目标、持续调度，也不声称 NyaTerm 有同样的远端诊断。
+- 本切片按 Tauri 已实现的四项，复用原生 PaneSession::exec_reviewed 和 remote_exec bounded lane：固定 GNU/Linux POSIX shell 工具，6 秒 timeout + 1 秒 kill grace；ping 3 次、单一 TCP 端口 nc -z、单一 ASCII 域名 dig、traceroute 仅最大 5 跳/每跳 1 probe；外层已有总 10 秒 channel deadline 与 256 KiB stdout+stderr cap、单在途、显式 cancel/drop、不自动重试。缺失工具/参数不兼容返回实际失败；不执行其他 fallback。Linux GNU timeout/iputils ping/OpenBSD-compatible nc/BIND dig/Linux traceroute 的命令模板，远端不同发行版/BusyBox/macOS/Windows shell 行为尚未验证。
+- Http 未实现：URL/重定向/代理与配置文件处理非常复杂，Tauri curl -L 能跳至不同目标；留待独立安全设计。没有本机 probe、扫描范围、列表、批量、ICMP raw、服务启动、凭据、脚本任意参数透传或重复调度。
+## 接口与边界
+session_core::network_diagnostic::Request::new(Kind, target, port)，只接收 canonical IPv4/IPv6 literal 或严格有界的 ASCII hostname（含合法连字符/可选一个尾点；单独拒绝数字缩写/范围、空白、控制、shell 元字符、引号、URL、CIDR、zone ID、显式组播/广播/unspecified 等），TCP 唯一非零端口，其他种类必须没有端口；DNS 仅域名。域名小写、IP canonical 形式必须告知用户。command_preview 返回实际固定字节；GUI 必须显示规范目标、种类/端口和确切 live SSH pane/connection/token/generation，用户显式确认后才能 start。仅核心没有 UI。Request.start 消耗请求并通过 pane 的 generation-bound exec admission；同代次其他 pane 仍需 GUI 实体绑定。没有额外 SSH 连接、PTY/SFTP 输入、认证/凭据、重连或 replay。
+Task.poll 一次返回原请求、generation、observed_elapsed（包括本地轮询延迟，不是 RTT）及原 typed Outcome。Completed 包含实际 exit status 和完整 stdout/stderr；不能把 exit 0 等同目标可达（特别是 DNS NXDOMAIN 及 trace 不保证到达，ping 可能部分丢包）。Incomplete/Rejected 仍原样保留，没有把失败变成成功。取消和 timeout 代表任务到期/取消，不保证异常远端服务杀死进程；工具级 timeout 独立有界。远端工具负责解析域名；无法保证域名永远解析到同一个地址，绝不隐式切换目标字符串。
+display_output 是纯文本、安全转义 ANSI/OSC/控制/不可见 Unicode 边界；原始 Outcome 不应当作终端输入、链接/HTML/日志。GUI 不应自动打开输出中的链接或执行任何内容。真实远端工具、GUI 与 Win/macOS 集成待验收。本地合成测试只解析固定 shell argv（set -- + printf，未调用网络工具），恶意语法拒绝、本地/stale pane 拒绝，已有合成 SSH exec fixtures 验证 ACK/exit/status/cap/cancel/timeout/代次。

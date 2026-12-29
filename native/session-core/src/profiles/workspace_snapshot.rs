@@ -108,6 +108,7 @@ impl Layout {
 /// Profile.validate guarantees no password, passphrase or key bytes exist
 /// in these fields. Digest is not authentication/encryption of local data.
 pub(super) fn binding(row: &SavedProfile) -> io::Result<String> {
+    row.profile.require_no_jump()?;
     row.profile.validate()?;
     let p = &row.profile;
     let base = serde_json::to_vec(&(
@@ -181,6 +182,11 @@ impl StoredPane {
         Ok(())
     }
     pub fn matches_saved_target(&self, row: &SavedProfile) -> io::Result<bool> {
+        // Existing snapshots have row-only bindings; a new jump route must
+        // never match a previously saved direct target.
+        if row.profile.jump_profile_id.is_some() {
+            return Ok(false);
+        }
         Ok(self.profile_id == row.id && self.binding == binding(row)?)
     }
 }
@@ -574,6 +580,7 @@ mod tests {
             identity: None,
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
+            jump_profile_id: None,
             initial_dir: None,
         }
     }

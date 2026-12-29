@@ -1,8 +1,10 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
 pub mod batch_launch;
+pub mod docker_inventory;
 mod local;
 pub mod migration;
 pub mod multi_exec;
+pub mod network_diagnostic;
 mod pane;
 mod paste;
 pub mod profiles;
@@ -10,6 +12,7 @@ pub mod proxy;
 mod remote_cwd;
 pub mod remote_exec;
 pub mod remote_monitor;
+pub mod scheduled_inventory;
 pub mod serial;
 pub mod sftp;
 mod transport;
@@ -246,6 +249,61 @@ impl Connection {
         inputs: AttemptInputs,
         batch: Option<batch_launch::BatchLaunch>,
     ) -> std::io::Result<Self> {
+        Self::start_route(target, viewport, inputs, batch, None)
+    }
+
+    /// Explicit single-hop connection from two exact, currently saved rows.
+    /// Not a persisted route or password/passphrase-enabled jump chain.
+    /// Review both endpoint identities before invoking this API.
+    pub fn start_key_jump(
+        store: &profiles::ProfileStore,
+        reviewed_hop: &profiles::SavedProfile,
+        reviewed_target: &profiles::SavedProfile,
+        viewport: Viewport,
+    ) -> std::io::Result<Self> {
+        if reviewed_hop.id == reviewed_target.id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "跳板与目标不能为同一保存连接。",
+            ));
+        }
+        store.verify_records(&[reviewed_hop.clone(), reviewed_target.clone()])?;
+        let parent = reviewed_hop.profile.target()?;
+        let target = reviewed_target.profile.target()?;
+        if parent.address == target.address
+            || parent.proxy.is_some()
+            || target.proxy.is_some()
+            || !matches!(parent.auth, TargetAuth::PrivateKey(_))
+            || !matches!(target.auth, TargetAuth::PrivateKey(_))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "单跳切片只接受两个独立的直连私钥节点；不支持认证代理/多跳。",
+            ));
+        }
+        Self::start_route(target, viewport, AttemptInputs::new(), None, Some(parent))
+    }
+
+    /// Execute only the persistently configured, explicitly reviewed one-hop
+    /// key route. The review ticket is consumed; no caller-supplied alternate
+    /// parent or raw routed Target. Final endpoints use the existing transport.
+    pub fn start_saved_key_jump(
+        store: &profiles::ProfileStore,
+        reviewed: profiles::ReviewedKeyJump,
+        viewport: Viewport,
+    ) -> std::io::Result<Self> {
+        store.with_verified_key_jump(reviewed, |parent, target| {
+            Self::start_route(target, viewport, AttemptInputs::new(), None, Some(parent))
+        })
+    }
+
+    fn start_route(
+        target: Target,
+        viewport: Viewport,
+        inputs: AttemptInputs,
+        batch: Option<batch_launch::BatchLaunch>,
+        parent: Option<Target>,
+    ) -> std::io::Result<Self> {
         let guard = match batch.as_ref() {
             Some(launch) => Some(launch.start_worker().ok_or_else(|| {
                 std::io::Error::new(
@@ -274,7 +332,7 @@ impl Connection {
             .name("nexaterm-ssh".into())
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
-                    (target, inputs),
+                    (target, inputs, parent),
                     transport::Inputs {
                         keys,
                         requests,

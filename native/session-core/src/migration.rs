@@ -157,6 +157,7 @@ impl LegacyConnection {
             identity: Some(self.identity),
             host_key: self.key.fingerprint,
             proxy: None,
+            jump_profile_id: None,
             initial_dir: None,
         };
         entry.validate().ok()?;

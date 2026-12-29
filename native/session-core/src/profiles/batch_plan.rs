@@ -108,6 +108,7 @@ impl GroupConnectPlan {
         }
         // Reject entire selection before any launch if malformed target.
         for row in &rows {
+            row.profile.require_no_jump()?;
             row.profile.target().map_err(|_| stale())?;
         }
         Ok(rows)

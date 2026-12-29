@@ -147,6 +147,12 @@ impl Form {
             _test_edits: test_edits,
         }
     }
+    // Selected jump ID is metadata only in B1; editing/duplicating must
+    // preserve it. There is intentionally no selector or implicit unlink.
+    fn jump_profile_id(&self) -> Option<ProfileId> {
+        preserved_jump_id(self.expected.as_ref(), self.duplicate.as_ref())
+    }
+
     fn profile(&self, cx: &App) -> Profile {
         let [
             label,
@@ -174,20 +180,38 @@ impl Form {
                     auth_mode: self.proxy_auth_mode,
                 })
             }),
+            jump_profile_id: self.jump_profile_id().map(Box::new),
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         }
     }
 }
 
+fn preserved_jump_id(
+    expected: Option<&SavedProfile>,
+    duplicate: Option<&SavedProfile>,
+) -> Option<ProfileId> {
+    expected
+        .or(duplicate)
+        .and_then(|row| row.profile.jump_profile_id.as_deref().cloned())
+}
+
 pub(crate) fn profile_route_suffix(profile: &Profile) -> String {
+    if profile.jump_profile_id.is_some() {
+        return " · SSH 跳板（本界面未接入连接）".into();
+    }
     profile.proxy.as_ref().map_or_else(String::new, |p| {
         format!(
-            " · {} {}",
+            " · {} {}{}",
             match p.kind {
                 ProxyKind::HttpConnect => "HTTP CONNECT",
                 ProxyKind::Socks5 => "SOCKS5",
             },
-            p.address.escape_debug()
+            p.address.escape_debug(),
+            if p.auth_mode == ProxyAuthMode::UserPassword {
+                "（单次代理认证）"
+            } else {
+                ""
+            }
         )
     })
 }
@@ -689,7 +713,13 @@ impl Workspace {
             return;
         };
         let profile = form.profile(cx);
-        let result = profile.target().and_then(|target| {
+        let result = (|| {
+            let target = if connect {
+                Some(profile.target()?)
+            } else {
+                profile.validate()?;
+                None
+            };
             let id = if let Some(expected) = &form.expected {
                 store.save(expected, profile.clone())?;
                 expected.id.clone()
@@ -698,13 +728,13 @@ impl Workspace {
             } else {
                 store.insert_in_group(profile.clone(), form.group.as_deref())?
             };
-            Ok((target, store.get_by_id(&id).expect("saved profile").clone()))
-        });
+            Ok::<_, io::Error>((target, store.get_by_id(&id).expect("saved profile").clone()))
+        })();
         match result {
             Ok((target, saved)) => {
                 self.profiles.form = None;
                 self.profiles.message = Some("连接配置已保存。".into());
-                if connect {
+                if let Some(target) = target {
                     let marker = self.saved_launch_marker();
                     self.open(target, profile.label, profile.initial_dir, window, cx);
                     self.bind_last_saved_launch(marker, &[saved], cx);
@@ -1160,7 +1190,11 @@ impl Workspace {
                             }))),
                 )
                 .child(div().text_xs().child("SSH 连接路由"))
-                .child(div().flex().gap_1().children([
+                .children(form.jump_profile_id().map(|id| div().text_xs().child(format!(
+                    "已保存 SSH 跳板 ID：{}。本界面仅保留关联，暂不支持选择、连接或测试此路由。",
+                    id.as_str()
+                ))))
+                .when(form.jump_profile_id().is_none(), |panel| panel.child(div().flex().gap_1().children([
                     (None, "直连"),
                     (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
                     (Some(ProxyKind::Socks5), "SOCKS5"),
@@ -1169,7 +1203,7 @@ impl Workspace {
                     Button::new(("profile-route", i)).small().label(label)
                         .when(form.proxy_kind == kind, Button::primary)
                         .on_click(cx.listener(move |this, _, window, cx| this.set_profile_proxy(&ticket, kind, window, cx)))
-                })))
+                }))))
                 .children(form.proxy_kind.map(|_| {
                     div().flex().flex_col().gap_1()
                         .child(div().text_xs().child("代理认证方式"))
@@ -1183,7 +1217,7 @@ impl Workspace {
                                 .on_click(cx.listener(move|this,_,window,cx| this.set_profile_proxy_auth_mode(&ticket,mode,window,cx)))
                         })))
                         .child(div().text_xs().child(if form.proxy_auth_mode==ProxyAuthMode::UserPassword {
-                            "保存认证方式，不保存用户名/密码。普通终端会明确提示；连接测试与隧道输入仍待接入，不会直连或降级。"
+                            "保存认证方式，不保存用户名/密码。普通终端、连接测试及独立隧道均按当前任务明确提示；不会直连或降级。"
                         } else { "使用所选代理，无代理认证；失败不会尝试直连。SSH 指纹与单次认证仍必需。" }))
                 }))
                 .children(form.fields.iter().enumerate().filter(|(i, _)| (*i != 3 || form.auth == ProfileAuth::PrivateKey) && (*i != 6 || form.proxy_kind.is_some())).map(|(i, field)| {
@@ -1191,7 +1225,7 @@ impl Workspace {
                         .child(div().text_xs().child(FIELDS[i]))
                         .child(Input::new(field).small())
                 }))
-                .child(self.render_profile_test(form,cx))
+                .when(form.jump_profile_id().is_none(), |panel| panel.child(self.render_profile_test(form,cx)))
                 .child(div().text_xs().child(
                     if form.auth == ProfileAuth::Password {
                         "从可信渠道取得主机指纹。仅保存认证方式；每次连接均需输入密码，当前不支持键盘交互或额外验证。"
@@ -1221,7 +1255,7 @@ impl Workspace {
                                 })
                                 .small()
                                 .when(!editing, Button::primary)
-                                .disabled(!self.allows_open_connection())
+                                .disabled(!self.allows_open_connection() || form.jump_profile_id().is_some())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_profile(&connect_ticket, true, window, cx)
                                 })),
@@ -1431,7 +1465,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod split_draft_tests {
-    use super::{Profile, ProfileAuth, ProfileStore, Rc, SplitDraft, SplitMode};
+    use super::{Profile, ProfileAuth, ProfileStore, Rc, SplitDraft, SplitMode, preserved_jump_id};
 
     #[test]
     fn split_confirmation_rejects_stale_mode_order_and_reopened_picker() {
@@ -1446,6 +1480,7 @@ mod split_draft_tests {
                 identity: None,
                 host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
                 proxy: None,
+                jump_profile_id: None,
                 initial_dir: None,
             };
             let id = store.insert_with_id(profile).unwrap();
@@ -1463,5 +1498,34 @@ mod split_draft_tests {
         let mut swapped = rows;
         swapped.swap(2, 3);
         assert!(!draft.matches(&ticket, &swapped));
+    }
+    #[test]
+    fn edit_and_duplicate_preserve_saved_jump_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::at(temp.path().join("profiles.json")).unwrap();
+        let id = store
+            .insert_with_id(Profile {
+                label: "parent".into(),
+                address: "fixture.invalid:22".into(),
+                user: "fixture".into(),
+                auth: ProfileAuth::PrivateKey,
+                identity: Some(std::env::temp_dir().join("synthetic-key")),
+                host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                initial_dir: None,
+            })
+            .unwrap();
+        let parent = store.get_by_id(&id).unwrap().clone();
+        let mut p = parent.profile.clone();
+        p.label = "target".into();
+        p.address = "target.invalid:22".into();
+        p.jump_profile_id = Some(Box::new(id.clone()));
+        let target_id = store.insert_with_id(p).unwrap();
+        let target = store.get_by_id(&target_id).unwrap();
+        assert_eq!(preserved_jump_id(Some(target), None), Some(id.clone()));
+        assert_eq!(preserved_jump_id(None, Some(target)), Some(id));
+        assert!(preserved_jump_id(None, None).is_none());
+        assert!(preserved_jump_id(Some(&parent), None).is_none());
     }
 }

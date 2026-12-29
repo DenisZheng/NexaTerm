@@ -41,6 +41,9 @@ pub struct Profile {
     pub host_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Box<crate::proxy::ProxyRoute>>,
+    /// Explicit saved single-hop SSH route. Never resolve by label or silently direct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_profile_id: Option<Box<ProfileId>>,
     /// 仅用于 SFTP 首次定位；None 由服务器解析 "."，不向交互终端发送命令。
     pub initial_dir: Option<String>,
 }
@@ -112,6 +115,15 @@ impl Profile {
         {
             return Err(invalid("请输入有效的代理主机:端口或 [IPv6]:端口。"));
         }
+        if let Some(jump) = &self.jump_profile_id
+            && (!workspace_snapshot::valid_id(jump)
+                || self.proxy.is_some()
+                || !self.auth.is_private_key())
+        {
+            return Err(invalid(
+                "当前 SSH 跳板仅支持有效保存连接 ID、私钥节点和无代理路由。",
+            ));
+        }
         if self.user.is_empty()
             || self.user.contains([':', '/'])
             || self
@@ -151,7 +163,24 @@ impl Profile {
         self.checked_pin().map(|_| ())
     }
 
+    /// Guards existing direct-only entry points, including pin-only discovery.
+    pub fn require_no_jump(&self) -> io::Result<()> {
+        if self.jump_profile_id.is_some() {
+            Err(invalid(
+                "此保存连接配置了 SSH 跳板；当前入口不支持该路由，已拒绝直连。",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn target(&self) -> io::Result<Target> {
+        self.require_no_jump()?;
+        self.checked_target()
+    }
+
+    // Only the exact reviewed saved jump resolver may admit a routed target here.
+    fn checked_target(&self) -> io::Result<Target> {
         Ok(Target {
             host_key: self.checked_pin()?,
             proxy: self.proxy.as_deref().cloned(),
@@ -242,6 +271,10 @@ struct Catalog {
     organizer: Organizer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     theme: Option<PreviewTheme>,
+    // Absent in pre-jump catalogs. Once used, advance for every cooperating
+    // commit, even after detaching the last jump, to reject edit/revert ABA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jump_route_revision: Option<u64>,
 }
 
 fn lower_hex(s: &str, n: usize) -> bool {
@@ -259,6 +292,7 @@ impl Catalog {
             profiles: Vec::new(),
             organizer: Organizer::empty(),
             theme: None,
+            jump_route_revision: None,
         }
     }
 
@@ -266,13 +300,21 @@ impl Catalog {
         let mut doc = Self::empty();
         doc.theme = old.theme;
         for profile in old.profiles {
+            if profile.jump_profile_id.is_some() {
+                return Err(invalid("旧版本配置不支持保存跳板。"));
+            }
             doc.add(profile)?;
         }
         Ok(doc)
     }
 
     fn from_legacy_id(old: LegacyIdCatalog) -> io::Result<Self> {
-        if old.version != LEGACY_ID_VERSION {
+        if old.version != LEGACY_ID_VERSION
+            || old
+                .profiles
+                .iter()
+                .any(|row| row.profile.jump_profile_id.is_some())
+        {
             return Err(Error::new(ErrorKind::InvalidData, "原生连接配置版本无效。"));
         }
         let mut doc = Self {
@@ -282,6 +324,7 @@ impl Catalog {
             profiles: old.profiles,
             organizer: Organizer::empty(),
             theme: old.theme,
+            jump_route_revision: None,
         };
         doc.validate()?;
         Ok(doc)
@@ -317,7 +360,16 @@ impl Catalog {
 
     fn validate(&mut self) -> io::Result<()> {
         let bad_data = || Error::new(ErrorKind::InvalidData, "原生连接配置无效，请检查配置文件。");
-        if self.version != ID_VERSION || !lower_hex(&self.catalog_id, 32) || self.next_id == 0 {
+        if self.version != ID_VERSION
+            || !lower_hex(&self.catalog_id, 32)
+            || self.next_id == 0
+            || self.jump_route_revision == Some(0)
+            || (self.jump_route_revision.is_none()
+                && self
+                    .profiles
+                    .iter()
+                    .any(|row| row.profile.jump_profile_id.is_some()))
+        {
             return Err(bad_data());
         }
         self.profiles
@@ -350,7 +402,61 @@ impl Catalog {
                 return Err(bad_data());
             }
         }
+        let by_id: std::collections::HashMap<_, _> =
+            self.profiles.iter().map(|row| (&row.id, row)).collect();
+        for row in &self.profiles {
+            if let Some(id) = row.profile.jump_profile_id.as_deref() {
+                let parent = by_id.get(id).ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidData, "保存 SSH 跳板不存在，拒绝直连。")
+                })?;
+                validate_jump_pair(parent, row).map_err(|_| {
+                    Error::new(
+                        ErrorKind::InvalidData,
+                        "SSH 跳板路由无效：只支持不同的两个保存私钥节点、无代理、无多跳或环。",
+                    )
+                })?;
+            }
+        }
         self.organizer.validate(&self.catalog_id, &self.profiles)
+    }
+}
+
+fn validate_jump_pair(parent: &SavedProfile, target: &SavedProfile) -> io::Result<()> {
+    if target.profile.jump_profile_id.as_deref() != Some(&parent.id)
+        || parent.id == target.id
+        || parent
+            .profile
+            .address
+            .eq_ignore_ascii_case(&target.profile.address)
+        || parent.profile.jump_profile_id.is_some()
+        || parent.profile.proxy.is_some()
+        || target.profile.proxy.is_some()
+        || !parent.profile.auth.is_private_key()
+        || !target.profile.auth.is_private_key()
+    {
+        return Err(invalid(
+            "只支持明确挂靠的两个独立保存私钥节点；不支持自引用、环、多跳或代理。",
+        ));
+    }
+    parent.profile.validate()?;
+    target.profile.validate()
+}
+
+/// Non-secret, move-only review ticket. No public constructor or mutable route.
+/// The full validated catalog is frozen, and both endpoint rows are available
+/// for explicit caller review; runtime Targets never escape to direct owners.
+pub struct ReviewedKeyJump {
+    path: PathBuf,
+    catalog: Catalog,
+    parent: SavedProfile,
+    target: SavedProfile,
+}
+impl ReviewedKeyJump {
+    pub fn parent(&self) -> &SavedProfile {
+        &self.parent
+    }
+    pub fn target(&self) -> &SavedProfile {
+        &self.target
     }
 }
 
@@ -384,6 +490,30 @@ fn read_profiles(path: &Path) -> io::Result<DiskDocument> {
         doc.validate()?;
         return Ok(DiskDocument::Current(doc));
     }
+    // Preserve legacy strict field vocabulary: a newly introduced jump
+    // field (even null) never belongs to versions 1–4.
+    if matches!(
+        version,
+        VERSION | THEME_VERSION | AUTH_VERSION | LEGACY_ID_VERSION
+    ) {
+        let legacy: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
+        if legacy
+            .get("profiles")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    let row = if version == LEGACY_ID_VERSION {
+                        row.get("profile").unwrap_or(row)
+                    } else {
+                        row
+                    };
+                    row.get("jump_profile_id").is_some()
+                })
+            })
+        {
+            return Err(bad_data());
+        }
+    }
     if version == LEGACY_ID_VERSION {
         let doc: LegacyIdCatalog = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
         return Ok(DiskDocument::LegacyId(Catalog::from_legacy_id(doc)?));
@@ -392,11 +522,11 @@ fn read_profiles(path: &Path) -> io::Result<DiskDocument> {
     if !matches!(
         (doc.version, doc.theme),
         (VERSION, None) | (THEME_VERSION, Some(_)) | (AUTH_VERSION, _)
-    ) || doc
-        .profiles
-        .iter()
-        .any(|p| p.validate().is_err() || (doc.version < AUTH_VERSION && !p.auth.is_private_key()))
-    {
+    ) || doc.profiles.iter().any(|p| {
+        p.jump_profile_id.is_some()
+            || p.validate().is_err()
+            || (doc.version < AUTH_VERSION && !p.auth.is_private_key())
+    }) {
         return Err(bad_data());
     }
     doc.profiles.sort_by(|a, b| a.label.cmp(&b.label));
@@ -562,6 +692,68 @@ impl ProfileStore {
         }
     }
 
+    /// Resolve a saved target's configured parent by stable ID from a fresh
+    /// atomic catalog. The caller reviews both returned rows before admission.
+    pub fn review_saved_key_jump(&self, expected: &SavedProfile) -> io::Result<ReviewedKeyJump> {
+        let _lock = writer_lock(&self.path)?;
+        let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "连接配置已变化，请重新打开。",
+            ));
+        };
+        verify_exact_profile(&catalog, expected)?;
+        let parent_id = expected
+            .profile
+            .jump_profile_id
+            .as_deref()
+            .ok_or_else(|| invalid("此保存连接未配置 SSH 跳板。"))?;
+        let parent = catalog
+            .profiles
+            .iter()
+            .find(|row| &row.id == parent_id)
+            .ok_or_else(|| invalid("保存 SSH 跳板不存在，拒绝直连。"))?
+            .clone();
+        validate_jump_pair(&parent, expected)?;
+        Ok(ReviewedKeyJump {
+            path: self.path.clone(),
+            catalog,
+            parent,
+            target: expected.clone(),
+        })
+    }
+
+    /// Hold the catalog writer lock across final whole-catalog CAS and worker
+    /// admission. Frozen endpoints cannot be substituted after approval.
+    pub(crate) fn with_verified_key_jump<T>(
+        &self,
+        review: ReviewedKeyJump,
+        launch: impl FnOnce(Target, Target) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let stale = || {
+            Error::new(
+                ErrorKind::WouldBlock,
+                "跳板或连接配置已变化，请重新核对整个路由。",
+            )
+        };
+        if self.path != review.path {
+            return Err(stale());
+        }
+        let _lock = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(stale());
+        };
+        if current != review.catalog {
+            return Err(stale());
+        }
+        verify_exact_profile(&current, &review.parent)?;
+        verify_exact_profile(&current, &review.target)?;
+        validate_jump_pair(&review.parent, &review.target)?;
+        let parent = review.parent.profile.target()?;
+        let target = review.target.profile.checked_target()?;
+        launch(parent, target)
+    }
+
     pub fn search_records(&self, query: &str) -> Vec<&SavedProfile> {
         let query = query.trim().to_lowercase();
         self.doc
@@ -636,6 +828,15 @@ impl ProfileStore {
             .ok_or_else(|| {
                 Error::new(ErrorKind::WouldBlock, "连接配置已更改或移除，请重新选择。")
             })?;
+        if next
+            .profiles
+            .iter()
+            .any(|row| row.profile.jump_profile_id.as_deref() == Some(&expected.id))
+        {
+            return Err(invalid(
+                "此连接仍被其他保存连接用作 SSH 跳板，请先明确解除引用。",
+            ));
+        }
         next.profiles.remove(index);
         next.organizer.remove_profile(&expected.id);
         self.commit(next)
@@ -765,8 +966,8 @@ impl ProfileStore {
     pub fn apply_migration(&mut self, migration: crate::migration::Migration) -> io::Result<()> {
         let mut next = self.doc.clone();
         for profile in migration.profiles {
-            if !profile.auth.is_private_key() {
-                return Err(invalid("旧配置迁移只接受私钥路径模式。"));
+            if !profile.auth.is_private_key() || profile.jump_profile_id.is_some() {
+                return Err(invalid("旧配置迁移只接受私钥路径模式，不接受保存跳板。"));
             }
             next.add(profile)?;
         }
@@ -777,7 +978,7 @@ impl ProfileStore {
         self.commit(next)
     }
 
-    fn commit(&mut self, next: Catalog) -> io::Result<()> {
+    fn commit(&mut self, mut next: Catalog) -> io::Result<()> {
         let _lock = writer_lock(&self.path)?;
         let matches = match read_profiles(&self.path)? {
             DiskDocument::Current(current) => self.persisted && current == self.doc,
@@ -789,6 +990,20 @@ impl ProfileStore {
                 ErrorKind::WouldBlock,
                 "连接配置已在其他窗口修改，请重启预览程序后再编辑。",
             ));
+        }
+        if self.doc.jump_route_revision.is_some()
+            || next
+                .profiles
+                .iter()
+                .any(|row| row.profile.jump_profile_id.is_some())
+        {
+            next.jump_route_revision = Some(
+                self.doc
+                    .jump_route_revision
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("SSH 跳板配置修订号已耗尽。"))?,
+            );
         }
         self.doc = persist_catalog(&self.path, next)?;
         self.persisted = true;
@@ -867,8 +1082,24 @@ mod tests {
             identity: Some(std::env::temp_dir().join("虚拟测试密钥")),
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
+            jump_profile_id: None,
             initial_dir: None,
         }
+    }
+
+    #[test]
+    fn writer_guard_releases_even_with_duplicated_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let guard = writer_lock(&path).unwrap();
+        let duplicated = guard.0.try_clone().unwrap();
+        assert!(writer_lock(&path).is_err());
+        drop(guard);
+        // Duplicated descriptor lives across the next admission; explicit
+        // unlock belongs to the guard, not the descriptor's final close.
+        let fresh = writer_lock(&path).unwrap();
+        drop(fresh);
+        drop(duplicated);
     }
 
     #[test]
@@ -1734,6 +1965,7 @@ mod split_tests {
             identity: None,
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
+            jump_profile_id: None,
             initial_dir: Some(dir.into()),
         };
         let mut catalog = Catalog::empty();
@@ -1800,5 +2032,267 @@ mod split_tests {
             wanted[0].clone(),
         ];
         assert!(quad_targets(&duplicated, |id| wanted.iter().find(|p| &p.id == id)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod saved_jump_tests {
+    use super::*;
+    use crate::Connection;
+    use crate::profiles::forward_rules::ForwardRuleSpec;
+    use crate::profiles::workspace_snapshot::StoredPane;
+    use crate::proxy::{ProxyAuthMode, ProxyKind, ProxyRoute};
+    use std::fs;
+
+    fn key(label: &str, port: u16) -> Profile {
+        Profile {
+            label: label.into(),
+            address: format!("127.0.0.1:{port}"),
+            user: "fixture".into(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(std::env::temp_dir().join("synthetic-never-read")),
+            host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            proxy: None,
+            jump_profile_id: None,
+            initial_dir: None,
+        }
+    }
+    fn fixture() -> (tempfile::TempDir, ProfileStore, SavedProfile, SavedProfile) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        let p = store.insert_with_id(key("parent", 2221)).unwrap();
+        let t = store.insert_with_id(key("target", 2222)).unwrap();
+        let parent = store.get_by_id(&p).unwrap().clone();
+        let target = store.get_by_id(&t).unwrap().clone();
+        (tmp, store, parent, target)
+    }
+    fn attach(
+        store: &mut ProfileStore,
+        parent: &SavedProfile,
+        target: &SavedProfile,
+    ) -> SavedProfile {
+        let mut p = target.profile.clone();
+        p.jump_profile_id = Some(Box::new(parent.id.clone()));
+        store.save(target, p).unwrap();
+        store.get_by_id(&target.id).unwrap().clone()
+    }
+    fn proxy() -> Box<ProxyRoute> {
+        Box::new(ProxyRoute {
+            kind: ProxyKind::Socks5,
+            address: "127.0.0.1:1080".into(),
+            auth_mode: ProxyAuthMode::NoAuth,
+        })
+    }
+    #[test]
+    fn saved_jump_metadata_roundtrip_without_legacy_direct_changes_and_admits_exact_pair() {
+        let (tmp, mut store, parent, target) = fixture();
+        let direct_json = serde_json::to_value(&target.profile).unwrap();
+        assert!(direct_json.get("jump_profile_id").is_none());
+        let prior_binding = workspace_snapshot::binding(&target).unwrap();
+        let wire: serde_json::Value =
+            serde_json::from_slice(&fs::read(tmp.path().join("profiles.json")).unwrap()).unwrap();
+        assert!(wire.get("jump_route_revision").is_none());
+        let mut legacy = direct_json.clone();
+        legacy.as_object_mut().unwrap().remove("jump_profile_id");
+        assert!(serde_json::from_value::<Profile>(legacy).unwrap() == target.profile);
+        let routed = attach(&mut store, &parent, &target);
+        let reopened = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        assert!(reopened.get_by_id(&routed.id) == Some(&routed));
+        assert!(reopened.get_by_id(&parent.id) == Some(&parent));
+        let wire: serde_json::Value =
+            serde_json::from_slice(&fs::read(tmp.path().join("profiles.json")).unwrap()).unwrap();
+        assert_eq!(wire["jump_route_revision"], 1);
+        assert!(
+            wire["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["profile"]["jump_profile_id"] == parent.id.as_str())
+        );
+        assert!(routed.profile.target().is_err());
+        assert!(workspace_snapshot::binding(&routed).is_err());
+        assert!(reopened.review_saved_key_jump(&target).is_err());
+        let reviewed = reopened.review_saved_key_jump(&routed).unwrap();
+        assert!(reviewed.parent() == &parent && reviewed.target() == &routed);
+        let (addr_p, addr_t) = reopened
+            .with_verified_key_jump(reviewed, |p, t| Ok((p.address, t.address)))
+            .unwrap();
+        assert_eq!(addr_p, parent.profile.address);
+        assert_eq!(addr_t, target.profile.address);
+        // After explicit detachment direct row binding retains its legacy value.
+        store.save(&routed, target.profile.clone()).unwrap();
+        let detached = store.get_by_id(&target.id).unwrap();
+        assert_eq!(
+            workspace_snapshot::binding(detached).unwrap(),
+            prior_binding
+        );
+        assert!(store.doc.jump_route_revision.is_some());
+    }
+    #[test]
+    fn invalid_edges_and_parent_mutations_are_atomic() {
+        let (tmp, mut store, parent, target) = fixture();
+        let path = tmp.path().join("profiles.json");
+        let before = fs::read(&path).unwrap();
+        let mut bad = target.profile.clone();
+        bad.jump_profile_id = Some(Box::new(target.id.clone()));
+        assert!(store.save(&target, bad).is_err());
+        let mut bad = target.profile.clone();
+        bad.jump_profile_id = Some(Box::new(parent.id.clone()));
+        bad.auth = ProfileAuth::Password;
+        bad.identity = None;
+        assert!(store.save(&target, bad).is_err());
+        let mut bad = target.profile.clone();
+        bad.jump_profile_id = Some(Box::new(parent.id.clone()));
+        bad.proxy = Some(proxy());
+        assert!(store.save(&target, bad).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let target = attach(&mut store, &parent, &target);
+        let before = fs::read(&path).unwrap();
+        let mut unsupported = parent.profile.clone();
+        unsupported.proxy = Some(proxy());
+        assert!(store.save(&parent, unsupported).is_err());
+        let mut unsupported = parent.profile.clone();
+        unsupported.auth = ProfileAuth::Password;
+        unsupported.identity = None;
+        assert!(store.save(&parent, unsupported).is_err());
+        let mut cycle = parent.profile.clone();
+        cycle.jump_profile_id = Some(Box::new(target.id.clone()));
+        assert!(store.save(&parent, cycle).is_err());
+        let mut nested = key("third", 2223);
+        nested.jump_profile_id = Some(Box::new(target.id.clone()));
+        assert!(store.insert(nested).is_err());
+        let mut same_endpoint = target.profile.clone();
+        same_endpoint.address = parent.profile.address.clone();
+        assert!(store.save(&target, same_endpoint).is_err());
+        assert!(store.remove(&parent).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(store.get_by_id(&parent.id) == Some(&parent));
+        // Detach explicitly then remove. A recreated parent label has a distinct ID.
+        let mut direct = target.profile.clone();
+        direct.jump_profile_id = None;
+        store.save(&target, direct).unwrap();
+        store.remove(&parent).unwrap();
+        let new_id = store.insert_with_id(parent.profile.clone()).unwrap();
+        assert_ne!(new_id, parent.id);
+        let current = store.get_by_id(&target.id).unwrap().clone();
+        let before = fs::read(&path).unwrap();
+        assert!(store.save(&current, target.profile.clone()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+    #[test]
+    fn review_rejects_target_parent_unrelated_edits_aba_and_other_store() {
+        let (tmp, mut store, parent, target) = fixture();
+        let target = attach(&mut store, &parent, &target);
+        let reviewed = store.review_saved_key_jump(&target).unwrap();
+        let mut other = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        let mut p = parent.profile.clone();
+        p.user = "changed".into();
+        other.save(&parent, p).unwrap();
+        assert!(
+            store
+                .with_verified_key_jump::<()>(reviewed, |_, _| panic!("stale route admitted"))
+                .is_err()
+        );
+        assert!(store.review_saved_key_jump(&target).is_ok()); // fresh parent visible in a fresh review
+        let changed = other.get_by_id(&parent.id).unwrap().clone();
+        let reviewed = other.review_saved_key_jump(&target).unwrap();
+        other.save(&changed, parent.profile.clone()).unwrap();
+        let restored = other.get_by_id(&parent.id).unwrap().clone();
+        other.save(&restored, changed.profile.clone()).unwrap();
+        assert!(
+            other
+                .with_verified_key_jump::<()>(reviewed, |_, _| panic!("ABA admitted"))
+                .is_err()
+        );
+        let reviewed = other.review_saved_key_jump(&target).unwrap();
+        let mut t = target.profile.clone();
+        t.host_key = Fingerprint::Sha256([8; 32]).to_string();
+        other.save(&target, t).unwrap();
+        assert!(
+            other
+                .with_verified_key_jump::<()>(reviewed, |_, _| panic!("target edit admitted"))
+                .is_err()
+        );
+        let current = other.get_by_id(&target.id).unwrap().clone();
+        let reviewed = other.review_saved_key_jump(&current).unwrap();
+        other.insert(key("unrelated", 3333)).unwrap();
+        assert!(
+            other
+                .with_verified_key_jump::<()>(reviewed, |_, _| panic!("catalog edited"))
+                .is_err()
+        );
+        let reviewed = other.review_saved_key_jump(&current).unwrap();
+        let elsewhere = ProfileStore::at(tmp.path().join("elsewhere.json")).unwrap();
+        assert!(
+            elsewhere
+                .with_verified_key_jump::<()>(reviewed, |_, _| panic!("other store admitted"))
+                .is_err()
+        );
+    }
+    #[test]
+    fn unsupported_existing_owners_and_stale_binding_fail_closed() {
+        use terminal_runtime::Viewport;
+        let (_tmp, mut store, parent, target) = fixture();
+        let pane = StoredPane::from_saved(&target, 0, None).unwrap();
+        let spec = ForwardRuleSpec::Dynamic {
+            listen: "127.0.0.1:1080".parse().unwrap(),
+        };
+        let (rule_doc, _) = store
+            .save_forward_rule(None, None, "fixture", &target, &spec)
+            .unwrap();
+        let rule = &rule_doc.rules()[0];
+        let routed = attach(&mut store, &parent, &target);
+        assert!(routed.profile.target().is_err());
+        assert!(TemporaryOrigin::new(routed.profile.clone()).is_err());
+        assert!(
+            split_targets(&[parent.clone(), routed.clone()], |id| store.get_by_id(id)).is_err()
+        );
+        assert!(
+            Connection::start_key_jump(&store, &parent, &routed, Viewport::new(80, 24)).is_err()
+        );
+        assert!(StoredPane::from_saved(&routed, 0, None).is_err());
+        assert!(!pane.matches_saved_target(&routed).unwrap());
+        assert!(store.resolve_forward_rule(rule).is_err());
+        assert!(
+            store
+                .save_forward_rule(Some(&rule_doc), None, "other", &routed, &spec)
+                .is_err()
+        );
+        let group = store.save_group(None, None, "fixture", "#112233").unwrap();
+        let path = store.group_path(&group).unwrap();
+        store.assign_group(&routed, None, Some(&path)).unwrap();
+        let plan = store.group_connect_plan(&group, false).unwrap();
+        assert!(
+            plan.selected(
+                std::slice::from_ref(&routed.id),
+                &std::collections::BTreeSet::new()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_schema_refuses_jump_field_even_null_without_rewrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("profiles.json");
+        let mut p = serde_json::to_value(key("legacy", 2221)).unwrap();
+        p["jump_profile_id"] = serde_json::Value::Null;
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"version": 3, "profiles": [p]})).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(ProfileStore::at(file.clone()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        // Legacy v4 carried stable IDs but not a jump relationship.
+        let (_tmp, store, _, target) = fixture();
+        let mut row = serde_json::to_value(target).unwrap();
+        row["profile"]["jump_profile_id"] = serde_json::Value::Null;
+        let bytes = serde_json::to_vec(
+            &serde_json::json!({"version":4,"catalog_id":store.doc.catalog_id,
+            "next_id":store.doc.next_id,"profiles":[row]}),
+        )
+        .unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(ProfileStore::at(file.clone()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
     }
 }

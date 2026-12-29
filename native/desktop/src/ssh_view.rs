@@ -354,6 +354,17 @@ impl SshView {
         self.session.exec_reviewed(generation, command)
     }
 
+    pub(crate) fn request_network_diagnostic(
+        &self,
+        generation: u64,
+        request: session_core::network_diagnostic::Request,
+    ) -> Result<session_core::network_diagnostic::Task, session_core::remote_exec::Admission> {
+        if !self.quick_search_allowed() {
+            return Err(session_core::remote_exec::Admission::NotConnected);
+        }
+        request.start(&self.session, generation)
+    }
+
     pub(crate) fn file_generation(&self) -> Option<u64> {
         self.is_ssh().then(|| self.connected_generation()).flatten()
     }

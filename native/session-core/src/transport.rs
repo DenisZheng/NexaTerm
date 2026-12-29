@@ -24,6 +24,7 @@ use crate::{
     remote_cwd::Observer,
 };
 
+mod jump;
 pub mod local_forward;
 mod private_key;
 mod test_connection;
@@ -338,11 +339,30 @@ async fn connect_authenticated_with_remote(
 async fn connect(
     target: Target,
     credentials: AttemptInputs,
+    parent: Option<Target>,
     sizes: &mut watch::Receiver<Viewport>,
     cwd_observer: &mut Observer,
     cancel: &tokio_util::sync::CancellationToken,
-) -> std::result::Result<(SshClient, SshChannel, Terminal), StartError> {
-    let connection = connect_authenticated(target, credentials, cancel).await?;
+) -> std::result::Result<(jump::SessionOwner, SshChannel, Terminal), StartError> {
+    let connection = if let Some(parent) = parent {
+        jump::connect(parent, target, credentials, cancel).await?
+    } else {
+        jump::SessionOwner::direct(connect_authenticated(target, credentials, cancel).await?)
+    };
+    match open_terminal(&connection, sizes, cwd_observer).await {
+        Ok((channel, terminal)) => Ok((connection, channel, terminal)),
+        Err(error) => {
+            connection.close().await;
+            Err(error)
+        }
+    }
+}
+
+async fn open_terminal(
+    connection: &SshClient,
+    sizes: &mut watch::Receiver<Viewport>,
+    cwd_observer: &mut Observer,
+) -> std::result::Result<(SshChannel, Terminal), StartError> {
     let mut channel = connection
         .channel_open_session()
         .await
@@ -380,7 +400,7 @@ async fn connect(
         .request_shell(true)
         .await
         .map_err(|_| "无法请求远端 shell。")?;
-    Ok((connection, channel, terminal))
+    Ok((channel, terminal))
 }
 
 pub(super) type HistoryReply = oneshot::Sender<Option<terminal_runtime::HistoryText>>;
@@ -396,7 +416,7 @@ pub(super) struct Inputs {
 }
 
 pub(super) async fn run(
-    attempt: (Target, AttemptInputs),
+    attempt: (Target, AttemptInputs, Option<Target>),
     inputs: Inputs,
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -404,7 +424,7 @@ pub(super) async fn run(
     notices: &watch::Sender<Option<PasteError>>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
-    let (target, credentials) = attempt;
+    let (target, credentials, parent) = attempt;
     let mut cwd_observer = Observer::default();
     let cancel = tokio_util::sync::CancellationToken::new();
     let started = tokio::select! {
@@ -413,7 +433,7 @@ pub(super) async fn run(
             cancel.cancel();
             return Status::Closed(None);
         },
-        result = timeout(START_LIMIT, connect(target, credentials, &mut sizes, &mut cwd_observer, &cancel)) => result,
+        result = timeout(START_LIMIT, connect(target, credentials, parent, &mut sizes, &mut cwd_observer, &cancel)) => result,
     };
     let (connection, mut channel, mut terminal) = match started {
         Ok(Ok(open)) => open,
@@ -465,11 +485,7 @@ pub(super) async fn run(
         // 清理已确认创建的临时文件；断网时不无限阻塞重连。
         let _ = timeout(CLOSE_LIMIT, files).await;
     }
-    let _ = timeout(
-        CLOSE_LIMIT,
-        connection.disconnect(Disconnect::ByApplication, "", ""),
-    )
-    .await;
+    connection.close().await;
     match outcome {
         Ok(code) => Status::Closed(code),
         Err(error) => Status::Failed(error),
