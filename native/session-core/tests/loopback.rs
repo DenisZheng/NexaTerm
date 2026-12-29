@@ -11,8 +11,8 @@ use russh::{
     server::{self, Auth, Msg, Session},
 };
 use session_core::{
-    Connection, Input, KeyPassphrase, PaneSession, PaneStatus, Paste, PasteError, SshPassword,
-    Status, Target, TargetAuth,
+    Connection, Fingerprint, Input, KeyPassphrase, PaneSession, PaneStatus, Paste, PasteError,
+    SshPassword, Status, Target, TargetAuth,
 };
 use terminal_runtime::{CellPoint, MouseInput, MouseKind, Viewport};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
@@ -21,6 +21,7 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
 enum Seen {
     Auth,
     PasswordAttempt,
+    ShellRequested,
     OtherAuth,
     Pty(u32, u32),
     Bytes(Vec<u8>),
@@ -39,11 +40,13 @@ enum PasswordReply {
 #[derive(Clone, Copy)]
 enum ShellReply {
     Normal,
+    Delayed,
     ImmediateClose,
     Reject,
 }
 
 struct Peer {
+    channel_count: Arc<std::sync::atomic::AtomicUsize>,
     user_key: PublicKey,
     password_reply: Option<PasswordReply>,
     cwd_reports: Option<bool>,
@@ -121,6 +124,8 @@ impl server::Handler for Peer {
         channel: Channel<Msg>,
         _: &mut Session,
     ) -> Result<bool, Self::Error> {
+        self.channel_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.channels.insert(channel.id(), channel);
         Ok(true)
     }
@@ -175,6 +180,10 @@ impl server::Handler for Peer {
                 session.exit_status_request(id, 0)?;
                 session.eof(id)?;
                 return session.close(id);
+            }
+            ShellReply::Delayed => {
+                let _ = self.seen.send(Seen::ShellRequested);
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
             ShellReply::Normal => {}
         }
@@ -255,6 +264,7 @@ impl server::Handler for Peer {
 }
 
 struct Fixture {
+    channel_count: Arc<std::sync::atomic::AtomicUsize>,
     _tmp: tempfile::TempDir,
     target: Target,
     events: mpsc::UnboundedReceiver<Seen>,
@@ -371,6 +381,8 @@ impl Fixture {
         });
         let (seen, events) = mpsc::unbounded_channel();
         let remote = Arc::new(files::Remote::default());
+        let channel_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_channel_count = channel_count.clone();
         let server_remote = remote.clone();
         let task = tokio::spawn(async move {
             for generation in 0..attempts {
@@ -389,6 +401,7 @@ impl Fixture {
                     session_cfg,
                     stream,
                     Peer {
+                        channel_count: server_channel_count.clone(),
                         user_key: user_key.clone(),
                         password_reply,
                         cwd_reports,
@@ -409,6 +422,7 @@ impl Fixture {
             }
         });
         Self {
+            channel_count,
             _tmp: tmp,
             target,
             events,
@@ -1275,4 +1289,340 @@ async fn ssh_ready_receipt_requires_shell_ack_not_authentication_or_pty() {
     assert_eq!(fixture.event().await, Seen::Pty(40, 12));
     assert_eq!(pane.take_ssh_ready(), None);
     fixture.done().await;
+}
+
+#[tokio::test]
+async fn batch_gate_cancel_pre_layout_never_connects_and_cannot_retarget() {
+    use session_core::batch_launch::{BatchLaunch, Decision};
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let gate = BatchLaunch::new();
+    assert!(pane.bind_batch_launch(gate.clone()));
+    assert!(!pane.cancel_batch_launch(&BatchLaunch::new()));
+    assert!(!pane.poll(None));
+    assert!(pane.cancel_batch_launch(&gate));
+    assert!(!pane.poll(Some(Viewport::new(40, 12))));
+    assert_eq!(gate.snapshot().decision, Decision::Cancel);
+    assert_eq!(gate.snapshot().workers, 0);
+    assert!(
+        timeout(Duration::from_millis(50), fixture.events.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(pane.take_ssh_ready(), None);
+}
+
+#[tokio::test]
+async fn batch_gate_real_ack_wins_cancel_and_manual_reconnect_detaches() {
+    use session_core::batch_launch::{BatchLaunch, Decision};
+    let mut fixture = Fixture::with_attempts(false, 2, false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let gate = BatchLaunch::new();
+    assert!(pane.bind_batch_launch(gate.clone()));
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(matches!(gate.snapshot().decision, Decision::Ack(_)));
+    assert!(!pane.cancel_batch_launch(&gate));
+    assert_eq!(pane.status(), &PaneStatus::Connected);
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Closed(Some(0))
+    })
+    .await;
+    while fixture.event().await != Seen::Closed {}
+    assert!(pane.reconnect());
+    assert!(!pane.matches_batch_launch(&gate));
+    assert!(!pane.cancel_batch_launch(&gate));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Closed(Some(0))
+    })
+    .await;
+    while fixture.event().await != Seen::Closed {}
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn batch_gate_cancel_before_delayed_real_ack_never_publishes_success() {
+    use session_core::batch_launch::{BatchLaunch, Decision};
+    let mut fixture =
+        Fixture::start_with_shell(false, 1, false, None, None, None, ShellReply::Delayed).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let gate = BatchLaunch::new();
+    assert!(pane.bind_batch_launch(gate.clone()));
+    let size = Viewport::new(40, 12);
+    pane.poll(Some(size));
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert_eq!(fixture.event().await, Seen::ShellRequested);
+    assert!(pane.cancel_batch_launch(&gate));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(gate.snapshot().decision, Decision::Cancel);
+    assert_eq!(gate.snapshot().workers, 0);
+    assert_eq!(pane.take_ssh_ready(), None);
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn batch_gate_explicit_password_continuation_is_same_row_until_real_ack() {
+    use session_core::batch_launch::{BatchLaunch, Decision};
+    let mut fixture = Fixture::with_password(2, false, PasswordReply::Password).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let gate = BatchLaunch::new();
+    assert!(pane.bind_batch_launch(gate.clone()));
+    password_prompt(&mut pane).await;
+    while fixture.event().await != Seen::Closed {}
+    assert_eq!(gate.snapshot().decision, Decision::Pending);
+    assert_eq!(gate.snapshot().workers, 0);
+    assert!(pane.retry_with_password(pane.generation(), password(PASSWORD_SENTINEL)));
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(pane.matches_batch_launch(&gate));
+    assert!(matches!(gate.snapshot().decision, Decision::Ack(_)));
+    assert!(!pane.cancel_batch_launch(&gate));
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Closed(Some(0))
+    })
+    .await;
+    while fixture.event().await != Seen::Closed {}
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn temporary_origin_promotion_saves_exact_target_without_reconnecting_or_retroactive_recent()
+{
+    use session_core::profiles::{Profile, ProfileAuth, ProfileStore, TemporaryOrigin};
+    let mut fixture = Fixture::with_attempts(false, 2, false).await;
+    let profile = Profile {
+        label: "临时连接".into(),
+        address: fixture.target.address.clone(),
+        user: fixture.target.user.clone(),
+        auth: ProfileAuth::PrivateKey,
+        identity: Some(fixture.identity().to_path_buf()),
+        host_key: fixture.target.host_key.to_string(),
+        initial_dir: Some("/fixture".into()),
+    };
+    let origin = TemporaryOrigin::new(profile.clone()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profiles.json");
+    let mut store = ProfileStore::at(path.clone()).unwrap();
+    let mut pane = PaneSession::new(origin.target());
+    let size = Viewport::new(40, 12);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(!path.exists()); // opening temporary never stores anything
+    assert!(store.search_records("").is_empty());
+    let generation = pane.generation();
+    let first_ack = pane
+        .take_ssh_ready()
+        .expect("temporary shell ACK drained when saving");
+    let id = store
+        .insert_with_id(origin.promoted("Saved").unwrap())
+        .unwrap();
+    let saved = store.get_by_id(&id).unwrap().clone();
+    assert!(origin.accepts(&saved));
+    let mut wrong = saved.clone();
+    wrong.profile.address = "changed.invalid:22".into();
+    assert!(!origin.accepts(&wrong));
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        store
+            .insert_with_id(origin.promoted("Saved").unwrap())
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(store.organization(&id).recent.is_none());
+    assert_eq!(pane.generation(), generation);
+    assert_eq!(pane.status(), &PaneStatus::Connected);
+    assert_eq!(pane.take_ssh_ready(), None);
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Closed(Some(0))
+    })
+    .await;
+    let mut auth = 0;
+    loop {
+        match fixture.event().await {
+            Seen::Closed => break,
+            Seen::Auth => auth += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(auth, 1, "promotion must not start a second SSH attempt");
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(pane.take_ssh_ready().is_some_and(|next| next >= first_ack));
+    store.mark_connected(&saved).unwrap();
+    assert!(store.organization(&id).recent.is_some());
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Closed(Some(0))
+    })
+    .await;
+    while fixture.event().await != Seen::Closed {}
+    fixture.done_with_all_events_drained().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pinned_ssh_rejects_private_key_symlink_and_fifo_without_auth_requests() {
+    use std::os::unix::fs::symlink;
+    for fifo in [false, true] {
+        let mut fixture = Fixture::new(false).await;
+        let invalid = fixture
+            .identity()
+            .with_file_name(if fifo { "key-fifo" } else { "key-link" });
+        if fifo {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &invalid,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                0,
+            )
+            .unwrap();
+        } else {
+            symlink(fixture.identity(), &invalid).unwrap();
+        }
+        let mut target = fixture.target.clone();
+        target.auth = TargetAuth::PrivateKey(invalid);
+        let mut pane = PaneSession::new(target);
+        wait_pane(&mut pane, Viewport::new(40, 12), |p| {
+            matches!(p.status(), PaneStatus::Failed(_))
+        })
+        .await;
+        assert_eq!(fixture.event().await, Seen::Closed); // no auth offer or PTY
+        fixture.done_with_all_events_drained().await;
+    }
+}
+
+#[tokio::test]
+async fn pinned_ssh_rejects_oversized_private_key_before_auth() {
+    let mut fixture = Fixture::new(false).await;
+    let invalid = fixture.identity().with_file_name("big-key");
+    std::fs::write(&invalid, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let mut target = fixture.target.clone();
+    target.auth = TargetAuth::PrivateKey(invalid);
+    let mut pane = PaneSession::new(target);
+    wait_pane(&mut pane, Viewport::new(40, 12), |p| {
+        matches!(p.status(), PaneStatus::Failed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+async fn await_connection_test(mut task: session_core::TestTask) -> session_core::TestOutcome {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(outcome) = task.poll() {
+                assert!(task.poll().is_none());
+                return outcome;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn connection_test_observation_pin_and_login_never_open_session_channel() {
+    use session_core::{
+        TestOutcome, TestSecret, discover_host,
+        profiles::{Profile, ProfileAuth},
+        test_login, verify_host,
+    };
+    use std::sync::atomic::Ordering;
+    let mut f = Fixture::with_password(6, false, PasswordReply::Password).await;
+    let expected = f.target.host_key;
+    let profile = Profile {
+        label: "test".into(),
+        address: f.target.address.clone(),
+        user: f.target.user.clone(),
+        auth: ProfileAuth::Password,
+        identity: None,
+        host_key: expected.to_string(),
+        initial_dir: None,
+    };
+    assert_eq!(
+        await_connection_test(discover_host(&profile.address).unwrap()).await,
+        TestOutcome::ObservedUnverified(expected)
+    );
+    assert_eq!(f.event().await, Seen::Closed);
+    let mut wrong = profile.clone();
+    wrong.host_key = Fingerprint::Sha256([2; 32]).to_string();
+    assert_eq!(
+        await_connection_test(
+            test_login(
+                &wrong,
+                Some(TestSecret::Password(password(PASSWORD_SENTINEL)))
+            )
+            .unwrap()
+        )
+        .await,
+        TestOutcome::PinMismatch(expected)
+    );
+    assert_eq!(f.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(verify_host(&profile.address, expected).unwrap()).await,
+        TestOutcome::PinVerified
+    );
+    assert_eq!(f.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(test_login(&profile, None).unwrap()).await,
+        TestOutcome::PasswordRequired
+    );
+    assert_eq!(f.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(
+            test_login(
+                &profile,
+                Some(TestSecret::Password(password("wrong-fixture")))
+            )
+            .unwrap()
+        )
+        .await,
+        TestOutcome::PasswordRejected
+    );
+    assert_eq!(f.event().await, Seen::PasswordAttempt);
+    assert_eq!(f.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(
+            test_login(
+                &profile,
+                Some(TestSecret::Password(password(PASSWORD_SENTINEL)))
+            )
+            .unwrap()
+        )
+        .await,
+        TestOutcome::Authenticated
+    );
+    assert_eq!(f.event().await, Seen::PasswordAttempt);
+    assert_eq!(f.event().await, Seen::Closed);
+    assert_eq!(f.channel_count.load(Ordering::Relaxed), 0);
+    f.done_with_all_events_drained().await;
+
+    let mut key = Fixture::new(false).await;
+    let profile = Profile {
+        label: "key-test".into(),
+        address: key.target.address.clone(),
+        user: key.target.user.clone(),
+        auth: ProfileAuth::PrivateKey,
+        identity: Some(key.identity().to_path_buf()),
+        host_key: key.target.host_key.to_string(),
+        initial_dir: None,
+    };
+    assert_eq!(
+        await_connection_test(test_login(&profile, None).unwrap()).await,
+        TestOutcome::Authenticated
+    );
+    assert_eq!(key.event().await, Seen::Auth);
+    assert_eq!(key.event().await, Seen::Closed);
+    assert_eq!(key.channel_count.load(Ordering::Relaxed), 0);
+    key.done_with_all_events_drained().await;
 }

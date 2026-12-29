@@ -13,7 +13,6 @@ use russh::{
 };
 use terminal_runtime::{Frame, Terminal, Viewport};
 use tokio::{
-    io::AsyncReadExt as _,
     sync::{mpsc, oneshot, watch},
     time::{MissedTickBehavior, interval, timeout},
 };
@@ -21,6 +20,11 @@ use tokio::{
 use crate::{
     AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, RemoteDirectories, Status,
     Target, TargetAuth, remote_cwd::Observer,
+};
+
+mod test_connection;
+pub use test_connection::{
+    TestOutcome, TestSecret, TestTask, discover_host, test_login, verify_host,
 };
 
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -83,24 +87,15 @@ async fn load_key(
     passphrase: Option<KeyPassphrase>,
 ) -> std::result::Result<PrivateKey, StartError> {
     let unreadable = || StartError::from("无法读取本地 SSH 私钥。");
-    if !tokio::fs::metadata(identity)
-        .await
-        .map_err(|_| unreadable())?
-        .is_file()
-    {
-        return Err(unreadable());
-    }
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    tokio::fs::File::open(identity)
-        .await
-        .map_err(|_| unreadable())?
-        .take(MAX_KEY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| unreadable())?;
-    if bytes.len() as u64 > MAX_KEY_BYTES {
-        return Err(unreadable());
-    }
+    // This runs only after the trusted host-key check. Use the existing
+    // non-following/nonblocking ordinary file opener; no stat→FIFO open race.
+    let path = identity.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::sftp::read_local_regular_bounded(&path, MAX_KEY_BYTES)
+    })
+    .await
+    .map_err(|_| unreadable())?
+    .map_err(|_| unreadable())?;
     let contents = std::str::from_utf8(&bytes).map_err(|_| unreadable())?;
     if let Ok(key) = PrivateKey::from_openssh(contents.trim()) {
         return match (key.is_encrypted(), passphrase) {
@@ -139,6 +134,16 @@ async fn authenticate(
     auth: TargetAuth,
     secret: Option<AttemptSecret>,
 ) -> std::result::Result<(), StartError> {
+    authenticate_with_guard(connection, user, auth, secret, None).await
+}
+
+async fn authenticate_with_guard(
+    connection: &mut SshClient,
+    user: String,
+    auth: TargetAuth,
+    secret: Option<AttemptSecret>,
+    guard: Option<&test_connection::TestGate>,
+) -> std::result::Result<(), StartError> {
     match (auth, secret) {
         (TargetAuth::PrivateKey(identity), phrase) => {
             let phrase = match phrase {
@@ -146,6 +151,9 @@ async fn authenticate(
                 None => None,
                 _ => return Err("认证方式已变化，请重新打开连接。".into()),
             };
+            if guard.is_some_and(|g| !g.permit_key_read()) {
+                return Err("连接测试已取消。".into());
+            }
             let key = load_key(&identity, phrase).await?;
             // 解密是同步计算；让期间到达的取消先于认证请求。
             tokio::task::yield_now().await;
@@ -154,6 +162,9 @@ async fn authenticate(
                 .await
                 .map_err(|_| "无法确定 RSA 认证算法。")?
                 .flatten();
+            if guard.is_some_and(|g| !g.permit_auth()) {
+                return Err("连接测试已取消。".into());
+            }
             let result = connection
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await
@@ -167,6 +178,9 @@ async fn authenticate(
         (TargetAuth::Password, None) => Err(StartError::PasswordRequired),
         (TargetAuth::Password, Some(AttemptSecret::Password(password))) => {
             // 只尝试选择的 SSH password 方法，不尝试 none、键盘交互或密钥。
+            if guard.is_some_and(|g| !g.permit_auth()) {
+                return Err("连接测试已取消。".into());
+            }
             let result = connection
                 .authenticate_password(user, password.into_protocol_secret())
                 .await
@@ -276,6 +290,7 @@ pub(super) struct Inputs {
     pub history: mpsc::Receiver<HistoryReply>,
     pub cwd: watch::Sender<RemoteDirectories>,
     pub shell_ready: Arc<OnceLock<Instant>>,
+    pub batch: Option<crate::batch_launch::BatchLaunch>,
 }
 
 pub(super) async fn run(
@@ -312,6 +327,7 @@ pub(super) async fn run(
         history,
         cwd,
         shell_ready,
+        batch,
     } = inputs;
     let mut interactive = Interactive {
         keys,
@@ -319,6 +335,7 @@ pub(super) async fn run(
         cwd,
         cwd_observer,
         shell_ready,
+        batch,
     };
     let stop = requests.stop.clone();
     let files = requests.run(&connection);
@@ -366,6 +383,7 @@ struct Interactive {
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
     shell_ready: Arc<OnceLock<Instant>>,
+    batch: Option<crate::batch_launch::BatchLaunch>,
 }
 
 async fn pump(
@@ -389,9 +407,15 @@ async fn pump(
             _ = &mut shell_ack, if !ready => return Err("远端 shell 请求超时。".into()),
             incoming = channel.wait() => match incoming {
                 Some(ChannelMsg::Success) if !ready => {
+                    let now = Instant::now();
+                    // Only an actual shell ACK commits the launch. If cancellation
+                    // won the ledger first, don't publish a successful connection.
+                    if interactive.batch.as_ref().is_some_and(|batch| !batch.claim_ack(now)) {
+                        return Ok(None);
+                    }
                     ready = true;
-                    initial_cwd_deadline = Some(Instant::now() + INITIAL_CWD_LIMIT);
-                    let _ = interactive.shell_ready.set(Instant::now());
+                    initial_cwd_deadline = Some(now + INITIAL_CWD_LIMIT);
+                    let _ = interactive.shell_ready.set(now);
                     status.send_replace(Status::Connected);
                 }
                 Some(ChannelMsg::Failure) if !ready => return Err("服务器拒绝启动 shell。".into()),

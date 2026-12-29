@@ -124,6 +124,7 @@ pub struct SshView {
     last_ime_caret: Rc<Cell<Option<Bounds<Pixels>>>>,
     session: PaneSession,
     saved_origin: Option<session_core::profiles::SavedProfile>,
+    temporary_origin: Option<session_core::profiles::TemporaryOrigin>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -225,6 +226,7 @@ impl SshView {
             last_ime_caret: Rc::new(Cell::new(None)),
             session,
             saved_origin: None,
+            temporary_origin: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -467,10 +469,100 @@ impl SshView {
         }));
     }
 
+    pub(crate) fn quick_search_allowed(&self) -> bool {
+        self.auth_prompt.is_none()
+            && !self.session.status().awaits_secret()
+            && self.ime.borrow().marked(self.ticket()).is_none()
+    }
+    pub(crate) fn quick_search_generation(&self) -> u64 {
+        self.session.generation()
+    }
+
+    pub(crate) fn saved_origin(&self) -> Option<&session_core::profiles::SavedProfile> {
+        self.saved_origin.as_ref()
+    }
+
+    pub(crate) fn batch_status(&self) -> &PaneStatus {
+        self.session.status()
+    }
+
+    pub(crate) fn bind_batch(&mut self, batch: session_core::batch_launch::BatchLaunch) -> bool {
+        self.session.bind_batch_launch(batch)
+    }
+
+    pub(crate) fn matches_batch(&self, batch: &session_core::batch_launch::BatchLaunch) -> bool {
+        self.session.matches_batch_launch(batch)
+    }
+
+    pub(crate) fn cancel_batch(
+        &mut self,
+        batch: &session_core::batch_launch::BatchLaunch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.cancel_batch_launch(batch) {
+            self.clear_auth_prompt(window, cx);
+            self.abandon_ime();
+            self.reset_pointer();
+            self.selection = None;
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn bind_saved_origin(&mut self, saved: session_core::profiles::SavedProfile) {
-        if self.session.is_ssh() && self.saved_origin.is_none() {
+        if self.session.is_ssh() && self.saved_origin.is_none() && self.temporary_origin.is_none() {
             self.saved_origin = Some(saved);
         }
+    }
+
+    pub(crate) fn new_temporary(
+        origin: session_core::profiles::TemporaryOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::new(origin.target(), "", true, Default::default(), window, cx);
+        pane.temporary_origin = Some(origin);
+        pane
+    }
+    pub(crate) fn temporary_snapshot(&self) -> Option<(u64, session_core::profiles::Profile)> {
+        if !self.session.is_ssh()
+            || self.saved_origin.is_some()
+            || self.session.status() != &PaneStatus::Connected
+        {
+            return None;
+        }
+        Some((
+            self.session.generation(),
+            self.temporary_origin.as_ref()?.profile().clone(),
+        ))
+    }
+    pub(crate) fn can_promote_temporary(
+        &self,
+        generation: u64,
+        expected: &session_core::profiles::Profile,
+    ) -> bool {
+        self.temporary_snapshot()
+            .is_some_and(|(g, p)| g == generation && &p == expected)
+    }
+    pub(crate) fn promote_temporary(
+        &mut self,
+        generation: u64,
+        expected: &session_core::profiles::Profile,
+        saved: session_core::profiles::SavedProfile,
+    ) -> bool {
+        if !self.can_promote_temporary(generation, expected)
+            || !self
+                .temporary_origin
+                .as_ref()
+                .is_some_and(|o| o.accepts(&saved))
+        {
+            return false;
+        }
+        let _ = self.session.take_ssh_ready(); // unsaved prior ACK not a saved launch
+        self.temporary_origin = None;
+        self.saved_origin = Some(saved);
+        true
     }
 
     pub(crate) fn take_saved_ready(

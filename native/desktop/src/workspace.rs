@@ -21,6 +21,8 @@ use crate::{
     workspace_profiles::Profiles,
 };
 
+mod global_search;
+mod group_connect;
 mod grow_split;
 mod move_split;
 mod serial_terminal;
@@ -29,6 +31,8 @@ mod windows_subsystem;
 
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
+    group_connect: group_connect::BatchUi,
+    quick_search: Option<global_search::SearchDraft>,
     tabs: Vec<Tab>,
     grow: Option<grow_split::GrowDraft>,
     moving: Option<move_split::MoveDraft>,
@@ -155,10 +159,201 @@ impl Tab {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TemporaryTicket {
+    tab: TabId,
+    owner: EntityId,
+    context: u64,
+    close_epoch: u64,
+    generation: u64,
+    profile: session_core::profiles::Profile,
+}
+impl TemporaryTicket {
+    pub(crate) fn profile(&self) -> &session_core::profiles::Profile {
+        &self.profile
+    }
+
+    fn matches_owner(&self, tab: TabId, owner: EntityId, context: u64, close_epoch: u64) -> bool {
+        self.tab == tab
+            && self.owner == owner
+            && self.context == context
+            && self.close_epoch == close_epoch
+    }
+}
+impl Workspace {
+    pub(crate) fn temporary_ticket(&self, cx: &App) -> Option<TemporaryTicket> {
+        if !self.allows_open_connection()
+            || !self.profiles_visible()
+            || self.shown_editor.is_some()
+            || self.close_notice.is_some()
+        {
+            return None;
+        }
+        let tab = self.active()?;
+        let p = self.active_pane()?;
+        let (generation, profile) = p.read(cx).temporary_snapshot()?;
+        Some(TemporaryTicket {
+            tab: tab.id,
+            owner: p.entity_id(),
+            context: self.files_context,
+            close_epoch: self.close_epoch,
+            generation,
+            profile,
+        })
+    }
+    pub(crate) fn resolve_temporary(
+        &self,
+        t: &TemporaryTicket,
+        cx: &App,
+    ) -> Option<Entity<SshView>> {
+        if !self.allows_open_connection()
+            || !self.profiles_visible()
+            || self.shown_editor.is_some()
+            || self.close_notice.is_some()
+        {
+            return None;
+        }
+        let tab = self.active()?;
+        let p = self.active_pane()?;
+        (t.matches_owner(tab.id, p.entity_id(), self.files_context, self.close_epoch)
+            && p.read(cx).can_promote_temporary(t.generation, &t.profile))
+        .then(|| p.clone())
+    }
+    pub(crate) fn attach_temporary(
+        &mut self,
+        t: &TemporaryTicket,
+        p: &Entity<SshView>,
+        saved: session_core::profiles::SavedProfile,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .resolve_temporary(t, cx)
+            .as_ref()
+            .is_none_or(|current| current.entity_id() != p.entity_id())
+            || p.entity_id() != t.owner
+        {
+            return false;
+        }
+        let name = saved.profile.label.clone();
+        let bound = p.update(cx, |pane, _| {
+            pane.promote_temporary(t.generation, &t.profile, saved)
+        });
+        if bound
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| {
+                tab.id == t.tab && tab.panes.len() == 1 && tab.panes[0].entity_id() == t.owner
+            })
+        {
+            tab.title = format!("{name} · 已保存终端");
+        }
+        bound
+    }
+    pub(crate) fn open_temporary(
+        &mut self,
+        profile: session_core::profiles::Profile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
+        if !self.allows_open_connection() || !self.profiles_visible() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "临时会话已变化，请重新选择。",
+            ));
+        }
+        let origin = session_core::profiles::TemporaryOrigin::new(profile.clone())?;
+        let pane = cx.new(|cx| SshView::new_temporary(origin, window, cx));
+        let ordinal = self.ordinals.entry(profile.label.clone()).or_default();
+        *ordinal += 1;
+        let title = format!("{} · 临时终端 {}", profile.label, *ordinal);
+        self.add(
+            title,
+            TerminalTab::One(pane),
+            profile.initial_dir,
+            window,
+            cx,
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct OrganizerDragContext {
+    workspace: EntityId,
+    window: WindowId,
+    tab: Option<TabId>,
+    pane: Option<EntityId>,
+    files_context: u64,
+    close_epoch: u64,
+}
+impl OrganizerDragContext {
+    pub(crate) fn window_id(&self) -> WindowId {
+        self.window
+    }
+}
+impl Workspace {
+    pub(crate) fn organizer_drag_context(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<OrganizerDragContext> {
+        if !window.is_window_active()
+            || !self.profiles_visible()
+            || !self.profiles.selection_idle()
+            || !self.allows_open_connection()
+            || self.close_notice.is_some()
+            || self.shown_editor.is_some()
+            || self.pending_editor.is_some()
+            || self.choosing_transfer_path
+        {
+            return None;
+        }
+        Some(OrganizerDragContext {
+            workspace: cx.entity_id(),
+            window: window.window_handle().window_id(),
+            tab: self.active_tab,
+            pane: self.active_pane().map(Entity::entity_id),
+            files_context: self.files_context,
+            close_epoch: self.close_epoch,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct ProfileTestContext {
+    window: WindowId,
+    tab: Option<TabId>,
+    owner: Option<EntityId>,
+    files_context: u64,
+    close_epoch: u64,
+}
+impl Workspace {
+    pub(crate) fn profile_test_context(&self, window: &Window) -> Option<ProfileTestContext> {
+        if !window.is_window_active()
+            || !self.profiles_visible()
+            || !self.allows_open_connection()
+            || self.close_notice.is_some()
+            || self.shown_editor.is_some()
+            || self.quick_search.is_some()
+            || self.pending_editor.is_some()
+            || self.choosing_transfer_path
+        {
+            return None;
+        }
+        Some(ProfileTestContext {
+            window: window.window_handle().window_id(),
+            tab: self.active_tab,
+            owner: self.active_pane().map(Entity::entity_id),
+            files_context: self.files_context,
+            close_epoch: self.close_epoch,
+        })
+    }
+}
+
 impl Workspace {
     pub fn new(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
+            group_connect: group_connect::BatchUi::default(),
+            quick_search: None,
             tabs: Vec::new(),
             grow: None,
             moving: None,
@@ -199,6 +394,14 @@ impl Workspace {
             }
             _ => {}
         }
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.profiles.invalidate_organizer_drag();
+                this.invalidate_profile_test(window, cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -208,6 +411,12 @@ impl Workspace {
                         this.poll_files(window, cx);
                         this.poll_editors(window, cx);
                         this.poll_saved_ready(cx);
+                        if !cx.has_active_drag() {
+                            this.profiles.invalidate_active_organizer_drag();
+                        }
+                        this.poll_global_search(window, cx);
+                        this.poll_profile_test(window, cx);
+                        this.poll_group_connect(window, cx);
                     })
                     .is_err()
                 {
@@ -224,6 +433,9 @@ impl Workspace {
                         pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
                     }
                     this.poll_saved_ready(cx);
+                    this.close_global_search_on_window_close(window, cx);
+                    this.invalidate_profile_test(window, cx);
+                    this.pause_group_on_window_close(window, cx);
                     if this.closing.is_some() {
                         return false;
                     }
@@ -337,7 +549,8 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.show_files
+        !self.group_connect.preview_open()
+            && !self.show_files
             && self.serial.is_none()
             && !self.wsl_selecting()
             && self.grow.is_none()
@@ -1169,6 +1382,10 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.profiles_visible() || !self.profiles.selection_idle() {
+            self.profiles.invalidate_active_organizer_drag();
+        }
+        let quick_search_available = self.can_open_global_search(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1251,22 +1468,37 @@ impl Render for Workspace {
                                 cx.listener(|this, _, window, cx| this.open_local(window, cx)),
                             ),
                     )
+                    .child(
+                        Button::new("workspace-quick-search")
+                            .small()
+                            .ghost()
+                            .label("快速打开")
+                            .disabled(!quick_search_available)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_global_search(window, cx)
+                            })),
+                    )
                     .children(self.wsl_button(cx))
                     .child(self.serial_button(cx)),
             )
-            .child(if let Some(panel) = self.serial_panel(cx) {
-                panel
-            } else if let Some(panel) = self.wsl_panel(cx) {
-                panel
-            } else if let Some(draft) = &self.moving {
-                self.render_move_panel(draft, cx)
-            } else if let Some(draft) = &self.grow {
-                self.render_grow_panel(draft, cx)
-            } else if self.show_files {
-                self.render_files(cx)
-            } else {
-                self.render_profiles(cx)
-            });
+            .children(self.render_group_connect_run(cx))
+            .child(
+                if let Some(preview) = self.render_group_connect_preview(cx) {
+                    preview
+                } else if let Some(panel) = self.serial_panel(cx) {
+                    panel
+                } else if let Some(panel) = self.wsl_panel(cx) {
+                    panel
+                } else if let Some(draft) = &self.moving {
+                    self.render_move_panel(draft, cx)
+                } else if let Some(draft) = &self.grow {
+                    self.render_grow_panel(draft, cx)
+                } else if self.show_files {
+                    self.render_files(cx)
+                } else {
+                    self.render_profiles(cx)
+                },
+            );
         let close_epoch = self.close_epoch;
         let confirm = self.closing.map(|close| {
             let destination = match close {
@@ -1426,6 +1658,11 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .capture_key_down(
+                cx.listener(|this, event, window, cx| {
+                    this.global_search_shortcut(event, window, cx)
+                }),
+            )
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .children(confirm)
@@ -1538,6 +1775,31 @@ impl Render for Workspace {
 mod tab_tests {
     use super::*;
 
+    #[::core::prelude::v1::test]
+    fn temporary_scope_rejects_owner_switch_reentry_and_close_epoch() {
+        let [a, b] = [41_u64, 42].map(EntityId::from);
+        let t = TemporaryTicket {
+            tab: TabId(7),
+            owner: a,
+            context: 10,
+            close_epoch: 3,
+            generation: 1,
+            profile: session_core::profiles::Profile {
+                label: "fixture".into(),
+                address: "fixture.invalid:22".into(),
+                user: "tester".into(),
+                auth: session_core::profiles::ProfileAuth::Password,
+                identity: None,
+                host_key: session_core::Fingerprint::Sha256([3; 32]).to_string(),
+                initial_dir: None,
+            },
+        };
+        assert!(t.matches_owner(TabId(7), a, 10, 3));
+        assert!(!t.matches_owner(TabId(8), a, 10, 3));
+        assert!(!t.matches_owner(TabId(7), b, 10, 3));
+        assert!(!t.matches_owner(TabId(7), a, 12, 3));
+        assert!(!t.matches_owner(TabId(7), a, 10, 4));
+    }
     #[::core::prelude::v1::test]
     fn pane_focus_tracks_member_identity_without_accepting_removed_panes() {
         let [a, b, replacement] = [1_u64, 2, 3].map(EntityId::from);

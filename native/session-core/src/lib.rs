@@ -1,4 +1,5 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
+pub mod batch_launch;
 mod local;
 pub mod migration;
 mod pane;
@@ -13,6 +14,7 @@ pub mod wsl;
 
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
+pub use transport::{TestOutcome, TestSecret, TestTask, discover_host, test_login, verify_host};
 
 use std::{
     path::PathBuf,
@@ -173,6 +175,24 @@ impl Connection {
         viewport: Viewport,
         secret: Option<AttemptSecret>,
     ) -> std::io::Result<Self> {
+        Self::start_attempt_with_batch(target, viewport, secret, None)
+    }
+
+    pub(crate) fn start_attempt_with_batch(
+        target: Target,
+        viewport: Viewport,
+        secret: Option<AttemptSecret>,
+        batch: Option<batch_launch::BatchLaunch>,
+    ) -> std::io::Result<Self> {
+        let guard = match batch.as_ref() {
+            Some(launch) => Some(launch.start_worker().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "batch attempt no longer pending",
+                )
+            })?),
+            None => None,
+        };
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (files, requests) = sftp::pair();
@@ -198,6 +218,7 @@ impl Connection {
                         history: history_requests,
                         cwd: cwd_tx,
                         shell_ready: worker_ready,
+                        batch,
                     },
                     size,
                     frames_tx,
@@ -205,6 +226,7 @@ impl Connection {
                     &notices_tx,
                     cancelled,
                 ));
+                drop(guard);
                 status_tx.send_replace(status);
             })?;
         Ok(Self {

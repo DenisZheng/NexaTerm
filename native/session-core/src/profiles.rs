@@ -47,7 +47,7 @@ fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
 
-fn valid_address(address: &str) -> bool {
+pub(crate) fn valid_address(address: &str) -> bool {
     let Some((host, port)) = address.rsplit_once(':') else {
         return false;
     };
@@ -179,6 +179,14 @@ pub enum PreviewTheme {
 const LEGACY_ID_VERSION: u32 = 4;
 const ID_VERSION: u32 = 5;
 
+mod batch_plan;
+pub use batch_plan::{GroupConnectPlan, MAX_BATCH_ACTIVE, MAX_BATCH_NEW};
+mod temporary;
+pub use temporary::TemporaryOrigin;
+mod search;
+pub use search::{SearchEntry, query_contains_password};
+mod quick_connect;
+pub use quick_connect::{QuickError, QuickTarget, offer_quick, parse_quick};
 mod organizer;
 use organizer::Organizer;
 pub use organizer::{Group, GroupDeletePlan, GroupId, Organization, RECENT_LIMIT, RECENT_LIMITS};
@@ -835,6 +843,62 @@ mod tests {
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             initial_dir: None,
         }
+    }
+
+    #[test]
+    fn group_connect_review_scopes_descendants_and_refuses_changed_members_or_disk() {
+        use std::collections::BTreeSet;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let root = store.save_group(None, None, "Root", "#112233").unwrap();
+        let root_path = store.group_path(&root).unwrap();
+        let child = store
+            .save_group(None, Some(&root_path), "Child", "#223344")
+            .unwrap();
+        let child_path = store.group_path(&child).unwrap();
+        let a = store
+            .insert_in_group(profile("A"), Some(&root_path))
+            .unwrap();
+        let b = store
+            .insert_in_group(profile("B"), Some(&child_path))
+            .unwrap();
+        let outside = store.insert_with_id(profile("C")).unwrap();
+        let direct = store.group_connect_plan(&root, false).unwrap();
+        let both = store.group_connect_plan(&root, true).unwrap();
+        assert_eq!(direct.members.len(), 1);
+        assert_eq!(both.members.len(), 2);
+        assert_eq!(&both.members[0].0.id, &a);
+        assert_eq!(&both.members[1].0.id, &b);
+        assert!(both.selected(&[], &BTreeSet::new()).is_err());
+        assert!(
+            both.selected(&[a.clone(), a.clone()], &BTreeSet::new())
+                .is_err()
+        );
+        assert!(both.selected(&[outside], &BTreeSet::new()).is_err());
+        assert!(
+            both.selected(std::slice::from_ref(&a), &BTreeSet::from([a.clone()]))
+                .is_err()
+        );
+        let rows = both
+            .selected(&[b.clone(), a.clone()], &BTreeSet::new())
+            .unwrap();
+        assert_eq!(&rows[0].id, &a); // reviewed DFS, not arbitrary selection order
+        let row = store.get_by_id(&a).unwrap().clone();
+        store.set_favorite(&row, false, true).unwrap();
+        store.mark_connected(&row).unwrap();
+        store.verify_group_connect_plan(&both).unwrap();
+        store
+            .insert_in_group(profile("D"), Some(&child_path))
+            .unwrap();
+        store.verify_group_connect_plan(&direct).unwrap();
+        assert!(store.verify_group_connect_plan(&both).is_err());
+        let fresh = store.group_connect_plan(&root, true).unwrap();
+        let mut external = ProfileStore::at(path).unwrap();
+        let mut changed = row.profile.clone();
+        changed.address = "other.example.invalid:22".into();
+        external.save(&row, changed).unwrap();
+        assert!(store.verify_group_connect_plan(&fresh).is_err());
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub struct PaneSession {
     generation: u64,
     observed_ready_generation: Option<u64>,
     pending_ready: Option<Instant>,
+    batch: Option<crate::batch_launch::BatchLaunch>,
     secret: Option<(Instant, AttemptSecret)>,
 }
 
@@ -119,8 +120,43 @@ impl PaneSession {
             generation: 0,
             observed_ready_generation: None,
             pending_ready: None,
+            batch: None,
             secret: None,
         }
+    }
+
+    pub fn bind_batch_launch(&mut self, batch: crate::batch_launch::BatchLaunch) -> bool {
+        if !self.is_ssh()
+            || self.state != PaneStatus::WaitingForLayout
+            || self.generation != 0
+            || self.connection.is_some()
+            || self.batch.is_some()
+            || batch.snapshot().decision != crate::batch_launch::Decision::Pending
+        {
+            return false;
+        }
+        self.batch = Some(batch);
+        true
+    }
+
+    pub fn matches_batch_launch(&self, batch: &crate::batch_launch::BatchLaunch) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|current| current.same(batch))
+    }
+
+    fn batch_allows_attempt(&self) -> bool {
+        self.batch
+            .as_ref()
+            .is_none_or(|b| b.snapshot().decision == crate::batch_launch::Decision::Pending)
+    }
+
+    pub fn cancel_batch_launch(&mut self, batch: &crate::batch_launch::BatchLaunch) -> bool {
+        if !self.matches_batch_launch(batch) || !batch.cancel_pending() {
+            return false;
+        }
+        self.disconnect();
+        true
     }
 
     pub fn status(&self) -> &PaneStatus {
@@ -348,6 +384,7 @@ impl PaneSession {
         if !self.may_reconnect() {
             return false;
         }
+        self.batch = None; // User reconnect is a distinct, nonbatch attempt.
         self.next_attempt(None)
     }
 
@@ -358,6 +395,7 @@ impl PaneSession {
         passphrase: KeyPassphrase,
     ) -> bool {
         if self.generation != expected_generation
+            || !self.batch_allows_attempt()
             || !matches!(
                 self.state,
                 PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected
@@ -370,6 +408,7 @@ impl PaneSession {
 
     pub fn retry_with_password(&mut self, expected_generation: u64, password: SshPassword) -> bool {
         if self.generation != expected_generation
+            || !self.batch_allows_attempt()
             || !matches!(
                 self.state,
                 PaneStatus::PasswordRequired | PaneStatus::PasswordRejected
@@ -393,6 +432,11 @@ impl PaneSession {
     }
 
     pub fn disconnect(&mut self) -> bool {
+        if (self.state.can_disconnect() || self.state.awaits_secret())
+            && let Some(batch) = &self.batch
+        {
+            batch.cancel_pending();
+        }
         match self.state {
             PaneStatus::WaitingForLayout
             | PaneStatus::PassphraseRequired
@@ -444,6 +488,11 @@ impl PaneSession {
     // 返回可见状态或画面是否变化。无有效布局时不自动用整窗/旧尺寸建立连接。
     pub fn poll(&mut self, viewport: Option<Viewport>) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            if !self.batch_allows_attempt() {
+                self.secret = None;
+                self.state = PaneStatus::Closed(None);
+                return true;
+            }
             if self
                 .secret
                 .as_ref()
@@ -461,10 +510,11 @@ impl PaneSession {
                 return false;
             };
             let start = if let Some(target) = self.target.clone() {
-                Connection::start_attempt(
+                Connection::start_attempt_with_batch(
                     target,
                     size,
                     self.secret.take().map(|(_, secret)| secret),
+                    self.batch.clone(),
                 )
             } else if let Some(config) = self.serial.clone() {
                 Connection::start_serial(size, config)
@@ -562,6 +612,14 @@ impl PaneSession {
             self.connection = None;
         }
         changed
+    }
+}
+
+impl Drop for PaneSession {
+    fn drop(&mut self) {
+        if let Some(batch) = &self.batch {
+            batch.cancel_pending();
+        }
     }
 }
 

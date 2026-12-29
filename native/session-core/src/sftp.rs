@@ -1430,6 +1430,41 @@ async fn source(
     })
 }
 
+/// Read a bounded ordinary file through the same pinned-handle validation
+/// used for transfers. This does not open an SFTP or SSH channel. Private
+/// key bytes are kept in a zeroizing buffer; callers map all errors to a
+/// non-path-bearing authentication error.
+pub(crate) fn read_local_regular_bounded(
+    path: &std::path::Path,
+    limit: u64,
+) -> Reply<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| "无法确定本地路径。")?
+            .join(path)
+    };
+    let mut opened = open_regular_source(&path)?;
+    let len = opened.stamp.size();
+    if len == 0 || len > limit {
+        return Err("本地文件长度超限。".into());
+    }
+    let cap = usize::try_from(len.checked_add(1).ok_or("本地文件长度超限。")?)
+        .map_err(|_| "本地文件长度超限。")?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    (&mut opened.file)
+        .take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取普通本地文件。")?;
+    if bytes.len() as u64 != len {
+        return Err("本地文件长度已变化。".into());
+    }
+    opened.stamp.verify(&opened.file)?;
+    Ok(bytes)
+}
+
 async fn vacant(sftp: &Sftp, destination: &str) -> Result<(), String> {
     match sftp.lstat(destination).await {
         Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(()),

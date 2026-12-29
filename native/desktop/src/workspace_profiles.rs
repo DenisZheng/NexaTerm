@@ -13,12 +13,14 @@ use gpui_kit::{
 use session_core::{
     migration::Migration,
     profiles::{
-        PreviewTheme, Profile, ProfileAuth, ProfileId, ProfileStore, SavedProfile, quad_targets,
-        split_targets,
+        PreviewTheme, Profile, ProfileAuth, ProfileId, ProfileStore, QuickError, QuickTarget,
+        SavedProfile, offer_quick, parse_quick, quad_targets, split_targets,
     },
 };
 
 use crate::workspace::Workspace;
+pub(crate) mod batch_connect;
+mod connection_test;
 mod organizer_ui;
 use organizer_ui::OrganizerUi;
 
@@ -26,6 +28,8 @@ pub(crate) struct Profiles {
     store: Option<ProfileStore>,
     search: Entity<InputState>,
     form: Option<Form>,
+    promote: Option<PromoteDraft>,
+    test: Option<connection_test::TestDraft>,
     message: Option<String>,
     pending_delete: Option<SavedProfile>,
     migration: Option<Migration>,
@@ -70,9 +74,82 @@ struct Form {
     fields: [Entity<InputState>; 6],
     expected: Option<SavedProfile>,
     duplicate: Option<SavedProfile>,
+    temporary: bool,
     ticket: Rc<()>,
     auth: ProfileAuth,
     group: Option<Vec<session_core::profiles::Group>>,
+    _test_edits: Vec<Subscription>,
+}
+
+struct PromoteDraft {
+    ticket: Rc<()>,
+    source: crate::workspace::TemporaryTicket,
+    label: Entity<InputState>,
+}
+
+impl Form {
+    fn new(
+        values: [String; 6],
+        expected: Option<SavedProfile>,
+        auth: ProfileAuth,
+        temporary: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let fields: [Entity<InputState>; 6] = values
+            .into_iter()
+            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("fixed six fields");
+        let ticket = Rc::new(());
+        let test_edits = fields
+            .iter()
+            .map(|field| {
+                let form = ticket.clone();
+                cx.subscribe_in(
+                    field,
+                    window,
+                    move |this, _, event: &InputEvent, window, cx| {
+                        if matches!(event, InputEvent::Change)
+                            && this
+                                .profiles
+                                .form
+                                .as_ref()
+                                .is_some_and(|f| Rc::ptr_eq(&f.ticket, &form))
+                        {
+                            this.invalidate_profile_test(window, cx);
+                        }
+                    },
+                )
+            })
+            .collect();
+        Self {
+            fields,
+            expected,
+            duplicate: None,
+            temporary,
+            ticket,
+            auth,
+            group: None,
+            _test_edits: test_edits,
+        }
+    }
+    fn profile(&self, cx: &App) -> Profile {
+        let [label, address, user, identity, host_key, initial_dir] = self
+            .fields
+            .each_ref()
+            .map(|field| field.read(cx).value().to_string());
+        Profile {
+            label: label.trim().to_owned(),
+            address: address.trim().into(),
+            user: user.trim().into(),
+            auth: self.auth,
+            identity: (self.auth == ProfileAuth::PrivateKey).then(|| PathBuf::from(identity)),
+            host_key: host_key.trim().into(),
+            initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
+        }
+    }
 }
 
 const FIELDS: [&str; 6] = [
@@ -129,6 +206,7 @@ impl Profiles {
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.profiles.pending_delete = None;
+                this.profiles.invalidate_organizer_drag();
                 cx.notify();
             }
         })
@@ -141,6 +219,8 @@ impl Profiles {
             store,
             search,
             form: None,
+            promote: None,
+            test: None,
             message,
             pending_delete: None,
             migration: None,
@@ -151,6 +231,12 @@ impl Profiles {
         }
     }
 
+    pub(crate) fn invalidate_organizer_drag(&mut self) {
+        self.organizer_ui.invalidate_drag();
+    }
+    pub(crate) fn invalidate_active_organizer_drag(&mut self) {
+        self.organizer_ui.invalidate_active_drag();
+    }
     pub(crate) fn clear_split_selection(&mut self) {
         self.split = None;
     }
@@ -161,6 +247,7 @@ impl Profiles {
 
     pub(crate) fn selection_idle(&self) -> bool {
         self.form.is_none()
+            && self.promote.is_none()
             && self.migration.is_none()
             && !self.choosing_migration
             && self.split.is_none()
@@ -178,6 +265,49 @@ impl Profiles {
             .unwrap_or_default()
     }
 
+    pub(crate) fn connection_search(
+        &self,
+        query: &str,
+    ) -> Vec<session_core::profiles::SearchEntry> {
+        self.store
+            .as_ref()
+            .map(|s| s.connection_search(query))
+            .unwrap_or_default()
+    }
+    pub(crate) fn verify_search_entry(
+        &self,
+        entry: &session_core::profiles::SearchEntry,
+    ) -> io::Result<()> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("连接库无法读取。"))?
+            .verify_search_entry(entry)
+    }
+    pub(crate) fn search_composing(&self, cx: &App) -> bool {
+        self.search.read(cx).is_composing()
+    }
+
+    pub(crate) fn group_connect_plan(
+        &self,
+        root: &session_core::profiles::GroupId,
+        descendants: bool,
+    ) -> io::Result<session_core::profiles::GroupConnectPlan> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("连接库无法读取。"))?
+            .group_connect_plan(root, descendants)
+    }
+
+    pub(crate) fn verify_group_connect_plan(
+        &self,
+        expected: &session_core::profiles::GroupConnectPlan,
+    ) -> io::Result<()> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("连接库无法读取。"))?
+            .verify_group_connect_plan(expected)
+    }
+
     pub(crate) fn current_profile(&self, id: &ProfileId) -> Option<&SavedProfile> {
         self.store.as_ref()?.get_by_id(id)
     }
@@ -190,7 +320,7 @@ impl Profiles {
     }
 
     pub(crate) fn editing(&self) -> bool {
-        self.form.is_some() || !self.organizer_ui.idle()
+        self.form.is_some() || self.promote.is_some() || !self.organizer_ui.idle()
     }
 }
 
@@ -234,27 +364,201 @@ impl Workspace {
             ]
         });
         let auth = profile.map(|p| p.auth).unwrap_or_default();
-        let fields = values
-            .unwrap_or_default()
-            .into_iter()
-            .map(|value| cx.new(|cx| InputState::new(window, cx).default_value(value)))
-            .collect::<Vec<_>>()
-            .try_into()
-            .expect("固定六个表单字段");
-        self.profiles.form = Some(Form {
-            fields,
-            expected: expected.cloned(),
-            duplicate: None,
-            ticket: Rc::new(()),
+        self.profiles.invalidate_organizer_drag();
+        self.profiles.form = Some(Form::new(
+            values.unwrap_or_default(),
+            expected.cloned(),
             auth,
-            group: None,
-        });
+            false,
+            window,
+            cx,
+        ));
         self.profiles.pending_delete = None;
         self.profiles.message = None;
         cx.notify();
     }
 
-    fn set_profile_auth(&mut self, ticket: &Rc<()>, auth: ProfileAuth, cx: &mut Context<Self>) {
+    fn can_quick_connect(&self) -> bool {
+        self.profiles_visible() && self.profiles.selection_idle() && self.allows_open_connection()
+    }
+
+    pub(crate) fn begin_temporary(
+        &mut self,
+        prefill: Option<QuickTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_quick_connect() {
+            return;
+        }
+        let mut values: [String; 6] = Default::default();
+        if let Some(target) = prefill {
+            values[0] = target.user.as_ref().map_or_else(
+                || target.address.clone(),
+                |user| format!("{user}@{}", target.address),
+            );
+            values[1] = target.address;
+            values[2] = target.user.unwrap_or_default();
+        }
+        self.profiles.invalidate_organizer_drag();
+        self.profiles.form = Some(Form::new(
+            values,
+            None,
+            ProfileAuth::Password,
+            true,
+            window,
+            cx,
+        ));
+        self.profiles.pending_delete = None;
+        self.profiles.message = None;
+        cx.notify();
+    }
+
+    fn begin_temporary_candidate(
+        &mut self,
+        expected: &QuickTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_quick_connect() {
+            return;
+        }
+        let query = self.profiles.search.read(cx).value();
+        let count = self
+            .profiles
+            .store
+            .as_ref()
+            .map_or(0, |store| store.search_records(&query).len());
+        if offer_quick(&query, count) && parse_quick(&query).as_ref() == Ok(expected) {
+            self.begin_temporary(Some(expected.clone()), window, cx);
+        }
+    }
+
+    fn clear_password_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_quick_connect()
+            && parse_quick(&self.profiles.search.read(cx).value()) == Err(QuickError::Password)
+        {
+            self.profiles
+                .search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.profiles.message = Some("地址中不允许密码。连接时使用一次性密码输入。".into());
+            cx.notify();
+        }
+    }
+
+    fn launch_temporary(&mut self, ticket: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles_visible() || !self.allows_open_connection() {
+            return;
+        }
+        let Some(form) = self.profiles.form.as_ref().filter(|f| {
+            Rc::ptr_eq(&f.ticket, ticket)
+                && f.temporary
+                && f.expected.is_none()
+                && f.duplicate.is_none()
+                && f.group.is_none()
+        }) else {
+            return;
+        };
+        let profile = form.profile(cx);
+        self.invalidate_profile_test(window, cx);
+        match self.open_temporary(profile, window, cx) {
+            Ok(()) => {
+                self.profiles.form = None;
+                self.profiles.message = Some("临时 SSH 连接未保存。可在连接成功后转存。".into());
+                self.profiles
+                    .search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            Err(error) => self.profiles.message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn begin_promote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.profiles.selection_idle() || self.profiles.store.is_none() {
+            return;
+        }
+        let Some(source) = self.temporary_ticket(cx) else {
+            return;
+        };
+        let label =
+            cx.new(|cx| InputState::new(window, cx).default_value(source.profile().label.clone()));
+        self.profiles.invalidate_organizer_drag();
+        self.profiles.promote = Some(PromoteDraft {
+            ticket: Rc::new(()),
+            source,
+            label,
+        });
+        self.profiles.message = None;
+        cx.notify();
+    }
+
+    fn confirm_promote(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+        let Some(draft) = self
+            .profiles
+            .promote
+            .as_ref()
+            .filter(|d| Rc::ptr_eq(&d.ticket, ticket))
+        else {
+            return;
+        };
+        let source = draft.source.clone();
+        let label = draft.label.read(cx).value().to_string();
+        let Some(pane) = self.resolve_temporary(&source, cx) else {
+            self.profiles.promote = None;
+            self.profiles.message = Some("临时会话已变化，请重新选择。".into());
+            cx.notify();
+            return;
+        };
+        let profile = match session_core::profiles::TemporaryOrigin::new(source.profile().clone())
+            .and_then(|o| o.promoted(&label))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                self.profiles.message = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(store) = self.profiles.store.as_mut() else {
+            return;
+        };
+        let saved = match store.insert_with_id(profile) {
+            Ok(id) => store.get_by_id(&id).expect("just inserted").clone(),
+            Err(e) => {
+                self.profiles.message = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let bound = self.attach_temporary(&source, &pane, saved, cx);
+        self.profiles.promote = None;
+        self.profiles.message = Some(
+            if bound {
+                "已保存为正式连接，未重新连接或更换终端。"
+            } else {
+                "配置已保存，当前终端未关联。"
+            }
+            .into(),
+        );
+        cx.notify();
+    }
+
+    fn set_profile_auth(
+        &mut self,
+        ticket: &Rc<()>,
+        auth: ProfileAuth,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .profiles
+            .form
+            .as_ref()
+            .is_some_and(|f| Rc::ptr_eq(&f.ticket, ticket) && f.auth != auth)
+        {
+            self.invalidate_profile_test(window, cx);
+        }
         if let Some(form) = &mut self.profiles.form
             && Rc::ptr_eq(&form.ticket, ticket)
         {
@@ -274,26 +578,19 @@ impl Workspace {
         if !self.profiles_visible() || (connect && !self.allows_open_connection()) {
             return;
         }
+        if !self
+            .profiles
+            .form
+            .as_ref()
+            .is_some_and(|form| Rc::ptr_eq(&form.ticket, ticket) && !form.temporary)
+        {
+            return;
+        }
+        self.invalidate_profile_test(window, cx);
         let (Some(store), Some(form)) = (&mut self.profiles.store, &self.profiles.form) else {
             return;
         };
-        if !Rc::ptr_eq(&form.ticket, ticket) {
-            return;
-        }
-        let [label, address, user, identity, host_key, initial_dir] = form
-            .fields
-            .each_ref()
-            .map(|field| field.read(cx).value().to_string());
-        let label = label.trim().to_owned();
-        let profile = Profile {
-            label,
-            address: address.trim().into(),
-            user: user.trim().into(),
-            auth: form.auth,
-            identity: (form.auth == ProfileAuth::PrivateKey).then(|| PathBuf::from(identity)),
-            host_key: host_key.trim().into(),
-            initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
-        };
+        let profile = form.profile(cx);
         let result = profile.target().and_then(|target| {
             let id = if let Some(expected) = &form.expected {
                 store.save(expected, profile.clone())?;
@@ -324,6 +621,7 @@ impl Workspace {
         self.profiles_visible()
             && self.allows_open_connection()
             && self.profiles.form.is_none()
+            && self.profiles.promote.is_none()
             && self.profiles.migration.is_none()
             && !self.profiles.choosing_migration
             && self.profiles.organizer_ui.idle()
@@ -413,7 +711,7 @@ impl Workspace {
         }
     }
 
-    fn open_profile(
+    pub(crate) fn open_profile(
         &mut self,
         expected: &SavedProfile,
         window: &mut Window,
@@ -461,6 +759,7 @@ impl Workspace {
         if !self.profiles_visible() || !self.profiles.selection_idle() {
             return;
         }
+        self.profiles.invalidate_organizer_drag();
         if self.profiles.current_profile(&expected.id) != Some(expected) {
             self.profiles.pending_delete = None;
             self.profiles.message = Some("配置已变化，请重新选择。".into());
@@ -479,16 +778,14 @@ impl Workspace {
     }
 
     fn choose_migration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.profiles.organizer_ui.idle()
+        if !self.profiles_visible()
+            || !self.profiles.selection_idle()
             || self.profiles.store.is_none()
-            || self.profiles.split.is_some()
-            || self.profiles.form.is_some()
-            || self.profiles.choosing_migration
-            || self.profiles.migration.is_some()
         {
             return;
         }
         self.profiles.pending_delete = None;
+        self.profiles.invalidate_organizer_drag();
         self.profiles.choosing_migration = true;
         self.profiles.migration_page = 0;
         self.profiles.message = None;
@@ -618,10 +915,12 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(110.))
                             .child(Input::new(&self.profiles.search).small()),
                     )
                     .child(
@@ -629,13 +928,19 @@ impl Workspace {
                             .label("新建")
                             .small()
                             .disabled(
-                                self.profiles.store.is_none()
-                                    || self.profiles.form.is_some()
-                                    || self.profiles.split.is_some()
-                                    || !self.profiles.organizer_ui.idle(),
+                                self.profiles.store.is_none() || !self.profiles.selection_idle(),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit_profile(None, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("profile-quick-start")
+                            .small()
+                            .label("临时连接…")
+                            .disabled(!self.can_quick_connect())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_temporary(None, window, cx)
                             })),
                     )
                     .child(
@@ -643,10 +948,7 @@ impl Workspace {
                             .label("导入…")
                             .small()
                             .disabled(
-                                self.profiles.store.is_none()
-                                    || self.profiles.form.is_some()
-                                    || self.profiles.split.is_some()
-                                    || !self.profiles.organizer_ui.idle(),
+                                self.profiles.store.is_none() || !self.profiles.selection_idle(),
                             )
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
@@ -662,6 +964,68 @@ impl Workspace {
                     .cloned()
                     .map(|message| div().py_2().text_sm().child(message)),
             );
+        if let Some(draft) = &self.profiles.promote {
+            let confirm = draft.ticket.clone();
+            let cancel = confirm.clone();
+            let profile = draft.source.profile();
+            return base
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_1()
+                        .child(div().text_sm().child("保存当前临时 SSH"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(format!("{}@{}", profile.user, profile.address)),
+                        )
+                        .child(div().text_xs().child(profile.host_key.clone()))
+                        .child(
+                            div().text_xs().child(
+                                "目标、认证方式、已打开终端及 Files 保持不变。仅新建保存配置。",
+                            ),
+                        )
+                        .child(Input::new(&draft.label).small())
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("temp-promote-confirm")
+                                        .small()
+                                        .primary()
+                                        .label("仅保存")
+                                        .disabled(
+                                            self.resolve_temporary(&draft.source, cx).is_none(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_promote(&confirm, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("temp-promote-cancel")
+                                        .small()
+                                        .ghost()
+                                        .label("返回")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this
+                                                .profiles
+                                                .promote
+                                                .as_ref()
+                                                .is_some_and(|d| Rc::ptr_eq(&cancel, &d.ticket))
+                                            {
+                                                this.profiles.promote = None;
+                                                this.profiles.message = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
         if let Some(draft) = self.render_organizer_draft(cx) {
             return base.child(draft).into_any_element();
         }
@@ -672,11 +1036,14 @@ impl Workspace {
             let connect_ticket = form.ticket.clone();
             let cancel_ticket = form.ticket.clone();
             let editing = form.expected.is_some();
+            let temporary = form.temporary;
+            let temp_ticket = form.ticket.clone();
             let fields = div()
                 .p_1()
                 .flex()
                 .flex_col()
                 .gap_2()
+                .when(temporary, |panel|panel.child(div().text_sm().child("临时 SSH（不保存）")).child(div().text_xs().child("连接仍然要求可信主机指纹及单次认证。")) )
                 .when(form.duplicate.is_some(), |panel| panel.child(div().text_sm().child("复制连接（新配置）")))
                 .children(form.group.as_ref().map(|path| div().text_xs().child(format!("分组：{}", path.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" / ")))))
                 .child(div().text_xs().child("SSH 认证方式"))
@@ -684,13 +1051,13 @@ impl Workspace {
                     div().flex().gap_1()
                         .child(Button::new("profile-auth-key").small().label("私钥")
                             .when(form.auth == ProfileAuth::PrivateKey, Button::primary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_profile_auth(&key_ticket, ProfileAuth::PrivateKey, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_profile_auth(&key_ticket, ProfileAuth::PrivateKey, window,cx);
                             })))
                         .child(Button::new("profile-auth-password").small().label("单次密码")
                             .when(form.auth == ProfileAuth::Password, Button::primary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_profile_auth(&password_ticket, ProfileAuth::Password, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_profile_auth(&password_ticket, ProfileAuth::Password, window,cx);
                             }))),
                 )
                 .children(form.fields.iter().enumerate().filter(|(i, _)| *i != 3 || form.auth == ProfileAuth::PrivateKey).map(|(i, field)| {
@@ -698,6 +1065,7 @@ impl Workspace {
                         .child(div().text_xs().child(FIELDS[i]))
                         .child(Input::new(field).small())
                 }))
+                .child(self.render_profile_test(form,cx))
                 .child(div().text_xs().child(
                     if form.auth == ProfileAuth::Password {
                         "从可信渠道取得主机指纹。仅保存认证方式；每次连接均需输入密码，当前不支持键盘交互或额外验证。"
@@ -709,7 +1077,7 @@ impl Workspace {
                     div()
                         .flex()
                         .gap_1()
-                        .child(
+                        .when(!temporary, |row|row.child(
                             Button::new("profile-save")
                                 .label("仅保存")
                                 .small()
@@ -731,14 +1099,16 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_profile(&connect_ticket, true, window, cx)
                                 })),
-                        )
+                        ))
+                        .when(temporary, |row|row.child(Button::new("profile-temp-connect").small().primary().label("连接（不保存）").disabled(!self.allows_open_connection()).on_click(cx.listener(move |this,_,window,cx|this.launch_temporary(&temp_ticket,window,cx)))))
                         .child(
                             Button::new("profile-form-cancel")
                                 .label("返回")
                                 .small()
                                 .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.profiles.form.as_ref().is_some_and(|form| Rc::ptr_eq(&form.ticket, &cancel_ticket)) {
+                                        this.invalidate_profile_test(window,cx);
                                         this.profiles.form = None;
                                         this.profiles.message = None;
                                         cx.notify();
@@ -755,6 +1125,51 @@ impl Workspace {
             .as_ref()
             .map(|store| store.search_records(&query))
             .unwrap_or_default();
+        let mut base = base;
+        if self.profiles.split.is_none() {
+            if self.temporary_ticket(cx).is_some() {
+                base = base.child(
+                    Button::new("temp-promote-start")
+                        .small()
+                        .label("保存当前临时连接…")
+                        .disabled(self.profiles.store.is_none() || !self.profiles.selection_idle())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.begin_promote(window, cx)),
+                        ),
+                );
+            }
+            if offer_quick(&query, rows.len()) {
+                match parse_quick(&query) {
+                    Ok(target) => {
+                        let display = target.user.as_ref().map_or_else(
+                            || target.address.clone(),
+                            |user| format!("{user}@{}", target.address),
+                        );
+                        base = base.child(
+                            Button::new("profile-quick-candidate")
+                                .small()
+                                .ghost()
+                                .label(format!("临时 SSH：{display}"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin_temporary_candidate(&target, window, cx)
+                                })),
+                        );
+                    }
+                    Err(QuickError::Password) => {
+                        base = base.child(
+                            Button::new("profile-quick-password-refused")
+                                .small()
+                                .ghost()
+                                .label("禁止地址内密码，清除")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_password_query(window, cx)
+                                })),
+                        )
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         let base =
             if let Some(draft) = &self.profiles.split {
                 let expected = draft.selected.clone();
@@ -827,6 +1242,7 @@ impl Workspace {
                                     {
                                         this.profiles.pending_delete = None;
                                         this.profiles.message = None;
+                                        this.profiles.invalidate_organizer_drag();
                                         this.profiles.split = Some(SplitDraft {
                                             mode,
                                             ticket: Rc::new(()),

@@ -5,11 +5,15 @@ use super::*;
 use gpui_kit::component::Selectable;
 use session_core::profiles::{Group, GroupDeletePlan, GroupId, RECENT_LIMITS};
 use std::collections::{BTreeMap, HashSet};
+mod drag;
+use drag::Target;
 
 #[derive(Default)]
 pub(super) struct OrganizerUi {
     draft: Option<OrganizerDraft>,
     collapsed: HashSet<GroupId>,
+    active_drag: Option<Rc<()>>,
+    drag_epoch: u64,
 }
 
 enum OrganizerDraft {
@@ -43,6 +47,20 @@ impl OrganizerDraft {
 }
 
 impl OrganizerUi {
+    pub(crate) fn invalidate_drag(&mut self) {
+        self.active_drag = None;
+        self.drag_epoch = self
+            .drag_epoch
+            .checked_add(1)
+            .expect("organizer drag epoch exhausted");
+    }
+
+    pub(crate) fn invalidate_active_drag(&mut self) {
+        if self.active_drag.is_some() {
+            self.invalidate_drag();
+        }
+    }
+
     pub(super) fn idle(&self) -> bool {
         self.draft.is_none()
     }
@@ -151,6 +169,7 @@ impl Workspace {
         if !self.profiles_visible() || !self.profiles.selection_idle() || old == new {
             return;
         }
+        self.profiles.organizer_ui.invalidate_drag();
         if let Some(store) = &mut self.profiles.store {
             self.profiles.message = Some(match store.set_recent_limit(old, new) {
                 Ok(()) => "最近连接显示数量已保存。".into(),
@@ -188,6 +207,7 @@ impl Workspace {
             .map_or("#4889dc".to_owned(), |g| g.color.clone());
         self.profiles.pending_delete = None;
         self.profiles.message = None;
+        self.profiles.organizer_ui.invalidate_drag();
         self.profiles.organizer_ui.draft = Some(OrganizerDraft::Group {
             ticket: Rc::new(()),
             expected,
@@ -221,6 +241,7 @@ impl Workspace {
         };
         self.profiles.pending_delete = None;
         self.profiles.message = None;
+        self.profiles.organizer_ui.invalidate_drag();
         self.profiles.organizer_ui.draft = Some(OrganizerDraft::Assign {
             ticket: Rc::new(()),
             expected,
@@ -244,6 +265,7 @@ impl Workspace {
             Ok(plan) => {
                 self.profiles.pending_delete = None;
                 self.profiles.message = None;
+                self.profiles.organizer_ui.invalidate_drag();
                 self.profiles.organizer_ui.draft = Some(OrganizerDraft::Delete {
                     ticket: Rc::new(()),
                     plan,
@@ -382,6 +404,7 @@ impl Workspace {
         if !self.profiles_visible() || !self.profiles.selection_idle() {
             return;
         }
+        self.profiles.organizer_ui.invalidate_drag();
         let Some(store) = self.profiles.store.as_mut() else {
             return;
         };
@@ -614,12 +637,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .p_1()
-            .child(
-                div()
-                    .text_sm()
-                    .truncate()
-                    .child(profile.profile.label.clone()),
-            )
+            .child(self.drag_label(projection, profile, cx))
             .child(div().text_xs().truncate().child(format!(
                 "{}@{}",
                 profile.profile.user, profile.profile.address
@@ -710,6 +728,7 @@ impl Workspace {
             .filter(|p| !p.is_empty())
             .map(<[Group]>::to_vec);
         let edit = group.clone();
+        let batch_group = group.clone();
         let delete = edit.clone();
         let scope = id.as_str().to_owned();
         div()
@@ -735,6 +754,7 @@ impl Workspace {
                                         store.groups().iter().any(|g| g.id == id_for_toggle)
                                     })
                                 {
+                                    this.profiles.organizer_ui.invalidate_drag();
                                     if !this.profiles.organizer_ui.collapsed.remove(&id_for_toggle)
                                     {
                                         this.profiles
@@ -752,7 +772,18 @@ impl Workspace {
                             .rounded_sm()
                             .bg(rgb(group_color(&group.color))),
                     )
-                    .child(div().text_sm().truncate().child(group.name.clone())),
+                    .child(
+                        self.drop_header(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_sm()
+                                .truncate()
+                                .child(group.name.clone()),
+                            Target::Group(path.clone()),
+                            cx,
+                        ),
+                    ),
             )
             .when(expanded, |node| {
                 node.child(
@@ -767,6 +798,16 @@ impl Workspace {
                                 .label("新建子组")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_group(None, Some(child_path.clone()), window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(organizer_id("group-connect-all", "tree", &scope))
+                                .xsmall()
+                                .ghost()
+                                .label("批量连接…")
+                                .disabled(!self.can_begin_group_connect())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.begin_group_connect(&batch_group, cx)
                                 })),
                         )
                         .child(
@@ -927,7 +968,11 @@ impl Workspace {
                         )
                     }),
             )
-            .child(div().text_sm().child("未分组"))
+            .child(self.drop_header(
+                div().p_1().text_sm().child("未分组（拖至此处移出分组）"),
+                Target::Root,
+                cx,
+            ))
             .children(
                 by_group
                     .get(&None)
