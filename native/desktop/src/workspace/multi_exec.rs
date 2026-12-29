@@ -1,0 +1,931 @@
+//! One-shot command sender. Nothing hooks ordinary typing, paste or IME input.
+//! The reviewed target set is actual pane entities + connection generations,
+//! never saved-profile IDs, title strings or the currently focused target.
+use super::*;
+use gpui_kit::component::{
+    WindowExt,
+    dialog::{DialogEntrance, DialogId},
+    input::{InputEvent, Textarea, TextareaState},
+};
+use session_core::multi_exec::{CommandText, MAX_COMMAND_BYTES, MAX_TARGETS, QueueReceipt};
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Eq, PartialEq)]
+struct Origin {
+    tab: Option<TabId>,
+    pane: Option<(EntityId, u64)>,
+    files_context: u64,
+    close_epoch: u64,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct TargetRow {
+    tab: TabId,
+    owner: EntityId,
+    generation: u64,
+    label: String,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct Snapshot {
+    revision: u64,
+    text: String,
+    targets: Vec<TargetRow>,
+}
+
+impl Snapshot {
+    fn reviewable(&self, append_enter: bool) -> bool {
+        !self.targets.is_empty()
+            && self.targets.len() <= MAX_TARGETS
+            && !self.targets.iter().enumerate().any(|(i, row)| {
+                self.targets[..i]
+                    .iter()
+                    .any(|previous| previous.owner == row.owner)
+            })
+            && CommandText::new(&self.text, append_enter).is_some()
+    }
+
+    fn matches(&self, current: &Self, composing: bool) -> bool {
+        !composing && self == current
+    }
+
+    fn targets_match(&self, roster: &[TargetRow], current: &[TargetRow]) -> bool {
+        self.targets
+            .iter()
+            .all(|row| roster.contains(row) && current.contains(row))
+    }
+}
+
+#[derive(Clone)]
+struct Review {
+    snapshot: Snapshot,
+    append_enter: bool,
+    token: Rc<()>,
+}
+
+impl Review {
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.token, &other.token)
+            && self.append_enter == other.append_enter
+            && self.snapshot == other.snapshot
+    }
+}
+
+pub(super) struct Receipt {
+    deliveries: Vec<(TargetRow, QueueReceipt)>,
+    byte_count: usize,
+    append_enter: bool,
+}
+
+pub(super) struct Draft {
+    token: Rc<()>,
+    origin: Origin,
+    scope: FocusHandle,
+    roster: Vec<TargetRow>,
+    dialog: DialogId,
+    closed: Rc<Cell<bool>>,
+    retired: Rc<Cell<bool>>,
+    child: Entity<SenderView>,
+}
+
+struct SenderView {
+    owner: WeakEntity<Workspace>,
+    token: Rc<()>,
+    input: Entity<TextareaState>,
+    scope: FocusHandle,
+    roster: Vec<TargetRow>,
+    selected: Vec<TargetRow>,
+    revision: u64,
+    review: Option<Review>,
+    retired: Rc<Cell<bool>>,
+    notice: Option<&'static str>,
+    _lifecycle: [Subscription; 2],
+}
+
+impl Workspace {
+    fn multi_exec_origin(&self, cx: &App) -> Origin {
+        Origin {
+            tab: self.active_tab,
+            pane: self
+                .active_pane()
+                .map(|p| (p.entity_id(), p.read(cx).quick_search_generation())),
+            files_context: self.files_context,
+            close_epoch: self.close_epoch,
+        }
+    }
+
+    fn multi_exec_surface_clear(&self, cx: &App) -> bool {
+        self.profiles_visible()
+            && self.profiles.selection_idle()
+            && self.allows_open_connection()
+            && self.shown_editor.is_none()
+            && self.pending_editor.is_none()
+            && self.close_notice.is_none()
+            && !self.choosing_transfer_path
+            && self.quick_search.is_none()
+            && !self.profiles.search_composing(cx)
+            && self
+                .active_pane()
+                .is_none_or(|p| p.read(cx).quick_search_allowed())
+    }
+
+    fn multi_exec_roster(&self, cx: &App) -> Vec<TargetRow> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| {
+                tab.panes.iter().enumerate().filter_map(|(index, pane)| {
+                    let (generation, user, address) = pane.read(cx).multi_exec_endpoint()?;
+                    let slot = ['A', 'B', 'C', 'D'][tab.pane_slot(index)];
+                    Some(TargetRow {
+                        tab: tab.id,
+                        owner: pane.entity_id(),
+                        generation,
+                        // Always distinguish same-profile panes and expose the
+                        // actual authenticated endpoint, not just a friendly name.
+                        label: format!(
+                            "标签 {} · 窗格 {slot} · {} · {}@{} · 代次 {generation}",
+                            tab.id.0,
+                            tab.title.escape_debug(),
+                            user.escape_debug(),
+                            address.escape_debug()
+                        ),
+                    })
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn can_open_multi_exec(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.multi_exec.is_none()
+            && self.multi_exec_surface_clear(cx)
+            && window.is_window_active()
+            && !cx.has_active_drag()
+            && !window.has_active_dialog(cx)
+            && (self.multi_exec_receipt.is_some() || !self.multi_exec_roster(cx).is_empty())
+    }
+
+    pub(super) fn open_multi_exec(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_multi_exec(window, cx) {
+            return;
+        }
+        self.profiles.invalidate_organizer_drag();
+        let token = Rc::new(());
+        let retired = Rc::new(Cell::new(false));
+        let closed = Rc::new(Cell::new(false));
+        let roster = self.multi_exec_roster(cx);
+        let origin = self.multi_exec_origin(cx);
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder("输入单行命令文本")
+        });
+        let scope = cx.focus_handle();
+        let owner = cx.weak_entity();
+        let child = cx.new(|cx| {
+            let subscription = cx.subscribe(
+                &input,
+                |this: &mut SenderView, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.changed();
+                        cx.notify();
+                    }
+                },
+            );
+            // If focus leaves this actual modal (including another overlay),
+            // returning later must not revive a previously reviewed action.
+            let focus_out = cx.on_focus_out(&scope, window, |this: &mut SenderView, _, _, cx| {
+                this.retired.set(true);
+                this.review = None;
+                cx.notify();
+            });
+            SenderView {
+                owner,
+                token: token.clone(),
+                input: input.clone(),
+                scope: scope.clone(),
+                roster: roster.clone(),
+                selected: Vec::new(),
+                revision: 0,
+                review: None,
+                retired: retired.clone(),
+                notice: None,
+                _lifecycle: [subscription, focus_out],
+            }
+        });
+        let on_closed = closed.clone();
+        let initial = Cell::new(true);
+        let child_for_dialog = child.clone();
+        let input_for_dialog = input.clone();
+        let scope_for_dialog = scope.clone();
+        let receipt_open = self.multi_exec_receipt.is_some();
+        let dialog = window.open_dialog(cx, move |dialog, window, cx| {
+            if initial.replace(false) {
+                if receipt_open {
+                    scope_for_dialog.focus(window, cx);
+                } else {
+                    input_for_dialog.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            }
+            let on_closed = on_closed.clone();
+            dialog
+                .title("MultiExec · 单次发送")
+                .width(px(650.))
+                .entrance(DialogEntrance::None)
+                .overlay_closable(false)
+                .close_button(false)
+                .keyboard(false)
+                .child(div().h(px(490.)).child(child_for_dialog.clone()))
+                .on_close(move |_, _, _| on_closed.set(true))
+        });
+        self.multi_exec = Some(Draft {
+            token,
+            origin,
+            scope,
+            roster,
+            dialog,
+            closed,
+            retired,
+            child,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn invalidate_multi_exec(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.multi_exec.as_ref()
+            && !draft.retired.replace(true)
+        {
+            draft.child.update(cx, |this, cx| {
+                this.review = None;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn poll_multi_exec(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.multi_exec.as_ref() else {
+            return;
+        };
+        if draft.closed.get() {
+            self.multi_exec = None;
+            cx.notify();
+        } else if !window.is_window_active()
+            || draft.origin != self.multi_exec_origin(cx)
+            || !self.multi_exec_surface_clear(cx)
+            || {
+                let selected = &draft.child.read(cx).selected;
+                !selected.is_empty() && {
+                    let current = self.multi_exec_roster(cx);
+                    selected.iter().any(|row| !current.contains(row))
+                }
+            }
+        {
+            self.invalidate_multi_exec(cx);
+        }
+    }
+
+    fn multi_exec_view(&self, token: &Rc<()>, window: &Window, cx: &App) -> Option<&Draft> {
+        self.multi_exec.as_ref().filter(|draft| {
+            Rc::ptr_eq(&draft.token, token)
+                && !draft.closed.get()
+                && window.is_window_active()
+                && draft.scope.contains_focused(window, cx)
+        })
+    }
+
+    fn multi_exec_presentation_live(&self, token: &Rc<()>, window: &Window, cx: &App) -> bool {
+        self.multi_exec.as_ref().is_some_and(|draft| {
+            Rc::ptr_eq(&draft.token, token)
+                && !draft.closed.get()
+                && !draft.retired.get()
+                && window.is_window_active()
+                && !cx.has_active_drag()
+                && draft.origin == self.multi_exec_origin(cx)
+                && self.multi_exec_surface_clear(cx)
+        })
+    }
+
+    fn multi_exec_live(&self, token: &Rc<()>, window: &Window, cx: &App) -> Option<&Draft> {
+        self.multi_exec_view(token, window, cx)
+            .filter(|_| self.multi_exec_presentation_live(token, window, cx))
+    }
+
+    fn close_multi_exec(&mut self, token: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        // The exact modal may be retired and have lost its input focus. A
+        // non-sending close must remain available (old token cannot close a
+        // newly opened modal).
+        if window.is_window_active()
+            && self
+                .multi_exec
+                .as_ref()
+                .is_some_and(|draft| Rc::ptr_eq(&draft.token, token) && !draft.closed.get())
+        {
+            self.close_multi_exec_on_window_close(window, cx);
+        }
+    }
+
+    pub(super) fn close_multi_exec_on_window_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.multi_exec.take() {
+            let restore = !draft.retired.replace(true)
+                && draft.origin == self.multi_exec_origin(cx)
+                && self.multi_exec_surface_clear(cx)
+                && window.is_window_active();
+            if !draft.closed.get() {
+                window.close_dialog_by_id(draft.dialog, cx);
+            }
+            if !restore && !window.has_active_dialog(cx) {
+                // Do not restore old terminal focus into a changed tab/pane.
+                window.blur(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn acknowledge_multi_exec(
+        &mut self,
+        token: &Rc<()>,
+        receipt: &Rc<Receipt>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.multi_exec_view(token, window, cx).is_none()
+            || self
+                .multi_exec_receipt
+                .as_ref()
+                .is_none_or(|current| !Rc::ptr_eq(current, receipt))
+        {
+            return false;
+        }
+        self.multi_exec_receipt = None;
+        cx.notify();
+        true
+    }
+
+    /// Entire selected set must still be identical before *any* queueing.
+    /// Worker retirement between that preflight and try_send is a per-pane
+    /// failure; the result records each actual admission, not remote delivery.
+    fn send_multi_exec(
+        &mut self,
+        token: &Rc<()>,
+        review: &Review,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = self.multi_exec_live(token, window, cx) else {
+            return false;
+        };
+        if self.multi_exec_receipt.is_some() || !review.snapshot.reviewable(review.append_enter) {
+            return false;
+        }
+        let current = self.multi_exec_roster(cx);
+        if !review.snapshot.targets_match(&draft.roster, &current) {
+            return false;
+        }
+        let Some(command) = CommandText::new(&review.snapshot.text, review.append_enter) else {
+            return false;
+        };
+        // Resolve exact entities rather than display names or saved profiles.
+        let Some(panes) = review
+            .snapshot
+            .targets
+            .iter()
+            .map(|row| {
+                self.tabs
+                    .iter()
+                    .find(|tab| tab.id == row.tab)?
+                    .panes
+                    .iter()
+                    .find(|pane| pane.entity_id() == row.owner)
+                    .cloned()
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let deliveries = review
+            .snapshot
+            .targets
+            .iter()
+            .cloned()
+            .zip(panes)
+            .map(|(row, pane)| {
+                let result = pane.update(cx, |pane, cx| {
+                    pane.queue_multi_exec(row.generation, &command, cx)
+                });
+                (row, result)
+            })
+            .collect();
+        self.multi_exec_receipt = Some(Rc::new(Receipt {
+            deliveries,
+            byte_count: review.snapshot.text.len() + usize::from(review.append_enter),
+            append_enter: review.append_enter,
+        }));
+        cx.notify();
+        true
+    }
+}
+
+impl SenderView {
+    fn changed(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("MultiExec draft revision exhausted");
+        self.review = None;
+        self.notice = None;
+    }
+
+    fn snapshot(&self, cx: &App) -> Snapshot {
+        let value = self.input.read(cx).value();
+        Snapshot {
+            revision: self.revision,
+            text: if value.len() <= MAX_COMMAND_BYTES {
+                value.to_string()
+            } else {
+                String::new()
+            },
+            targets: self.selected.clone(),
+        }
+    }
+
+    fn live(&self, window: &Window, cx: &App) -> bool {
+        !self.retired.get()
+            && !self.input.read(cx).is_composing()
+            && self.owner.upgrade().is_some_and(|owner| {
+                owner
+                    .read(cx)
+                    .multi_exec_live(&self.token, window, cx)
+                    .is_some()
+                    && owner.read(cx).multi_exec_receipt.is_none()
+            })
+    }
+
+    fn toggle(
+        &mut self,
+        row: &TargetRow,
+        displayed_revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.revision != displayed_revision
+            || !self.live(window, cx)
+            || !self.roster.contains(row)
+        {
+            return;
+        }
+        if let Some(index) = self.selected.iter().position(|target| target == row) {
+            self.selected.remove(index);
+        } else if self.selected.len() < MAX_TARGETS {
+            self.selected.push(row.clone());
+        } else {
+            return;
+        }
+        self.changed();
+        cx.notify();
+    }
+
+    fn prepare(
+        &mut self,
+        displayed: &Snapshot,
+        append_enter: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live(window, cx)
+            || !displayed.matches(&self.snapshot(cx), self.input.read(cx).is_composing())
+            || !displayed.reviewable(append_enter)
+        {
+            return;
+        }
+        self.review = Some(Review {
+            snapshot: displayed.clone(),
+            append_enter,
+            token: Rc::new(()),
+        });
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn confirm(&mut self, displayed: &Review, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live(window, cx)
+            || self
+                .review
+                .as_ref()
+                .is_none_or(|review| !review.same(displayed))
+            || !displayed
+                .snapshot
+                .matches(&self.snapshot(cx), self.input.read(cx).is_composing())
+        {
+            return;
+        }
+        // Consume before dispatch. There are no async completion callbacks
+        // that could overwrite a later draft or receipt.
+        self.changed();
+        let accepted = self.owner.upgrade().is_some_and(|owner| {
+            owner.update(cx, |workspace, cx| {
+                workspace.send_multi_exec(&self.token, displayed, window, cx)
+            })
+        });
+        if accepted {
+            self.selected.clear();
+            // Confirmation button disappears when receipt replaces the draft.
+            // Keep the modal focus scope rather than focus a terminal.
+            self.scope.focus(window, cx);
+        } else {
+            // An observed stale target must never silently rejoin, including
+            // after a refresh/reconnect or a move to a different tab.
+            self.retired.set(true);
+            self.notice = Some("目标或工作区已变化，没有入队。请关闭后重新明确选择。");
+        }
+        // Keep the exact draft text until user changes/closes it; don't erase
+        // or automatically send any residual text.
+        cx.notify();
+    }
+}
+
+fn receipt_label(receipt: QueueReceipt) -> &'static str {
+    match receipt {
+        QueueReceipt::Queued => "已入队（远端结果未知）",
+        QueueReceipt::Stale => "未入队：代次已变化",
+        QueueReceipt::NotConnected => "未入队：连接不可用",
+        QueueReceipt::Full => "未入队：发送队列已满",
+        QueueReceipt::Closed => "未入队：传输已关闭",
+        QueueReceipt::InputBusy => "未入队：正在输入或认证",
+    }
+}
+
+impl Render for SenderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let owner = self.owner.upgrade();
+        let receipt = owner
+            .as_ref()
+            .and_then(|owner| owner.read(cx).multi_exec_receipt.clone());
+        let scope_live = owner.as_ref().is_some_and(|owner| {
+            owner
+                .read(cx)
+                .multi_exec_presentation_live(&self.token, window, cx)
+        });
+        let draft_live = scope_live && !self.retired.get();
+        let snapshot = self.snapshot(cx);
+        let ready = draft_live && !self.input.read(cx).is_composing() && snapshot.reviewable(false);
+        let revision = self.revision;
+        let mut content = div().id("multi-exec-sender").size_full().flex().flex_col().gap_2().track_focus(&self.scope)
+            .child(div().text_xs().child("仅向明确选中的已连接 SSH 窗格发送一次。文本是原始终端输入；没有 shell 探针、括号粘贴包装或实时广播。"))
+            .child(div().text_xs().child("请确认实际终端当前状态，勿输入密码。即使不添加回车，远端程序也可能立即处理输入。"));
+        if let Some(receipt) = receipt {
+            let queued = receipt
+                .deliveries
+                .iter()
+                .filter(|(_, result)| *result == QueueReceipt::Queued)
+                .count();
+            let total = receipt.deliveries.len();
+            let exact = receipt.clone();
+            content = content
+                .child(div().text_sm().child(format!(
+                    "本次入队：{queued}/{total} · 未入队 {} · {} 字节/目标 · {}",
+                    total - queued,
+                    receipt.byte_count,
+                    if receipt.append_enter {
+                        "末尾追加 CR"
+                    } else {
+                        "不追加 CR"
+                    }
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .child("已入队不代表已经写到远端、命令已执行或执行成功。没有自动重试。"),
+                )
+                .child(
+                    div()
+                        .id("multi-exec-receipt-rows")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(receipt.deliveries.iter().map(|(row, result)| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .text_sm()
+                                .child(row.label.clone())
+                                .child(receipt_label(*result))
+                        })),
+                )
+                .child(
+                    Button::new("multi-exec-ack")
+                        .small()
+                        .label("已核对入队回执")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let accepted = this.owner.upgrade().is_some_and(|owner| {
+                                owner.update(cx, |workspace, cx| {
+                                    workspace.acknowledge_multi_exec(
+                                        &this.token,
+                                        &exact,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                            });
+                            if accepted {
+                                this.changed();
+                                this.selected.clear();
+                                // The editor is not mounted until the next
+                                // render; retain focus inside the modal scope.
+                                this.scope.focus(window, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+        } else {
+            let shown_no_enter = snapshot.clone();
+            let shown_enter = snapshot.clone();
+            content = content
+                .child(div().text_sm().child(format!(
+                    "选中 {} / 最多 {MAX_TARGETS} 个实际窗格（打开时的连接快照）",
+                    self.selected.len()
+                )))
+                .child(
+                    div()
+                        .id("multi-exec-targets")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(self.roster.iter().map(|row| {
+                            let target = row.clone();
+                            let selected = self.selected.contains(row);
+                            div().flex().items_center().gap_2()
+                                .child(Button::new(("multi-exec-target", row.owner.as_u64()))
+                                    .small().ghost().selected(selected).disabled(!draft_live)
+                                    .label(if selected { "☑ 已选" } else { "☐ 选择" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle(&target, revision, window, cx)
+                                    })))
+                                .child(div().flex_1().min_w(px(0.)).text_xs().whitespace_normal()
+                                    .child(row.label.clone()))
+                        })),
+                )
+                .child(Textarea::new(&self.input).disabled(!draft_live))
+                .child(div().text_xs().child(format!(
+                    "单行 UTF-8，最多 {MAX_COMMAND_BYTES} 字节。多行/控制字符禁止发送；编辑区 Enter 不会发送。"
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("multi-exec-prepare-text")
+                                .small()
+                                .label("检查文本发送")
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.prepare(&shown_no_enter, false, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("multi-exec-prepare-enter")
+                                .small()
+                                .label("检查发送并回车")
+                                .disabled(!ready)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.prepare(&shown_enter, true, window, cx)
+                                })),
+                        ),
+                );
+            if let Some(review) = self.review.clone() {
+                let exact = review.clone();
+                content =
+                    content.child(
+                        div()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().child(format!(
+                                "确认 {} 个目标 · {} 字节/目标 · {}",
+                                review.snapshot.targets.len(),
+                                review.snapshot.text.len() + usize::from(review.append_enter),
+                                if review.append_enter {
+                                    "末尾追加一个 CR（回车）"
+                                } else {
+                                    "不追加 CR"
+                                }
+                            )))
+                            .child(
+                                div()
+                                    .id("multi-exec-reviewed")
+                                    .max_h(px(120.))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .whitespace_normal()
+                                            .child(format!("原文：{:?}", review.snapshot.text)),
+                                    )
+                                    .children(review.snapshot.targets.iter().map(|row| {
+                                        div().whitespace_normal().child(row.label.clone())
+                                    })),
+                            )
+                            .child(
+                                Button::new("multi-exec-confirm")
+                                    .small()
+                                    .label("确认一次性入队")
+                                    .disabled(!ready)
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, window, cx| {
+                                            // Enter in the input, held shortcut or keyboard
+                                            // activation cannot send. Require a fresh click.
+                                            if !event.is_keyboard() {
+                                                this.confirm(&exact, window, cx);
+                                            }
+                                        },
+                                    )),
+                            ),
+                    );
+            }
+            if self.retired.get() || !scope_live {
+                content = content.child(div().text_sm().child(
+                    "当前发送视图已失效或未获焦点。失效后须关闭并重新选择；不会自动重连或补发。",
+                ));
+            }
+        }
+        content
+            .children(self.notice.map(|message| div().text_sm().child(message)))
+            .child(
+                Button::new("multi-exec-close")
+                    .small()
+                    .ghost()
+                    .label("关闭")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(owner) = this.owner.upgrade() {
+                            owner.update(cx, |workspace, cx| {
+                                workspace.close_multi_exec(&this.token, window, cx)
+                            });
+                        }
+                    })),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(owner: u64, tab: u64, generation: u64) -> TargetRow {
+        TargetRow {
+            tab: TabId(tab),
+            owner: EntityId::from(owner),
+            generation,
+            label: "same profile / identical label".into(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn exact_set_accepts_same_profile_distinct_panes_but_never_retargets() {
+        let a = row(1, 4, 0);
+        let b = row(2, 4, 0);
+        let c = row(3, 8, 0);
+        let snapshot = Snapshot {
+            revision: 12,
+            text: "echo 雪".into(),
+            targets: vec![a.clone(), b.clone()],
+        };
+        let roster = [a.clone(), b.clone(), c.clone()];
+        assert!(snapshot.reviewable(true));
+        assert!(snapshot.targets_match(&roster, &roster));
+        // Focus or extra available pane C never changes the selected set.
+        assert_eq!(snapshot.targets.len(), 2);
+        assert!(!snapshot.targets_match(&roster, &[a.clone(), c.clone()]));
+        assert!(!snapshot.targets_match(&roster, &[a.clone(), row(2, 4, 1), c.clone()]));
+        assert!(!snapshot.targets_match(&roster, &[a.clone(), row(2, 8, 0), c.clone()]));
+        assert!(!snapshot.targets_match(&[a, c], &roster));
+        let duplicate = Snapshot {
+            targets: vec![b.clone(), b],
+            ..snapshot.clone()
+        };
+        assert!(!duplicate.reviewable(false));
+        let over_limit = Snapshot {
+            targets: (0..=MAX_TARGETS).map(|i| row(i as u64 + 1, 4, 0)).collect(),
+            ..snapshot
+        };
+        assert!(!over_limit.reviewable(false));
+    }
+
+    #[::core::prelude::v1::test]
+    fn review_binds_exact_text_targets_revision_and_one_shot_nonce() {
+        let original = Snapshot {
+            revision: 1,
+            text: "echo A".into(),
+            targets: vec![row(1, 4, 0)],
+        };
+        assert!(original.matches(&original, false));
+        assert!(!original.matches(&original, true));
+        let changed = Snapshot {
+            revision: 2,
+            text: "echo C".into(),
+            ..original.clone()
+        };
+        assert!(!original.matches(&changed, false));
+        // A → B → A still rejects a previously rendered button.
+        let returned = Snapshot {
+            revision: 3,
+            ..original.clone()
+        };
+        assert!(!original.matches(&returned, false));
+        let reselected = Snapshot {
+            targets: vec![row(2, 4, 0)],
+            ..original.clone()
+        };
+        assert!(!original.matches(&reselected, false));
+        let review = Review {
+            snapshot: original,
+            append_enter: true,
+            token: Rc::new(()),
+        };
+        assert!(review.same(&review.clone()));
+        assert!(!review.same(&Review {
+            token: Rc::new(()),
+            ..review.clone()
+        }));
+        assert!(!review.same(&Review {
+            append_enter: false,
+            ..review.clone()
+        }));
+    }
+
+    #[::core::prelude::v1::test]
+    fn view_origin_distinguishes_tab_pane_reentry_generation_and_close_intent() {
+        let origin = Origin {
+            tab: Some(TabId(4)),
+            pane: Some((EntityId::from(1), 0)),
+            files_context: 5,
+            close_epoch: 6,
+        };
+        assert!(origin == origin.clone());
+        assert!(
+            origin
+                != Origin {
+                    tab: Some(TabId(8)),
+                    ..origin.clone()
+                }
+        );
+        assert!(
+            origin
+                != Origin {
+                    pane: Some((EntityId::from(2), 0)),
+                    ..origin.clone()
+                }
+        );
+        assert!(
+            origin
+                != Origin {
+                    pane: Some((EntityId::from(1), 1)),
+                    ..origin.clone()
+                }
+        );
+        assert!(
+            origin
+                != Origin {
+                    files_context: 7,
+                    ..origin.clone()
+                }
+        );
+        assert!(
+            origin
+                != Origin {
+                    close_epoch: 7,
+                    ..origin
+                }
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn queue_label_cannot_turn_partial_or_true_admission_into_execution_success() {
+        assert_eq!(
+            receipt_label(QueueReceipt::Queued),
+            "已入队（远端结果未知）"
+        );
+        for receipt in [
+            QueueReceipt::Stale,
+            QueueReceipt::NotConnected,
+            QueueReceipt::Full,
+            QueueReceipt::Closed,
+            QueueReceipt::InputBusy,
+        ] {
+            assert!(receipt_label(receipt).starts_with("未入队"));
+        }
+    }
+}

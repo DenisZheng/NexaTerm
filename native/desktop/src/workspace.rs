@@ -25,6 +25,7 @@ mod global_search;
 mod group_connect;
 mod grow_split;
 mod move_split;
+mod multi_exec;
 mod serial_terminal;
 #[cfg(windows)]
 mod windows_subsystem;
@@ -33,6 +34,8 @@ pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     group_connect: group_connect::BatchUi,
     quick_search: Option<global_search::SearchDraft>,
+    multi_exec: Option<multi_exec::Draft>,
+    multi_exec_receipt: Option<std::rc::Rc<multi_exec::Receipt>>,
     tabs: Vec<Tab>,
     grow: Option<grow_split::GrowDraft>,
     moving: Option<move_split::MoveDraft>,
@@ -333,6 +336,7 @@ impl Workspace {
             || self.close_notice.is_some()
             || self.shown_editor.is_some()
             || self.quick_search.is_some()
+            || self.multi_exec.is_some()
             || self.pending_editor.is_some()
             || self.choosing_transfer_path
         {
@@ -354,6 +358,8 @@ impl Workspace {
             profiles: Profiles::new(ProfileStore::open(), window, cx),
             group_connect: group_connect::BatchUi::default(),
             quick_search: None,
+            multi_exec: None,
+            multi_exec_receipt: None,
             tabs: Vec::new(),
             grow: None,
             moving: None,
@@ -398,6 +404,7 @@ impl Workspace {
             if !window.is_window_active() {
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
+                this.invalidate_multi_exec(cx);
                 cx.notify();
             }
         })
@@ -416,6 +423,7 @@ impl Workspace {
                         }
                         this.poll_global_search(window, cx);
                         this.poll_profile_test(window, cx);
+                        this.poll_multi_exec(window, cx);
                         this.poll_group_connect(window, cx);
                     })
                     .is_err()
@@ -435,6 +443,7 @@ impl Workspace {
                     this.poll_saved_ready(cx);
                     this.close_global_search_on_window_close(window, cx);
                     this.invalidate_profile_test(window, cx);
+                    this.close_multi_exec_on_window_close(window, cx);
                     this.pause_group_on_window_close(window, cx);
                     if this.closing.is_some() {
                         return false;
@@ -1386,6 +1395,7 @@ impl Render for Workspace {
             self.profiles.invalidate_active_organizer_drag();
         }
         let quick_search_available = self.can_open_global_search(window, cx);
+        let multi_exec_available = self.can_open_multi_exec(window, cx);
         let has_remote_files = self
             .active_pane()
             .is_some_and(|pane| pane.read(cx).is_ssh());
@@ -1753,6 +1763,20 @@ impl Render for Workspace {
                                     .items_center()
                                     .min_w(px(0.0))
                                     .child(div().flex_1().min_w(px(0.0)).child(self.tab_strip(cx)))
+                                    .child(
+                                        Button::new("workspace-multi-exec")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(if self.multi_exec_receipt.is_some() {
+                                                "MultiExec · 回执"
+                                            } else {
+                                                "MultiExec"
+                                            })
+                                            .disabled(!multi_exec_available)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_multi_exec(window, cx)
+                                            })),
+                                    )
                                     .children(self.grow_button(cx))
                                     .children(self.move_button(cx))
                                     .children(self.split_layout_button(cx))

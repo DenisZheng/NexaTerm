@@ -8,3 +8,5 @@
 - `portable-pty 0.9.0`：本地 PTY/ConPTY 使用，保留上游 MIT 许可。
 - `serialport 4.10.1`：附 MPL-2.0 正文及上游声明；对应版本源代码见 [crates.io 归档](https://crates.io/api/v1/crates/serialport/4.10.1/download)。本项目未修改该库。
 - 此目录不等于完整传递依赖许可清单；公共发布前须按 Cargo.lock 补齐。
+
+- 工作区快照：直接复用现有 Cargo.lock 已包含的 sha2 0.10.9，保存非秘密连接字段绑定摘要，不新增版本。附该 crate 实际随包许可证原文。

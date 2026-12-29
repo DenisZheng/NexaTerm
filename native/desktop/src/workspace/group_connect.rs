@@ -91,6 +91,7 @@ impl Workspace {
             return false;
         }
         self.quick_search.is_none()
+            && self.multi_exec.is_none()
             && !self.show_files
             && self.serial.is_none()
             && !self.wsl_selecting()

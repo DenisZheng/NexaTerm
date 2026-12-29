@@ -1633,3 +1633,375 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
     assert_eq!(key.channel_count.load(Ordering::Relaxed), 0);
     key.done_with_all_events_drained().await;
 }
+
+// Three accepted connections with exactly the same host key, port, username
+// and client key. Every server handler has its own event recorder so data
+// attributed to A cannot be mistaken for B or A's fresh generation.
+struct MultiExecFixture {
+    _tmp: tempfile::TempDir,
+    target: Target,
+    events: [mpsc::UnboundedReceiver<Seen>; 3],
+    task: JoinHandle<()>,
+}
+
+impl MultiExecFixture {
+    async fn new() -> Self {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let user_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let identity = tmp.path().join("test-key");
+        user_key
+            .write_openssh_file(&identity, LineEnding::LF)
+            .unwrap();
+        let user_key = user_key.public_key().clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target {
+            address: listener.local_addr().unwrap().to_string(),
+            user: "fixture".into(),
+            auth: TargetAuth::PrivateKey(identity),
+            host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
+        };
+        let cfg = Arc::new(server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let channels = std::array::from_fn::<_, 3, _>(|_| mpsc::unbounded_channel());
+        let [(a_tx, a_rx), (b_tx, b_rx), (new_a_tx, new_a_rx)] = channels;
+        let task = tokio::spawn(async move {
+            let mut sessions = tokio::task::JoinSet::new();
+            for (generation, seen) in [a_tx, b_tx, new_a_tx].into_iter().enumerate() {
+                let (stream, _) = listener.accept().await.unwrap();
+                let cfg = cfg.clone();
+                let user_key = user_key.clone();
+                sessions.spawn(async move {
+                    let session = server::run_stream(
+                        cfg,
+                        stream,
+                        Peer {
+                            user_key,
+                            password_reply: None,
+                            cwd_reports: None,
+                            seen: seen.clone(),
+                            reject_pty: false,
+                            shell_reply: ShellReply::Normal,
+                            channel_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                            generation,
+                            channels: HashMap::new(),
+                            shell: None,
+                            remote: Arc::new(files::Remote::default()),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let _ = session.await;
+                    seen.send(Seen::Closed).unwrap();
+                });
+            }
+            while let Some(result) = sessions.join_next().await {
+                result.unwrap();
+            }
+        });
+        Self {
+            _tmp: tmp,
+            target,
+            events: [a_rx, b_rx, new_a_rx],
+            task,
+        }
+    }
+
+    async fn event(&mut self, connection: usize) -> Seen {
+        timeout(Duration::from_secs(5), self.events[connection].recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn connected(&mut self, connection: usize, pane: &mut PaneSession) {
+        wait_pane(pane, Viewport::new(40, 12), |p| {
+            *p.status() == PaneStatus::Connected
+        })
+        .await;
+        assert_eq!(self.event(connection).await, Seen::Auth);
+        assert_eq!(self.event(connection).await, Seen::Pty(40, 12));
+        assert_eq!(
+            self.event(connection).await,
+            Seen::Bytes(b"\x1b[1;11R".to_vec())
+        );
+    }
+
+    async fn no_event(&mut self, connection: usize) {
+        assert!(
+            timeout(Duration::from_millis(150), self.events[connection].recv())
+                .await
+                .is_err(),
+            "unexpected event on independent connection {connection}"
+        );
+    }
+}
+
+impl Drop for MultiExecFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn explicit_multi_exec_same_profile_raw_text_and_generation_are_independent() {
+    use session_core::multi_exec::{CommandText, QueueReceipt};
+    let mut fixture = MultiExecFixture::new().await;
+    // Same exact target (as with two split panes opening the same profile).
+    let mut a = PaneSession::new(fixture.target.clone());
+    let mut b = PaneSession::new(fixture.target.clone());
+    fixture.connected(0, &mut a).await;
+    fixture.connected(1, &mut b).await;
+    let a_generation = a.generation();
+    let b_generation = b.generation();
+    assert_eq!(a.ssh_endpoint(), b.ssh_endpoint());
+
+    // Only A explicitly selected. A separate ordinary IME-like committed
+    // UTF-8 byte input to B never fans out to A.
+    let first = CommandText::new("  echo 雪  ", false).unwrap();
+    assert_eq!(
+        a.queue_ssh_command(a_generation, &first),
+        QueueReceipt::Queued
+    );
+    assert_eq!(
+        fixture.event(0).await,
+        Seen::Bytes("  echo 雪  ".as_bytes().to_vec())
+    );
+    fixture.no_event(1).await;
+    assert!(b.input(Input::Bytes("独立输入".as_bytes().to_vec())));
+    assert_eq!(
+        fixture.event(1).await,
+        Seen::Bytes("独立输入".as_bytes().to_vec())
+    );
+    fixture.no_event(0).await;
+
+    // Enabling bracketed paste on A does not wrap raw explicit sender bytes.
+    // Standard paste and IME route remain unchanged.
+    assert!(a.input(Input::Bytes(b"enable-paste".to_vec())));
+    assert_eq!(
+        fixture.event(0).await,
+        Seen::Bytes(b"enable-paste".to_vec())
+    );
+    wait_pane(&mut a, Viewport::new(40, 12), |p| {
+        has_marker(p, "PASTE-READY")
+    })
+    .await;
+    let both = CommandText::new("echo 两个", true).unwrap();
+    for (pane, generation) in [(&a, a_generation), (&b, b_generation)] {
+        assert_eq!(
+            pane.queue_ssh_command(generation, &both),
+            QueueReceipt::Queued
+        );
+    }
+    for connection in 0..2 {
+        assert_eq!(
+            fixture.event(connection).await,
+            Seen::Bytes("echo 两个\r".as_bytes().to_vec())
+        );
+    }
+
+    assert!(a.disconnect());
+    assert_eq!(
+        a.queue_ssh_command(a_generation, &both),
+        QueueReceipt::NotConnected
+    );
+    wait_pane(&mut a, Viewport::new(40, 12), |p| {
+        *p.status() == PaneStatus::Closed(None)
+    })
+    .await;
+    assert_eq!(fixture.event(0).await, Seen::Closed);
+    assert!(a.reconnect());
+    fixture.connected(2, &mut a).await;
+    assert_ne!(a.generation(), a_generation);
+    // A's old selection cannot be rebound to the new connection.
+    assert_eq!(
+        a.queue_ssh_command(a_generation, &both),
+        QueueReceipt::Stale
+    );
+    fixture.no_event(2).await;
+    assert_eq!(
+        b.queue_ssh_command(b_generation, &first),
+        QueueReceipt::Queued
+    );
+    assert_eq!(
+        fixture.event(1).await,
+        Seen::Bytes("  echo 雪  ".as_bytes().to_vec())
+    );
+    fixture.no_event(2).await;
+    // Explicit new A generation can accept independently, no old resend.
+    assert_eq!(
+        a.queue_ssh_command(a.generation(), &first),
+        QueueReceipt::Queued
+    );
+    assert_eq!(
+        fixture.event(2).await,
+        Seen::Bytes("  echo 雪  ".as_bytes().to_vec())
+    );
+    fixture.no_event(1).await;
+
+    // Remote closes B while its view state is deliberately still Connected.
+    // The queue API must use real worker retirement, not report success merely
+    // because the stale cached UI status accepts an event.
+    assert!(b.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(fixture.event(1).await, Seen::Bytes(b"exit\r".to_vec()));
+    assert_eq!(fixture.event(1).await, Seen::Closed);
+    assert_eq!(b.status(), &PaneStatus::Connected);
+    assert_eq!(
+        b.queue_ssh_command(b_generation, &both),
+        QueueReceipt::Closed
+    );
+    assert!(fixture.events[1].try_recv().is_err());
+    assert_eq!(
+        a.queue_ssh_command(a.generation(), &first),
+        QueueReceipt::Queued
+    );
+    assert_eq!(
+        fixture.event(2).await,
+        Seen::Bytes("  echo 雪  ".as_bytes().to_vec())
+    );
+
+    drop(a);
+    drop(b);
+    assert_eq!(fixture.event(2).await, Seen::Closed);
+    timeout(Duration::from_secs(5), &mut fixture.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restored_ssh_stays_inert_until_exact_fresh_visible_admission() {
+    use session_core::batch_launch::{BatchLaunch, Decision};
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new_parked_ssh(fixture.target.clone());
+    let size = Viewport::new(60, 15);
+    let gate = BatchLaunch::new();
+    assert!(pane.is_restore_controlled());
+    assert_eq!(pane.status(), &PaneStatus::Closed(None));
+    assert!(!pane.reconnect());
+    assert!(!pane.admit_restored(1, gate.clone(), Some(size)));
+    assert!(!pane.admit_restored(0, gate.clone(), None));
+    for _ in 0..8 {
+        assert!(!pane.poll(Some(size)));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(fixture.events.try_recv().is_err());
+    assert_eq!(gate.snapshot().workers, 0);
+    let cancelled = BatchLaunch::new();
+    cancelled.cancel_pending();
+    assert!(!pane.admit_restored(0, cancelled, Some(size)));
+    assert!(pane.admit_restored(0, gate.clone(), Some(size)));
+    assert_eq!(pane.generation(), 1);
+    assert!(!pane.admit_restored(1, BatchLaunch::new(), Some(size)));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(matches!(gate.snapshot().decision, Decision::Ack(_)));
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(60, 15));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    while fixture.event().await != Seen::Closed {}
+    assert!(!pane.reconnect());
+    assert!(!pane.admit_restored(1, gate, Some(size)));
+    assert!(!pane.poll(Some(size)));
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn restored_password_requires_same_gate_generation_and_layout() {
+    use session_core::batch_launch::{BatchLaunch, Decision};
+    let mut fixture = Fixture::with_password(2, false, PasswordReply::Password).await;
+    let mut pane = PaneSession::new_parked_ssh(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    let gate = BatchLaunch::new();
+    assert!(pane.admit_restored(0, gate.clone(), Some(size)));
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(gate.snapshot().workers, 0);
+    let generation = pane.generation();
+    assert!(!pane.retry_with_password(generation, password(PASSWORD_SENTINEL)));
+    assert!(!pane.retry_restored_with_password(
+        generation,
+        &gate,
+        None,
+        password(PASSWORD_SENTINEL)
+    ));
+    assert!(!pane.retry_restored_with_password(0, &gate, Some(size), password(PASSWORD_SENTINEL)));
+    assert!(!pane.retry_restored_with_password(
+        generation,
+        &BatchLaunch::new(),
+        Some(size),
+        password(PASSWORD_SENTINEL)
+    ));
+    assert!(!pane.retry_restored_with_passphrase(
+        generation,
+        &gate,
+        Some(size),
+        phrase("wrong type")
+    ));
+    assert!(!pane.poll(Some(size)));
+    assert!(fixture.events.try_recv().is_err());
+    assert!(pane.retry_restored_with_password(
+        generation,
+        &gate,
+        Some(size),
+        password(PASSWORD_SENTINEL)
+    ));
+    assert_eq!(pane.generation(), generation + 1);
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(matches!(gate.snapshot().decision, Decision::Ack(_)));
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    while fixture.event().await != Seen::Closed {}
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn restored_encrypted_key_rechecks_pin_before_one_shot_phrase() {
+    use session_core::batch_launch::BatchLaunch;
+    let mut fixture = Fixture::with_key(false, 2, true, Some(SYNTHETIC_PASSPHRASE)).await;
+    let mut pane = PaneSession::new_parked_ssh(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    let gate = BatchLaunch::new();
+    assert!(pane.admit_restored(0, gate.clone(), Some(size)));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::PassphraseRequired
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let generation = pane.generation();
+    assert!(!pane.retry_with_passphrase(generation, phrase(SYNTHETIC_PASSPHRASE)));
+    assert!(!pane.retry_restored_with_passphrase(
+        generation,
+        &gate,
+        None,
+        phrase(SYNTHETIC_PASSPHRASE)
+    ));
+    assert!(!pane.retry_restored_with_passphrase(
+        generation - 1,
+        &gate,
+        Some(size),
+        phrase(SYNTHETIC_PASSPHRASE)
+    ));
+    // A changed pin must be rejected before the vanished private key is read.
+    std::fs::remove_file(fixture.identity()).unwrap();
+    assert!(pane.retry_restored_with_passphrase(
+        generation,
+        &gate,
+        Some(size),
+        phrase(SYNTHETIC_PASSPHRASE)
+    ));
+    wait_pane(
+        &mut pane,
+        size,
+        |p| matches!(p.status(), PaneStatus::Failed(message) if message.contains("主机指纹不匹配")),
+    )
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.reconnect());
+    assert!(!pane.poll(Some(size)));
+    fixture.done_with_all_events_drained().await;
+}

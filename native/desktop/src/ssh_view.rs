@@ -284,6 +284,33 @@ impl SshView {
         (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
     }
 
+    pub(crate) fn multi_exec_endpoint(&self) -> Option<(u64, &str, &str)> {
+        let generation = self.connected_generation()?;
+        let (user, address) = self.session.ssh_endpoint()?;
+        Some((generation, user, address))
+    }
+
+    pub(crate) fn queue_multi_exec(
+        &mut self,
+        generation: u64,
+        command: &session_core::multi_exec::CommandText,
+        cx: &mut Context<Self>,
+    ) -> session_core::multi_exec::QueueReceipt {
+        use session_core::multi_exec::QueueReceipt;
+        // A selected sibling is not focused or given a new IME owner. Do not
+        // submit into a pane with a live composition/auth prompt.
+        if self.auth_prompt.is_some() || self.ime.borrow().marked(self.ticket()).is_some() {
+            return QueueReceipt::InputBusy;
+        }
+        let result = self.session.queue_ssh_command(generation, command);
+        if result == QueueReceipt::Queued {
+            self.selection = None;
+            self.notice = None;
+            cx.notify();
+        }
+        result
+    }
+
     pub(crate) fn file_generation(&self) -> Option<u64> {
         self.is_ssh().then(|| self.connected_generation()).flatten()
     }

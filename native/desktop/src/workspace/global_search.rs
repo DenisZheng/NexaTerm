@@ -107,6 +107,7 @@ impl Workspace {
     }
     fn search_surface_clear(&self, cx: &App) -> bool {
         self.profiles_visible()
+            && self.multi_exec.is_none()
             && self.profiles.selection_idle()
             && self.allows_open_connection()
             && self.shown_editor.is_none()

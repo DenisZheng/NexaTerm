@@ -1142,7 +1142,7 @@ fn valid_leaf(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && !name.contains('/') && safe_text(name)
 }
 
-fn canonical_path(path: &str) -> bool {
+pub(crate) fn canonical_path(path: &str) -> bool {
     path == "/"
         || path
             .strip_prefix('/')

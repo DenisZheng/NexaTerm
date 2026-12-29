@@ -2,6 +2,7 @@
 pub mod batch_launch;
 mod local;
 pub mod migration;
+pub mod multi_exec;
 mod pane;
 mod paste;
 pub mod profiles;

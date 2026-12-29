@@ -69,12 +69,63 @@ pub struct PaneSession {
     observed_ready_generation: Option<u64>,
     pending_ready: Option<Instant>,
     batch: Option<crate::batch_launch::BatchLaunch>,
+    restore_controlled: bool,
     secret: Option<(Instant, AttemptSecret)>,
 }
 
 impl PaneSession {
     pub fn new(target: Target) -> Self {
         Self::with_target(Some(target))
+    }
+
+    /// A restored layout is inert. Only a new, explicitly authorized
+    /// admission with a measured visible viewport can start an SSH attempt.
+    pub fn new_parked_ssh(target: Target) -> Self {
+        let mut pane = Self::new(target);
+        pane.state = PaneStatus::Closed(None);
+        pane.restore_controlled = true;
+        pane
+    }
+
+    pub fn is_restore_controlled(&self) -> bool {
+        self.restore_controlled
+    }
+
+    /// The caller must revalidate the stored profile binding, pane owner,
+    /// review and live layout before every call. This method never schedules
+    /// a later start on a copied or hidden layout.
+    pub fn admit_restored(
+        &mut self,
+        expected_generation: u64,
+        gate: crate::batch_launch::BatchLaunch,
+        viewport: Option<Viewport>,
+    ) -> bool {
+        use crate::batch_launch::Decision;
+        let Some(size) = viewport else {
+            return false;
+        };
+        let next = gate.snapshot();
+        if !self.restore_controlled
+            || self.generation != expected_generation
+            || !self.state.can_reconnect()
+            || self.connection.is_some()
+            || next.decision != Decision::Pending
+            || next.workers != 0
+            || self
+                .batch
+                .as_ref()
+                .is_some_and(|old| old.same(&gate) || old.snapshot().workers != 0)
+        {
+            return false;
+        }
+        if !self.next_attempt(None) {
+            return false;
+        }
+        if let Some(old) = self.batch.replace(gate) {
+            old.cancel_pending();
+        }
+        self.poll_impl(Some(size), true);
+        true
     }
 
     /// A shell is started only after a UI action creates and lays out this pane.
@@ -100,7 +151,7 @@ impl PaneSession {
     }
 
     pub fn may_reconnect(&self) -> bool {
-        !self.is_serial() && self.state.can_reconnect()
+        !self.restore_controlled && !self.is_serial() && self.state.can_reconnect()
     }
 
     pub fn is_ssh(&self) -> bool {
@@ -121,6 +172,7 @@ impl PaneSession {
             observed_ready_generation: None,
             pending_ready: None,
             batch: None,
+            restore_controlled: false,
             secret: None,
         }
     }
@@ -394,7 +446,8 @@ impl PaneSession {
         expected_generation: u64,
         passphrase: KeyPassphrase,
     ) -> bool {
-        if self.generation != expected_generation
+        if self.restore_controlled
+            || self.generation != expected_generation
             || !self.batch_allows_attempt()
             || !matches!(
                 self.state,
@@ -407,7 +460,8 @@ impl PaneSession {
     }
 
     pub fn retry_with_password(&mut self, expected_generation: u64, password: SshPassword) -> bool {
-        if self.generation != expected_generation
+        if self.restore_controlled
+            || self.generation != expected_generation
             || !self.batch_allows_attempt()
             || !matches!(
                 self.state,
@@ -417,6 +471,72 @@ impl PaneSession {
             return false;
         }
         self.next_attempt(Some(AttemptSecret::Password(password)))
+    }
+
+    pub fn retry_restored_with_passphrase(
+        &mut self,
+        expected_generation: u64,
+        gate: &crate::batch_launch::BatchLaunch,
+        viewport: Option<Viewport>,
+        passphrase: KeyPassphrase,
+    ) -> bool {
+        self.retry_restored(
+            expected_generation,
+            gate,
+            viewport,
+            AttemptSecret::KeyPassphrase(passphrase),
+        )
+    }
+
+    pub fn retry_restored_with_password(
+        &mut self,
+        expected_generation: u64,
+        gate: &crate::batch_launch::BatchLaunch,
+        viewport: Option<Viewport>,
+        password: SshPassword,
+    ) -> bool {
+        self.retry_restored(
+            expected_generation,
+            gate,
+            viewport,
+            AttemptSecret::Password(password),
+        )
+    }
+
+    fn retry_restored(
+        &mut self,
+        generation: u64,
+        gate: &crate::batch_launch::BatchLaunch,
+        viewport: Option<Viewport>,
+        secret: AttemptSecret,
+    ) -> bool {
+        use crate::batch_launch::Decision;
+        let Some(size) = viewport else {
+            return false;
+        };
+        let gate_state = gate.snapshot();
+        if !self.restore_controlled
+            || self.generation != generation
+            || !self.matches_batch_launch(gate)
+            || self.connection.is_some()
+            || gate_state.decision != Decision::Pending
+            || gate_state.workers != 0
+            || !matches!(
+                (&self.state, &secret),
+                (
+                    PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
+                    AttemptSecret::KeyPassphrase(_)
+                ) | (
+                    PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
+                    AttemptSecret::Password(_)
+                )
+            )
+            || !self.next_attempt(Some(secret))
+        {
+            return false;
+        }
+        self.poll_impl(Some(size), true);
+        true
     }
 
     fn next_attempt(&mut self, secret: Option<AttemptSecret>) -> bool {
@@ -450,6 +570,44 @@ impl PaneSession {
             _ => return false,
         }
         true
+    }
+
+    /// Only display the actual SSH endpoint; never expose the key path or
+    /// any authentication secret to the command sender.
+    pub fn ssh_endpoint(&self) -> Option<(&str, &str)> {
+        self.target
+            .as_ref()
+            .map(|target| (target.user.as_str(), target.address.as_str()))
+    }
+
+    /// One synchronous admission into this generation's real bounded PTY input
+    /// queue. Unlike input(), true/consumed semantics and disconnect-on-full
+    /// do not apply. No await, reconnect, replay or fallback to another pane.
+    pub fn queue_ssh_command(
+        &self,
+        expected_generation: u64,
+        command: &crate::multi_exec::CommandText,
+    ) -> crate::multi_exec::QueueReceipt {
+        use crate::multi_exec::QueueReceipt;
+        if self.generation != expected_generation {
+            return QueueReceipt::Stale;
+        }
+        if !self.is_ssh() || self.state != PaneStatus::Connected {
+            return QueueReceipt::NotConnected;
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return QueueReceipt::NotConnected;
+        };
+        // The worker may retire before the view's next poll. The try_send
+        // result below is authoritative if it closes after this check.
+        if *connection.status.borrow() != Status::Connected {
+            return QueueReceipt::Closed;
+        }
+        match connection.input(Input::Bytes(command.bytes().to_vec())) {
+            Ok(()) => QueueReceipt::Queued,
+            Err(SendError::Full) => QueueReceipt::Full,
+            Err(SendError::Closed) => QueueReceipt::Closed,
+        }
     }
 
     // 返回事件是否被当前连接消费。失败时撤销当前连接，不丢给另一格，也不重放。
@@ -487,7 +645,20 @@ impl PaneSession {
 
     // 返回可见状态或画面是否变化。无有效布局时不自动用整窗/旧尺寸建立连接。
     pub fn poll(&mut self, viewport: Option<Viewport>) -> bool {
+        self.poll_impl(viewport, false)
+    }
+
+    fn poll_impl(&mut self, viewport: Option<Viewport>, restore_authorized: bool) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            // Ordinary paint/poll can never launch a restored session.
+            if self.restore_controlled && !restore_authorized {
+                self.secret = None;
+                if let Some(gate) = &self.batch {
+                    gate.cancel_pending();
+                }
+                self.state = PaneStatus::Closed(None);
+                return true;
+            }
             if !self.batch_allows_attempt() {
                 self.secret = None;
                 self.state = PaneStatus::Closed(None);
@@ -528,6 +699,11 @@ impl PaneSession {
                     self.state = PaneStatus::Connecting;
                 }
                 Err(_) => {
+                    if self.restore_controlled
+                        && let Some(gate) = &self.batch
+                    {
+                        gate.cancel_pending();
+                    }
                     let message = if self.is_ssh() {
                         "无法启动 SSH 后台任务。"
                     } else {
@@ -631,6 +807,70 @@ fn blank(size: Viewport) -> Arc<Frame> {
 mod tests {
     use super::*;
     use crate::Fingerprint;
+
+    #[test]
+    fn explicit_command_actual_bounded_queue_reports_full_and_closed_without_stopping() {
+        use crate::multi_exec::{CommandText, QueueReceipt};
+        use tokio::sync::{mpsc, oneshot, watch};
+
+        let mut pane = PaneSession::new(Target {
+            address: "never-used.invalid:22".into(),
+            user: "fixture".into(),
+            auth: TargetAuth::PrivateKey("never-opened".into()),
+            host_key: Fingerprint::Sha256([0; 32]),
+        });
+        let (input, mut keys) = mpsc::channel(64);
+        let (history, _history_rx) = mpsc::channel(1);
+        let (files, _requests) = crate::sftp::pair();
+        let (sizes, _sizes_rx) = watch::channel(Viewport::new(40, 12));
+        let (_frame_tx, frames) = watch::channel(None);
+        let (status_tx, status) = watch::channel(Status::Connected);
+        let (_notice_tx, notices) = watch::channel(None);
+        let (_cwd_tx, cwd) = watch::channel(crate::RemoteDirectories::default());
+        let (cancel, mut cancelled) = oneshot::channel();
+        pane.state = PaneStatus::Connected;
+        pane.generation = 4;
+        pane.connection = Some(Connection {
+            history,
+            input,
+            files: Some(files),
+            sizes,
+            frames,
+            status,
+            shell_ready: None,
+            notices,
+            cwd,
+            cancel: Some(cancel),
+        });
+        let command = CommandText::new("echo 雪", true).unwrap();
+        assert_eq!(pane.queue_ssh_command(3, &command), QueueReceipt::Stale);
+        assert!(keys.try_recv().is_err());
+        for _ in 0..64 {
+            assert_eq!(pane.queue_ssh_command(4, &command), QueueReceipt::Queued);
+        }
+        assert_eq!(pane.queue_ssh_command(4, &command), QueueReceipt::Full);
+        assert_eq!(pane.status(), &PaneStatus::Connected);
+        assert!(cancelled.try_recv().is_err());
+        for _ in 0..64 {
+            assert_eq!(
+                keys.try_recv().unwrap(),
+                Input::Bytes("echo 雪\r".as_bytes().to_vec())
+            );
+        }
+        assert!(keys.try_recv().is_err());
+        // Neither worker status retirement nor a closed actual receiver is queued.
+        status_tx.send_replace(Status::Closed(None));
+        assert_eq!(pane.queue_ssh_command(4, &command), QueueReceipt::Closed);
+        assert!(keys.try_recv().is_err());
+        status_tx.send_replace(Status::Connected);
+        drop(keys);
+        assert_eq!(pane.queue_ssh_command(4, &command), QueueReceipt::Closed);
+        assert!(cancelled.try_recv().is_err());
+        assert_eq!(
+            PaneSession::new_local().queue_ssh_command(0, &command),
+            QueueReceipt::NotConnected
+        );
+    }
 
     #[test]
     fn closed_serial_pane_requires_explicit_new_port_selection() {
