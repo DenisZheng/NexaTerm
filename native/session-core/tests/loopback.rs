@@ -1477,14 +1477,21 @@ async fn pinned_ssh_rejects_private_key_symlink_and_fifo_without_auth_requests()
             .identity()
             .with_file_name(if fifo { "key-fifo" } else { "key-link" });
         if fifo {
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &invalid,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                0,
-            )
-            .unwrap();
+            // The POSIX utility is available on Linux and macOS; rustix
+            // does not expose mknodat on Apple targets. No shell is involved.
+            let status = std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&invalid)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            use std::os::unix::fs::FileTypeExt;
+            assert!(
+                std::fs::symlink_metadata(&invalid)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo()
+            );
         } else {
             symlink(fixture.identity(), &invalid).unwrap();
         }
