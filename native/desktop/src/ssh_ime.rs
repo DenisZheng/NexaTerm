@@ -37,27 +37,6 @@ fn caret_bounds_for(
         size: size(px(width), px(height)),
     }
 }
-#[cfg(test)]
-mod geometry_tests {
-    use super::*;
-    #[::core::prelude::v1::test]
-    fn ime_caret_uses_scaled_grid_and_clamps_to_visible_bounds() {
-        let metrics = terminal_runtime::display::Metrics {
-            width: 7,
-            height: 18,
-        };
-        let bounds = Bounds {
-            origin: point(px(10.), px(20.)),
-            size: size(px(140.), px(72.)),
-        };
-        let rect = caret_bounds_for(bounds, CellPoint { row: 2, col: 10 }, metrics);
-        assert_eq!(rect.origin, point(px(80.), px(56.)));
-        assert_eq!(rect.size, size(px(7.), px(18.)));
-        let rect = caret_bounds_for(bounds, CellPoint { row: 99, col: 99 }, metrics);
-        assert_eq!(rect.origin, point(px(143.), px(74.)));
-    }
-}
-
 impl TerminalInput {
     fn active(&self, window: &Window, cx: &App) -> Option<Entity<SshView>> {
         self.pane
@@ -172,5 +151,26 @@ impl InputHandler for TerminalInput {
 
     fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, _: &mut App) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn ime_caret_uses_scaled_grid_and_clamps_to_visible_bounds() {
+        let metrics = terminal_runtime::display::Metrics {
+            width: 7,
+            height: 18,
+        };
+        let bounds = Bounds {
+            origin: point(px(10.), px(20.)),
+            size: size(px(140.), px(72.)),
+        };
+        let rect = caret_bounds_for(bounds, CellPoint { row: 2, col: 10 }, metrics);
+        assert_eq!(rect.origin, point(px(80.), px(56.)));
+        assert_eq!(rect.size, size(px(7.), px(18.)));
+        let rect = caret_bounds_for(bounds, CellPoint { row: 99, col: 99 }, metrics);
+        assert_eq!(rect.origin, point(px(143.), px(74.)));
     }
 }
