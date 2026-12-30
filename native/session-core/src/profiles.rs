@@ -265,6 +265,7 @@ mod batch_plan;
 pub mod command_history;
 pub mod command_library;
 pub mod forward_rules;
+pub mod portable;
 pub mod terminal_display;
 pub mod workspace_snapshot;
 pub use batch_plan::{GroupConnectPlan, MAX_BATCH_ACTIVE, MAX_BATCH_NEW};
@@ -640,6 +641,16 @@ impl VaultBindingReceipt {
         self.revision
     }
 }
+/// Explicit opt-in v5→v6 migration review. No mutation before confirmation.
+pub struct ReviewedVaultUpgrade {
+    path: PathBuf,
+    catalog: Catalog,
+}
+impl ReviewedVaultUpgrade {
+    pub fn profile_count(&self) -> usize {
+        self.catalog.profiles.len()
+    }
+}
 /// Explicit locked/missing-vault unbind; no vault read or secret selection.
 pub struct ReviewedVaultUnbind {
     path: PathBuf,
@@ -870,10 +881,58 @@ impl ProfileStore {
         self.doc.catalog_revision
     }
 
-    /// Explicit user-enabled upgrade only. v1–4 still migrate to v5 via the
-    /// existing routine; a v5 catalog is otherwise left unchanged. Old
-    /// binaries cannot open v6, even after all references are detached.
-    pub fn enable_vault_bindings(&mut self) -> io::Result<u64> {
+    /// UI review only for an existing v5 catalog with at least one eligible
+    /// direct SSH password profile; no casual empty/irrelevant migration.
+    pub fn review_vault_upgrade(&self) -> io::Result<ReviewedVaultUpgrade> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
+            return Err(invalid("需要先保存直连 SSH 密码配置。"));
+        };
+        if !self.persisted
+            || catalog != self.doc
+            || catalog.version != ID_VERSION
+            || !catalog.profiles.iter().any(|row| {
+                row.profile.auth == ProfileAuth::Password
+                    && row.profile.proxy.is_none()
+                    && row.profile.jump_profile_id.is_none()
+            })
+        {
+            return Err(invalid(
+                "需要当前 v5 配置和至少一个保存的直连 SSH 密码连接。",
+            ));
+        }
+        Ok(ReviewedVaultUpgrade {
+            path: self.path.clone(),
+            catalog,
+        })
+    }
+    pub fn enable_reviewed_vault_bindings(
+        &mut self,
+        review: ReviewedVaultUpgrade,
+    ) -> io::Result<u64> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if self.path != review.path
+            || !self.persisted
+            || current != self.doc
+            || current != review.catalog
+            || current.version != ID_VERSION
+        {
+            return Err(invalid("连接配置已变化，请重新审核升级。"));
+        }
+        let mut next = current;
+        next.version = VAULT_ID_VERSION;
+        next.catalog_revision = Some(1);
+        self.doc = persist_catalog(&self.path, next)?;
+        Ok(1)
+    }
+
+    /// Test setup for core fixtures; release callers must consume the
+    /// explicit ReviewedVaultUpgrade ticket above.
+    #[cfg(test)]
+    pub(crate) fn enable_vault_bindings(&mut self) -> io::Result<u64> {
         let _guard = writer_lock(&self.path)?;
         let DiskDocument::Current(current) = read_profiles(&self.path)? else {
             return Err(invalid("需要已保存的连接配置才能启用凭据关联。"));
@@ -1522,6 +1581,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reviewed_vault_upgrade_requires_eligible_saved_row_and_exact_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        assert!(store.review_vault_upgrade().is_err());
+        assert!(!path.exists());
+        store.insert(profile("key-only")).unwrap();
+        assert!(store.review_vault_upgrade().is_err());
+        let mut row = profile("password");
+        row.auth = ProfileAuth::Password;
+        row.identity = None;
+        store.insert(row).unwrap();
+        let review = store.review_vault_upgrade().unwrap();
+        assert_eq!(review.profile_count(), 2);
+        let before = fs::read(&path).unwrap();
+        assert_eq!(store.vault_catalog_revision(), None);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let saved = store.get_record("password").unwrap().clone();
+        store.set_favorite(&saved, false, true).unwrap();
+        assert!(store.enable_reviewed_vault_bindings(review).is_err());
+        assert_eq!(store.vault_catalog_revision(), None);
+        let review = store.review_vault_upgrade().unwrap();
+        assert_eq!(store.enable_reviewed_vault_bindings(review).unwrap(), 1);
+        assert_eq!(store.vault_catalog_revision(), Some(1));
+        assert!(store.review_vault_upgrade().is_err());
+    }
     #[test]
     fn explicit_v6_upgrade_preserves_ids_organizer_and_legacy_snapshot_binding() {
         let dir = tempfile::tempdir().unwrap();

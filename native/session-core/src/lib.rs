@@ -20,6 +20,7 @@ pub mod remote_exec;
 pub mod remote_monitor;
 pub mod scheduled_inventory;
 pub mod serial;
+pub mod session_log;
 pub mod sftp;
 pub mod telnet;
 pub mod telnet_protocol;

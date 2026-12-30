@@ -747,6 +747,153 @@ mod tests {
         assert!(!pane.reconnect());
         fixture.closed().await;
     }
+    async fn wait_vault_quiescent(worker: &VaultWorker, status: Status) {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let snapshot = worker.snapshot();
+                if snapshot.status == status && !snapshot.busy {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    // Test-only cold restoration of the two immutable files after the source
+    // worker is locked and idle. No live snapshot or portable export claim.
+    async fn restore_fixture_pair(
+        fixture: &Fixture,
+    ) -> (tempfile::TempDir, Arc<VaultWorker>, ProfileStore) {
+        fixture.worker.request_lock();
+        wait_vault_quiescent(&fixture.worker, Status::Locked).await;
+        let restored = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let directory = restored.path().canonicalize().unwrap();
+        #[cfg(not(unix))]
+        let directory = restored.path().to_owned();
+        assert_ne!(directory, fixture._tmp.path());
+        for file in ["profiles.json", "nexaterm-native-vault-v1.enc"] {
+            let original = fixture._tmp.path().join(file);
+            let destination = directory.join(file);
+            assert!(!destination.exists());
+            std::fs::copy(&original, &destination).unwrap();
+            assert!(std::fs::read(destination).unwrap() == std::fs::read(original).unwrap());
+        }
+        let store = ProfileStore::at(directory.join("profiles.json")).unwrap();
+        let worker = Arc::new(VaultWorker::start(directory).unwrap());
+        wait_vault_quiescent(&worker, Status::Locked).await;
+        let mut unlock = worker
+            .submit(
+                worker.snapshot().epoch,
+                Operation::Unlock(MasterPassword::from_string("synthetic master".into()).unwrap()),
+            )
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut unlock).await,
+            Outcome::Completed(Applied::Unlocked)
+        ));
+        wait_vault_quiescent(&worker, Status::Unlocked).await;
+        assert_eq!(fixture.worker.auth_read_count(), 0);
+        assert_eq!(worker.auth_read_count(), 0);
+        (restored, worker, store)
+    }
+
+    #[tokio::test]
+    async fn v6_matching_quiescent_pair_restores_actual_parked_terminal() {
+        let mut fixture = Fixture::new(false).await;
+        fixture.bind_fixture().await;
+        let (_restored, worker, store) = restore_fixture_pair(&fixture).await;
+        let saved = store.get_record("fixture").unwrap();
+        let source_saved = fixture.store.get_record("fixture").unwrap();
+        assert_eq!(saved.id, source_saved.id);
+        assert_eq!(
+            saved.profile.vault_password_ref.as_deref().copied(),
+            Some(fixture.reference)
+        );
+        assert!(saved.profile.target().is_err());
+        let attempt = worker
+            .review_saved_password(&store, saved, worker.snapshot().epoch, fixture.reference)
+            .unwrap();
+        let mut pane = crate::PaneSession::new_parked_saved_vault(attempt);
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        pane_until(&mut pane, |s| s == &crate::PaneStatus::Connected).await;
+        assert_eq!(worker.auth_read_count(), 1);
+        assert_eq!(fixture.tries.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.others.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.shell.load(Ordering::SeqCst), 1);
+        assert_eq!(*fixture.pty.lock().unwrap(), Some((83, 27)));
+        assert!(pane.disconnect());
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Closed(_))).await;
+        assert!(!pane.reconnect());
+        fixture.closed().await;
+        assert_eq!(worker.auth_read_count(), 1);
+        assert_eq!(fixture.tries.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.others.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.worker.auth_read_count(), 0);
+        worker.request_lock();
+        wait_vault_quiescent(&worker, Status::Locked).await;
+    }
+
+    #[tokio::test]
+    async fn v6_mismatched_quiescent_pair_denies_replaced_revision_without_fallback() {
+        let mut fixture = Fixture::new(false).await;
+        fixture.bind_fixture().await;
+        let old = fixture.reference;
+        let catalog_path = fixture._tmp.path().join("profiles.json");
+        let catalog = std::fs::read(&catalog_path).unwrap();
+        let mut replace = fixture
+            .worker
+            .submit(
+                fixture.worker.snapshot().epoch,
+                Operation::Replace {
+                    reference: old,
+                    label: "replacement".into(),
+                    // Same synthetic password: a fallback would succeed and
+                    // therefore cannot hide behind incorrect credentials.
+                    value: SecretValue::from_string(PASSWORD.into()).unwrap(),
+                },
+            )
+            .ok()
+            .unwrap();
+        let Outcome::Completed(Applied::Replaced(new)) = receipt(&mut replace).await else {
+            panic!("fixture replace")
+        };
+        assert_eq!(new.id_hex(), old.id_hex());
+        assert_eq!(new.revision(), old.revision() + 1);
+        assert!(std::fs::read(&catalog_path).unwrap() == catalog);
+
+        let (_restored, worker, store) = restore_fixture_pair(&fixture).await;
+        let saved = store.get_record("fixture").unwrap();
+        assert_eq!(
+            saved.profile.vault_password_ref.as_deref().copied(),
+            Some(old)
+        );
+        assert!(saved.profile.target().is_err());
+        let epoch = worker.snapshot().epoch;
+        assert!(
+            worker
+                .review_saved_password(&store, saved, epoch, new)
+                .is_err()
+        );
+        let attempt = worker
+            .review_saved_password(&store, saved, epoch, old)
+            .unwrap();
+        let mut pane = crate::PaneSession::new_parked_saved_vault(attempt);
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Failed(_))).await;
+        assert!(!pane.reconnect());
+        fixture.closed().await;
+        assert_eq!(worker.auth_read_count(), 0);
+        fixture.check(0, 0);
+        assert_eq!(fixture.shell.load(Ordering::SeqCst), 0);
+        assert_eq!(*fixture.pty.lock().unwrap(), None);
+        worker.request_lock();
+        wait_vault_quiescent(&worker, Status::Locked).await;
+    }
+
     #[tokio::test]
     async fn v6_deleted_recreated_credential_never_falls_back_or_reads_stale() {
         let mut fixture = Fixture::new(false).await;
