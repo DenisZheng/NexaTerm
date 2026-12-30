@@ -6795,6 +6795,7 @@ dependencies = [
  "portable-pty",
  "rand 0.10.5",
  "rcgen",
+ "regex",
  "russh",
  "russh-sftp",
  "rustix",

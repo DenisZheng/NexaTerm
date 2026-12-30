@@ -23,3 +23,5 @@
 
 - Native AI transport: directly reuses the locked hyper 1.13.1, hyper-util 0.1.22, http-body-util 0.1.5, hyper-rustls 0.27.10 and rustls 0.23.49, with ring, native root trust and HTTP/1. The actual crate licenses, including existing tokio-rustls 0.26.6 and rustls-native-certs 0.8.5 (the latter is Apache-2.0 OR MIT OR ISC at your option), are preserved; no new versions or system proxy dependency.
 - TLS regression fixture identities are generated in test memory using pinned dev-only rcgen 0.13.2 (MIT OR Apache-2.0) and yasna 0.5.2 (MIT OR Apache-2.0). Registry archive checksums matched Cargo.lock. rcgen LICENSE copied from the checked archive; yasna archive lacks standalone notices, copied exact published commit `b7e65f9a4c317494cce2d18ea02b3d6eaaea7985` LICENSE-APACHE blob `16fe87b06e802f094b3fbb0894b137bca2b16ef1` and LICENSE-MIT blob `eaa67b3cb827ab4ece77b37e2de875657fc3cdee`. Notices normalized only for trailing whitespace and line endings. No production trust override or stored key.
+
+- Macro privacy patterns: directly reuse already locked regex 1.13.2; actual Apache/MIT license texts included.

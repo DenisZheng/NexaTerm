@@ -29,6 +29,9 @@ use ssh_jump::JumpLink;
 #[path = "ssh_vault.rs"]
 mod ssh_vault;
 use ssh_vault::VaultLink;
+#[path = "ssh_telnet.rs"]
+mod ssh_telnet;
+use ssh_telnet::TelnetLink;
 
 #[path = "ssh_passphrase.rs"]
 mod ssh_passphrase;
@@ -142,6 +145,7 @@ pub struct SshView {
     restore: Option<RestoreLink>,
     jump: Option<Box<JumpLink>>,
     vault: Option<Box<VaultLink>>,
+    telnet: Option<Box<TelnetLink>>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -242,6 +246,24 @@ impl SshView {
         view
     }
 
+    pub(crate) fn new_parked_telnet(
+        config: session_core::telnet::Config,
+        workspace: WeakEntity<crate::workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::build(
+            PaneSession::new_parked_telnet(config),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        );
+        view.telnet = Some(Box::new(TelnetLink::new(workspace, window)));
+        view
+    }
+
     pub(crate) fn new_local(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(
             PaneSession::new_local(),
@@ -315,6 +337,7 @@ impl SshView {
             restore: None,
             jump: None,
             vault: None,
+            telnet: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -360,6 +383,7 @@ impl SshView {
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_jump(cx);
         self.retire_vault_launch(cx);
+        self.cancel_pending_telnet(cx);
         self.clear_auth_prompt(window, cx);
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
@@ -1006,14 +1030,26 @@ impl Render for SshView {
         let restore_proof = self.restore_render(window, cx);
         let jump_proof = self.jump_render(window, cx);
         let vault_proof = self.vault_render(window, cx);
+        let telnet_proof = self.telnet_render(window, cx);
         let admission_canvas = self
             .restore_canvas(restore_proof)
             .or_else(|| self.jump_canvas(jump_proof))
-            .or_else(|| self.vault_canvas(vault_proof));
+            .or_else(|| self.vault_canvas(vault_proof))
+            .or_else(|| self.telnet_canvas(telnet_proof));
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
+        let telnet = self.session.is_telnet();
         let status = match state {
+            PaneStatus::WaitingForLayout if telnet => "Telnet：等待明确审核".into(),
+            PaneStatus::Connecting if telnet => "Telnet（明文）：正在连接 TCP…".into(),
+            PaneStatus::Connected if telnet => "Telnet（明文）：TCP 已连接，未验证身份".into(),
+            PaneStatus::Disconnecting if telnet => "Telnet：正在断开…".into(),
+            PaneStatus::Closed(_) if telnet && self.session.pending_telnet_review().is_some() => {
+                "Telnet：等待明确明文确认，尚未连接".into()
+            }
+            PaneStatus::Closed(_) if telnet => "Telnet：已断开/取消；可重新审核".into(),
+            PaneStatus::Failed(e) if telnet => format!("Telnet：{e}"),
             PaneStatus::WaitingForLayout if serial => "串口：等待窗格布局…".into(),
             PaneStatus::Connecting if serial => "串口：正在打开…".into(),
             PaneStatus::Connected if serial => "串口：已连接".into(),
@@ -1061,7 +1097,27 @@ impl Render for SshView {
             .foreground(rgb(terminal_foreground()).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action = if self.session.pending_saved_vault() {
+        let action = if let Some(review_id) = self.session.pending_telnet_review() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("telnet-connect-reviewed")
+                    .label("确认明文并连接")
+                    .disabled(telnet_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.start_reviewed_telnet(generation, review_id, telnet_proof, window, cx)
+                    })),
+            )
+        } else if telnet && state.can_reconnect() {
+            let generation = self.session.generation();
+            let previous = self.session.telnet_review_id().expect("Telnet route");
+            Some(
+                Button::new("telnet-reopen-review")
+                    .label("重新审核 Telnet")
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.reopen_telnet_review(generation, previous, window, cx)
+                    })),
+            )
+        } else if self.session.pending_saved_vault() {
             let generation = self.session.generation();
             Some(
                 Button::new("ssh-vault-connect")
@@ -1129,7 +1185,7 @@ impl Render for SshView {
         } else if state.can_disconnect() {
             Some(
                 Button::new("ssh-disconnect")
-                    .label(if local && !self.session.is_serial() {
+                    .label(if local && !self.session.is_serial() && !telnet {
                         "停止"
                     } else {
                         "断开"
@@ -1188,6 +1244,18 @@ impl Render for SshView {
                 .flex_none()
                 .on_click(cx.listener(|pane, _, _, cx| pane.retire_vault_launch(cx)))
         });
+        let cancel_telnet = self.session.pending_telnet_review().map(|review_id| {
+            Button::new("telnet-cancel-review")
+                .label("取消审核")
+                .xsmall()
+                .compact()
+                .flex_none()
+                .on_click(cx.listener(move |pane, _, _, cx| {
+                    if pane.session.pending_telnet_review() == Some(review_id) {
+                        pane.cancel_pending_telnet(cx);
+                    }
+                }))
+        });
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -1234,10 +1302,12 @@ impl Render for SshView {
                     .children(action)
                     .children(cancel_restored_auth)
                     .children(cancel_jump)
-                    .children(cancel_vault),
+                    .children(cancel_vault)
+                    .children(cancel_telnet),
             )
             .children(self.jump_review_panel())
             .children(self.vault_review_panel())
+            .children(self.telnet_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(
                 div()

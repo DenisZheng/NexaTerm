@@ -230,16 +230,23 @@ impl BasicCredential {
     pub fn new(username: String, password: String) -> Result<Self, PrepareError> {
         let username = Zeroizing::new(username);
         let password = Zeroizing::new(password);
-        if username.is_empty()
-            || username.contains(':')
-            || username.chars().any(char::is_control)
+        if !Self::valid_username(&username)
             || password.chars().any(char::is_control)
-            || username.len() > MAX_CREDENTIAL_BYTES
             || password.len() > MAX_CREDENTIAL_BYTES
         {
             return Err(PrepareError::Credential);
         }
         Ok(Self { username, password })
+    }
+    pub(crate) fn valid_username(username: &str) -> bool {
+        !username.is_empty()
+            && !username.contains(':')
+            && !username.chars().any(char::is_control)
+            && username.len() <= MAX_CREDENTIAL_BYTES
+    }
+    /// 仅用于同一已审阅会话 scope 的本次认证输入核对；不返回用户名或密码。
+    pub(crate) fn matches_username(&self, username: &str) -> bool {
+        self.username.as_str() == username
     }
     fn into_header(self) -> Result<HeaderValue, PrepareError> {
         let mut plain = Zeroizing::new(String::with_capacity(

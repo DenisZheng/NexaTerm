@@ -104,7 +104,8 @@ pub(super) struct LibraryView {
 
 impl Workspace {
     pub(super) fn can_open_command_library(&self, window: &mut Window, cx: &mut App) -> bool {
-        if self.ai_ui.panel_open()
+        if self.telnet_setup_open()
+            || self.ai_ui.panel_open()
             || self.vault_ui.panel_open()
             || self.display_settings.panel_open()
         {

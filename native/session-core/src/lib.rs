@@ -5,6 +5,7 @@ pub mod ai_worker;
 pub mod batch_launch;
 pub mod docker_inventory;
 mod local;
+pub mod macro_protocol;
 pub mod migration;
 pub mod mobaxterm_import;
 pub mod multi_exec;
@@ -28,6 +29,7 @@ mod transport;
 pub mod vault;
 pub mod vault_worker;
 pub mod webdav;
+pub mod webdav_sync;
 #[cfg(any(windows, test))]
 pub mod wsl;
 

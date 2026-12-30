@@ -73,10 +73,17 @@ struct SavedVaultPane {
     attempt: Option<crate::vault_worker::ReviewedPasswordAttempt>,
 }
 
+struct TelnetPane {
+    config: crate::telnet::Config,
+    review_id: u64,
+    pending: bool,
+}
+
 pub struct PaneSession {
     target: Option<Target>,
     saved_jump: Option<Box<SavedJumpPane>>,
     saved_vault: Option<Box<SavedVaultPane>>,
+    telnet: Option<TelnetPane>,
     local_program: crate::local::LocalProgram,
     serial: Option<crate::serial::SerialConfig>,
     state: PaneStatus,
@@ -324,6 +331,123 @@ impl PaneSession {
         pane
     }
 
+    /// An inert, non-SSH pane. Neither polling nor generic reconnect may
+    /// start its TCP connection; a current actual viewport and explicit
+    /// plaintext review are required for each attempt.
+    pub fn new_parked_telnet(config: crate::telnet::Config) -> Self {
+        let mut pane = Self::with_target(None);
+        pane.telnet = Some(TelnetPane {
+            config,
+            review_id: 1,
+            pending: true,
+        });
+        pane.state = PaneStatus::Closed(None);
+        pane
+    }
+
+    pub fn is_telnet(&self) -> bool {
+        self.telnet.is_some()
+    }
+    pub fn telnet_config(&self) -> Option<&crate::telnet::Config> {
+        self.telnet.as_ref().map(|t| &t.config)
+    }
+    pub fn telnet_review_id(&self) -> Option<u64> {
+        self.telnet.as_ref().map(|t| t.review_id)
+    }
+    pub fn pending_telnet_review(&self) -> Option<u64> {
+        self.telnet
+            .as_ref()
+            .filter(|t| t.pending)
+            .map(|t| t.review_id)
+    }
+    pub fn cancel_pending_telnet(&mut self) -> bool {
+        let Some(t) = self.telnet.as_mut().filter(|t| t.pending) else {
+            return false;
+        };
+        t.pending = false;
+        self.state = PaneStatus::Closed(None);
+        true
+    }
+
+    /// Explicitly reopen an inert review for the same immutable endpoint and
+    /// modes. Old confirm/reopen callbacks cannot admit this fresh nonce.
+    pub fn reopen_telnet_review(&mut self, generation: u64, previous: u64) -> bool {
+        if self.generation != generation
+            || !self.state.can_reconnect()
+            || self.connection.is_some()
+            || self.generation.checked_add(1).is_none()
+            || self.batch.is_some()
+            || self.restore_controlled
+        {
+            return false;
+        }
+        let Some(t) = self
+            .telnet
+            .as_mut()
+            .filter(|t| !t.pending && t.review_id == previous)
+        else {
+            return false;
+        };
+        let Some(next) = t.review_id.checked_add(1) else {
+            return false;
+        };
+        t.review_id = next;
+        t.pending = true;
+        self.state = PaneStatus::Closed(None);
+        true
+    }
+
+    /// The caller owns the actual render/visibility proof. A matching but
+    /// failed review consumes its ticket; a stale different nonce cannot
+    /// retire a newer pending review.
+    pub fn admit_telnet(
+        &mut self,
+        generation: u64,
+        review_id: u64,
+        viewport: Option<Viewport>,
+        plaintext_acknowledged: bool,
+    ) -> bool {
+        if self.generation != generation || self.pending_telnet_review() != Some(review_id) {
+            return false;
+        }
+        let Some(t) = self.telnet.as_mut() else {
+            return false;
+        };
+        t.pending = false;
+        let valid = self.state == PaneStatus::Closed(None)
+            && self.connection.is_none()
+            && self.batch.is_none()
+            && !self.restore_controlled
+            && plaintext_acknowledged;
+        let Some(size) = viewport.filter(|_| valid) else {
+            self.state = PaneStatus::Failed("Telnet 审核或实际布局已失效；请重新审核。".into());
+            return false;
+        };
+        let Some(next) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("Telnet 连接代次已耗尽。".into());
+            return false;
+        };
+        let Ok(reviewed) = t.config.clone().review(size, plaintext_acknowledged) else {
+            self.state = PaneStatus::Failed("Telnet 明文审核无效。".into());
+            return false;
+        };
+        match Connection::start_telnet(reviewed) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = next;
+                self.stop_error = None;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(_) => {
+                self.state = PaneStatus::Failed("无法启动 Telnet 后台任务；请重新审核。".into());
+                false
+            }
+        }
+    }
+
     pub fn is_serial(&self) -> bool {
         self.serial.is_some()
     }
@@ -333,6 +457,7 @@ impl PaneSession {
             && !self.is_saved_jump()
             && !self.is_saved_vault()
             && !self.is_serial()
+            && !self.is_telnet()
             && self.state.can_reconnect()
     }
 
@@ -345,6 +470,7 @@ impl PaneSession {
             target,
             saved_jump: None,
             saved_vault: None,
+            telnet: None,
             local_program: crate::local::LocalProgram::default(),
             serial: None,
             state: PaneStatus::WaitingForLayout,
@@ -770,7 +896,10 @@ impl PaneSession {
     }
 
     pub fn disconnect(&mut self) -> bool {
-        if self.cancel_pending_saved_jump() || self.cancel_pending_saved_vault() {
+        if self.cancel_pending_saved_jump()
+            || self.cancel_pending_saved_vault()
+            || self.cancel_pending_telnet()
+        {
             return true;
         }
         if (self.state.can_disconnect() || self.state.awaits_secret())
@@ -922,6 +1051,11 @@ impl PaneSession {
 
     fn poll_impl(&mut self, viewport: Option<Viewport>, restore_authorized: bool) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            if self.is_telnet() {
+                self.cancel_pending_telnet();
+                self.state = PaneStatus::Failed("Telnet 必须由可见窗格明确审核启动。".into());
+                return true;
+            }
             // A jump is never an ordinary waiting pane (and must never fall
             // through to a local shell when its direct Target is absent).
             if self.is_saved_jump() || self.is_saved_vault() {
@@ -998,6 +1132,7 @@ impl PaneSession {
         let local = !self.is_ssh();
         let saved_jump = self.is_saved_jump();
         let saved_vault = self.is_saved_vault();
+        let telnet = self.is_telnet();
         let Some(connection) = self.connection.as_mut() else {
             return false;
         };
@@ -1065,7 +1200,9 @@ impl PaneSession {
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
-            let next = if saved_vault && next.awaits_secret() {
+            let next = if telnet && next.awaits_secret() {
+                PaneStatus::Failed("Telnet 不支持 SSH 认证；会话已停止。".into())
+            } else if saved_vault && next.awaits_secret() {
                 PaneStatus::Failed("凭据库单次认证失败，请重新审核；不自动回退。".into())
             } else if saved_jump && next.awaits_secret() {
                 PaneStatus::Failed("单跳仅支持两节点无口令私钥，请重新选择。".into())
@@ -1088,6 +1225,11 @@ impl PaneSession {
 
 impl Drop for PaneSession {
     fn drop(&mut self) {
+        if self.is_telnet()
+            && let Some(connection) = self.connection.as_mut()
+        {
+            connection.cancel();
+        }
         if let Some(batch) = &self.batch {
             batch.cancel_pending();
         }
@@ -1402,5 +1544,162 @@ mod tests {
                 .collect::<String>()
                 .contains("NEXATERM-TAIL")
         }));
+    }
+    #[tokio::test]
+    async fn telnet_parked_stale_reopen_and_visible_admit_isolated_from_ssh() {
+        use crate::{
+            telnet::Config,
+            telnet_protocol::{BackspaceMode, EnterMode},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::{sleep, timeout},
+        };
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Config::new(
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+                EnterMode::CrLf,
+                BackspaceMode::CtrlH,
+            )
+            .unwrap();
+            let size = Viewport::new(80, 24);
+            let mut pane = PaneSession::new_parked_telnet(config);
+            assert!(pane.is_telnet() && !pane.is_ssh() && !pane.is_serial());
+            assert!(!pane.may_reconnect() && !pane.reconnect());
+            assert!(pane.ssh_endpoint().is_none() && pane.take_ssh_ready().is_none());
+            let first = pane.pending_telnet_review().unwrap();
+            pane.poll(Some(size));
+            assert!(!pane.input(Input::Bytes(b"no".to_vec())));
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(!pane.admit_telnet(0, first, None, true));
+            assert!(pane.pending_telnet_review().is_none());
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(pane.reopen_telnet_review(0, first));
+            let second = pane.pending_telnet_review().unwrap();
+            assert_ne!(first, second);
+            assert!(!pane.admit_telnet(0, first, Some(size), true));
+            assert_eq!(pane.pending_telnet_review(), Some(second));
+            assert!(!pane.reopen_telnet_review(0, first));
+            assert!(!pane.admit_telnet(0, second, Some(size), false));
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(pane.reopen_telnet_review(0, second));
+            let cancelled_review = pane.pending_telnet_review().unwrap();
+            assert!(pane.cancel_pending_telnet());
+            pane.poll(Some(size));
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(pane.reopen_telnet_review(0, cancelled_review));
+            let third = pane.pending_telnet_review().unwrap();
+            assert!(pane.admit_telnet(0, third, Some(size), true));
+            let (mut peer, _) = listener.accept().await.unwrap();
+            while pane.status() != &PaneStatus::Connected {
+                pane.poll(Some(size));
+                sleep(Duration::from_millis(5)).await;
+            }
+            let generation = pane.generation();
+            assert_eq!(generation, 1);
+            assert!(!pane.admit_telnet(0, third, Some(size), true));
+            assert!(!pane.admit_telnet(generation, third, Some(size), true));
+            assert!(pane.list("/").is_err());
+            assert!(
+                pane.exec_reviewed(generation, crate::remote_monitor::command())
+                    .is_err()
+            );
+            assert_eq!(
+                pane.queue_ssh_command(
+                    generation,
+                    &crate::multi_exec::CommandText::new("echo no", true).unwrap()
+                ),
+                crate::multi_exec::QueueReceipt::NotConnected
+            );
+            peer.write_all(b"pane marker\r\n").await.unwrap();
+            loop {
+                pane.poll(Some(size));
+                if pane.frame().rows.iter().any(|r| {
+                    r.iter()
+                        .map(|r| r.text.as_str())
+                        .collect::<String>()
+                        .contains("pane marker")
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            let history = pane.request_history().unwrap().await.unwrap().unwrap();
+            assert!(history.as_str().contains("pane marker"));
+            assert!(pane.input(Input::Bytes(vec![b'x', b'\r', 0x7f])));
+            let mut received = [0u8; 4];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, [b'x', b'\r', b'\n', 8]);
+            peer.write_all(&[255, 253, 31]).await.unwrap();
+            let mut initial = [0u8; 12];
+            peer.read_exact(&mut initial).await.unwrap();
+            assert_eq!(
+                initial,
+                [255, 251, 31, 255, 250, 31, 0, 80, 0, 24, 255, 240]
+            );
+            pane.poll(Some(Viewport::new(100, 40)));
+            let mut naws = [0u8; 9];
+            peer.read_exact(&mut naws).await.unwrap();
+            assert_eq!(naws, [255, 250, 31, 0, 100, 0, 40, 255, 240]);
+            assert!(pane.disconnect());
+            let mut byte = [0u8; 1];
+            assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+            while !pane.status().can_reconnect() {
+                pane.poll(Some(size));
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!pane.reconnect());
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(pane.reopen_telnet_review(generation, third));
+            let fourth = pane.pending_telnet_review().unwrap();
+            assert!(!pane.admit_telnet(generation, third, Some(size), true));
+            pane.poll(Some(size));
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(pane.admit_telnet(generation, fourth, Some(size), true));
+            let (mut reopened, _) = listener.accept().await.unwrap();
+            while pane.status() != &PaneStatus::Connected {
+                pane.poll(Some(size));
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(pane.generation(), generation + 1);
+            // Window/pane entity retirement also explicitly cancels this
+            // Telnet generation without opening another connection.
+            drop(pane);
+            assert_eq!(reopened.read(&mut byte).await.unwrap(), 0);
+            assert!(
+                timeout(Duration::from_millis(40), listener.accept())
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .expect("bounded Telnet pane fixture");
     }
 }
