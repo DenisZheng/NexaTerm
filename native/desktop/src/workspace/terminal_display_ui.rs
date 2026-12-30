@@ -71,7 +71,8 @@ fn active_settings() -> DisplaySettings {
 }
 impl Workspace {
     fn display_surface_clear(&self, cx: &App) -> bool {
-        !(self.vault_ui.panel_open()
+        !(self.ai_ui.panel_open()
+            || self.vault_ui.panel_open()
             || self.show_files
             || self.closing.is_some()
             || self.close_notice.is_some()

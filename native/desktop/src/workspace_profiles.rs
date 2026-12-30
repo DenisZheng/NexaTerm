@@ -22,6 +22,7 @@ use session_core::{
 use crate::workspace::Workspace;
 pub(crate) mod batch_connect;
 mod connection_test;
+mod mobaxterm_ui;
 mod organizer_ui;
 use organizer_ui::OrganizerUi;
 
@@ -36,6 +37,7 @@ pub(crate) struct Profiles {
     migration: Option<Migration>,
     choosing_migration: bool,
     migration_page: usize,
+    mobaxterm: mobaxterm_ui::ImportUi,
     split: Option<SplitDraft>,
     organizer_ui: OrganizerUi,
 }
@@ -98,6 +100,7 @@ struct Form {
     jump_picker: bool,
     jump_picker_ticket: Rc<()>,
     group: Option<Vec<session_core::profiles::Group>>,
+    mobaxterm: Option<mobaxterm_ui::ImportDraft>,
     _test_edits: Vec<Subscription>,
 }
 
@@ -165,6 +168,7 @@ impl Form {
             jump_picker: false,
             jump_picker_ticket: Rc::new(()),
             group: None,
+            mobaxterm: None,
             _test_edits: test_edits,
         }
     }
@@ -173,7 +177,10 @@ impl Form {
     }
 
     fn can_choose_jump(&self) -> bool {
-        !self.temporary && self.auth == ProfileAuth::PrivateKey && self.proxy_kind.is_none()
+        self.mobaxterm.is_none()
+            && !self.temporary
+            && self.auth == ProfileAuth::PrivateKey
+            && self.proxy_kind.is_none()
     }
 
     fn profile(&self, cx: &App) -> Profile {
@@ -352,6 +359,7 @@ impl Profiles {
             migration: None,
             choosing_migration: false,
             migration_page: 0,
+            mobaxterm: mobaxterm_ui::ImportUi::default(),
             split: None,
             organizer_ui: OrganizerUi::default(),
         }
@@ -376,6 +384,7 @@ impl Profiles {
             && self.promote.is_none()
             && self.migration.is_none()
             && !self.choosing_migration
+            && self.mobaxterm.idle()
             && self.split.is_none()
             && self.organizer_ui.idle()
     }
@@ -452,7 +461,10 @@ impl Profiles {
     }
 
     pub(crate) fn editing(&self) -> bool {
-        self.form.is_some() || self.promote.is_some() || !self.organizer_ui.idle()
+        self.form.is_some()
+            || self.promote.is_some()
+            || !self.organizer_ui.idle()
+            || !self.mobaxterm.idle()
     }
 }
 
@@ -702,6 +714,15 @@ impl Workspace {
             .profiles
             .form
             .as_ref()
+            .and_then(|form| form.mobaxterm.as_ref())
+            .is_some_and(|draft| !draft.matches_context(self.profile_test_context(window)))
+        {
+            return;
+        }
+        if self
+            .profiles
+            .form
+            .as_ref()
             .is_some_and(|f| Rc::ptr_eq(&f.ticket, ticket) && f.auth != auth)
         {
             self.invalidate_profile_test(window, cx);
@@ -715,6 +736,9 @@ impl Workspace {
                 return;
             }
             form.auth = auth;
+            if let Some(draft) = &mut form.mobaxterm {
+                draft.choose_auth();
+            }
             if auth != ProfileAuth::PrivateKey {
                 form.jump_picker = false;
             }
@@ -730,6 +754,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profiles
+            .form
+            .as_ref()
+            .is_some_and(|f| f.mobaxterm.is_some())
+        {
+            return;
+        }
         if self
             .profiles
             .form
@@ -762,6 +794,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profiles
+            .form
+            .as_ref()
+            .is_some_and(|f| f.mobaxterm.is_some())
+        {
+            return;
+        }
         if self.profiles.form.as_ref().is_some_and(|f| {
             Rc::ptr_eq(&f.ticket, ticket) && f.proxy_kind.is_some() && f.proxy_auth_mode != mode
         }) {
@@ -885,12 +925,34 @@ impl Workspace {
         {
             return;
         }
+        if self
+            .profiles
+            .form
+            .as_ref()
+            .and_then(|f| f.mobaxterm.as_ref())
+            .is_some_and(|draft| !draft.matches_context(self.profile_test_context(window)))
+        {
+            return;
+        }
         self.invalidate_profile_test(window, cx);
         let (Some(store), Some(form)) = (&mut self.profiles.store, &self.profiles.form) else {
             return;
         };
         let profile = form.profile(cx);
         let result = (|| {
+            if let Some(draft) = &form.mobaxterm {
+                if form.expected.is_some()
+                    || form.duplicate.is_some()
+                    || form.group.is_some()
+                    || form.jump.is_some()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "MobaXterm 导入草稿仅允许创建独立直连配置。",
+                    ));
+                }
+                draft.validate_save(&profile, connect)?;
+            }
             verify_jump_choice(
                 store,
                 form.jump.as_ref(),
@@ -942,6 +1004,7 @@ impl Workspace {
             && self.profiles.promote.is_none()
             && self.profiles.migration.is_none()
             && !self.profiles.choosing_migration
+            && self.profiles.mobaxterm.idle()
             && self.profiles.organizer_ui.idle()
     }
 
@@ -1233,6 +1296,9 @@ impl Workspace {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
+        if let Some(panel) = self.render_mobaxterm_import(cx) {
+            return base.child(panel).into_any_element();
+        }
         if self.profiles.choosing_migration {
             return base
                 .child(div().text_sm().child("正在读取迁移文件…"))
@@ -1277,7 +1343,7 @@ impl Workspace {
                     )
                     .child(
                         Button::new("profile-import")
-                            .label("导入…")
+                            .label("迁移 JSON…")
                             .small()
                             .disabled(
                                 self.profiles.store.is_none() || !self.profiles.selection_idle(),
@@ -1287,7 +1353,8 @@ impl Workspace {
                                     this.choose_migration(window, cx)
                                 }),
                             ),
-                    ),
+                    )
+                    .child(self.mobaxterm_import_button(cx)),
             )
             .children(
                 self.profiles
@@ -1370,6 +1437,11 @@ impl Workspace {
             let cancel_ticket = form.ticket.clone();
             let editing = form.expected.is_some();
             let temporary = form.temporary;
+            let imported = form.mobaxterm.is_some();
+            let auth_selected = form
+                .mobaxterm
+                .as_ref()
+                .is_none_or(|draft| draft.auth_selected());
             let temp_ticket = form.ticket.clone();
             let fields = div()
                 .p_1()
@@ -1378,23 +1450,24 @@ impl Workspace {
                 .gap_2()
                 .when(temporary, |panel|panel.child(div().text_sm().child("临时 SSH（不保存）")).child(div().text_xs().child("连接仍然要求可信主机指纹及单次认证。")) )
                 .when(form.duplicate.is_some(), |panel| panel.child(div().text_sm().child("复制连接（新配置）")))
+                .children(form.mobaxterm.as_ref().map(|draft| draft.explanation()))
                 .children(form.group.as_ref().map(|path| div().text_xs().child(format!("分组：{}", path.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" / ")))))
                 .child(div().text_xs().child("SSH 认证方式"))
                 .child(
                     div().flex().gap_1()
                         .child(Button::new("profile-auth-key").small().label("私钥")
-                            .when(form.auth == ProfileAuth::PrivateKey, Button::primary)
+                            .when(auth_selected && form.auth == ProfileAuth::PrivateKey, Button::primary)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_profile_auth(&key_ticket, ProfileAuth::PrivateKey, window,cx);
                             })))
                         .child(Button::new("profile-auth-password").small().label("单次密码")
-                            .when(form.auth == ProfileAuth::Password, Button::primary)
+                            .when(auth_selected && form.auth == ProfileAuth::Password, Button::primary)
                             .disabled(form.jump.is_some())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_profile_auth(&password_ticket, ProfileAuth::Password, window,cx);
                             }))),
                 )
-                .child(div().text_xs().child("SSH 连接路由"))
+                .child(div().text_xs().child(if imported { "SSH 连接路由：直连（来源未声明跳板/代理）" } else { "SSH 连接路由" }))
                 .children(form.jump.as_ref().map(|choice| {
                     let id = choice.id().clone();
                     let detach = form.ticket.clone();
@@ -1432,7 +1505,7 @@ impl Workspace {
                                 .on_click(cx.listener(move|this,_,window,cx| this.choose_jump_parent(&ticket,&picker,&parent,window,cx)))
                         })))
                 })
-                .when(form.jump_profile_id().is_none(), |panel| panel.child(div().flex().gap_1().children([
+                .when(!imported && form.jump_profile_id().is_none(), |panel| panel.child(div().flex().gap_1().children([
                     (None, "直连"),
                     (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
                     (Some(ProxyKind::Socks5), "SOCKS5"),
@@ -1458,12 +1531,12 @@ impl Workspace {
                             "保存认证方式，不保存用户名/密码。普通终端、连接测试及独立隧道均按当前任务明确提示；不会直连或降级。"
                         } else { "使用所选代理，无代理认证；失败不会尝试直连。SSH 指纹与单次认证仍必需。" }))
                 }))
-                .children(form.fields.iter().enumerate().filter(|(i, _)| (*i != 3 || form.auth == ProfileAuth::PrivateKey) && (*i != 6 || form.proxy_kind.is_some())).map(|(i, field)| {
+                .children(form.fields.iter().enumerate().filter(|(i, _)| (*i != 3 || (auth_selected && form.auth == ProfileAuth::PrivateKey)) && (*i != 6 || form.proxy_kind.is_some())).map(|(i, field)| {
                     div()
                         .child(div().text_xs().child(FIELDS[i]))
                         .child(Input::new(field).small())
                 }))
-                .when(form.jump_profile_id().is_none(), |panel| panel.child(self.render_profile_test(form,cx)))
+                .when(!imported && form.jump_profile_id().is_none(), |panel| panel.child(self.render_profile_test(form,cx)))
                 .child(div().text_xs().child(
                     if form.auth == ProfileAuth::Password {
                         "从可信渠道取得主机指纹。仅保存认证方式；每次连接均需输入密码，当前不支持键盘交互或额外验证。"
@@ -1479,12 +1552,13 @@ impl Workspace {
                             Button::new("profile-save")
                                 .label("仅保存")
                                 .small()
-                                .when(editing, Button::primary)
+                                .when(editing || imported, Button::primary)
+                                .disabled(imported && !auth_selected)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_profile(&save_ticket, false, window, cx)
                                 })),
                         )
-                        .child(
+                        .when(!imported, |row| row.child(
                             Button::new("profile-save-open")
                                 .label(if editing {
                                     "保存并新建连接"
@@ -1497,7 +1571,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_profile(&connect_ticket, true, window, cx)
                                 })),
-                        ))
+                        )))
                         .when(temporary, |row|row.child(Button::new("profile-temp-connect").small().primary().label("连接（不保存）").disabled(!self.allows_open_connection()).on_click(cx.listener(move |this,_,window,cx|this.launch_temporary(&temp_ticket,window,cx)))))
                         .child(
                             Button::new("profile-form-cancel")

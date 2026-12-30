@@ -1,6 +1,7 @@
 //! 单连接 SSH 传输，不依赖桌面框架或现有应用数据。
 pub mod ai_http;
 pub mod ai_protocol;
+pub mod ai_worker;
 pub mod batch_launch;
 pub mod docker_inventory;
 mod local;
@@ -313,6 +314,30 @@ impl Connection {
         batch: Option<batch_launch::BatchLaunch>,
         parent: Option<Target>,
     ) -> std::io::Result<Self> {
+        Self::start_route_inner(
+            transport::ConnectionRoute::Regular(Box::new((target, inputs, parent))),
+            viewport,
+            batch,
+        )
+    }
+
+    /// Consumes the one reviewed vault attempt; never resolves raw Target.
+    pub(crate) fn start_reviewed_vault_password(
+        attempt: vault_worker::ReviewedPasswordAttempt,
+        viewport: Viewport,
+    ) -> std::io::Result<Self> {
+        Self::start_route_inner(
+            transport::ConnectionRoute::Vault(Box::new(attempt)),
+            viewport,
+            None,
+        )
+    }
+
+    fn start_route_inner(
+        route: transport::ConnectionRoute,
+        viewport: Viewport,
+        batch: Option<batch_launch::BatchLaunch>,
+    ) -> std::io::Result<Self> {
         let guard = match batch.as_ref() {
             Some(launch) => Some(launch.start_worker().ok_or_else(|| {
                 std::io::Error::new(
@@ -341,7 +366,7 @@ impl Connection {
             .name("nexaterm-ssh".into())
             .spawn(move || {
                 let status = runtime.block_on(transport::run(
-                    (target, inputs, parent),
+                    route,
                     transport::Inputs {
                         keys,
                         requests,

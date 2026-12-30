@@ -26,6 +26,9 @@ pub(crate) use ssh_restore::{RestoreLane, RestoreLink};
 #[path = "ssh_jump.rs"]
 mod ssh_jump;
 use ssh_jump::JumpLink;
+#[path = "ssh_vault.rs"]
+mod ssh_vault;
+use ssh_vault::VaultLink;
 
 #[path = "ssh_passphrase.rs"]
 mod ssh_passphrase;
@@ -138,6 +141,7 @@ pub struct SshView {
     temporary_origin: Option<session_core::profiles::TemporaryOrigin>,
     restore: Option<RestoreLink>,
     jump: Option<Box<JumpLink>>,
+    vault: Option<Box<VaultLink>>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -213,6 +217,31 @@ impl SshView {
         view
     }
 
+    pub(crate) fn new_parked_saved_vault(
+        attempt: session_core::vault_worker::ReviewedPasswordAttempt,
+        metadata: session_core::vault::SecretMetadata,
+        context: (Rc<()>, u64, Rc<Cell<bool>>),
+        workspace: WeakEntity<crate::workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = attempt.profile().clone();
+        let mut view = Self::build(
+            PaneSession::new_parked_saved_vault(attempt),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        );
+        // Deliberately don't bind saved_origin: snapshots must not transform
+        // this one-shot vault route into a normal prompt/direct profile.
+        view.vault = Some(Box::new(VaultLink::new(
+            workspace, context, saved, metadata, window,
+        )));
+        view
+    }
+
     pub(crate) fn new_local(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(
             PaneSession::new_local(),
@@ -285,6 +314,7 @@ impl SshView {
             temporary_origin: None,
             restore: None,
             jump: None,
+            vault: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -329,6 +359,7 @@ impl SshView {
 
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_jump(cx);
+        self.retire_vault_launch(cx);
         self.clear_auth_prompt(window, cx);
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
@@ -351,7 +382,7 @@ impl SshView {
     pub(crate) fn multi_exec_endpoint(&self) -> Option<(u64, &str, &str)> {
         // Advanced owner reviews currently bind only one endpoint, not the
         // entire frozen approved hop chain.
-        if self.is_saved_jump() {
+        if self.is_saved_jump() || self.session.is_saved_vault() {
             return None;
         }
         let generation = self.connected_generation()?;
@@ -406,6 +437,7 @@ impl SshView {
 
     pub(crate) fn docker_inventory_route_supported(&self) -> bool {
         !self.is_saved_jump()
+            && !self.session.is_saved_vault()
             && self
                 .saved_origin
                 .as_ref()
@@ -973,9 +1005,11 @@ impl Render for SshView {
         };
         let restore_proof = self.restore_render(window, cx);
         let jump_proof = self.jump_render(window, cx);
+        let vault_proof = self.vault_render(window, cx);
         let admission_canvas = self
             .restore_canvas(restore_proof)
-            .or_else(|| self.jump_canvas(jump_proof));
+            .or_else(|| self.jump_canvas(jump_proof))
+            .or_else(|| self.vault_canvas(vault_proof));
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
@@ -996,6 +1030,12 @@ impl Render for SshView {
             PaneStatus::Connected => "SSH：已连接".into(),
             PaneStatus::Disconnecting => "SSH：正在断开…".into(),
             PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
+            PaneStatus::Closed(None) if self.session.pending_saved_vault() => {
+                "SSH 凭据库：等待明确审核，尚未连接".into()
+            }
+            PaneStatus::Closed(None) if self.session.is_saved_vault() => {
+                "SSH 凭据库：已关闭/取消，请重新选择凭据".into()
+            }
             PaneStatus::Closed(None) if self.session.pending_saved_jump() => {
                 "SSH 跳板：等待明确审核，尚未连接".into()
             }
@@ -1021,7 +1061,17 @@ impl Render for SshView {
             .foreground(rgb(terminal_foreground()).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action = if self.session.pending_saved_jump() {
+        let action = if self.session.pending_saved_vault() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("ssh-vault-connect")
+                    .label("确认本次凭据并连接")
+                    .disabled(vault_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.start_reviewed_vault(generation, vault_proof, window, cx)
+                    })),
+            )
+        } else if self.session.pending_saved_jump() {
             let generation = self.session.generation();
             Some(
                 Button::new("ssh-saved-jump-connect")
@@ -1130,6 +1180,14 @@ impl Render for SshView {
                 .flex_none()
                 .on_click(cx.listener(|pane, _, _, cx| pane.cancel_pending_jump(cx)))
         });
+        let cancel_vault = self.session.pending_saved_vault().then(|| {
+            Button::new("ssh-vault-cancel")
+                .label("取消审核")
+                .xsmall()
+                .compact()
+                .flex_none()
+                .on_click(cx.listener(|pane, _, _, cx| pane.retire_vault_launch(cx)))
+        });
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -1175,9 +1233,11 @@ impl Render for SshView {
                     )
                     .children(action)
                     .children(cancel_restored_auth)
-                    .children(cancel_jump),
+                    .children(cancel_jump)
+                    .children(cancel_vault),
             )
             .children(self.jump_review_panel())
+            .children(self.vault_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(
                 div()

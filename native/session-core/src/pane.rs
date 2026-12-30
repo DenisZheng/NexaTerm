@@ -68,9 +68,15 @@ struct SavedJumpPane {
     review: Option<crate::profiles::ReviewedKeyJump>,
 }
 
+struct SavedVaultPane {
+    target: crate::profiles::SavedProfile,
+    attempt: Option<crate::vault_worker::ReviewedPasswordAttempt>,
+}
+
 pub struct PaneSession {
     target: Option<Target>,
     saved_jump: Option<Box<SavedJumpPane>>,
+    saved_vault: Option<Box<SavedVaultPane>>,
     local_program: crate::local::LocalProgram,
     serial: Option<crate::serial::SerialConfig>,
     state: PaneStatus,
@@ -165,6 +171,91 @@ impl PaneSession {
         }
     }
 
+    pub fn new_parked_saved_vault(attempt: crate::vault_worker::ReviewedPasswordAttempt) -> Self {
+        let mut pane = Self::with_target(None);
+        pane.saved_vault = Some(Box::new(SavedVaultPane {
+            target: attempt.profile().clone(),
+            attempt: Some(attempt),
+        }));
+        pane.state = PaneStatus::Closed(None);
+        pane
+    }
+    pub fn is_saved_vault(&self) -> bool {
+        self.saved_vault.is_some()
+    }
+    pub fn vault_shell_admitted(&self) -> bool {
+        self.saved_vault.is_some()
+            && (self.state == PaneStatus::Connected
+                || self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.shell_ready().is_some()))
+    }
+    pub fn vault_launch_pending(&self) -> bool {
+        self.pending_saved_vault()
+            || (self.saved_vault.is_some()
+                && self.connection.is_some()
+                && !self.vault_shell_admitted())
+    }
+    /// UI scope revocation retires a parked ticket. An already-started
+    /// attempt is revoked by its vault owner token, not a racy disconnect
+    /// that could terminate a shell whose ACK just won admission.
+    pub fn retire_vault_launch(&mut self) -> bool {
+        self.cancel_pending_saved_vault()
+    }
+    pub fn pending_saved_vault(&self) -> bool {
+        self.saved_vault
+            .as_ref()
+            .is_some_and(|s| s.attempt.is_some())
+    }
+    pub fn cancel_pending_saved_vault(&mut self) -> bool {
+        let removed = self
+            .saved_vault
+            .as_mut()
+            .is_some_and(|s| s.attempt.take().is_some());
+        if removed {
+            self.state = PaneStatus::Closed(None);
+        }
+        removed
+    }
+    /// Only explicit visible owner admission can consume the parked ticket.
+    pub fn admit_saved_vault(
+        &mut self,
+        expected_generation: u64,
+        viewport: Option<Viewport>,
+    ) -> bool {
+        let Some(attempt) = self.saved_vault.as_mut().and_then(|s| s.attempt.take()) else {
+            return false;
+        };
+        let valid = self.generation == expected_generation
+            && self.state == PaneStatus::Closed(None)
+            && self.connection.is_none()
+            && self.batch.is_none()
+            && !self.restore_controlled;
+        let Some(size) = viewport.filter(|_| valid) else {
+            self.state = PaneStatus::Failed("凭据库窗格或审核已变化，请重新选择。".into());
+            return false;
+        };
+        let Some(generation) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("窗格代次已耗尽。".into());
+            return false;
+        };
+        match Connection::start_reviewed_vault_password(attempt, size) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = generation;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(error) => {
+                self.state = PaneStatus::Failed(error.to_string());
+                false
+            }
+        }
+    }
+
     /// A restored layout is inert. Only a new, explicitly authorized
     /// admission with a measured visible viewport can start an SSH attempt.
     pub fn new_parked_ssh(target: Target) -> Self {
@@ -240,18 +331,20 @@ impl PaneSession {
     pub fn may_reconnect(&self) -> bool {
         !self.restore_controlled
             && !self.is_saved_jump()
+            && !self.is_saved_vault()
             && !self.is_serial()
             && self.state.can_reconnect()
     }
 
     pub fn is_ssh(&self) -> bool {
-        self.target.is_some() || self.is_saved_jump()
+        self.target.is_some() || self.is_saved_jump() || self.is_saved_vault()
     }
 
     fn with_target(target: Option<Target>) -> Self {
         Self {
             target,
             saved_jump: None,
+            saved_vault: None,
             local_program: crate::local::LocalProgram::default(),
             serial: None,
             state: PaneStatus::WaitingForLayout,
@@ -271,6 +364,7 @@ impl PaneSession {
     pub fn bind_batch_launch(&mut self, batch: crate::batch_launch::BatchLaunch) -> bool {
         if !self.is_ssh()
             || self.is_saved_jump()
+            || self.is_saved_vault()
             || self.state != PaneStatus::WaitingForLayout
             || self.generation != 0
             || self.connection.is_some()
@@ -676,7 +770,7 @@ impl PaneSession {
     }
 
     pub fn disconnect(&mut self) -> bool {
-        if self.cancel_pending_saved_jump() {
+        if self.cancel_pending_saved_jump() || self.cancel_pending_saved_vault() {
             return true;
         }
         if (self.state.can_disconnect() || self.state.awaits_secret())
@@ -712,7 +806,11 @@ impl PaneSession {
         if self.generation != expected_generation {
             return Err(Admission::Stale);
         }
-        if self.is_saved_jump() || !self.is_ssh() || self.state != PaneStatus::Connected {
+        if self.is_saved_jump()
+            || self.is_saved_vault()
+            || !self.is_ssh()
+            || self.state != PaneStatus::Connected
+        {
             return Err(Admission::NotConnected);
         }
         let connection = self.connection.as_ref().ok_or(Admission::NotConnected)?;
@@ -740,6 +838,14 @@ impl PaneSession {
                     )
                 })
             })
+            .or_else(|| {
+                self.saved_vault.as_ref().map(|s| {
+                    (
+                        s.target.profile.user.as_str(),
+                        s.target.profile.address.as_str(),
+                    )
+                })
+            })
     }
 
     /// One synchronous admission into this generation's real bounded PTY input
@@ -754,7 +860,11 @@ impl PaneSession {
         if self.generation != expected_generation {
             return QueueReceipt::Stale;
         }
-        if self.is_saved_jump() || !self.is_ssh() || self.state != PaneStatus::Connected {
+        if self.is_saved_jump()
+            || self.is_saved_vault()
+            || !self.is_ssh()
+            || self.state != PaneStatus::Connected
+        {
             return QueueReceipt::NotConnected;
         }
         let Some(connection) = self.connection.as_ref() else {
@@ -814,8 +924,9 @@ impl PaneSession {
         if self.state == PaneStatus::WaitingForLayout {
             // A jump is never an ordinary waiting pane (and must never fall
             // through to a local shell when its direct Target is absent).
-            if self.is_saved_jump() {
+            if self.is_saved_jump() || self.is_saved_vault() {
                 self.cancel_pending_saved_jump();
+                self.cancel_pending_saved_vault();
                 self.state = PaneStatus::Failed("跳板必须由可见窗格单次明确审核启动。".into());
                 return true;
             }
@@ -886,6 +997,7 @@ impl PaneSession {
 
         let local = !self.is_ssh();
         let saved_jump = self.is_saved_jump();
+        let saved_vault = self.is_saved_vault();
         let Some(connection) = self.connection.as_mut() else {
             return false;
         };
@@ -919,7 +1031,9 @@ impl PaneSession {
                 return false;
             }
             self.connection = None;
-            if local && let Some(Status::Failed(reason)) = status {
+            if (local || saved_vault)
+                && let Some(Status::Failed(reason)) = status
+            {
                 self.stop_error = None;
                 self.state = PaneStatus::Failed(reason);
                 return true;
@@ -951,7 +1065,9 @@ impl PaneSession {
                 Status::Closed(code) => PaneStatus::Closed(code),
                 Status::Failed(error) => PaneStatus::Failed(error),
             };
-            let next = if saved_jump && next.awaits_secret() {
+            let next = if saved_vault && next.awaits_secret() {
+                PaneStatus::Failed("凭据库单次认证失败，请重新审核；不自动回退。".into())
+            } else if saved_jump && next.awaits_secret() {
                 PaneStatus::Failed("单跳仅支持两节点无口令私钥，请重新选择。".into())
             } else {
                 next

@@ -139,6 +139,24 @@ pub struct Preview {
     pub summary: Summary,
 }
 
+impl Preview {
+    /// 调用者在文件读取结束后使用当前只读连接快照更新冲突；无需将已保存
+    /// 配置或认证引用复制到后台文件读取任务。无磁盘读写或连接操作。
+    pub fn reconcile_existing(&mut self, existing: &[&Profile]) {
+        mark_duplicates(&mut self.rows, existing);
+        self.summary.source_conflicts = self
+            .rows
+            .iter()
+            .filter(|r| r.source_duplicate != Duplicate::None)
+            .count();
+        self.summary.existing_conflicts = self
+            .rows
+            .iter()
+            .filter(|r| r.existing_duplicate != Duplicate::None)
+            .count();
+    }
+}
+
 /// 输入必须来自显式文件选择。已有配置仅为调用者提供的只读快照；不会打开配置库。
 /// 返回独立预览，不含 profile、命令、密钥路径、密码或认证指纹。
 pub fn preview_selected_file(path: &Path, existing: &[&Profile]) -> Result<Preview, PreviewError> {

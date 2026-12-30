@@ -230,6 +230,19 @@ impl PasswordPermit {
     fn matches(&self, state: &State) -> bool {
         auth_current(state, &self.control, self.id, self.epoch, &self.cancel)
     }
+    /// Shell ACK admission: release the reservation under the same mutex as
+    /// lock. A later vault lock cannot revoke an already admitted session.
+    pub(crate) fn finish(self, admitted: impl FnOnce()) -> bool {
+        let Ok(mut state) = self.control.state.lock() else {
+            return false;
+        };
+        if !self.matches(&state) {
+            return false;
+        }
+        admitted();
+        state.active = None;
+        true
+    }
     pub(crate) fn current(&self) -> bool {
         self.control
             .state
@@ -587,7 +600,14 @@ impl Drop for WorkerExit {
             if !matches!(s.status, Status::Unavailable(_)) {
                 s.status = Status::Closed;
             }
-            s.active = None;
+            // A worker panic/exit revokes active permits immediately. Do not
+            // leave an authenticated-but-unadmitted route waiting on its timeout.
+            if let Some(active) = s.active.take() {
+                active.cancel.store(true, Ordering::Release);
+                if let Some(wake) = active.wake {
+                    wake.cancel();
+                }
+            }
         }
     }
 }
@@ -825,6 +845,33 @@ mod tests {
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(2));
         }
+    }
+    #[test]
+    fn worker_exit_immediately_retires_and_wakes_reserved_auth() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wake = tokio_util::sync::CancellationToken::new();
+        let control = Arc::new(Control {
+            state: Mutex::new(State {
+                epoch: 2,
+                next_id: 7,
+                status: Status::Unlocked,
+                active: Some(Active {
+                    id: 7,
+                    epoch: 2,
+                    cancel: cancel.clone(),
+                    wake: Some(wake.clone()),
+                }),
+            }),
+            stop: AtomicBool::new(false),
+            auth_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        drop(WorkerExit(control.clone()));
+        assert!(control.stop.load(Ordering::Acquire));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(wake.is_cancelled());
+        let state = control.state.lock().unwrap();
+        assert_eq!(state.status, Status::Closed);
+        assert!(state.active.is_none());
     }
     #[test]
     fn one_worker_creates_lists_and_retires_without_returning_secret() {

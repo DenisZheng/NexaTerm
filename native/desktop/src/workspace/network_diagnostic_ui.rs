@@ -209,7 +209,8 @@ fn request_label(r: &Request) -> String {
 }
 impl Workspace {
     fn diagnostic_surface_clear(&self, cx: &App) -> bool {
-        !(self.display_settings.panel_open()
+        !(self.ai_ui.panel_open()
+            || self.display_settings.panel_open()
             || self.vault_ui.panel_open()
             || self.closing.is_some()
             || self.close_notice.is_some()

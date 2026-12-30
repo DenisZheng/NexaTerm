@@ -1,6 +1,7 @@
-//! Native vault management only. No SSH auth, profile bindings or raw-secret
-//! reads. Worker receipts are retained through cancellation/lock/close.
-use super::Workspace;
+//! Native vault management and one-shot reviewed direct SSH launch. No persistent
+//! profile binding or raw secret returned to the UI.
+use super::{RestoreScope, TerminalTab, Workspace};
+use crate::ssh_view::SshView;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     component::{
@@ -10,11 +11,12 @@ use gpui_kit::{
     },
     *,
 };
+use session_core::profiles::{ProfileAuth, SavedProfile};
 use session_core::{
     vault::{MasterPassword, SecretKind, SecretMetadata, SecretRef, SecretValue},
     vault_worker::{Applied, Operation, Outcome, Receipt, Snapshot, Status, Task, VaultWorker},
 };
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
@@ -181,6 +183,26 @@ fn same_text(a: &Entity<InputState>, b: &Entity<InputState>, cx: &App) -> bool {
     a.read(cx).text().chars().eq(b.read(cx).text().chars())
 }
 
+struct ConnectPick {
+    token: Rc<()>,
+    epoch: u64,
+    metadata: SecretMetadata,
+}
+struct VaultLaunch {
+    owner: EntityId,
+    epoch: u64,
+    panel: Rc<()>,
+    started: Rc<Cell<bool>>,
+    scope: Option<RestoreScope>,
+}
+impl VaultLaunch {
+    fn matches(&self, owner: EntityId, panel: &Rc<()>, epoch: u64) -> bool {
+        self.owner == owner && self.epoch == epoch && Rc::ptr_eq(&self.panel, panel)
+    }
+    fn allows_scope(&self, current: RestoreScope) -> bool {
+        self.scope.is_none_or(|scope| scope == current)
+    }
+}
 #[derive(Default)]
 pub(super) struct VaultUi {
     worker: Option<VaultWorker>,
@@ -192,6 +214,8 @@ pub(super) struct VaultUi {
     notice: Option<String>,
     requires_ack: bool,
     last: Option<Snapshot>,
+    connect_pick: Option<ConnectPick>,
+    launch: Option<VaultLaunch>,
 }
 impl VaultUi {
     pub(super) fn panel_open(&self) -> bool {
@@ -213,12 +237,14 @@ impl VaultUi {
     fn clear_rows(&mut self) {
         self.rows.clear();
         self.rows_epoch = None;
+        self.connect_pick = None;
     }
     fn exact_row(&self, epoch: u64, target: &SecretMetadata) -> bool {
         self.rows_epoch == Some(epoch) && self.rows.contains(target)
     }
     fn ready_to_close(&self) -> bool {
         !self.busy()
+            && self.launch.is_none()
             && !self.requires_ack
             && matches!(
                 self.snapshot().status,
@@ -373,6 +399,220 @@ impl VaultUi {
 }
 
 impl Workspace {
+    pub(crate) fn vault_scope(
+        &self,
+        owner: EntityId,
+        panel: &Rc<()>,
+        epoch: u64,
+    ) -> Option<RestoreScope> {
+        let launch = self.vault_ui.launch.as_ref()?;
+        let snapshot = self.vault_ui.snapshot();
+        if !launch.matches(owner, panel, epoch)
+            || self
+                .vault_ui
+                .panel
+                .as_ref()
+                .is_none_or(|active| !Rc::ptr_eq(active, panel))
+            || snapshot.status != Status::Unlocked
+            || snapshot.epoch != epoch
+            || !snapshot.busy
+            || !self.vault_surface_clear()
+            || self.vault_ui.requires_ack
+            || self.vault_ui.draft.is_some()
+        {
+            return None;
+        }
+        let tab = self.active()?;
+        if tab.active != owner
+            || tab.panes.len() != 1
+            || !matches!(&tab.view,TerminalTab::One(pane) if pane.entity_id()==owner)
+        {
+            return None;
+        }
+        let current = RestoreScope {
+            tab: tab.id,
+            owner,
+            context: self.files_context,
+            close_epoch: self.close_epoch,
+        };
+        if !launch.allows_scope(current) {
+            return None;
+        }
+        Some(current)
+    }
+    fn pick_vault_connection(
+        &mut self,
+        panel: &Rc<()>,
+        epoch: u64,
+        metadata: SecretMetadata,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault_current(panel, window, cx)
+            || self.vault_ui.busy()
+            || self.vault_ui.launch.is_some()
+            || self.vault_ui.requires_ack
+            || self.vault_ui.draft.is_some()
+            || metadata.reference.kind() != SecretKind::SshPassword
+            || !self.vault_ui.exact_row(epoch, &metadata)
+            || self.vault_ui.snapshot().epoch != epoch
+            || self.vault_ui.snapshot().status != Status::Unlocked
+        {
+            return;
+        }
+        self.vault_ui.connect_pick = Some(ConnectPick {
+            token: Rc::new(()),
+            epoch,
+            metadata,
+        });
+        cx.notify();
+    }
+    fn open_vault_pane(
+        &mut self,
+        panel: &Rc<()>,
+        pick: &Rc<()>,
+        saved: SavedProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault_current(panel, window, cx)
+            || self.vault_ui.busy()
+            || self.vault_ui.launch.is_some()
+            || self.vault_ui.requires_ack
+            || self.vault_ui.draft.is_some()
+        {
+            return;
+        }
+        if self
+            .vault_ui
+            .connect_pick
+            .as_ref()
+            .is_none_or(|choice| !Rc::ptr_eq(&choice.token, pick))
+        {
+            return;
+        }
+        let Some(choice) = self.vault_ui.connect_pick.take() else {
+            return;
+        };
+        let snap = self.vault_ui.snapshot();
+        if snap.epoch != choice.epoch
+            || snap.status != Status::Unlocked
+            || !self.vault_ui.exact_row(choice.epoch, &choice.metadata)
+        {
+            cx.notify();
+            return;
+        }
+        let attempt = (|| {
+            let store = self.profiles.snapshot_profile_store().ok()?;
+            self.vault_ui
+                .worker
+                .as_ref()?
+                .review_saved_password(store, &saved, choice.epoch, choice.metadata.reference)
+                .ok()
+        })();
+        let Some(attempt) = attempt else {
+            self.vault_ui.notice = Some("保存连接或凭据已变化，请重新审核；未启动连接。".into());
+            cx.notify();
+            return;
+        };
+        let title = format!("{} · 凭据库", saved.profile.label);
+        let initial = saved.profile.initial_dir.clone();
+        let workspace = cx.weak_entity();
+        let panel = panel.clone();
+        let epoch = choice.epoch;
+        let started = Rc::new(Cell::new(false));
+        let pane = cx.new(|cx| {
+            SshView::new_parked_saved_vault(
+                attempt,
+                choice.metadata,
+                (panel.clone(), epoch, started.clone()),
+                workspace,
+                window,
+                cx,
+            )
+        });
+        self.add(title, TerminalTab::One(pane.clone()), initial, window, cx);
+        let owner = pane.entity_id();
+        self.vault_ui.launch = Some(VaultLaunch {
+            owner,
+            epoch,
+            panel: panel.clone(),
+            started,
+            scope: None,
+        });
+        let scope = self.vault_scope(owner, &panel, epoch);
+        self.vault_ui
+            .launch
+            .as_mut()
+            .expect("just-created vault launch")
+            .scope = scope;
+        pane.update(cx, |pane, cx| pane.bind_vault_scope(scope, cx));
+        self.vault_ui.notice =
+            Some("核对窗格中的主机、指纹及凭据，再明确连接。此选择不保存绑定。".into());
+        cx.notify();
+    }
+    pub(super) fn retire_vault_pane(&mut self, cx: &mut Context<Self>) {
+        self.vault_ui.connect_pick = None;
+        if let Some(owner) = self.vault_ui.launch.as_ref().map(|launch| launch.owner) {
+            self.vault_ui.request_lock();
+            if let Some(pane) = self
+                .panes()
+                .into_iter()
+                .find(|pane| pane.entity_id() == owner)
+            {
+                pane.update(cx, |pane, cx| pane.retire_vault_launch(cx));
+            }
+        }
+    }
+    fn poll_vault_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(launch) = self.vault_ui.launch.as_ref() else {
+            return;
+        };
+        let owner = launch.owner;
+        let started = launch.started.get();
+        let pane = self.panes().into_iter().find(|p| p.entity_id() == owner);
+        let Some(pane) = pane else {
+            self.vault_ui.launch = None;
+            self.vault_ui.request_lock();
+            if started {
+                self.vault_ui.requires_ack = true;
+                self.vault_ui.notice =
+                    Some("凭据库窗格已移除，认证可能已发出；请知悉，勿直接重试。".into());
+            }
+            cx.notify();
+            return;
+        };
+        if pane.read(cx).vault_shell_admitted() {
+            self.vault_ui.launch = None;
+            self.vault_ui.notice =
+                Some("本次凭据登录和远端 shell 已确认。现在锁定凭据库不会断开已认证终端。".into());
+            cx.notify();
+            return;
+        }
+        if !pane.read(cx).vault_launch_pending() {
+            self.vault_ui.launch = None;
+            if started {
+                self.vault_ui.requires_ack = true;
+                self.vault_ui.notice = Some(
+                    "本次凭据连接未进入 shell；认证可能已发出。请查看窗格结果并知悉，勿直接重试。"
+                        .into(),
+                );
+            } else {
+                self.vault_ui.notice = Some("凭据审核已取消，未启动认证。".into());
+            }
+            cx.notify();
+            return;
+        }
+        if !window.is_window_active()
+            || self
+                .vault_scope(owner, &launch.panel, launch.epoch)
+                .is_none()
+            || window.has_active_dialog(cx)
+            || cx.has_active_drag()
+        {
+            self.retire_vault_pane(cx);
+        }
+    }
     pub(super) fn can_open_vault(&self, window: &mut Window, cx: &mut App) -> bool {
         !self.vault_ui.panel_open()
             && self.vault_surface_clear()
@@ -424,6 +664,7 @@ impl Workspace {
     fn vault_surface_clear(&self) -> bool {
         self.closing.is_none()
             && self.close_notice.is_none()
+            && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
             && !self.scheduled_inventory.panel_open()
             && !self.docker_inventory.panel_open()
@@ -487,6 +728,7 @@ impl Workspace {
             return;
         }
         self.clear_vault_draft(window, cx);
+        self.retire_vault_pane(cx);
         self.vault_ui.request_lock();
         if !self.vault_ui.requires_ack {
             self.vault_ui.notice = Some("窗口已失活，已清空输入并请求锁定；等待后台回执。".into());
@@ -498,6 +740,7 @@ impl Workspace {
             return;
         }
         self.clear_vault_draft(window, cx);
+        self.retire_vault_pane(cx);
         self.vault_ui.request_lock();
         if !self.vault_ui.requires_ack {
             self.vault_ui.notice =
@@ -510,6 +753,7 @@ impl Workspace {
             return;
         }
         self.clear_vault_draft(window, cx);
+        self.retire_vault_pane(cx);
         if self.vault_ui.ready_to_close() {
             self.vault_ui.clear_rows();
             self.vault_ui.panel = None;
@@ -539,6 +783,7 @@ impl Workspace {
             return true;
         }
         self.clear_vault_draft(window, cx);
+        self.retire_vault_pane(cx);
         self.vault_ui.request_lock();
         if self.vault_ui.panel.is_none() {
             self.vault_ui.panel = Some(Rc::new(()));
@@ -563,6 +808,7 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn poll_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_vault_pane(window, cx);
         if self.vault_ui.worker.is_none() {
             return;
         }
@@ -614,6 +860,7 @@ impl Workspace {
     ) {
         if !self.vault_current(panel, window, cx)
             || self.vault_ui.busy()
+            || self.vault_ui.launch.is_some()
             || self.vault_ui.requires_ack
             || self.vault_ui.draft.is_some()
         {
@@ -630,6 +877,7 @@ impl Workspace {
             (_, None) => {}
             _ => return,
         }
+        self.vault_ui.connect_pick = None;
         if action == Action::List {
             self.vault_ui.notice = None;
             self.vault_ui.refresh_rows();
@@ -810,7 +1058,10 @@ impl Workspace {
         let panel = self.vault_ui.panel.as_ref()?.clone();
         let snapshot = self.vault_ui.snapshot();
         let busy = self.vault_ui.busy();
-        let can_act = !busy && !self.vault_ui.requires_ack && self.vault_ui.draft.is_none();
+        let can_act = !busy
+            && !self.vault_ui.requires_ack
+            && self.vault_ui.draft.is_none()
+            && self.vault_ui.launch.is_none();
         let status = match snapshot.status {
             Status::Initializing => "初始化原生凭据库…".into(),
             Status::Locked => "已锁定".into(),
@@ -823,8 +1074,8 @@ impl Workspace {
         let close = panel.clone();
         let ack = panel.clone();
         let mut root = div().id("native-vault-panel").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().gap_2().p_2()
-            .child(div().text_sm().child("原生凭据库（仅管理）"))
-            .child(div().text_xs().child("独立本机主密码库；不读取旧版/系统密钥，不显示秘密，不自动用于 SSH。新建/更换主密码至少12字符，请使用强主密码，忘记无法找回。"))
+            .child(div().text_sm().child("原生凭据库"))
+            .child(div().text_xs().child("独立本机主密码库；不读取旧版/系统密钥，不显示秘密，只在明确选择后用于本次直连 SSH。新建/更换主密码至少12字符，请使用强主密码，忘记无法找回。"))
             .child(div().text_sm().child(status))
             .when(busy, |r| r.child(div().text_xs().child("后台操作中，取消/锁定后仍须等待明确回执。")))
             .child(div().flex().flex_wrap().gap_1()
@@ -960,6 +1211,70 @@ impl Workspace {
                         }),
                     ),
                 );
+            if let Some(pick) = &self.vault_ui.connect_pick {
+                let pick_token = pick.token.clone();
+                let cancel_token = pick.token.clone();
+                let selected = pick.metadata.label.escape_debug().to_string();
+                let profiles = self
+                    .profiles
+                    .snapshot_profile_store()
+                    .ok()
+                    .map(|store| store.search_records(""))
+                    .unwrap_or_default();
+                root = root
+                    .child(div().text_xs().child(format!(
+                        "为凭据 {selected} 选择本次直连保存连接（最多100条）"
+                    )))
+                    .child(
+                        Button::new("vault-picker-cancel")
+                            .xsmall()
+                            .label("取消选择")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .vault_ui
+                                    .connect_pick
+                                    .as_ref()
+                                    .is_some_and(|p| Rc::ptr_eq(&p.token, &cancel_token))
+                                {
+                                    this.vault_ui.connect_pick = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .children(
+                        profiles
+                            .into_iter()
+                            .filter(|saved| {
+                                saved.profile.auth == ProfileAuth::Password
+                                    && saved.profile.proxy.is_none()
+                                    && saved.profile.jump_profile_id.is_none()
+                            })
+                            .take(100)
+                            .map(|saved| {
+                                let saved = saved.clone();
+                                let token = panel.clone();
+                                let pick = pick_token.clone();
+                                Button::new(format!("vault-connect-{}", saved.id.as_str()))
+                                    .xsmall()
+                                    .label(format!(
+                                        "{} · {}@{}",
+                                        saved.profile.label.escape_debug(),
+                                        saved.profile.user.escape_debug(),
+                                        saved.profile.address.escape_debug()
+                                    ))
+                                    .disabled(!can_act)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_vault_pane(
+                                            &token,
+                                            &pick,
+                                            saved.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                            }),
+                    );
+            }
             if self.vault_ui.rows_epoch == Some(epoch) {
                 root = root
                     .child(
@@ -972,6 +1287,8 @@ impl Workspace {
                         let remove = row.clone();
                         let replace_token = panel.clone();
                         let remove_token = panel.clone();
+                        let launch_token = panel.clone();
+                        let launch_row = row.clone();
                         div()
                             .flex()
                             .flex_col()
@@ -1013,6 +1330,26 @@ impl Workspace {
                                             }),
                                         ),
                                     )
+                                    .when(row.reference.kind() == SecretKind::SshPassword, |bar| {
+                                        bar.child(
+                                            Button::new(format!(
+                                                "vault-use-{}",
+                                                row.reference.id_hex()
+                                            ))
+                                            .xsmall()
+                                            .label("本次SSH…")
+                                            .disabled(!can_act)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.pick_vault_connection(
+                                                    &launch_token,
+                                                    epoch,
+                                                    launch_row.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                        )
+                                    })
                                     .child(
                                         Button::new(format!(
                                             "vault-remove-{}",
@@ -1130,6 +1467,27 @@ fn action_label(action: Action) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn vault_launch_scope_rejects_panel_epoch_owner_and_layout_replacement() {
+        let panel = Rc::new(());
+        let owner = EntityId::from(12u64);
+        let scope = RestoreScope::fixture(8, 12, 4);
+        let launch = VaultLaunch {
+            owner,
+            epoch: 3,
+            panel: panel.clone(),
+            started: Rc::new(Cell::new(false)),
+            scope: Some(scope),
+        };
+        assert!(launch.matches(owner, &panel, 3));
+        assert!(launch.allows_scope(scope));
+        assert!(!launch.matches(owner, &Rc::new(()), 3));
+        assert!(!launch.matches(owner, &panel, 4));
+        assert!(!launch.matches(EntityId::from(13u64), &panel, 3));
+        assert!(!launch.allows_scope(RestoreScope::fixture(8, 12, 5)));
+        assert!(!launch.allows_scope(RestoreScope::fixture(9, 12, 4)));
+    }
+
     use super::*;
     use session_core::vault::Vault;
 

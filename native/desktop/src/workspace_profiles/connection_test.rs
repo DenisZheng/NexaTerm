@@ -236,7 +236,7 @@ impl Workspace {
             .profiles
             .form
             .as_ref()
-            .filter(|f| Rc::ptr_eq(&f.ticket, form))
+            .filter(|f| Rc::ptr_eq(&f.ticket, form) && f.mobaxterm.is_none())
         else {
             return;
         };
@@ -281,6 +281,7 @@ impl Workspace {
         self.profile_test_context(window) == Some(draft.context)
             && self.profiles.form.as_ref().is_some_and(|form| {
                 Rc::ptr_eq(&form.ticket, &draft.form)
+                    && form.mobaxterm.is_none()
                     && Reviewed::from_form(draft.reviewed.mode(), form, cx) == draft.reviewed
             })
     }

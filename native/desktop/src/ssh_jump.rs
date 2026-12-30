@@ -7,13 +7,13 @@ use session_core::profiles::SavedProfile;
 use ssh_restore::{LayoutStamp, RestoreProof};
 
 #[derive(Default)]
-struct JumpLayout {
-    scope: Option<RestoreScope>,
-    stamp: Rc<LayoutStamp>,
+pub(super) struct JumpLayout {
+    pub(super) scope: Option<RestoreScope>,
+    pub(super) stamp: Rc<LayoutStamp>,
     retired: bool,
 }
 impl JumpLayout {
-    fn bind(&mut self, scope: Option<RestoreScope>) -> bool {
+    pub(super) fn bind(&mut self, scope: Option<RestoreScope>) -> bool {
         if self.retired || self.scope.is_some() || scope.is_none() {
             self.retire();
             return false;
@@ -21,20 +21,24 @@ impl JumpLayout {
         self.scope = scope;
         true
     }
-    fn render(&mut self, current: Option<RestoreScope>) -> Option<RestoreProof> {
+    pub(super) fn render(&mut self, current: Option<RestoreScope>) -> Option<RestoreProof> {
         if self.retired || self.scope.is_none() || self.scope != current {
             self.retire();
             return None;
         }
         self.stamp.next(current)
     }
-    fn viewport(&self, current: Option<RestoreScope>, proof: RestoreProof) -> Option<Viewport> {
+    pub(super) fn viewport(
+        &self,
+        current: Option<RestoreScope>,
+        proof: RestoreProof,
+    ) -> Option<Viewport> {
         if self.retired || self.scope.is_none() || self.scope != current {
             return None;
         }
         self.stamp.viewport(proof)
     }
-    fn retire(&mut self) {
+    pub(super) fn retire(&mut self) {
         self.retired = true;
         self.stamp.next(None);
     }

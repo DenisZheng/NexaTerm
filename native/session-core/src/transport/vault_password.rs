@@ -69,19 +69,52 @@ pub async fn test_saved_vault_password(
 
 async fn run(
     review: ReviewedVaultPassword,
-    mut permit: PasswordPermit,
-    mut hooks: Hooks,
+    permit: PasswordPermit,
+    hooks: Hooks,
 ) -> VaultPasswordOutcome {
     use VaultPasswordOutcome::*;
-    if review.reference() != permit.reference() {
-        return InvalidReference;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    match connect_inner(review, permit, hooks, &cancel).await {
+        Ok((connection, permit)) => {
+            let _ = timeout(
+                CLOSE_LIMIT,
+                connection.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            if permit.finish(|| {}) {
+                Authenticated
+            } else {
+                AuthPossiblySubmitted
+            }
+        }
+        Err(outcome) => outcome,
     }
-    if !permit.current() {
-        return CancelledBeforeAuth;
+}
+
+pub(super) async fn connect_reviewed_vault(
+    attempt: crate::vault_worker::ReviewedPasswordAttempt,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(super::SshClient, PasswordPermit), VaultPasswordOutcome> {
+    let (review, permit) = attempt.into_parts();
+    connect_inner(review, permit, Hooks::default(), cancel).await
+}
+
+async fn connect_inner(
+    review: ReviewedVaultPassword,
+    mut permit: PasswordPermit,
+    mut hooks: Hooks,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(super::SshClient, PasswordPermit), VaultPasswordOutcome> {
+    use VaultPasswordOutcome::*;
+    if review.reference() != permit.reference() {
+        return Err(InvalidReference);
+    }
+    if !permit.current() || cancel.is_cancelled() {
+        return Err(CancelledBeforeAuth);
     }
     let target = match review.guarded_target() {
         Ok((target, _guard)) => target,
-        Err(_) => return ProfileChanged,
+        Err(_) => return Err(ProfileChanged),
     };
     let token = permit.revoked();
     let rejected = Arc::new(Mutex::new(None));
@@ -96,37 +129,36 @@ async fn run(
     });
     let result = tokio::select! {
         biased;
-        _ = token.cancelled() => return CancelledBeforeAuth,
+        _ = cancel.cancelled() => return Err(CancelledBeforeAuth),
+        _ = token.cancelled() => return Err(CancelledBeforeAuth),
         result = timeout(CONNECT_LIMIT, client::connect(config, target.address.as_str(), pin)) => result,
     };
     let mut connection = match result {
         Ok(Ok(connection)) => connection,
         _ => {
-            return rejected
+            return Err(rejected
                 .lock()
                 .ok()
                 .and_then(|p| *p)
-                .map_or(HandshakeFailed, PinMismatch);
+                .map_or(HandshakeFailed, PinMismatch));
         }
     };
     let outcome = async {
         hooks.before_read();
-        if !permit.current() {
+        if !permit.current() || cancel.is_cancelled() {
             return CancelledBeforeAuth;
         }
-        // Hold fresh exact profile CAS for the authentication attempt. No
-        // cooperating writer can substitute endpoint, pin, user, or route.
         let (fresh, _profile_guard) = match review.guarded_target() {
             Ok(pair) => pair,
             Err(_) => return ProfileChanged,
         };
-        // The only read path is reached after the trusted host pin passed.
         let material = tokio::select! {
             biased;
+            _ = cancel.cancelled() => return CancelledBeforeAuth,
             _ = token.cancelled() => return CancelledBeforeAuth,
             result = timeout(AUTH_LIMIT, permit.after_pin()) => match result {
                 Ok(Ok(material)) => material,
-                _ if !permit.current() => return CancelledBeforeAuth,
+                _ if !permit.current() || cancel.is_cancelled() => return CancelledBeforeAuth,
                 _ => return InvalidReference,
             },
         };
@@ -135,8 +167,6 @@ async fn run(
             password,
             _guard: _vault_writer_guard,
         } = material;
-        // Delay conversion into russh's non-zeroizing String until the first
-        // admitted poll. Before that, dropping this future zeroizes password.
         let mut future = Box::pin(async {
             connection
                 .authenticate_password(fresh.user, password.into_protocol_secret())
@@ -146,21 +176,19 @@ async fn run(
         let result = timeout(AUTH_LIMIT, async {
             tokio::select! {
                 biased;
+                _ = cancel.cancelled() => None,
                 _ = token.cancelled() => None,
                 r = poll_fn(|cx| {
+                    if cancel.is_cancelled() { return Poll::Ready(None); }
                     let result = permit.while_current(|| {polled = true; future.as_mut().poll(cx)});
-                    if polled { hooks.after_poll(); }
-                    match result {
-                        Some(poll) => poll.map(Some),
-                        None => Poll::Ready(None),
-                    }
+                    if polled {hooks.after_poll();}
+                    match result {Some(poll) => poll.map(Some), None => Poll::Ready(None)}
                 }) => r,
             }
         })
         .await;
         drop(future);
-        // Even a raced successful reply is not published as a current result.
-        if !permit.current() || !matches!(result, Ok(Some(Ok(_)))) {
+        if !permit.current() || cancel.is_cancelled() || !matches!(result, Ok(Some(Ok(_)))) {
             return if polled {
                 AuthPossiblySubmitted
             } else {
@@ -174,18 +202,21 @@ async fn run(
         }
     }
     .await;
-    // Even lock after first poll only stops subsequent work; a queued request
-    // may already be on the wire. No PTY/SFTP/retry is started in any outcome.
+    if outcome == Authenticated {
+        // The exact already-authenticated client is transferred, never reconnected.
+        return Ok((connection, permit));
+    }
     let _ = timeout(
         CLOSE_LIMIT,
         connection.disconnect(Disconnect::ByApplication, "", ""),
     )
     .await;
-    if matches!(outcome, Authenticated | Rejected) && !permit.current() {
+    let outcome = if outcome == Rejected && !permit.current() {
         AuthPossiblySubmitted
     } else {
         outcome
-    }
+    };
+    Err(outcome)
 }
 
 #[cfg(test)]
@@ -197,7 +228,7 @@ mod tests {
         vault_worker::{Applied, Operation, Outcome, Status, Task, VaultWorker},
     };
     use russh::{
-        MethodKind, MethodSet,
+        Channel, ChannelId, MethodKind, MethodSet, Pty,
         keys::{Algorithm, HashAlg, PrivateKey},
         server::{self, Auth},
     };
@@ -208,6 +239,11 @@ mod tests {
     struct Peer {
         tries: Arc<AtomicUsize>,
         others: Arc<AtomicUsize>,
+        pty: Arc<Mutex<Option<(u32, u32)>>>,
+        shell: Arc<AtomicUsize>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        channel: Option<Channel<server::Msg>>,
     }
     impl server::Handler for Peer {
         type Error = russh::Error;
@@ -223,6 +259,49 @@ mod tests {
             self.others.fetch_add(1, Ordering::SeqCst);
             Ok(Auth::reject())
         }
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<server::Msg>,
+            _: &mut server::Session,
+        ) -> Result<bool, Self::Error> {
+            self.channel = Some(channel);
+            Ok(true)
+        }
+        async fn pty_request(
+            &mut self,
+            id: ChannelId,
+            _: &str,
+            cols: u32,
+            rows: u32,
+            _: u32,
+            _: u32,
+            _: &[(Pty, u32)],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            *self.pty.lock().unwrap() = Some((cols, rows));
+            session.channel_success(id)
+        }
+        async fn shell_request(
+            &mut self,
+            id: ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            self.shell.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            session.channel_success(id)?;
+            session.data(id, b"synthetic shell ready".as_slice())
+        }
+        async fn data(
+            &mut self,
+            _: ChannelId,
+            data: &[u8],
+            _: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            self.bytes.lock().unwrap().extend_from_slice(data);
+            Ok(())
+        }
     }
     struct Fixture {
         _tmp: tempfile::TempDir,
@@ -231,6 +310,9 @@ mod tests {
         reference: SecretRef,
         tries: Arc<AtomicUsize>,
         others: Arc<AtomicUsize>,
+        pty: Arc<Mutex<Option<(u32, u32)>>>,
+        shell: Arc<AtomicUsize>,
+        bytes: Arc<Mutex<Vec<u8>>>,
         server: JoinHandle<()>,
     }
     impl Drop for Fixture {
@@ -252,6 +334,9 @@ mod tests {
     }
     impl Fixture {
         async fn new(wrong_pin: bool) -> Self {
+            Self::with_gate(wrong_pin, None).await
+        }
+        async fn with_gate(wrong_pin: bool, gate: Option<Arc<tokio::sync::Notify>>) -> Self {
             let tmp = tempfile::tempdir().unwrap();
             let worker = Arc::new(VaultWorker::start(tmp.path().to_owned()).unwrap());
             timeout(Duration::from_secs(10), async {
@@ -315,9 +400,17 @@ mod tests {
                 .unwrap();
             let tries = Arc::new(AtomicUsize::new(0));
             let others = Arc::new(AtomicUsize::new(0));
+            let pty = Arc::new(Mutex::new(None));
+            let shell = Arc::new(AtomicUsize::new(0));
+            let bytes = Arc::new(Mutex::new(Vec::new()));
             let peer = Peer {
                 tries: tries.clone(),
                 others: others.clone(),
+                pty: pty.clone(),
+                shell: shell.clone(),
+                bytes: bytes.clone(),
+                gate,
+                channel: None,
             };
             let cfg = Arc::new(server::Config {
                 keys: vec![key],
@@ -338,6 +431,9 @@ mod tests {
                 reference,
                 tries,
                 others,
+                pty,
+                shell,
+                bytes,
                 server,
             }
         }
@@ -519,5 +615,84 @@ mod tests {
         ));
         fixture.closed().await;
         fixture.check(0, 0);
+    }
+    async fn pane_until(
+        pane: &mut crate::PaneSession,
+        expected: impl Fn(&crate::PaneStatus) -> bool,
+    ) {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                pane.poll(Some(terminal_runtime::Viewport::new(83, 27)));
+                if expected(pane.status()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn parked_vault_same_auth_shell_and_bytes_lock_after_ack_preserves_session() {
+        let mut fixture = Fixture::new(false).await;
+        let mut pane = crate::PaneSession::new_parked_saved_vault(fixture.attempt());
+        assert!(!pane.poll(Some(terminal_runtime::Viewport::new(83, 27))));
+        fixture.check(0, 0);
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        pane_until(&mut pane, |state| state == &crate::PaneStatus::Connected).await;
+        fixture.check(1, 1);
+        assert_eq!(*fixture.pty.lock().unwrap(), Some((83, 27)));
+        assert_eq!(fixture.shell.load(Ordering::SeqCst), 1);
+        fixture.worker.request_lock();
+        assert!(pane.input(crate::Input::Bytes(b"fixture-pty-bytes".to_vec())));
+        timeout(Duration::from_secs(3), async {
+            while fixture.bytes.lock().unwrap().as_slice() != b"fixture-pty-bytes" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(pane.disconnect());
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Closed(_))).await;
+        assert!(!pane.reconnect());
+        fixture.closed().await;
+        fixture.check(1, 1);
+    }
+    #[tokio::test]
+    async fn parked_vault_requires_measured_admission_and_current_lock() {
+        let fixture = Fixture::new(false).await;
+        let mut pane = crate::PaneSession::new_parked_saved_vault(fixture.attempt());
+        assert!(!pane.admit_saved_vault(0, None));
+        assert!(!pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        fixture.check(0, 0);
+        let mut pane = crate::PaneSession::new_parked_saved_vault(fixture.attempt());
+        fixture.worker.request_lock();
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Failed(_))).await;
+        fixture.check(0, 0);
+        assert!(!pane.reconnect());
+    }
+    #[tokio::test]
+    async fn lock_before_shell_ack_never_publishes_connected() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut fixture = Fixture::with_gate(false, Some(gate.clone())).await;
+        let mut pane = crate::PaneSession::new_parked_saved_vault(fixture.attempt());
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        timeout(Duration::from_secs(5), async {
+            while fixture.shell.load(Ordering::SeqCst) == 0 {
+                pane.poll(Some(terminal_runtime::Viewport::new(83, 27)));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pane.status(), &crate::PaneStatus::Connecting);
+        fixture.worker.request_lock();
+        gate.notify_one();
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Failed(_))).await;
+        assert!(!pane.vault_shell_admitted());
+        assert!(!pane.reconnect());
+        fixture.closed().await;
+        fixture.check(1, 1);
     }
 }

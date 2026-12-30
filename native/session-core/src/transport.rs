@@ -338,21 +338,69 @@ async fn connect_authenticated_with_remote(
     Ok(connection)
 }
 
+pub(super) enum ConnectionRoute {
+    Regular(Box<(Target, AttemptInputs, Option<Target>)>),
+    Vault(Box<crate::vault_worker::ReviewedPasswordAttempt>),
+}
+fn vault_start_error(error: VaultPasswordOutcome) -> StartError {
+    use VaultPasswordOutcome::*;
+    StartError::Failed(match error {
+        Authenticated => "凭据库认证流程状态异常。".into(),
+        Rejected => "服务端拒绝本次凭据库密码；不会改用其他认证。".into(),
+        ProfileChanged => "保存连接已变化，请重新审核。".into(),
+        InvalidReference => "凭据引用无效或已换代，请重新选择。".into(),
+        PinMismatch(pin) => format!("主机指纹不匹配，已拒绝登录。服务器返回：{pin}"),
+        HandshakeFailed => "SSH 握手失败。".into(),
+        CancelledBeforeAuth => "凭据库审核已取消，未启动密码认证。".into(),
+        AuthPossiblySubmitted => "凭据库认证可能已发出，连接已停止；未重试。".into(),
+    })
+}
 async fn connect(
-    target: Target,
-    credentials: AttemptInputs,
-    parent: Option<Target>,
+    route: ConnectionRoute,
     sizes: &mut watch::Receiver<Viewport>,
     cwd_observer: &mut Observer,
     cancel: &tokio_util::sync::CancellationToken,
-) -> std::result::Result<(jump::SessionOwner, SshChannel, Terminal), StartError> {
-    let connection = if let Some(parent) = parent {
-        jump::connect(parent, target, credentials, cancel).await?
-    } else {
-        jump::SessionOwner::direct(connect_authenticated(target, credentials, cancel).await?)
+) -> std::result::Result<
+    (
+        jump::SessionOwner,
+        SshChannel,
+        Terminal,
+        Option<crate::vault_worker::PasswordPermit>,
+    ),
+    StartError,
+> {
+    let (connection, permit) = match route {
+        ConnectionRoute::Regular(attempt) => {
+            let (target, credentials, parent) = *attempt;
+            let connection = if let Some(parent) = parent {
+                jump::connect(parent, target, credentials, cancel).await?
+            } else {
+                jump::SessionOwner::direct(
+                    connect_authenticated(target, credentials, cancel).await?,
+                )
+            };
+            (connection, None)
+        }
+        ConnectionRoute::Vault(attempt) => {
+            let (client, permit) = vault_password::connect_reviewed_vault(*attempt, cancel)
+                .await
+                .map_err(vault_start_error)?;
+            (jump::SessionOwner::direct(client), Some(permit))
+        }
     };
-    match open_terminal(&connection, sizes, cwd_observer).await {
-        Ok((channel, terminal)) => Ok((connection, channel, terminal)),
+    let opened = if let Some(permit) = &permit {
+        let revoked = permit.revoked();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
+            _ = revoked.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
+            result = open_terminal(&connection, sizes, cwd_observer) => result,
+        }
+    } else {
+        open_terminal(&connection, sizes, cwd_observer).await
+    };
+    match opened {
+        Ok((channel, terminal)) => Ok((connection, channel, terminal, permit)),
         Err(error) => {
             connection.close().await;
             Err(error)
@@ -418,7 +466,7 @@ pub(super) struct Inputs {
 }
 
 pub(super) async fn run(
-    attempt: (Target, AttemptInputs, Option<Target>),
+    attempt: ConnectionRoute,
     inputs: Inputs,
     mut sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -426,18 +474,22 @@ pub(super) async fn run(
     notices: &watch::Sender<Option<PasteError>>,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
-    let (target, credentials, parent) = attempt;
+    let vault = matches!(&attempt, ConnectionRoute::Vault(_));
     let mut cwd_observer = Observer::default();
     let cancel = tokio_util::sync::CancellationToken::new();
-    let started = tokio::select! {
-        biased;
-        _ = &mut cancelled => {
-            cancel.cancel();
-            return Status::Closed(None);
-        },
-        result = timeout(START_LIMIT, connect(target, credentials, parent, &mut sizes, &mut cwd_observer, &cancel)) => result,
+    let started = {
+        let future = connect(attempt, &mut sizes, &mut cwd_observer, &cancel);
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                cancel.cancel();
+                if vault {timeout(CLOSE_LIMIT + CLOSE_LIMIT, &mut future).await} else {return Status::Closed(None);}
+            },
+            result = timeout(START_LIMIT, &mut future) => result,
+        }
     };
-    let (connection, mut channel, mut terminal) = match started {
+    let (connection, mut channel, mut terminal, permit) = match started {
         Ok(Ok(open)) => open,
         Ok(Err(StartError::PassphraseRequired)) => return Status::PassphraseRequired,
         Ok(Err(StartError::PassphraseRejected)) => return Status::PassphraseRejected,
@@ -446,9 +498,16 @@ pub(super) async fn run(
         Ok(Err(StartError::ProxyCredentialRequired)) => return Status::ProxyCredentialRequired,
         Ok(Err(StartError::ProxyCredentialRejected)) => return Status::ProxyCredentialRejected,
         Ok(Err(StartError::Failed(error))) => return Status::Failed(error),
+        Err(_) if vault => {
+            return Status::Failed("凭据库连接超时，认证可能已发出；不会重试。".into());
+        }
         Err(_) => return Status::Failed("连接、认证或 PTY 请求超时。".into()),
     };
 
+    if cancel.is_cancelled() {
+        connection.close().await;
+        return Status::Failed("凭据库认证可能已发出，shell 尚未入场；连接停止。".into());
+    }
     // Files 只借用已认证的句柄；列表与传输各用独立 SSH 子通道，
     // SFTP 等待服务器确认时 PTY 仍可处理键鼠、回显和 VT 回复。
     let Inputs {
@@ -467,6 +526,7 @@ pub(super) async fn run(
         cwd_observer,
         shell_ready,
         batch,
+        vault_permit: permit,
     };
     let stop = requests.stop.clone();
     let exec_stop = exec.stop.clone();
@@ -474,8 +534,9 @@ pub(super) async fn run(
     tokio::pin!(exec);
     let files = requests.run(&connection);
     tokio::pin!(files);
+    let admitted_shell = interactive.shell_ready.clone();
     let (outcome, files_done) = tokio::select! {
-        _ = &mut cancelled => (Ok(None), false),
+        _ = &mut cancelled => (if vault && admitted_shell.get().is_none() {Err("凭据库认证已发出，shell 尚未确认；连接停止。".into())} else {Ok(None)}, false),
         result = pump(&mut channel, &mut terminal, &mut interactive, &mut sizes, &frames, status, notices) => (result, false),
         () = &mut files => (Ok(None), true),
         () = &mut exec => (Ok(None), false),
@@ -516,6 +577,7 @@ struct Interactive {
     cwd_observer: Observer,
     shell_ready: Arc<OnceLock<Instant>>,
     batch: Option<crate::batch_launch::BatchLaunch>,
+    vault_permit: Option<crate::vault_worker::PasswordPermit>,
 }
 
 async fn pump(
@@ -530,12 +592,18 @@ async fn pump(
     let mut frames_tick = interval(Duration::from_millis(16));
     frames_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut shell_ack = Box::pin(tokio::time::sleep(START_LIMIT));
+    let vault_revoked = interactive
+        .vault_permit
+        .as_ref()
+        .map(|permit| permit.revoked())
+        .unwrap_or_default();
     let mut ready = false;
     let mut initial_cwd_deadline = None;
     let mut dirty = true;
     let mut code = None;
     loop {
         tokio::select! {
+            _ = vault_revoked.cancelled(), if interactive.vault_permit.is_some() => return Err("凭据库认证已发出，但 shell 确认前已锁定；连接停止。".into()),
             _ = &mut shell_ack, if !ready => return Err("远端 shell 请求超时。".into()),
             incoming = channel.wait() => match incoming {
                 Some(ChannelMsg::Success) if !ready => {
@@ -544,6 +612,9 @@ async fn pump(
                     // won the ledger first, don't publish a successful connection.
                     if interactive.batch.as_ref().is_some_and(|batch| !batch.claim_ack(now)) {
                         return Ok(None);
+                    }
+                    if let Some(permit) = interactive.vault_permit.take() && !permit.finish(|| {let _ = interactive.shell_ready.set(now);}) {
+                        return Err("凭据库认证已发出，但 shell 入场前已锁定；连接停止。".into());
                     }
                     ready = true;
                     initial_cwd_deadline = Some(now + INITIAL_CWD_LIMIT);
