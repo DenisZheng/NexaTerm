@@ -81,6 +81,7 @@ pub struct Frame {
     pub display_offset: usize,
     pub remote_mouse: bool,
     copy_rows: Vec<CopyRow>,
+    alternate_screen: bool,
 }
 
 #[derive(Clone, Default)]
@@ -278,19 +279,20 @@ fn frame(terminal: &Term<TerminalEvents>, display: display::DisplayConfig) -> Fr
             if cell.flags.contains(Flags::HIDDEN) {
                 run.text.extend(std::iter::repeat_n(' ', width));
                 for _ in 0..width {
-                    copy.push(' ', &[], 1, false);
+                    copy.push(' ', &[], 1, false, false);
                 }
             } else {
                 let extra = cell.zerowidth().unwrap_or_default();
                 run.text.push(cell.c);
                 run.text.extend(extra);
+                let semantic_eligible = !cell.flags.contains(Flags::INVERSE)
+                    && cell.fg == Color::Named(NamedColor::Foreground);
                 copy.push(
                     cell.c,
                     extra,
                     width,
-                    !cell.flags.contains(Flags::INVERSE)
-                        && cell.fg == Color::Named(NamedColor::Foreground)
-                        && cell.bg == Color::Named(NamedColor::Background),
+                    semantic_eligible && cell.bg == Color::Named(NamedColor::Background),
+                    semantic_eligible,
                 );
             }
             run.columns += width;
@@ -312,6 +314,7 @@ fn frame(terminal: &Term<TerminalEvents>, display: display::DisplayConfig) -> Fr
     Frame {
         rows,
         copy_rows,
+        alternate_screen: terminal.mode().contains(TermMode::ALT_SCREEN),
         cursor_shape: cursor.shape,
         cursor_color,
         default_foreground: named(NamedColor::Foreground),

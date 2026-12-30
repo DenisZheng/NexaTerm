@@ -487,3 +487,64 @@ async fn output_log_actual_shell_receive_only_and_exact_generation() {
     assert!(pane.disconnect());
     fixture.done().await;
 }
+
+#[tokio::test]
+async fn reviewed_fixed_special_keys_actual_bytes_and_distinct_panes() {
+    use session_core::reviewed_input::SpecialKey;
+    let mut a = Fixture::start(2 * 1024 * 1024, None, 1).await;
+    let mut b = Fixture::start(2 * 1024 * 1024, None, 1).await;
+    let mut pane_a = PaneSession::new(a.target.clone());
+    let mut pane_b = PaneSession::new(b.target.clone());
+    wait_pane(&mut pane_a, |s| s == &PaneStatus::Connected).await;
+    wait_pane(&mut pane_b, |s| s == &PaneStatus::Connected).await;
+    let generation = pane_a.generation();
+    assert!(matches!(
+        pane_a.reviewed_ssh_special_key(generation + 1, SpecialKey::Interrupt),
+        Err(Admission::Stale)
+    ));
+    for (key, byte) in [
+        (SpecialKey::Interrupt, 3),
+        (SpecialKey::Suspend, 26),
+        (SpecialKey::Eof, 4),
+    ] {
+        let mut task = pane_a.reviewed_ssh_special_key(generation, key).unwrap();
+        assert!(matches!(
+            pane_a.reviewed_ssh_special_key(generation, key),
+            Err(Admission::Busy)
+        ));
+        assert_eq!(a.bytes().await, vec![byte]);
+        assert_eq!(
+            receipt(&mut task).await.outcome,
+            WriteOutcome::ChannelAccepted
+        );
+        assert!(task.poll().is_none());
+    }
+    // No trailing CR, duplicate, stale-generation or sibling channel byte.
+    assert!(
+        timeout(Duration::from_millis(150), a.seen.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(150), b.seen.recv())
+            .await
+            .is_err()
+    );
+    let mut task = pane_b
+        .reviewed_ssh_special_key(pane_b.generation(), SpecialKey::Eof)
+        .unwrap();
+    assert_eq!(b.bytes().await, vec![4]);
+    assert_eq!(
+        receipt(&mut task).await.outcome,
+        WriteOutcome::ChannelAccepted
+    );
+    assert!(
+        timeout(Duration::from_millis(100), a.seen.recv())
+            .await
+            .is_err()
+    );
+    pane_a.disconnect();
+    pane_b.disconnect();
+    a.done().await;
+    b.done().await;
+}

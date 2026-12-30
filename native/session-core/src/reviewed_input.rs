@@ -11,6 +11,34 @@ const PENDING: u8 = 0;
 const CANCELLED: u8 = 1;
 const ADMITTED: u8 = 2;
 
+/// Exactly the three explicit Tauri-compatible control bytes. No arbitrary raw input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecialKey {
+    Interrupt,
+    Suspend,
+    Eof,
+}
+impl SpecialKey {
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Interrupt => 0x03,
+            Self::Suspend => 0x1a,
+            Self::Eof => 0x04,
+        }
+    }
+}
+enum Payload {
+    Command(CommandText),
+    Special(SpecialKey),
+}
+impl Payload {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Command(command) => command.into_bytes(),
+            Self::Special(key) => vec![key.byte()],
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admission {
     Stale,
@@ -136,6 +164,16 @@ pub(crate) fn pair() -> (Client, Worker) {
 }
 impl Client {
     pub(crate) fn request(&self, generation: u64, command: CommandText) -> Result<Task, Admission> {
+        self.request_payload(generation, Payload::Command(command))
+    }
+    pub(crate) fn request_special(
+        &self,
+        generation: u64,
+        key: SpecialKey,
+    ) -> Result<Task, Admission> {
+        self.request_payload(generation, Payload::Special(key))
+    }
+    fn request_payload(&self, generation: u64, payload: Payload) -> Result<Task, Admission> {
         let mut state = self.state.lock().map_err(|_| Admission::Closed)?;
         if state.closed || self.send.is_closed() {
             return Err(Admission::Closed);
@@ -154,7 +192,7 @@ impl Client {
         let (reply, receive) = oneshot::channel();
         let job = Job {
             attempt: attempt.clone(),
-            command: Some(command),
+            payload: Some(payload),
             reply: Some(reply),
         };
         self.send.try_send(job).map_err(|error| match error {
@@ -194,7 +232,7 @@ impl Worker {
 }
 pub(crate) struct Job {
     attempt: Arc<Attempt>,
-    command: Option<CommandText>,
+    payload: Option<Payload>,
     reply: Option<oneshot::Sender<Receipt>>,
 }
 impl Job {
@@ -203,7 +241,7 @@ impl Job {
         if !self.attempt.claim() {
             return None;
         }
-        Some(self.command.take().expect("claim once").into_bytes())
+        Some(self.payload.take().expect("claim once").into_bytes())
     }
     /// Only call after existing bounded SSH channel.data_bytes returns Ok.
     pub(crate) fn channel_accepted(mut self) {
@@ -231,6 +269,27 @@ mod tests {
     use super::*;
     fn command() -> CommandText {
         CommandText::new("echo 雪", true).unwrap()
+    }
+    #[tokio::test]
+    async fn special_key_preclaim_cancel_is_zero_bytes_and_shared_lane_is_exclusive() {
+        let (client, mut worker) = pair();
+        let mut task = client.request_special(9, SpecialKey::Suspend).unwrap();
+        assert!(matches!(client.request(9, command()), Err(Admission::Busy)));
+        assert!(task.cancel());
+        let mut job = worker.recv().await.unwrap();
+        assert!(job.claim().is_none());
+        drop(job);
+        assert_eq!(task.poll().unwrap().outcome, WriteOutcome::NotAdmitted);
+        let mut admitted = client.request_special(9, SpecialKey::Eof).unwrap();
+        let mut job = worker.recv().await.unwrap();
+        assert_eq!(job.claim(), Some(vec![4]));
+        assert!(!admitted.cancel());
+        drop(job);
+        assert_eq!(
+            admitted.poll().unwrap().outcome,
+            WriteOutcome::PotentiallyWritten
+        );
+        assert!(admitted.poll().is_none());
     }
     #[tokio::test]
     async fn cancellation_before_claim_zero_bytes_and_slot_retained_until_receipt() {

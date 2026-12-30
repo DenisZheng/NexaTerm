@@ -12,6 +12,7 @@ pub(super) struct CopyRow {
     pub(super) text: String,
     pub(super) starts: Vec<u32>,
     pub(super) keyword_eligible: Vec<bool>,
+    pub(super) semantic_eligible: Vec<bool>,
     wrapped: bool,
     edge_spacer: bool,
 }
@@ -22,6 +23,7 @@ impl CopyRow {
             text: String::with_capacity(columns),
             starts: Vec::with_capacity(columns),
             keyword_eligible: Vec::with_capacity(columns),
+            semantic_eligible: Vec::with_capacity(columns),
             wrapped,
             edge_spacer,
         }
@@ -33,9 +35,12 @@ impl CopyRow {
         combining: &[char],
         width: usize,
         keyword_eligible: bool,
+        semantic_eligible: bool,
     ) {
         self.keyword_eligible
             .extend(std::iter::repeat_n(keyword_eligible, width));
+        self.semantic_eligible
+            .extend(std::iter::repeat_n(semantic_eligible, width));
         self.starts
             .extend(std::iter::repeat_n(self.text.len() as u32, width));
         self.text.push(ch);

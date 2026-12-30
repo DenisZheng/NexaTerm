@@ -34,12 +34,33 @@ pub(super) fn receipt_text(status: Status) -> String {
 }
 
 impl SshView {
-    pub(crate) fn bind_output_log_workspace(
+    pub(crate) fn bind_pane_modal_workspace(
         &mut self,
         workspace: WeakEntity<crate::workspace::Workspace>,
         window: WindowId,
     ) {
-        self.output_log_workspace = Some((workspace, window));
+        self.pane_modal_workspace = Some((workspace, window));
+    }
+
+    pub(super) fn retire_files_before_pane_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((workspace, bound_window)) = self.pane_modal_workspace.clone() else {
+            return false;
+        };
+        if bound_window != window.window_handle().window_id() {
+            return false;
+        }
+        // The pane listener owns this SshView entity; Workspace only checks
+        // its exact tab membership and retires Files review authority.
+        let owner = cx.entity_id();
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.retire_files_for_pane_modal(owner, cx)
+            })
+            .unwrap_or(false)
     }
 
     pub(crate) fn log_status(&self) -> Option<Status> {
@@ -93,24 +114,12 @@ impl SshView {
         {
             return;
         }
-        let Some((workspace, bound_window)) = self.output_log_workspace.clone() else {
-            return;
-        };
-        let owner = cx.entity();
-        let owner_id = owner.entity_id();
-        // A pane button can open this modal while the Files sidebar is
-        // visible. Retire the exact Workspace Files authority synchronously
-        // before presenting it; no stale owner/window can open it elsewhere.
-        if bound_window != window.window_handle().window_id()
-            || !workspace
-                .update(cx, |workspace, cx| {
-                    workspace.retire_files_for_output_log(owner_id, cx)
-                })
-                .unwrap_or(false)
-        {
+        // A pane button may open the modal while Files is visible.
+        if !self.retire_files_before_pane_modal(window, cx) {
             return;
         }
         self.abandon_ime();
+        let owner = cx.entity();
         let weak = owner.downgrade();
         let receipt = self.log_status().map(|s| s.ticket);
         let reviewed_owner = self.session.output_log_owner();

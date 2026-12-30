@@ -113,14 +113,19 @@ fn terminal_surface() -> Div {
         .p(px(PADDING))
 }
 fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
-    render_keyword_rows(frame, None)
+    render_keyword_rows(frame, None, false)
 }
 fn render_keyword_rows<'a>(
     frame: &'a Frame,
     keywords: Option<&'a terminal_runtime::keyword::Matcher>,
+    semantic: bool,
 ) -> impl Iterator<Item = Div> + 'a {
     frame.rows.iter().enumerate().map(move |(row, runs)| {
-        let styled = keywords.and_then(|m| frame.keyword_row(row, m));
+        let styled = if semantic {
+            frame.semantic_row(row, keywords)
+        } else {
+            keywords.and_then(|m| frame.keyword_row(row, m))
+        };
         let runs = styled.as_deref().unwrap_or(runs);
         div()
             .flex()

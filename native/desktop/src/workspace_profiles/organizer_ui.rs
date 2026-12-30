@@ -622,6 +622,8 @@ impl Workspace {
         let edit = selected.clone();
         let duplicate = selected.clone();
         let delete = selected.clone();
+        #[cfg(target_os = "linux")]
+        let x11 = selected.clone();
         let assign = selected.clone();
         let favorite = selected.clone();
         let org = self
@@ -661,6 +663,24 @@ impl Workspace {
                                 this.open_profile(&selected, window, cx)
                             })),
                     )
+                    .children({
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.can_open_x11_setup(profile).then(|| {
+                                Button::new(organizer_id("profile-x11", projection, id))
+                                    .label("X11…")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.open_x11_setup(&x11, w, cx)
+                                    }))
+                            })
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            None::<Button>
+                        }
+                    })
                     .child(
                         Button::new(organizer_id("profile-edit", projection, id))
                             .label("编辑")

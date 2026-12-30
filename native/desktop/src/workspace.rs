@@ -43,6 +43,7 @@ mod terminal_display_ui;
 mod vault_ui;
 #[cfg(windows)]
 mod windows_subsystem;
+mod x11_ui;
 
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
@@ -61,6 +62,8 @@ pub(crate) struct Workspace {
     ai_ui: ai_ui::AiUi,
     display_settings: terminal_display_ui::DisplayUi,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
+    #[cfg(target_os = "linux")]
+    x11_setup: Option<x11_ui::X11Setup>,
     external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
     restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
@@ -121,6 +124,7 @@ enum CloseBlock {
     TreeReceipt,
     TransferReceipt,
     OutputLog,
+    SpecialKey,
     ForwardActive,
     ForwardUnknown,
 }
@@ -517,6 +521,8 @@ impl Workspace {
             ai_ui: Default::default(),
             display_settings: Default::default(),
             telnet_setup: None,
+            #[cfg(target_os = "linux")]
+            x11_setup: None,
             external_desktop: None,
             restore_lane: Default::default(),
             quick_search: None,
@@ -573,6 +579,8 @@ impl Workspace {
                 this.invalidate_ai_review(window, cx);
                 this.cancel_pending_jump_reviews(cx);
                 this.cancel_pending_telnet_reviews(cx);
+                this.cancel_pending_x11_reviews(cx);
+                this.retire_x11_on_deactivate(cx);
                 this.telnet_setup = None;
                 this.retire_external_setup(cx);
                 this.invalidate_multi_exec(cx);
@@ -616,11 +624,15 @@ impl Workspace {
                         this.poll_macro(window, cx);
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
+                        this.poll_x11_setup(window, cx);
                         this.poll_external_desktop(window, cx);
                         // A closing pane's log writer may finish without a new terminal frame.
                         // Refresh the close-barrier receipt while it exists.
                         if this.close_notice.is_some_and(|target| {
-                            this.close_state(target, cx).0 == Some(CloseBlock::OutputLog)
+                            matches!(
+                                this.close_state(target, cx).0,
+                                Some(CloseBlock::OutputLog | CloseBlock::SpecialKey)
+                            )
                         }) {
                             cx.notify();
                         }
@@ -641,6 +653,8 @@ impl Workspace {
                     }
                     this.retire_mobaxterm_import(cx);
                     this.cancel_pending_telnet_reviews(cx);
+                    this.cancel_pending_x11_reviews(cx);
+                    this.retire_x11_setup(cx);
                     this.telnet_setup = None;
                     if !this.guard_macro_close(window, cx) {
                         return false;
@@ -825,6 +839,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.cancel_pending_telnet_reviews(cx);
+        self.cancel_pending_x11_reviews(cx);
+        self.retire_x11_setup(cx);
         self.telnet_setup = None;
         self.retire_external_setup(cx);
         let panes = match &view {
@@ -881,7 +897,7 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         let window_id = window.window_handle().window_id();
         pane.update(cx, |pane, _| {
-            pane.bind_output_log_workspace(workspace, window_id);
+            pane.bind_pane_modal_workspace(workspace, window_id);
         });
         if pane.read(cx).is_ssh() {
             let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
@@ -918,7 +934,7 @@ impl Workspace {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active_tab)
     }
 
-    pub(crate) fn retire_files_for_output_log(
+    pub(crate) fn retire_files_for_pane_modal(
         &mut self,
         owner: EntityId,
         cx: &mut Context<Self>,
@@ -972,9 +988,14 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
+            for pane in self.panes() {
+                pane.update(cx, |p, _| p.invalidate_special_review());
+            }
             self.suspend_macro(window, cx);
             self.cancel_pending_jump_reviews(cx);
             self.cancel_pending_telnet_reviews(cx);
+            self.cancel_pending_x11_reviews(cx);
+            self.retire_x11_setup(cx);
             self.telnet_setup = None;
             self.retire_external_setup(cx);
             self.retire_vault_pane(cx);
@@ -1403,6 +1424,14 @@ impl Workspace {
         {
             blocked = Some(CloseBlock::OutputLog);
         }
+        if blocked.is_none()
+            && !matches!(target, Close::Editor(_))
+            && self.panes().iter().any(|p| {
+                owners.contains(&p.entity_id()) && p.read(cx).special_key_status().is_some()
+            })
+        {
+            blocked = Some(CloseBlock::SpecialKey);
+        }
         if blocked.is_none() && target == Close::Window {
             if self.forwarding.has_active() {
                 blocked = Some(CloseBlock::ForwardActive);
@@ -1417,8 +1446,13 @@ impl Workspace {
         if self.closing.is_some() {
             return false;
         }
+        for pane in self.panes() {
+            pane.update(cx, |p, _| p.invalidate_special_review());
+        }
         // Any close epoch change invalidates parked plaintext reviews.
         self.cancel_pending_telnet_reviews(cx);
+        self.cancel_pending_x11_reviews(cx);
+        self.retire_x11_setup(cx);
         self.telnet_setup = None;
         self.retire_external_setup(cx);
         self.grow = None;
@@ -1834,6 +1868,8 @@ impl Render for Workspace {
                                     cx.notify();
                                 }
                                 if this.show_files {
+                                    this.cancel_pending_x11_reviews(cx);
+                                    this.retire_x11_setup(cx);
                                     this.show_files = false;
                                     this.advance_files_context();
                                     cx.notify();
@@ -1876,6 +1912,8 @@ impl Render for Workspace {
                                         this.wsl = None;
                                     }
                                     this.serial = None;
+                                    this.cancel_pending_x11_reviews(cx);
+                                    this.retire_x11_setup(cx);
                                     this.show_files = true;
                                     this.advance_files_context();
                                     cx.notify();
@@ -2120,6 +2158,8 @@ impl Render for Workspace {
                 panel
             } else if let Some(panel) = self.render_external_desktop(cx) {
                 panel
+            } else if let Some(panel) = self.render_x11_setup(cx) {
+                panel
             } else if let Some(panel) = self.render_telnet_setup(cx) {
                 panel
             } else if let Some(panel) = self.render_vault_panel(cx) {
@@ -2333,6 +2373,7 @@ impl Render for Workspace {
                         "远端反向监听撤销未确认；核对服务器状态或明确知悉后才能关闭。"
                     }
                     CloseBlock::OutputLog => "请停止相关窗格的会话日志并确认写入回执后再关闭。",
+                    CloseBlock::SpecialKey => "请等待原窗格的特殊键回执并明确确认后再关闭。",
                     CloseBlock::RemotePending => "正在等待远端文件操作，请等待结果后再关闭。",
                     CloseBlock::RemoteUnknown => {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
@@ -2407,6 +2448,54 @@ impl Render for Workspace {
                                                     }
                                                 })),
                                         )
+                                })),
+                        )
+                    })
+                    .when(reason == CloseBlock::SpecialKey, |row| {
+                        let owners = self.close_owners(target);
+                        let receipts = self
+                            .panes()
+                            .into_iter()
+                            .filter_map(|pane| {
+                                if !owners.contains(&pane.entity_id()) {
+                                    return None;
+                                }
+                                let status = pane.read(cx).special_key_status()?;
+                                let text = pane.read(cx).special_key_description(status);
+                                Some((pane, status, text))
+                            })
+                            .collect::<Vec<_>>();
+                        row.child(
+                            div()
+                                .id("close-special-key-receipts")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .max_w(px(500.))
+                                .max_h(px(150.))
+                                .overflow_y_scroll()
+                                .children(receipts.into_iter().map(|(pane, status, text)| {
+                                    let id = pane.entity_id();
+                                    div().flex().flex_col().text_xs().child(text).child(
+                                        Button::new(("close-special-key-action", id))
+                                            .small()
+                                            .label(if status.outcome.is_none() {
+                                                "尝试取消未领取写入"
+                                            } else {
+                                                "已知悉准确回执"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.close_epoch == close_epoch
+                                                    && this.close_notice == Some(target)
+                                                    && this.close_owners(target).contains(&id)
+                                                {
+                                                    pane.update(cx, |p, cx| {
+                                                        p.special_key_action(status, cx)
+                                                    });
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
                                 })),
                         )
                     })

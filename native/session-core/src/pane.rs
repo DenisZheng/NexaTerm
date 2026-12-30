@@ -1237,6 +1237,21 @@ impl PaneSession {
             .request(expected_generation, command)
     }
 
+    /// One exact reviewed control byte, no command text or arbitrary raw input.
+    /// Uses the same ordinary direct SSH-only, generation-bound receipt lane.
+    pub fn reviewed_ssh_special_key(
+        &self,
+        expected_generation: u64,
+        key: crate::reviewed_input::SpecialKey,
+    ) -> Result<crate::reviewed_input::Task, crate::reviewed_input::Admission> {
+        let connection = self.reviewed_input_connection(expected_generation)?;
+        connection
+            .reviewed_input
+            .as_ref()
+            .ok_or(crate::reviewed_input::Admission::Unsupported)?
+            .request_special(expected_generation, key)
+    }
+
     /// Eligibility check for the explicit macro UI; does not queue any input.
     pub fn reviewed_input_ready(&self, generation: u64) -> bool {
         self.reviewed_input_connection(generation)

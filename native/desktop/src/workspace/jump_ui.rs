@@ -28,7 +28,10 @@ impl Workspace {
 
     pub(super) fn cancel_pending_jump_reviews(&self, cx: &mut Context<Self>) {
         for pane in self.panes() {
-            pane.update(cx, |pane, cx| pane.cancel_pending_jump(cx));
+            pane.update(cx, |pane, cx| {
+                pane.cancel_pending_jump(cx);
+                pane.cancel_pending_x11(cx);
+            });
         }
     }
 

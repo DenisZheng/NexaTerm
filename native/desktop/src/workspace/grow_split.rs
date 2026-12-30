@@ -48,7 +48,10 @@ impl Workspace {
         let TerminalTab::One(pane) = &tab.view else {
             return None;
         };
-        if pane.read(cx).is_saved_jump() || pane.read(cx).is_saved_vault() {
+        if pane.read(cx).is_saved_jump()
+            || pane.read(cx).is_saved_vault()
+            || pane.read(cx).is_saved_x11()
+        {
             return None;
         }
         Some(Origin {

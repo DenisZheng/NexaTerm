@@ -32,6 +32,12 @@ use ssh_vault::VaultLink;
 #[path = "ssh_telnet.rs"]
 mod ssh_telnet;
 use ssh_telnet::TelnetLink;
+#[path = "ssh_x11.rs"]
+mod ssh_x11;
+#[cfg(target_os = "linux")]
+use ssh_x11::X11Link;
+#[cfg(target_os = "linux")]
+pub(crate) use ssh_x11::{X11_TRUST_WARNING, x11_metadata_view};
 
 #[path = "ssh_passphrase.rs"]
 mod ssh_passphrase;
@@ -42,6 +48,8 @@ mod ssh_keyword;
 mod ssh_output_log;
 #[path = "ssh_pointer.rs"]
 mod ssh_pointer;
+#[path = "ssh_special_key.rs"]
+mod ssh_special_key;
 
 use crate::ime_state::{ImeState, ImeTicket};
 use crate::ssh_selection::Selection;
@@ -150,6 +158,8 @@ pub struct SshView {
     jump: Option<Box<JumpLink>>,
     vault: Option<Box<VaultLink>>,
     telnet: Option<Box<TelnetLink>>,
+    #[cfg(target_os = "linux")]
+    x11: Option<Box<X11Link>>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     selection: Option<Selection>,
     remote_drag: bool,
@@ -159,11 +169,13 @@ pub struct SshView {
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
     history_loading: bool,
-    output_log_workspace: Option<(WeakEntity<crate::workspace::Workspace>, WindowId)>,
+    pane_modal_workspace: Option<(WeakEntity<crate::workspace::Workspace>, WindowId)>,
     output_log_path: Option<(session_core::session_log::Ticket, PathBuf)>,
     last_output_log: Option<session_core::session_log::Status>,
     keywords: Option<(u64, terminal_runtime::keyword::Matcher)>,
     auth_prompt: Option<ssh_passphrase::AuthPrompt>,
+    special_review: Option<Rc<Cell<bool>>>,
+    special_attempt: Option<ssh_special_key::KeyAttempt>,
     focus: FocusHandle,
 }
 
@@ -251,6 +263,28 @@ impl SshView {
         view.vault = Some(Box::new(VaultLink::new(
             workspace, context, saved, metadata, window,
         )));
+        view
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new_parked_saved_x11(
+        attempt: session_core::profiles::x11_review::SavedX11Attempt,
+        workspace: WeakEntity<crate::workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let profile = attempt.profile().clone();
+        let metadata = attempt.metadata().clone();
+        let mut view = Self::build(
+            PaneSession::new_parked_saved_x11(attempt),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        );
+        // No saved_origin: snapshot/restore cannot downgrade this one-shot route.
+        view.x11 = Some(Box::new(X11Link::new(workspace, window, profile, metadata)));
         view
     }
 
@@ -347,6 +381,8 @@ impl SshView {
             jump: None,
             vault: None,
             telnet: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             grid_bounds: Rc::new(Cell::new(None)),
             selection: None,
             remote_drag: false,
@@ -356,11 +392,13 @@ impl SshView {
             notice: None,
             polling: None,
             history_loading: false,
-            output_log_workspace: None,
+            pane_modal_workspace: None,
             output_log_path: None,
             last_output_log: None,
             keywords: None,
             auth_prompt: None,
+            special_review: None,
+            special_attempt: None,
             focus,
         };
         view.start_polling(window, cx);
@@ -376,11 +414,13 @@ impl SshView {
     }
 
     pub(crate) fn mark_split_left(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_special_review();
         self.label = "窗格 A · ";
         cx.notify();
     }
 
     pub(crate) fn join_split_right(&mut self, shared: SharedIme, cx: &mut Context<Self>) {
+        self.invalidate_special_review();
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
         self.ime = shared;
@@ -389,14 +429,17 @@ impl SshView {
     }
 
     pub(crate) fn mark_single(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_special_review();
         self.label = "";
         cx.notify();
     }
 
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_special_review();
         self.cancel_pending_jump(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
+        self.cancel_pending_x11(cx);
         self.clear_auth_prompt(window, cx);
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
@@ -406,6 +449,15 @@ impl SshView {
 
     pub(crate) fn is_ssh(&self) -> bool {
         self.session.is_ssh()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_saved_x11(&self) -> bool {
+        self.session.pending_saved_x11()
+    }
+
+    pub(crate) fn is_saved_x11(&self) -> bool {
+        self.session.is_saved_x11()
     }
 
     pub(crate) fn is_saved_jump(&self) -> bool {
@@ -419,7 +471,7 @@ impl SshView {
     pub(crate) fn multi_exec_endpoint(&self) -> Option<(u64, &str, &str)> {
         // Advanced owner reviews currently bind only one endpoint, not the
         // entire frozen approved hop chain.
-        if self.is_saved_jump() || self.session.is_saved_vault() {
+        if self.is_saved_jump() || self.session.is_saved_vault() || self.is_saved_x11() {
             return None;
         }
         let generation = self.connected_generation()?;
@@ -503,6 +555,7 @@ impl SshView {
     pub(crate) fn docker_inventory_route_supported(&self) -> bool {
         !self.is_saved_jump()
             && !self.session.is_saved_vault()
+            && !self.is_saved_x11()
             && self
                 .saved_origin
                 .as_ref()
@@ -761,7 +814,11 @@ impl SshView {
     }
 
     pub(crate) fn bind_saved_origin(&mut self, saved: session_core::profiles::SavedProfile) {
-        if self.session.is_ssh() && self.saved_origin.is_none() && self.temporary_origin.is_none() {
+        if self.session.is_ssh()
+            && !self.is_saved_x11()
+            && self.saved_origin.is_none()
+            && self.temporary_origin.is_none()
+        {
             self.saved_origin = Some(saved);
         }
     }
@@ -831,6 +888,7 @@ impl SshView {
         if self.session.poll(size) {
             if connected && self.session.status() != &PaneStatus::Connected {
                 self.keywords = None;
+                self.invalidate_special_review();
                 self.abandon_ime();
                 self.reset_pointer();
             }
@@ -842,6 +900,7 @@ impl SshView {
         if self.session.status().can_reconnect() {
             self.finish_restore_attempt();
         }
+        self.poll_special_key(cx);
         let log = self.log_status();
         if log != self.last_output_log {
             self.last_output_log = log;
@@ -849,9 +908,13 @@ impl SshView {
         }
         (!self.session.status().can_reconnect() && !self.session.status().awaits_secret())
             || log.is_some_and(|s| s.state.active())
+            || self
+                .special_key_status()
+                .is_some_and(|s| s.outcome.is_none())
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_special_review();
         self.clear_auth_prompt(window, cx);
         if self.session.reconnect() {
             self.keywords = None;
@@ -865,6 +928,7 @@ impl SshView {
     }
 
     fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_special_review();
         self.clear_auth_prompt(window, cx);
         if self.session.disconnect() {
             self.keywords = None;
@@ -1081,16 +1145,29 @@ impl Render for SshView {
         let jump_proof = self.jump_render(window, cx);
         let vault_proof = self.vault_render(window, cx);
         let telnet_proof = self.telnet_render(window, cx);
+        let x11_proof = self.x11_render(window, cx);
         let admission_canvas = self
             .restore_canvas(restore_proof)
             .or_else(|| self.jump_canvas(jump_proof))
             .or_else(|| self.vault_canvas(vault_proof))
-            .or_else(|| self.telnet_canvas(telnet_proof));
+            .or_else(|| self.telnet_canvas(telnet_proof))
+            .or_else(|| self.x11_canvas(x11_proof));
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
         let telnet = self.session.is_telnet();
         let status = match state {
+            PaneStatus::Closed(None) if self.session.pending_saved_x11() => {
+                "SSH X11：等待明确连接确认".into()
+            }
+            PaneStatus::Closed(_) if self.is_saved_x11() => "SSH X11：已关闭，请重新选择".into(),
+            PaneStatus::Connected if self.is_saved_x11() => {
+                "SSH X11：SSH 已连接（已授权 X11；未证明出图）".into()
+            }
+            PaneStatus::Connecting if self.is_saved_x11() => {
+                "SSH X11：校验指纹、认证并请求 X11…".into()
+            }
+            PaneStatus::Failed(e) if self.is_saved_x11() => format!("SSH X11：{e}"),
             PaneStatus::WaitingForLayout if telnet => "Telnet：等待明确审核".into(),
             PaneStatus::Connecting if telnet => "Telnet（明文）：正在连接 TCP…".into(),
             PaneStatus::Connected if telnet => "Telnet（明文）：TCP 已连接，未验证身份".into(),
@@ -1147,7 +1224,9 @@ impl Render for SshView {
             .foreground(rgb(terminal_foreground()).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action = if let Some(review_id) = self.session.pending_telnet_review() {
+        let action = if self.session.pending_saved_x11() {
+            self.x11_connect_button(x11_proof, cx)
+        } else if let Some(review_id) = self.session.pending_telnet_review() {
             let generation = self.session.generation();
             Some(
                 Button::new("telnet-connect-reviewed")
@@ -1368,11 +1447,14 @@ impl Render for SshView {
                     .children(cancel_restored_auth)
                     .children(cancel_jump)
                     .children(cancel_vault)
-                    .children(cancel_telnet),
+                    .children(cancel_telnet)
+                    .children(self.x11_cancel_button(cx)),
             )
+            .children(self.special_key_banner(cx))
             .children(self.jump_review_panel())
             .children(self.vault_review_panel())
             .children(self.telnet_review_panel())
+            .children(self.x11_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(
                 div()
@@ -1389,7 +1471,11 @@ impl Render for SshView {
                     .on_scroll(cx.listener(Self::wheel))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
-                    .children(render_keyword_rows(shown, self.current_keywords()))
+                    .children(render_keyword_rows(
+                        shown,
+                        self.current_keywords(),
+                        state == &PaneStatus::Connected,
+                    ))
                     .children({
                         #[cfg(windows)]
                         let overlay = preedit.map(|(cursor, text)| {
@@ -1458,6 +1544,10 @@ impl Render for SshView {
                         let keyword = pane.clone();
                         let keyword_allowed = model.is_ssh() && connected;
                         let loading = model.history_loading;
+                        let special_allowed = model.special_key_ready(generation);
+                        let interrupt = pane.clone();
+                        let suspend = pane.clone();
+                        let eof = pane.clone();
                         menu.action_context(menu_focus.clone())
                             .item(
                                 PopupMenuItem::new("复制")
@@ -1479,6 +1569,48 @@ impl Render for SshView {
                                     .on_click(move |_, window, app| {
                                         let _ = keyword.update(app, |pane, cx| {
                                             pane.open_keywords(generation, window, cx)
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("特殊键 Ctrl+C…")
+                                    .disabled(!special_allowed)
+                                    .on_click(move |_, window, app| {
+                                        let _ = interrupt.update(app, |p, cx| {
+                                            p.open_special_key(
+                                                generation,
+                                                session_core::reviewed_input::SpecialKey::Interrupt,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("特殊键 Ctrl+Z…")
+                                    .disabled(!special_allowed)
+                                    .on_click(move |_, window, app| {
+                                        let _ = suspend.update(app, |p, cx| {
+                                            p.open_special_key(
+                                                generation,
+                                                session_core::reviewed_input::SpecialKey::Suspend,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("特殊键 Ctrl+D…")
+                                    .disabled(!special_allowed)
+                                    .on_click(move |_, window, app| {
+                                        let _ = eof.update(app, |p, cx| {
+                                            p.open_special_key(
+                                                generation,
+                                                session_core::reviewed_input::SpecialKey::Eof,
+                                                window,
+                                                cx,
+                                            )
                                         });
                                     }),
                             )
