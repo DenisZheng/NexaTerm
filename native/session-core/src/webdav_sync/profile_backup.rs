@@ -7,10 +7,12 @@ use super::{
 };
 use crate::{
     profiles::portable::encrypted::{SealedPortableMetadata, UntrustedPortableEnvelope},
-    webdav::{BasicCredential, StrongEtag, WebDavEndpoint},
+    webdav::{BasicCredential, Operation, StrongEtag, WebDavEndpoint},
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+
+pub mod worker;
 
 /// User-reviewed account, endpoint, collection in the independent encrypted
 /// profile backup namespace. Never exposes its internal opaque API scope.
@@ -45,6 +47,16 @@ impl BackupScope {
     pub fn collection(&self) -> &str {
         self.0.collection()
     }
+    /// Exact reviewed GET destination, computed without a socket.
+    pub fn manifest_target(&self) -> Result<String, Problem> {
+        Ok(self
+            .0
+            .manifest_request(Operation::Get {
+                max_bytes: super::MANIFEST_LIMIT,
+            })?
+            .target()
+            .to_owned())
+    }
 }
 /// One request, exact scope owner. No Clone/Debug or plaintext credential getter.
 pub struct BackupCredential(ScopedCredential);
@@ -58,6 +70,22 @@ impl BackupObservation {
     }
     pub fn is_missing(&self) -> bool {
         self.0.is_missing()
+    }
+    /// Immutable GET target derived solely from this validated manifest.
+    pub fn download_target(&self) -> Result<Option<String>, Problem> {
+        self.manifest()
+            .map(|m| {
+                self.0
+                    .scope
+                    .object_request(
+                        &m.snapshot_id(),
+                        Operation::Get {
+                            max_bytes: m.bytes(),
+                        },
+                    )
+                    .map(|request| request.target().to_owned())
+            })
+            .transpose()
     }
 }
 /// This request observes *only* the encrypted backup namespace. Missing and

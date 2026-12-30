@@ -122,6 +122,7 @@ pub(super) async fn connect(
             expected: target.host_key,
             rejected: rejected.clone(),
             remote_forward: None,
+            x11: None,
         };
         let mut final_client = client::connect_stream(config, channel.into_stream(), pin)
             .await

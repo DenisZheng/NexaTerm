@@ -169,6 +169,7 @@ impl Connection {
             cwd,
             cancel: Some(cancel),
             require_connected_input: true,
+            x11_revocation: None,
         })
     }
 }
@@ -647,6 +648,7 @@ mod tests {
             cwd,
             cancel: Some(cancel),
             require_connected_input: true,
+            x11_revocation: None,
         };
         assert_eq!(
             c.input(Input::Bytes(b"not connected".to_vec())),

@@ -6,13 +6,14 @@ use session_core::profiles::{
     GroupId, ReviewedPortableUpgrade,
     portable::{
         AuthHint, Conflict, ExportReview, ExportSelection, GroupPlacement, ImportPlan,
-        ImportReview, ImportSelection, PortableError, RouteHint, RowDecision,
+        ImportReview, ImportSelection, PortableDocument, PortableError, RouteHint, RowDecision,
         encrypted::{BackupPassword, SealedPortableMetadata},
         local_file::{BackupFileError, NewBackupDestination, SelectedEncryptedFile},
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod webdav_ui;
 const PAGE: usize = 20;
 #[derive(Clone)]
 pub(super) struct Ticket {
@@ -100,6 +101,7 @@ pub(super) enum BackupUi {
     SealedReady(Ticket, NewBackupDestination, SealedPortableMetadata),
     Writing(Ticket),
     ApplyReady(Ticket, Box<ImportPlan>, usize, bool, String),
+    Remote(Box<webdav_ui::RemoteUi>),
 }
 impl BackupUi {
     pub(super) fn idle(&self) -> bool {
@@ -112,6 +114,7 @@ impl BackupUi {
             Self::ExportReview(d) => Some(&d.ticket),
             Self::ImportPassword(d) => Some(&d.ticket),
             Self::ImportReview(d) => Some(&d.ticket),
+            Self::Remote(d) => Some(&d.ticket),
             Self::MetadataUpgrade(t, _)
             | Self::ChoosingImport(t)
             | Self::Working(t, _)
@@ -146,12 +149,14 @@ impl BackupUi {
                 }
             }
             Self::ImportPassword(d) => clear(&d.password, window, cx),
+            Self::Remote(d) => d.clear_passwords(window, cx),
             _ => {}
         }
     }
     fn credentials_entered(&self, cx: &App) -> bool {
         match self {
             Self::ImportPassword(d) => d.password.read(cx).text().len() != 0,
+            Self::Remote(d) => d.credentials_entered(cx),
             Self::ExportReview(d) => d
                 .passwords
                 .as_ref()
@@ -273,6 +278,10 @@ impl Workspace {
         cx.notify();
     }
     pub(crate) fn poll_portable_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
+            self.poll_remote_backup(window, cx);
+            return;
+        }
         let ui = &self.profiles.portable_backup;
         if ui.idle() || matches!(ui, BackupUi::Writing(_)) {
             return;
@@ -291,6 +300,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
+            return self.guard_remote_backup_close(window, cx);
+        }
         if matches!(self.profiles.portable_backup, BackupUi::Writing(_)) {
             self.profiles.message = Some("加密文件正在写入，请等待明确收据。".into());
             cx.notify();
@@ -301,6 +313,10 @@ impl Workspace {
         true
     }
     fn cancel_backup(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
+            self.cancel_remote_backup(ticket, window, cx);
+            return;
+        }
         if self.profiles.portable_backup.owns(ticket)
             && !matches!(self.profiles.portable_backup, BackupUi::Writing(_))
         {
@@ -722,41 +738,50 @@ impl Workspace {
                         return;
                     }
                 };
-                let Some(store) = this.profiles.store.as_ref() else {
-                    this.backup_fail("连接库不可用。", window, cx);
-                    return;
-                };
-                let theme_available =
-                    store.theme().is_none() && document.preferences().theme.is_some();
-                let limit_available = store.recent_limit() == session_core::profiles::RECENT_LIMIT
-                    && document.preferences().recent_limit.is_some();
-                match store.review_portable_import(document) {
-                    Ok(review) => {
-                        let limit_available = limit_available && review.target_empty();
-                        this.profiles.portable_backup =
-                            BackupUi::ImportReview(Box::new(ImportDetails {
-                                ticket: Ticket::new(ticket.context),
-                                review,
-                                source,
-                                page: 0,
-                                decisions: BTreeMap::new(),
-                                editor: None,
-                                placement: None,
-                                root: field("", window, cx),
-                                theme: false,
-                                limit: false,
-                                initialize: false,
-                                theme_available,
-                                limit_available,
-                            }));
-                        cx.notify();
-                    }
-                    Err(e) => this.backup_fail(portable_error(e), window, cx),
-                }
+                this.review_decrypted_portable(document, source, &ticket, window, cx);
             });
         })
         .detach();
         cx.notify();
+    }
+    // Shared post-AEAD local target review, no catalog mutation.
+    fn review_decrypted_portable(
+        &mut self,
+        document: PortableDocument,
+        source: String,
+        ticket: &Ticket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.profiles.store.as_ref() else {
+            self.backup_fail("连接库不可用。", window, cx);
+            return;
+        };
+        let theme_available = store.theme().is_none() && document.preferences().theme.is_some();
+        let limit_available = store.recent_limit() == session_core::profiles::RECENT_LIMIT
+            && document.preferences().recent_limit.is_some();
+        match store.review_portable_import(document) {
+            Ok(review) => {
+                let limit_available = limit_available && review.target_empty();
+                self.profiles.portable_backup = BackupUi::ImportReview(Box::new(ImportDetails {
+                    ticket: Ticket::new(ticket.context),
+                    review,
+                    source,
+                    page: 0,
+                    decisions: BTreeMap::new(),
+                    editor: None,
+                    placement: None,
+                    root: field("", window, cx),
+                    theme: false,
+                    limit: false,
+                    initialize: false,
+                    theme_available,
+                    limit_available,
+                }));
+                cx.notify();
+            }
+            Err(e) => self.backup_fail(portable_error(e), window, cx),
+        }
     }
     fn edit_backup_row(
         &mut self,
@@ -1159,6 +1184,16 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.begin_backup_import(window, cx)),
                     ),
             )
+            .child(
+                Button::new("portable-backup-webdav-import")
+                    .small()
+                    .ghost()
+                    .label("WebDAV 加密恢复")
+                    .disabled(disabled)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.begin_remote_backup_import(window, cx)
+                    })),
+            )
     }
     fn backup_navigation(ticket: &Ticket, page: usize, total: usize, cx: &Context<Self>) -> Div {
         let prev = ticket.clone();
@@ -1195,12 +1230,13 @@ impl Workspace {
         let ticket = ui.ticket()?.clone();
         let cancel = ticket.clone();
         let base=div().flex().flex_col().gap_2().p_1()
-            .child(div().flex().items_center().gap_2().child(div().flex_1().text_sm().child("本地加密连接元数据备份"))
-                .child(Button::new("backup-cancel").small().ghost().label("取消").disabled(matches!(ui,BackupUi::Writing(_))).on_click(cx.listener(move|this,_,window,cx|this.cancel_backup(&cancel,window,cx)))))
-            .child(div().text_xs().child("仅便携连接元数据；不包含 SSH/API 密码、私钥文件/路径、Vault 引用或自动连接。本地加密文件不兼容旧版 Tauri。"))
+            .child(div().flex().items_center().gap_2().child(div().flex_1().text_sm().child("加密连接元数据备份"))
+                .child(Button::new("backup-cancel").small().ghost().label(match ui{BackupUi::Remote(d)=>d.cancel_label(),_=>"取消"}).disabled(matches!(ui,BackupUi::Writing(_))||matches!(ui,BackupUi::Remote(d) if !d.can_cancel())).on_click(cx.listener(move|this,_,window,cx|this.cancel_backup(&cancel,window,cx)))))
+            .child(div().text_xs().child("仅便携连接元数据；不包含 SSH/API 密码、私钥文件/路径、Vault 引用或自动连接。原生加密格式不兼容旧版 Tauri。"))
             .children(self.profiles.message.iter().map(|m|div().text_xs().child(m.clone())));
         Some(match ui {
             BackupUi::Idle => return None,
+            BackupUi::Remote(d) => self.render_remote_backup(base, d, cx),
             BackupUi::MetadataUpgrade(t, review) => {
                 let t = t.clone();
                 base.child(format!("独立升级：当前 {} 项连接资料。", review.profile_count()))
@@ -1428,6 +1464,7 @@ impl Workspace {
         let doc = d.review.document();
         let total = doc.rows().len() + doc.groups().len();
         let choose = d.ticket.clone();
+        let remote = d.ticket.clone();
         let seal = d.ticket.clone();
         let base = base
             .child(div().text_xs().child(format!(
@@ -1482,6 +1519,15 @@ impl Workspace {
                         .disabled(d.choosing)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.choose_backup_destination(&choose, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("backup-choose-webdav")
+                        .small()
+                        .label("已审阅；设置 WebDAV 加密备份目标")
+                        .disabled(d.choosing)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.begin_remote_backup_export(&remote, window, cx)
                         })),
                 )
         } else if let (Some(dest), Some(fields)) = (&d.destination, &d.passwords) {

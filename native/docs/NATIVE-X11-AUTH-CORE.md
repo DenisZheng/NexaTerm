@@ -1,6 +1,6 @@
 # 实验性 X11 forwarding 身份认证 / owner core（未接入）
 
-**当前没有原生 X11 功能入口、真实 X server provider、SSH X11 request/handler、凭据读取或实际跨平台互操作。** 本切片 `session_core::x11` 只实现独立协议 admission/验证/重写/本地流生命周期，并可用于未来经过审查的 transport。实验性按钮仍应保持禁用，不以本地合成验证声称 Tauri 功能已完全对齐。
+**此独立 auth/lease 切片完成时没有原生 X11 功能入口、真实 X server provider、SSH X11 request/handler、凭据读取或实际跨平台互操作。** 后续真实 russh 请求/handler 的合成 transport 切片见 [NATIVE-X11-SSH-TRANSPORT.md](NATIVE-X11-SSH-TRANSPORT.md)，仍无生产 provider / GUI。 本切片 `session_core::x11` 只实现独立协议 admission/验证/重写/本地流生命周期，并可用于未来经过审查的 transport。实验性按钮仍应保持禁用，不以本地合成验证声称 Tauri 功能已完全对齐。
 
 ## 固定源码参考与为什么局部重用
 

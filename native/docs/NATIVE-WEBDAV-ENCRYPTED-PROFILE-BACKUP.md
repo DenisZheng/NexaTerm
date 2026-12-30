@@ -1,5 +1,7 @@
 # Native WebDAV encrypted portable profile metadata backup — V1
 
+See the independent [native WebDAV backup UI](NATIVE-WEBDAV-ENCRYPTED-BACKUP-UI.md) for explicit user operations built on this typed core.
+
 This typed adapter shares the existing immutable object and conditional manifest
 publication implementation with native opaque sync. It is not Tauri protocol
 2/3, the opaque `nexaterm-native-sync` format, a Vault/secret backup, or a

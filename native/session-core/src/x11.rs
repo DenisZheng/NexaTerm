@@ -229,6 +229,23 @@ impl State {
     }
 }
 
+/// Internal revoke-only token shared with the exact Connection owner. It can
+/// stop preparation, pending channels and active relays immediately from Drop
+/// without granting another owner access to the forwarding state or cookie.
+#[derive(Clone)]
+pub(crate) struct Revocation(CancellationToken);
+impl Revocation {
+    pub(crate) fn revoke(&self) {
+        self.0.cancel();
+    }
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    pub(crate) async fn cancelled(&self) {
+        self.0.cancelled().await;
+    }
+}
+
 /// Prepared registration, not an active forwarding grant. A weak dispatch can
 /// be installed before asking the server for X11; inbound channels before the
 /// actual positive request reply must be rejected without touching local X11.
@@ -286,6 +303,9 @@ impl PreparedX11 {
             state: Arc::downgrade(self.state()),
         }
     }
+    pub(crate) fn revocation(&self) -> Revocation {
+        Revocation(self.state().stop.clone())
+    }
     /// Must reflect the matching SSH channel's observed positive response; a
     /// returned send future alone does not imply acceptance. Consumes prepared
     /// token. No activation on rejection/timeout/unknown.
@@ -294,7 +314,15 @@ impl PreparedX11 {
             return Err(X11Error::RequestNotAccepted);
         }
         let state = self.state.take().ok_or(X11Error::OwnerGone)?;
+        if state.stop.is_cancelled() {
+            state.revoke();
+            return Err(X11Error::Revoked);
+        }
         state.active.store(true, Ordering::Release);
+        if state.stop.is_cancelled() {
+            state.revoke();
+            return Err(X11Error::Revoked);
+        }
         Ok(ForwardOwner { state })
     }
 }
@@ -657,6 +685,19 @@ mod tests {
                 Err(X11Error::UnsupportedPlatform)
             ));
         }
+    }
+
+    #[test]
+    fn prepared_revocation_handle_prevents_late_positive_ack_activation() {
+        let prepared = prepared(FAKE);
+        let dispatch = prepared.dispatch();
+        let revoke = prepared.revocation();
+        revoke.revoke();
+        assert!(matches!(
+            prepared.activate_after_ack(RequestOutcome::Accepted),
+            Err(X11Error::Revoked)
+        ));
+        assert!(matches!(dispatch.try_channel(), Err(X11Error::OwnerGone)));
     }
 
     #[tokio::test]

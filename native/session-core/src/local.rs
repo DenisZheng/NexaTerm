@@ -102,6 +102,7 @@ impl Connection {
             cwd,
             cancel: Some(cancel),
             require_connected_input: false,
+            x11_revocation: None,
         })
     }
 }

@@ -163,6 +163,7 @@ async fn pinned_stream(
         expected,
         rejected: rejected.clone(),
         remote_forward: None,
+        x11: None,
     };
     let mut client = match client::connect_stream(config(), s, pin).await {
         Ok(c) => c,

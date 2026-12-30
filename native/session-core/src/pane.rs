@@ -1381,6 +1381,7 @@ mod tests {
             cwd,
             cancel: Some(cancel),
             require_connected_input: false,
+            x11_revocation: None,
         });
         let mut task = pane
             .reviewed_ssh_input(0, CommandText::new("echo fixture", true).unwrap())
@@ -1430,6 +1431,7 @@ mod tests {
             cwd,
             cancel: Some(cancel),
             require_connected_input: false,
+            x11_revocation: None,
         });
         let command = CommandText::new("echo 雪", true).unwrap();
         assert_eq!(pane.queue_ssh_command(3, &command), QueueReceipt::Stale);

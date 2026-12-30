@@ -7,6 +7,7 @@ pub mod docker_inventory;
 pub mod external_desktop;
 mod local;
 pub mod macro_protocol;
+pub mod mcp_protocol;
 pub mod migration;
 pub mod mobaxterm_import;
 pub mod multi_exec;
@@ -44,10 +45,10 @@ pub use profiles::command_library;
 pub use profiles::terminal_display;
 pub use transport::local_forward;
 pub use transport::{
-    TestOutcome, TestSecret, TestTask, VaultPasswordOutcome, discover_host, discover_host_routed,
-    discover_host_routed_with_credential, test_login, test_login_through_proxy,
-    test_login_with_inputs, test_saved_vault_password, verify_host, verify_host_routed,
-    verify_host_routed_with_credential,
+    ReviewedX11Attempt, TestOutcome, TestSecret, TestTask, VaultPasswordOutcome, discover_host,
+    discover_host_routed, discover_host_routed_with_credential, test_login,
+    test_login_through_proxy, test_login_with_inputs, test_saved_vault_password, verify_host,
+    verify_host_routed, verify_host_routed_with_credential,
 };
 
 use std::{
@@ -234,10 +235,14 @@ pub struct Connection {
     cancel: Option<oneshot::Sender<()>>,
     // Reviewed plaintext sessions cannot buffer pre-connect input.
     require_connected_input: bool,
+    x11_revocation: Option<x11::Revocation>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        if let Some(revoke) = &self.x11_revocation {
+            revoke.revoke();
+        }
         // Revoke before automatic field destruction/oneshot cancellation,
         // so queued reviewed jobs cannot win after local owner teardown.
         if let Some(reviewed) = &self.reviewed_input {
@@ -356,11 +361,29 @@ impl Connection {
         )
     }
 
+    /// Consume one exact reviewed X11 attempt. The opaque token has no
+    /// production constructor yet: actual local Xauthority/provider review
+    /// and GUI are deliberately not exposed in this transport-only slice.
+    pub fn start_reviewed_x11(
+        attempt: ReviewedX11Attempt,
+        viewport: Viewport,
+    ) -> std::io::Result<Self> {
+        Self::start_route_inner(
+            transport::ConnectionRoute::X11(Box::new(attempt)),
+            viewport,
+            None,
+        )
+    }
+
     fn start_route_inner(
         route: transport::ConnectionRoute,
         viewport: Viewport,
         batch: Option<batch_launch::BatchLaunch>,
     ) -> std::io::Result<Self> {
+        let x11_revocation = match &route {
+            transport::ConnectionRoute::X11(attempt) => Some(attempt.revocation()),
+            _ => None,
+        };
         let guard = match batch.as_ref() {
             Some(launch) => Some(launch.start_worker().ok_or_else(|| {
                 std::io::Error::new(
@@ -432,6 +455,7 @@ impl Connection {
             cwd,
             cancel: Some(cancel),
             require_connected_input: false,
+            x11_revocation,
         })
     }
 
@@ -442,6 +466,9 @@ impl Connection {
 
     // 触发停止，但保留状态接收端以等待该连接的终态。
     pub(crate) fn cancel(&mut self) {
+        if let Some(revoke) = &self.x11_revocation {
+            revoke.revoke();
+        }
         if let Some(reviewed) = &self.reviewed_input {
             reviewed.close();
         }

@@ -2109,4 +2109,168 @@ mod tests {
         .await
         .unwrap();
     }
+
+    async fn wait_backup_worker(
+        worker: &mut backup::worker::Worker,
+        id: backup::worker::TaskId,
+    ) -> backup::worker::Outcome {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(outcome) = worker.take_finished(id) {
+                    return outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_worker_single_task_observe_publish_download_exact_receipts() {
+        use backup::worker::{Admission, Operation, Outcome, Worker};
+        tokio::time::timeout(Duration::from_secs(45), async {
+            let fixture = Fixture::new(backup_state()).await;
+            let scope = backup_anon(&fixture);
+            assert!(scope.manifest_target().unwrap().ends_with(BACKUP_MANIFEST));
+            assert!(fixture.state.lock().unwrap().calls.is_empty());
+            let mut worker = Worker::default();
+            let first = worker
+                .start(Operation::Observe(scope.clone(), backup_anonymous(&scope)))
+                .unwrap();
+            assert_eq!(worker.task(), Some(first));
+            assert_eq!(
+                worker
+                    .start(Operation::Observe(scope.clone(), backup_anonymous(&scope)))
+                    .err(),
+                Some(Admission::Busy)
+            );
+            let Outcome::Observed(Ok(obs)) = wait_backup_worker(&mut worker, first).await else {
+                panic!("observation")
+            };
+            assert!(obs.is_missing() && obs.download_target().unwrap().is_none());
+            assert!(worker.take_finished(first).is_none());
+            let plan = backup::BackupPublishPlan::prepare(obs, sealed_fixture()).unwrap();
+            let id = plan.manifest().snapshot_id();
+            let expected = plan.object_target().to_owned();
+            let second = worker
+                .start(Operation::Publish(Box::new(plan), backup_auth(&scope)))
+                .unwrap();
+            assert_ne!(first, second);
+            assert!(!worker.cancel(first));
+            assert!(worker.take_finished(first).is_none());
+            let Outcome::Published(PublishOutcome::ServerAccepted(receipt)) =
+                wait_backup_worker(&mut worker, second).await
+            else {
+                panic!("publication")
+            };
+            assert_eq!(receipt.manifest.snapshot_id(), id);
+            let third = worker
+                .start(Operation::Observe(scope.clone(), backup_anonymous(&scope)))
+                .unwrap();
+            let Outcome::Observed(Ok(obs)) = wait_backup_worker(&mut worker, third).await else {
+                panic!("observation")
+            };
+            assert_eq!(obs.download_target().unwrap(), Some(expected));
+            let fourth = worker
+                .start(Operation::Download(obs, backup_anonymous(&scope)))
+                .unwrap();
+            let Outcome::Downloaded(Ok(remote)) = wait_backup_worker(&mut worker, fourth).await
+            else {
+                panic!("download")
+            };
+            let doc = remote.unlock(backup_password()).unwrap();
+            assert_eq!(doc.rows()[0].label, "SYNTHETIC-PRIVATE-MARKER");
+            assert_eq!(fixture.state.lock().unwrap().calls.len(), 6);
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_worker_cancellation_after_dispatch_retains_receipt_no_retry() {
+        use backup::worker::{Admission, Operation, Outcome, Worker};
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint =
+                WebDavEndpoint::new(&format!("http://{}/dav/", listener.local_addr().unwrap()))
+                    .unwrap();
+            let scope = backup::BackupScope::anonymous(endpoint, "fixture").unwrap();
+            let mut worker = Worker::default();
+            let id = worker
+                .start(Operation::Observe(scope.clone(), backup_anonymous(&scope)))
+                .unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            assert_eq!(request.call.path, BACKUP_MANIFEST);
+            assert_eq!(request.call.method, "GET");
+            assert!(worker.cancel(id));
+            assert_eq!(
+                worker
+                    .start(Operation::Observe(scope.clone(), backup_anonymous(&scope)))
+                    .err(),
+                Some(Admission::Busy)
+            );
+            let Outcome::Observed(Err(problem)) = wait_backup_worker(&mut worker, id).await else {
+                panic!("cancel receipt")
+            };
+            assert_eq!(problem, Problem::CancelledPotentiallySent);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(worker.task().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_worker_lost_manifest_receipt_is_unknown_and_never_replayed() {
+        use backup::worker::{Operation, Outcome, Worker};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let fixture = Fixture::new(State {
+                fault: Some(Fault::DropCommitReply),
+                ..backup_state()
+            })
+            .await;
+            let scope = backup_anon(&fixture);
+            let obs = backup_observed(&scope).await;
+            let plan = backup::BackupPublishPlan::prepare(obs, sealed_fixture()).unwrap();
+            let id = plan.manifest().snapshot_id();
+            let mut worker = Worker::default();
+            let task = worker
+                .start(Operation::Publish(Box::new(plan), backup_auth(&scope)))
+                .unwrap();
+            let Outcome::Published(PublishOutcome::Stopped(stop)) =
+                wait_backup_worker(&mut worker, task).await
+            else {
+                panic!("unknown receipt")
+            };
+            assert_eq!(
+                (stop.stage, stop.manifest),
+                (PublishStage::CommitManifest, ManifestState::MayHaveChanged)
+            );
+            assert_eq!(stop.snapshot_id, id);
+            {
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.calls.len(), 4);
+                assert_eq!(state.current().unwrap().snapshot_id(), id);
+                assert_eq!(
+                    state
+                        .calls
+                        .iter()
+                        .filter(|c| c.method == "PUT" && c.path == BACKUP_MANIFEST)
+                        .count(),
+                    1
+                );
+            }
+            assert!(worker.take_finished(task).is_none());
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
 }

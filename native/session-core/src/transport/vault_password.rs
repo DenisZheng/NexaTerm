@@ -122,6 +122,7 @@ async fn connect_inner(
         expected: target.host_key,
         rejected: rejected.clone(),
         remote_forward: None,
+        x11: None,
     };
     let config = Arc::new(client::Config {
         nodelay: true,

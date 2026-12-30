@@ -29,12 +29,14 @@ pub mod local_forward;
 mod private_key;
 mod test_connection;
 mod vault_password;
+mod x11_transport;
 pub use test_connection::{
     TestOutcome, TestSecret, TestTask, discover_host, discover_host_routed,
     discover_host_routed_with_credential, test_login, test_login_through_proxy,
     test_login_with_inputs, verify_host, verify_host_routed, verify_host_routed_with_credential,
 };
 pub use vault_password::{VaultPasswordOutcome, test_saved_vault_password};
+pub use x11_transport::ReviewedAttempt as ReviewedX11Attempt;
 
 const START_LIMIT: Duration = Duration::from_secs(20);
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
@@ -45,6 +47,7 @@ struct Pin {
     expected: Fingerprint,
     rejected: Arc<Mutex<Option<Fingerprint>>>,
     remote_forward: Option<local_forward::remote::RemoteDispatch>,
+    x11: Option<x11_transport::IncomingDispatch>,
 }
 
 impl client::Handler for Pin {
@@ -60,6 +63,21 @@ impl client::Handler for Pin {
         } else {
             *self.rejected.lock().unwrap() = Some(actual);
             Ok(false)
+        }
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        // Ignore untrusted originator metadata. All non-X11 reviewed routes
+        // reject immediately; core checks active grant/lease before queueing.
+        match &self.x11 {
+            Some(dispatch) => dispatch.offer(channel, session),
+            None => session.close(channel.id()),
         }
     }
 
@@ -294,6 +312,16 @@ async fn connect_authenticated_with_remote(
     remote_forward: Option<local_forward::remote::RemoteDispatch>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<SshClient, StartError> {
+    connect_authenticated_with_dispatches(target, inputs, remote_forward, None, cancel).await
+}
+
+async fn connect_authenticated_with_dispatches(
+    target: Target,
+    inputs: AttemptInputs,
+    remote_forward: Option<local_forward::remote::RemoteDispatch>,
+    x11: Option<x11_transport::IncomingDispatch>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<SshClient, StartError> {
     validate_attempt_inputs(&target, &inputs)?;
     if cancel.is_cancelled() {
         return Err("连接已取消。".into());
@@ -309,6 +337,7 @@ async fn connect_authenticated_with_remote(
         expected: target.host_key,
         rejected: rejected.clone(),
         remote_forward,
+        x11,
     };
     let config = Arc::new(config);
     let result = if let Some(route) = target.proxy.as_ref() {
@@ -341,6 +370,7 @@ async fn connect_authenticated_with_remote(
 pub(super) enum ConnectionRoute {
     Regular(Box<(Target, AttemptInputs, Option<Target>)>),
     Vault(Box<crate::vault_worker::ReviewedPasswordAttempt>),
+    X11(Box<ReviewedX11Attempt>),
 }
 fn vault_start_error(error: VaultPasswordOutcome) -> StartError {
     use VaultPasswordOutcome::*;
@@ -366,10 +396,11 @@ async fn connect(
         SshChannel,
         Terminal,
         Option<crate::vault_worker::PasswordPermit>,
+        Option<x11_transport::Session>,
     ),
     StartError,
 > {
-    let (connection, permit) = match route {
+    let (connection, permit, x11) = match route {
         ConnectionRoute::Regular(attempt) => {
             let (target, credentials, parent) = *attempt;
             let connection = if let Some(parent) = parent {
@@ -379,13 +410,34 @@ async fn connect(
                     connect_authenticated(target, credentials, cancel).await?,
                 )
             };
-            (connection, None)
+            (connection, None, None)
         }
         ConnectionRoute::Vault(attempt) => {
             let (client, permit) = vault_password::connect_reviewed_vault(*attempt, cancel)
                 .await
                 .map_err(vault_start_error)?;
-            (jump::SessionOwner::direct(client), Some(permit))
+            (jump::SessionOwner::direct(client), Some(permit), None)
+        }
+        ConnectionRoute::X11(attempt) => {
+            let (target, inputs, pending) = attempt.into_parts();
+            // Defense in depth: this slice does not enable X11 over proxy,
+            // jump, vault, group/batch or ordinary unaudited routes.
+            if target.proxy.is_some()
+                || inputs.proxy.is_some()
+                || !crate::profiles::valid_address(&target.address)
+                || pending.revocation().is_revoked()
+            {
+                return Err("X11 仅接受当前明确审核的可信直连 SSH；未发起连接。".into());
+            }
+            let client = connect_authenticated_with_dispatches(
+                target,
+                inputs,
+                None,
+                Some(pending.dispatch()),
+                cancel,
+            )
+            .await?;
+            (jump::SessionOwner::direct(client), None, Some(pending))
         }
     };
     let opened = if let Some(permit) = &permit {
@@ -394,13 +446,13 @@ async fn connect(
             biased;
             _ = cancel.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
             _ = revoked.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
-            result = open_terminal(&connection, sizes, cwd_observer) => result,
+            result = open_terminal(&connection, sizes, cwd_observer, None) => result,
         }
     } else {
-        open_terminal(&connection, sizes, cwd_observer).await
+        open_terminal(&connection, sizes, cwd_observer, x11).await
     };
     match opened {
-        Ok((channel, terminal)) => Ok((connection, channel, terminal, permit)),
+        Ok((channel, terminal, x11)) => Ok((connection, channel, terminal, permit, x11)),
         Err(error) => {
             connection.close().await;
             Err(error)
@@ -412,7 +464,8 @@ async fn open_terminal(
     connection: &SshClient,
     sizes: &mut watch::Receiver<Viewport>,
     cwd_observer: &mut Observer,
-) -> std::result::Result<(SshChannel, Terminal), StartError> {
+    x11: Option<x11_transport::Pending>,
+) -> std::result::Result<(SshChannel, Terminal, Option<x11_transport::Session>), StartError> {
     let mut channel = connection
         .channel_open_session()
         .await
@@ -446,11 +499,41 @@ async fn open_terminal(
             _ => {}
         }
     }
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|_| "无法请求远端 shell。")?;
-    Ok((channel, terminal))
+    let x11 = if let Some(pending) = x11 {
+        // PTY success already consumed above. No other channel request is
+        // outstanding; RFC4254 reply has channel ID only, so serialize X11
+        // behind PTY and before shell to bind the observed positive ACK.
+        pending.request(&channel).await?;
+        let revoked = pending.revocation();
+        loop {
+            let incoming = tokio::select! {biased;_=revoked.cancelled()=>return Err("X11 转发审核已撤销。".into()),incoming=channel.wait()=>incoming};
+            match incoming {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure) => {
+                    return Err("服务器拒绝 X11 转发请求；未启动 shell。".into());
+                }
+                Some(ChannelMsg::Data { data }) => {
+                    cwd_observer.before_shell(&data);
+                    feed(&channel, &mut terminal, &data).await?;
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    feed(&channel, &mut terminal, &data).await?
+                }
+                Some(ChannelMsg::Close) | None => return Err("SSH 在 X11 转发确认前关闭。".into()),
+                _ => {}
+            }
+        }
+        Some(pending.activate()?)
+    } else {
+        None
+    };
+    if channel.request_shell(true).await.is_err() {
+        if let Some(owner) = x11 {
+            owner.close().await;
+        }
+        return Err("无法请求远端 shell。".into());
+    }
+    Ok((channel, terminal, x11))
 }
 
 pub(super) type HistoryReply = oneshot::Sender<Option<terminal_runtime::HistoryText>>;
@@ -490,7 +573,7 @@ pub(super) async fn run(
             result = timeout(START_LIMIT, &mut future) => result,
         }
     };
-    let (connection, mut channel, mut terminal, permit) = match started {
+    let (connection, mut channel, mut terminal, permit, x11) = match started {
         Ok(Ok(open)) => open,
         Ok(Err(StartError::PassphraseRequired)) => return Status::PassphraseRequired,
         Ok(Err(StartError::PassphraseRejected)) => return Status::PassphraseRejected,
@@ -506,6 +589,9 @@ pub(super) async fn run(
     };
 
     if cancel.is_cancelled() {
+        if let Some(owner) = x11 {
+            owner.close().await;
+        }
         connection.close().await;
         return Status::Failed("凭据库认证可能已发出，shell 尚未入场；连接停止。".into());
     }
@@ -547,6 +633,9 @@ pub(super) async fn run(
     // Pump has ended; immediately close reviewed admissions/resolve queued
     // jobs before any bounded SFTP cleanup or disconnect handshake.
     interactive.reviewed_input = None;
+    if let Some(owner) = x11 {
+        owner.close().await;
+    }
     exec_stop.cancel();
     frames.send_replace(Some(Arc::new(terminal.frame())));
     if !files_done {
