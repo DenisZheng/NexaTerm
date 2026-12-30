@@ -109,6 +109,7 @@ impl Layout {
 /// in these fields. Digest is not authentication/encryption of local data.
 pub(super) fn binding(row: &SavedProfile) -> io::Result<String> {
     row.profile.require_no_jump()?;
+    row.profile.require_no_vault_password()?;
     row.profile.validate()?;
     let p = &row.profile;
     let base = serde_json::to_vec(&(
@@ -581,6 +582,7 @@ mod tests {
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         }
     }

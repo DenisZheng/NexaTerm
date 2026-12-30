@@ -395,6 +395,7 @@ mod tests {
                     host_key: fingerprint.to_string(),
                     proxy: None,
                     jump_profile_id: None,
+                    vault_password_ref: None,
                     initial_dir: None,
                 })
                 .unwrap();
@@ -436,6 +437,43 @@ mod tests {
                 bytes,
                 server,
             }
+        }
+        async fn bind_fixture(&mut self) {
+            assert_eq!(self.store.enable_vault_bindings().unwrap(), 1);
+            let saved = self.store.get_record("fixture").unwrap().clone();
+            let review = self
+                .worker
+                .review_profile_binding(
+                    &self.store,
+                    &saved,
+                    self.worker.snapshot().epoch,
+                    crate::vault::SecretMetadata {
+                        reference: self.reference,
+                        label: "fixture".into(),
+                    },
+                )
+                .unwrap();
+            let mut task = self
+                .worker
+                .submit(
+                    self.worker.snapshot().epoch,
+                    Operation::BindProfile(Box::new(review)),
+                )
+                .ok()
+                .unwrap();
+            let Outcome::Completed(Applied::ProfileBound(bound)) = receipt(&mut task).await else {
+                panic!("fixture bind")
+            };
+            self.store.reload_verified_vault_binding(&bound).unwrap();
+            assert!(
+                self.store
+                    .get_record("fixture")
+                    .unwrap()
+                    .profile
+                    .target()
+                    .is_err()
+            );
+            assert_eq!(self.worker.auth_read_count(), 0);
         }
         fn review(&self) -> ReviewedVaultPassword {
             self.store
@@ -694,5 +732,69 @@ mod tests {
         assert!(!pane.reconnect());
         fixture.closed().await;
         fixture.check(1, 1);
+    }
+    #[tokio::test]
+    async fn v6_exact_bound_reference_uses_same_actual_parked_terminal() {
+        let mut fixture = Fixture::new(false).await;
+        fixture.bind_fixture().await;
+        let mut pane = crate::PaneSession::new_parked_saved_vault(fixture.attempt());
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        pane_until(&mut pane, |s| s == &crate::PaneStatus::Connected).await;
+        fixture.check(1, 1);
+        assert_eq!(fixture.shell.load(Ordering::SeqCst), 1);
+        assert!(pane.disconnect());
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Closed(_))).await;
+        assert!(!pane.reconnect());
+        fixture.closed().await;
+    }
+    #[tokio::test]
+    async fn v6_deleted_recreated_credential_never_falls_back_or_reads_stale() {
+        let mut fixture = Fixture::new(false).await;
+        fixture.bind_fixture().await;
+        let old = fixture.reference;
+        let epoch = fixture.worker.snapshot().epoch;
+        let mut remove = fixture
+            .worker
+            .submit(epoch, Operation::Remove(old))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut remove).await,
+            Outcome::Completed(Applied::Removed)
+        ));
+        let mut insert = fixture
+            .worker
+            .submit(
+                epoch,
+                Operation::Insert {
+                    kind: SecretKind::SshPassword,
+                    label: "fixture".into(),
+                    value: SecretValue::from_string(PASSWORD.into()).unwrap(),
+                },
+            )
+            .ok()
+            .unwrap();
+        let Outcome::Completed(Applied::Inserted(new)) = receipt(&mut insert).await else {
+            panic!("recreate")
+        };
+        assert_ne!(old, new);
+        let saved = fixture.store.get_record("fixture").unwrap();
+        assert!(saved.profile.target().is_err());
+        assert!(
+            fixture
+                .worker
+                .review_saved_password(&fixture.store, saved, epoch, new)
+                .is_err()
+        );
+        let attempt = fixture
+            .worker
+            .review_saved_password(&fixture.store, saved, epoch, old)
+            .unwrap();
+        let mut pane = crate::PaneSession::new_parked_saved_vault(attempt);
+        assert!(pane.admit_saved_vault(0, Some(terminal_runtime::Viewport::new(83, 27))));
+        pane_until(&mut pane, |s| matches!(s, crate::PaneStatus::Failed(_))).await;
+        assert!(!pane.reconnect());
+        fixture.closed().await;
+        fixture.check(0, 0);
     }
 }

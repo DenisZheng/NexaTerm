@@ -176,8 +176,14 @@ impl Form {
         self.jump.as_ref().map(|choice| choice.id().clone())
     }
 
+    fn vault_bound(&self) -> bool {
+        self.expected
+            .as_ref()
+            .is_some_and(|row| row.profile.vault_password_ref.is_some())
+    }
     fn can_choose_jump(&self) -> bool {
-        self.mobaxterm.is_none()
+        !self.vault_bound()
+            && self.mobaxterm.is_none()
             && !self.temporary
             && self.auth == ProfileAuth::PrivateKey
             && self.proxy_kind.is_none()
@@ -211,6 +217,10 @@ impl Form {
                 })
             }),
             jump_profile_id: self.jump_profile_id().map(Box::new),
+            vault_password_ref: self
+                .expected
+                .as_ref()
+                .and_then(|row| row.profile.vault_password_ref.clone()),
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         }
     }
@@ -714,6 +724,14 @@ impl Workspace {
             .profiles
             .form
             .as_ref()
+            .is_some_and(|form| form.vault_bound())
+        {
+            return;
+        }
+        if self
+            .profiles
+            .form
+            .as_ref()
             .and_then(|form| form.mobaxterm.as_ref())
             .is_some_and(|draft| !draft.matches_context(self.profile_test_context(window)))
         {
@@ -758,7 +776,7 @@ impl Workspace {
             .profiles
             .form
             .as_ref()
-            .is_some_and(|f| f.mobaxterm.is_some())
+            .is_some_and(|f| f.mobaxterm.is_some() || f.vault_bound())
         {
             return;
         }
@@ -798,7 +816,7 @@ impl Workspace {
             .profiles
             .form
             .as_ref()
-            .is_some_and(|f| f.mobaxterm.is_some())
+            .is_some_and(|f| f.mobaxterm.is_some() || f.vault_bound())
         {
             return;
         }
@@ -1457,12 +1475,13 @@ impl Workspace {
                     div().flex().gap_1()
                         .child(Button::new("profile-auth-key").small().label("私钥")
                             .when(auth_selected && form.auth == ProfileAuth::PrivateKey, Button::primary)
+                            .disabled(form.vault_bound())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_profile_auth(&key_ticket, ProfileAuth::PrivateKey, window,cx);
                             })))
                         .child(Button::new("profile-auth-password").small().label("单次密码")
                             .when(auth_selected && form.auth == ProfileAuth::Password, Button::primary)
-                            .disabled(form.jump.is_some())
+                            .disabled(form.jump.is_some() || form.vault_bound())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_profile_auth(&password_ticket, ProfileAuth::Password, window,cx);
                             }))),
@@ -1505,7 +1524,7 @@ impl Workspace {
                                 .on_click(cx.listener(move|this,_,window,cx| this.choose_jump_parent(&ticket,&picker,&parent,window,cx)))
                         })))
                 })
-                .when(!imported && form.jump_profile_id().is_none(), |panel| panel.child(div().flex().gap_1().children([
+                .when(!imported && form.jump_profile_id().is_none() && !form.vault_bound(), |panel| panel.child(div().flex().gap_1().children([
                     (None, "直连"),
                     (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
                     (Some(ProxyKind::Socks5), "SOCKS5"),
@@ -1536,9 +1555,11 @@ impl Workspace {
                         .child(div().text_xs().child(FIELDS[i]))
                         .child(Input::new(field).small())
                 }))
-                .when(!imported && form.jump_profile_id().is_none(), |panel| panel.child(self.render_profile_test(form,cx)))
+                .when(!imported && form.jump_profile_id().is_none() && !form.vault_bound(), |panel| panel.child(self.render_profile_test(form,cx)))
                 .child(div().text_xs().child(
-                    if form.auth == ProfileAuth::Password {
+                    if form.vault_bound() {
+                        "此配置关联原生凭据库密码；普通连接/测试已禁用，仅允许在凭据库中审核后连接。改变认证或路由前须明确解绑。"
+                    } else if form.auth == ProfileAuth::Password {
                         "从可信渠道取得主机指纹。仅保存认证方式；每次连接均需输入密码，当前不支持键盘交互或额外验证。"
                     } else {
                         "从可信渠道取得主机指纹。预览仅保存私钥路径，终端仍由登录 shell 决定起始目录。"
@@ -1567,7 +1588,7 @@ impl Workspace {
                                 })
                                 .small()
                                 .when(!editing, Button::primary)
-                                .disabled(!self.allows_open_connection() || form.jump_profile_id().is_some())
+                                .disabled(!self.allows_open_connection() || form.jump_profile_id().is_some() || form.vault_bound())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_profile(&connect_ticket, true, window, cx)
                                 })),
@@ -1796,6 +1817,7 @@ mod split_draft_tests {
                 host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
                 proxy: None,
                 jump_profile_id: None,
+                vault_password_ref: None,
                 initial_dir: None,
             };
             let id = store.insert_with_id(profile).unwrap();
@@ -1828,6 +1850,7 @@ mod split_draft_tests {
                 host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
                 proxy: None,
                 jump_profile_id: None,
+                vault_password_ref: None,
                 initial_dir: None,
             })
             .unwrap();
@@ -1858,6 +1881,7 @@ mod split_draft_tests {
                 host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
                 proxy: None,
                 jump_profile_id: None,
+                vault_password_ref: None,
                 initial_dir: None,
             })
             .unwrap();

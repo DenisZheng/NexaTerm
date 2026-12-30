@@ -37,6 +37,7 @@ pub enum VaultError {
     Locked,
     Revoked,
     Stale,
+    ProfileChanged,
     Busy,
     InvalidFile,
     UnsupportedVersion,
@@ -288,6 +289,30 @@ impl VaultLease {
                 .find(|entry| entry.metadata.reference == reference)
                 .ok_or(VaultError::Stale)?;
             admit(&entry.value, guard)
+        })
+    }
+    /// Exact metadata-only check for explicit binding. Never returns or
+    /// copies the value. Keep cooperating writer guard through profile save.
+    pub(crate) fn guard_metadata_for_binding(
+        &self,
+        expected: &SecretMetadata,
+    ) -> Result<VaultWriteGuard> {
+        if expected.reference.kind != SecretKind::SshPassword {
+            return Err(VaultError::InvalidInput);
+        }
+        self.with_guard(|state, guard| {
+            if state
+                .unlocked
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.metadata == *expected)
+            {
+                Ok(guard)
+            } else {
+                Err(VaultError::Stale)
+            }
         })
     }
     pub fn list(&self) -> Result<Vec<SecretMetadata>> {

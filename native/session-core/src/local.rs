@@ -100,6 +100,7 @@ impl Connection {
             notices,
             cwd,
             cancel: Some(cancel),
+            require_connected_input: false,
         })
     }
 }

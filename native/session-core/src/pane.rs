@@ -1138,6 +1138,7 @@ mod tests {
             notices,
             cwd,
             cancel: Some(cancel),
+            require_connected_input: false,
         });
         let command = CommandText::new("echo 雪", true).unwrap();
         assert_eq!(pane.queue_ssh_command(3, &command), QueueReceipt::Stale);

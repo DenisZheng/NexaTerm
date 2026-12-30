@@ -9,6 +9,7 @@ pub mod migration;
 pub mod mobaxterm_import;
 pub mod multi_exec;
 pub mod network_diagnostic;
+mod one_shot_http;
 mod pane;
 mod paste;
 pub mod profiles;
@@ -19,12 +20,14 @@ pub mod remote_monitor;
 pub mod scheduled_inventory;
 pub mod serial;
 pub mod sftp;
+pub mod telnet;
 pub mod telnet_protocol;
 #[cfg(test)]
 mod tls_fixture;
 mod transport;
 pub mod vault;
 pub mod vault_worker;
+pub mod webdav;
 #[cfg(any(windows, test))]
 pub mod wsl;
 
@@ -221,6 +224,8 @@ pub struct Connection {
     cwd: watch::Receiver<RemoteDirectories>,
     // 视图销毁也会撤销连接；无需等 SSH 网络读取返回。
     cancel: Option<oneshot::Sender<()>>,
+    // Reviewed plaintext sessions cannot buffer pre-connect input.
+    require_connected_input: bool,
 }
 
 impl Connection {
@@ -397,6 +402,7 @@ impl Connection {
             notices,
             cwd,
             cancel: Some(cancel),
+            require_connected_input: false,
         })
     }
 
@@ -430,6 +436,12 @@ impl Connection {
     }
 
     pub fn input(&self, input: Input) -> Result<(), SendError> {
+        if self.require_connected_input
+            && (self.cancel.as_ref().is_none_or(oneshot::Sender::is_closed)
+                || *self.status.borrow() != Status::Connected)
+        {
+            return Err(SendError::Closed);
+        }
         if self.files.is_none() && !local::allows_input(&input) {
             return Err(SendError::Full);
         }
@@ -491,7 +503,12 @@ impl Connection {
         if self.files.is_none() && closed && matches!(value, Status::Connecting | Status::Connected)
         {
             Some(Status::Failed(
-                "本地终端后台任务中断，未收到退出确认。".into(),
+                if self.require_connected_input {
+                    "Telnet 后台任务中断，未收到关闭确认。"
+                } else {
+                    "本地终端后台任务中断，未收到退出确认。"
+                }
+                .into(),
             ))
         } else {
             Some(value)

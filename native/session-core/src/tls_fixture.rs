@@ -17,7 +17,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 fn server_config(cert: Certificate, key: KeyPair) -> ServerConfig {
-    ServerConfig::builder_with_provider(crate::ai_http::tls_provider())
+    ServerConfig::builder_with_provider(crate::one_shot_http::tls_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -75,7 +75,7 @@ async fn exchange(expect: Expect) {
         _ => root,
     };
     roots.add(anchor).unwrap();
-    let client = ClientConfig::builder_with_provider(crate::ai_http::tls_provider())
+    let client = ClientConfig::builder_with_provider(crate::one_shot_http::tls_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)

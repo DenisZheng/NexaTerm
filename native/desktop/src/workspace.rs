@@ -2353,6 +2353,7 @@ mod tab_tests {
                 host_key: session_core::Fingerprint::Sha256([3; 32]).to_string(),
                 proxy: None,
                 jump_profile_id: None,
+                vault_password_ref: None,
                 initial_dir: None,
             },
         };

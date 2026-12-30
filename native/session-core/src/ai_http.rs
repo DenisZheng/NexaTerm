@@ -2,16 +2,12 @@
 //! redirects, auto-retries, system proxies, response-body errors, tool calls
 //! or automatic terminal input. All real provider requests are caller-owned.
 use crate::ai_protocol::{ANTHROPIC_VERSION, AiError, ApiFormat, PreparedRequest, SseDecoder};
+use crate::one_shot_http::{SendError, send_once};
 use http_body_util::{BodyExt, Full};
 use hyper::{
     Request,
     body::Bytes,
     header::{self, HeaderValue},
-};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
 };
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -95,11 +91,6 @@ async fn stream_with_deadlines(
         result=tokio::time::timeout(total,work)=>result.unwrap_or(StreamOutcome::TimedOutPotentiallySent),
     }
 }
-// The locked desktop stack uses ring: standard TLS 1.2/1.3, no PQ suite.
-#[allow(deprecated)]
-pub(crate) fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    rustls::crypto::ring::default_provider().into()
-}
 fn content_type_ok(headers: &hyper::HeaderMap) -> bool {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
     let valid = values
@@ -124,7 +115,6 @@ async fn stream_inner(
     mut on_delta: impl FnMut(&str),
 ) -> StreamOutcome {
     let format = request.provider().format();
-    let https = request.provider().endpoint().starts_with("https://");
     let mut builder = Request::builder()
         .method(hyper::Method::POST)
         .uri(request.provider().endpoint())
@@ -148,41 +138,11 @@ async fn stream_inner(
         return StreamOutcome::InvalidRequest;
     };
     drop(request);
-    // No redirect policy/service, no retry on canceled pool request,
-    // no reusable idle connections, no environment/system proxy.
-    let response = if https {
-        // Standard native CA trust and hostname validation. Load potentially
-        // slow OS trust roots outside UI/runtime thread; no API key crosses
-        // this blocking task and no socket is opened there.
-        let connector = tokio::task::spawn_blocking(|| {
-            HttpsConnectorBuilder::new()
-                .with_provider_and_native_roots(tls_provider())
-                .map(|b| b.https_only().enable_http1().build())
-        })
-        .await;
-        let Ok(Ok(connector)) = connector else {
-            return StreamOutcome::TlsSetupFailed;
-        };
-        let client = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(0)
-            .retry_canceled_requests(false)
-            .http1_max_buf_size(32 * 1024)
-            .http1_max_headers(64)
-            .build(connector);
-        client.request(wire).await
-    } else {
-        // Provider validator permits only numeric loopback HTTP.
-        let connector = HttpConnector::new();
-        let client = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(0)
-            .retry_canceled_requests(false)
-            .http1_max_buf_size(32 * 1024)
-            .http1_max_headers(64)
-            .build(connector);
-        client.request(wire).await
-    };
-    let Ok(response) = response else {
-        return StreamOutcome::TransportFailurePotentiallySent;
+    let response = match send_once(wire).await {
+        Ok(response) => response,
+        Err(SendError::TlsSetupFailed) => return StreamOutcome::TlsSetupFailed,
+        Err(SendError::InvalidRequest) => return StreamOutcome::InvalidRequest,
+        Err(SendError::Transport) => return StreamOutcome::TransportFailurePotentiallySent,
     };
     if !response.status().is_success() {
         return StreamOutcome::HttpStatus(response.status().as_u16());

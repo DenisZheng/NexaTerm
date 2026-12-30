@@ -1620,6 +1620,7 @@ async fn temporary_origin_promotion_saves_exact_target_without_reconnecting_or_r
         host_key: fixture.target.host_key.to_string(),
         proxy: None,
         jump_profile_id: None,
+        vault_password_ref: None,
         initial_dir: Some("/fixture".into()),
     };
     let origin = TemporaryOrigin::new(profile.clone()).unwrap();
@@ -1771,6 +1772,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
         host_key: expected.to_string(),
         proxy: None,
         jump_profile_id: None,
+        vault_password_ref: None,
         initial_dir: None,
     };
     assert_eq!(
@@ -1841,6 +1843,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
         host_key: key.target.host_key.to_string(),
         proxy: None,
         jump_profile_id: None,
+        vault_password_ref: None,
         initial_dir: None,
     };
     assert_eq!(
@@ -2707,6 +2710,7 @@ async fn connection_test_through_proxy_fixture() {
             },
             proxy: None,
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         };
         if wrong {
@@ -2746,6 +2750,7 @@ async fn connection_test_through_proxy_fixture() {
         host_key: Fingerprint::Sha256([0; 32]).to_string(),
         proxy: None,
         jump_profile_id: None,
+        vault_password_ref: None,
         initial_dir: None,
     };
     let (endpoint, _, worker) = proxy(p.address.clone(), false).await;
@@ -2784,6 +2789,7 @@ async fn connection_test_through_proxy_fixture() {
                 auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
             })),
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         };
         if mode == 3 {
@@ -3119,6 +3125,7 @@ async fn authenticated_saved_proxy_test_api_fixture() {
             host_key: pin.to_string(),
             proxy: Some(Box::new(route)),
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         };
         let (task, expected) = match mode {
@@ -3434,6 +3441,7 @@ fn jump_profiles(
         .to_string(),
         proxy: None,
         jump_profile_id: None,
+        vault_password_ref: None,
         initial_dir: None,
     };
     let destination = Profile {
@@ -3450,6 +3458,7 @@ fn jump_profiles(
         .to_string(),
         proxy: None,
         jump_profile_id: None,
+        vault_password_ref: None,
         initial_dir: None,
     };
     let parent_id = store.insert_with_id(parent).unwrap();

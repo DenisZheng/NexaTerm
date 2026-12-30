@@ -6791,6 +6791,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "log",
+ "percent-encoding",
  "portable-pty",
  "rand 0.10.5",
  "rcgen",

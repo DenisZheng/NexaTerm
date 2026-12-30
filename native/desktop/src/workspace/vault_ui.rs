@@ -339,6 +339,14 @@ impl VaultUi {
                             self.notice = Some("元数据已刷新。".into());
                         }
                     }
+                    Applied::ProfileBound(_) => {
+                        // Core binding exists but this panel does not yet
+                        // admit that operation. Never consume an unsolicited receipt.
+                        self.request_lock();
+                        self.requires_ack = true;
+                        self.notice =
+                            Some("未预期的凭据关联回执；请重新读取配置，不自动重试。".into());
+                    }
                     Applied::Rekeyed => {
                         self.clear_rows();
                         self.notice =
@@ -1248,6 +1256,11 @@ impl Workspace {
                                 saved.profile.auth == ProfileAuth::Password
                                     && saved.profile.proxy.is_none()
                                     && saved.profile.jump_profile_id.is_none()
+                                    && saved
+                                        .profile
+                                        .vault_password_ref
+                                        .as_deref()
+                                        .is_none_or(|bound| *bound == pick.metadata.reference)
                             })
                             .take(100)
                             .map(|saved| {

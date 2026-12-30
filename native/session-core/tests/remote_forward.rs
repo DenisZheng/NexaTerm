@@ -324,6 +324,7 @@ impl Fixture {
                 host_key: pin.to_string(),
                 proxy: None,
                 jump_profile_id: None,
+                vault_password_ref: None,
                 initial_dir: None,
             })
             .unwrap();

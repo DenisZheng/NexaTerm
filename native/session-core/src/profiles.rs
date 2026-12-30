@@ -44,6 +44,9 @@ pub struct Profile {
     /// Explicit saved single-hop SSH route. Never resolve by label or silently direct.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_profile_id: Option<Box<ProfileId>>,
+    /// Exact native vault password reference; never a plaintext credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_password_ref: Option<Box<crate::vault::SecretRef>>,
     /// 仅用于 SFTP 首次定位；None 由服务器解析 "."，不向交互终端发送命令。
     pub initial_dir: Option<String>,
 }
@@ -124,6 +127,16 @@ impl Profile {
                 "当前 SSH 跳板仅支持有效保存连接 ID、私钥节点和无代理路由。",
             ));
         }
+        if let Some(reference) = &self.vault_password_ref
+            && (reference.kind() != crate::vault::SecretKind::SshPassword
+                || reference.revision() == 0
+                || self.auth != ProfileAuth::Password
+                || self.identity.is_some()
+                || self.proxy.is_some()
+                || self.jump_profile_id.is_some())
+        {
+            return Err(invalid("保存凭据库密码只支持直连 SSH 密码和有效引用。"));
+        }
         if self.user.is_empty()
             || self.user.contains([':', '/'])
             || self
@@ -174,11 +187,40 @@ impl Profile {
         }
     }
 
+    pub fn require_no_vault_password(&self) -> io::Result<()> {
+        if self.vault_password_ref.is_some() {
+            Err(invalid(
+                "此连接绑定原生凭据库密码；必须经明确凭据库审核启动，不允许普通密码回退。",
+            ))
+        } else {
+            Ok(())
+        }
+    }
     pub fn target(&self) -> io::Result<Target> {
         self.require_no_jump()?;
+        self.require_no_vault_password()?;
         self.checked_target()
     }
 
+    /// Only the explicit reviewed vault resolver calls this private path.
+    fn vault_password_target(&self, reference: crate::vault::SecretRef) -> io::Result<Target> {
+        self.require_no_jump()?;
+        if self.auth != ProfileAuth::Password
+            || self.proxy.is_some()
+            || self.identity.is_some()
+            || reference.kind() != crate::vault::SecretKind::SshPassword
+            || reference.revision() == 0
+            || self
+                .vault_password_ref
+                .as_deref()
+                .is_some_and(|bound| *bound != reference)
+        {
+            return Err(invalid(
+                "凭据库密码引用或直连认证设置不匹配，请明确重新审核。",
+            ));
+        }
+        self.checked_target()
+    }
     // Only the exact reviewed saved jump resolver may admit a routed target here.
     fn checked_target(&self) -> io::Result<Target> {
         Ok(Target {
@@ -217,6 +259,7 @@ pub enum PreviewTheme {
 
 const LEGACY_ID_VERSION: u32 = 4;
 const ID_VERSION: u32 = 5;
+const VAULT_ID_VERSION: u32 = 6;
 
 mod batch_plan;
 pub mod command_history;
@@ -277,6 +320,9 @@ struct Catalog {
     // commit, even after detaching the last jump, to reject edit/revert ABA.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jump_route_revision: Option<u64>,
+    /// Required only in explicitly upgraded v6 catalogs; never reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_revision: Option<u64>,
 }
 
 fn lower_hex(s: &str, n: usize) -> bool {
@@ -295,6 +341,7 @@ impl Catalog {
             organizer: Organizer::empty(),
             theme: None,
             jump_route_revision: None,
+            catalog_revision: None,
         }
     }
 
@@ -327,12 +374,14 @@ impl Catalog {
             organizer: Organizer::empty(),
             theme: old.theme,
             jump_route_revision: None,
+            catalog_revision: None,
         };
         doc.validate()?;
         Ok(doc)
     }
 
     fn add(&mut self, profile: Profile) -> io::Result<ProfileId> {
+        profile.require_no_vault_password()?;
         profile.validate()?;
         let index = match self
             .profiles
@@ -362,7 +411,18 @@ impl Catalog {
 
     fn validate(&mut self) -> io::Result<()> {
         let bad_data = || Error::new(ErrorKind::InvalidData, "原生连接配置无效，请检查配置文件。");
-        if self.version != ID_VERSION
+        let revision_valid = match self.version {
+            ID_VERSION => {
+                self.catalog_revision.is_none()
+                    && self
+                        .profiles
+                        .iter()
+                        .all(|row| row.profile.vault_password_ref.is_none())
+            }
+            VAULT_ID_VERSION => self.catalog_revision.is_some_and(|revision| revision > 0),
+            _ => false,
+        };
+        if !revision_valid
             || !lower_hex(&self.catalog_id, 32)
             || self.next_id == 0
             || self.jump_route_revision == Some(0)
@@ -487,11 +547,111 @@ impl ReviewedVaultPassword {
             return Err(invalid("原生连接配置已变化。"));
         }
         verify_exact_profile(&current, &self.target)?;
-        let target = self.target.profile.target()?;
+        let target = self.target.profile.vault_password_target(self.reference)?;
         if !matches!(target.auth, TargetAuth::Password) || target.proxy.is_some() {
             return Err(invalid("凭据库试验入口仅支持直连 SSH 密码。"));
         }
         Ok((target, guard))
+    }
+}
+
+/// Metadata-only exact whole-catalog review for an explicit binding mutation.
+/// No caller can supply an alternate profile/reference after review.
+pub(crate) struct ReviewedVaultBinding {
+    path: PathBuf,
+    catalog: Catalog,
+    target: SavedProfile,
+    metadata: crate::vault::SecretMetadata,
+}
+impl ReviewedVaultBinding {
+    pub fn profile(&self) -> &SavedProfile {
+        &self.target
+    }
+    pub fn metadata(&self) -> &crate::vault::SecretMetadata {
+        &self.metadata
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog.catalog_revision.expect("review requires v6")
+    }
+    /// First cooperating writer lock in the metadata binding transaction.
+    /// Held on the background worker, not the UI, through atomic persist.
+    pub(crate) fn prepare(self) -> io::Result<PreparedVaultBinding> {
+        let guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if current != self.catalog {
+            return Err(invalid("连接配置已变化。"));
+        }
+        verify_exact_profile(&current, &self.target)?;
+        let mut next = current.clone();
+        let row = next
+            .profiles
+            .iter_mut()
+            .find(|row| row.id == self.target.id)
+            .ok_or_else(|| invalid("保存连接已移除。"))?;
+        row.profile.vault_password_ref = Some(Box::new(self.metadata.reference));
+        row.profile.validate()?;
+        let target = row.clone();
+        advance_catalog_revisions(&current, &mut next)?;
+        Ok(PreparedVaultBinding {
+            path: self.path,
+            next,
+            target,
+            metadata: self.metadata,
+            _guard: guard,
+        })
+    }
+}
+pub(crate) struct PreparedVaultBinding {
+    path: PathBuf,
+    next: Catalog,
+    target: SavedProfile,
+    metadata: crate::vault::SecretMetadata,
+    _guard: WriterGuard,
+}
+impl PreparedVaultBinding {
+    pub(crate) fn metadata(&self) -> &crate::vault::SecretMetadata {
+        &self.metadata
+    }
+    pub(crate) fn persist(self) -> io::Result<VaultBindingReceipt> {
+        let doc = persist_catalog(&self.path, self.next)?;
+        Ok(VaultBindingReceipt {
+            path: self.path,
+            catalog_id: doc.catalog_id,
+            revision: doc.catalog_revision.expect("prepared v6"),
+            profile: self.target,
+        })
+    }
+}
+/// Nonsecret verified mutation receipt. Fresh UI reload must still check it
+/// against the persisted catalog, not treat a late receipt as current.
+pub struct VaultBindingReceipt {
+    path: PathBuf,
+    catalog_id: String,
+    revision: u64,
+    profile: SavedProfile,
+}
+impl VaultBindingReceipt {
+    pub fn profile(&self) -> &SavedProfile {
+        &self.profile
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.revision
+    }
+}
+/// Explicit locked/missing-vault unbind; no vault read or secret selection.
+pub struct ReviewedVaultUnbind {
+    path: PathBuf,
+    catalog: Catalog,
+    target: SavedProfile,
+}
+impl ReviewedVaultUnbind {
+    pub fn profile(&self) -> &SavedProfile {
+        &self.target
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog.catalog_revision.expect("review requires v6")
     }
 }
 
@@ -520,7 +680,23 @@ fn read_profiles(path: &Path) -> io::Result<DiskDocument> {
     let version = serde_json::from_slice::<VersionProbe>(&bytes)
         .map_err(|_| bad_data())?
         .version;
-    if version == ID_VERSION {
+    if matches!(version, ID_VERSION | VAULT_ID_VERSION) {
+        if version == ID_VERSION {
+            let old: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
+            if old.get("catalog_revision").is_some()
+                || old
+                    .get("profiles")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            row.get("profile")
+                                .is_some_and(|p| p.get("vault_password_ref").is_some())
+                        })
+                    })
+            {
+                return Err(bad_data());
+            }
+        }
         let mut doc: Catalog = serde_json::from_slice(&bytes).map_err(|_| bad_data())?;
         doc.validate()?;
         return Ok(DiskDocument::Current(doc));
@@ -542,7 +718,7 @@ fn read_profiles(path: &Path) -> io::Result<DiskDocument> {
                     } else {
                         row
                     };
-                    row.get("jump_profile_id").is_some()
+                    row.get("jump_profile_id").is_some() || row.get("vault_password_ref").is_some()
                 })
             })
         {
@@ -689,6 +865,171 @@ impl ProfileStore {
         })
     }
 
+    /// Read a v6 revision without modifying v5 or legacy data.
+    pub fn vault_catalog_revision(&self) -> Option<u64> {
+        self.doc.catalog_revision
+    }
+
+    /// Explicit user-enabled upgrade only. v1–4 still migrate to v5 via the
+    /// existing routine; a v5 catalog is otherwise left unchanged. Old
+    /// binaries cannot open v6, even after all references are detached.
+    pub fn enable_vault_bindings(&mut self) -> io::Result<u64> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("需要已保存的连接配置才能启用凭据关联。"));
+        };
+        if !self.persisted || current != self.doc {
+            return Err(invalid("连接配置已变化，请重新打开。"));
+        }
+        if let Some(revision) = current.catalog_revision {
+            return Ok(revision);
+        }
+        let mut next = current;
+        next.version = VAULT_ID_VERSION;
+        next.catalog_revision = Some(1);
+        self.doc = persist_catalog(&self.path, next)?;
+        Ok(1)
+    }
+
+    /// Review the exact v6 catalog and selected nonsecret metadata. The
+    /// worker separately checks the metadata against the unlocked native
+    /// vault and holds its writer guard through the profile commit.
+    pub(crate) fn review_vault_binding(
+        &self,
+        expected: &SavedProfile,
+        metadata: crate::vault::SecretMetadata,
+    ) -> io::Result<ReviewedVaultBinding> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if !self.persisted || catalog != self.doc || catalog.version != VAULT_ID_VERSION {
+            return Err(invalid("请明确启用 v6 凭据关联并重新审核。"));
+        }
+        verify_exact_profile(&catalog, expected)?;
+        if expected.profile.auth != ProfileAuth::Password
+            || expected.profile.proxy.is_some()
+            || expected.profile.jump_profile_id.is_some()
+            || expected.profile.vault_password_ref.as_deref() == Some(&metadata.reference)
+            || metadata.reference.kind() != crate::vault::SecretKind::SshPassword
+            || metadata.reference.revision() == 0
+        {
+            return Err(invalid("只允许独立保存直连 SSH 密码关联或明确换绑。"));
+        }
+        let mut test = expected.profile.clone();
+        test.vault_password_ref = Some(Box::new(metadata.reference));
+        test.validate()?;
+        Ok(ReviewedVaultBinding {
+            path: self.path.clone(),
+            catalog,
+            target: expected.clone(),
+            metadata,
+        })
+    }
+
+    pub fn review_vault_unbind(&self, expected: &SavedProfile) -> io::Result<ReviewedVaultUnbind> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if !self.persisted
+            || catalog != self.doc
+            || catalog.version != VAULT_ID_VERSION
+            || expected.profile.vault_password_ref.is_none()
+        {
+            return Err(invalid("没有当前可明确解除的凭据关联。"));
+        }
+        verify_exact_profile(&catalog, expected)?;
+        Ok(ReviewedVaultUnbind {
+            path: self.path.clone(),
+            catalog,
+            target: expected.clone(),
+        })
+    }
+    pub fn unbind_vault_password(
+        &mut self,
+        review: ReviewedVaultUnbind,
+    ) -> io::Result<VaultBindingReceipt> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if self.path != review.path
+            || !self.persisted
+            || current != review.catalog
+            || current != self.doc
+            || current.version != VAULT_ID_VERSION
+        {
+            return Err(invalid("连接配置已变化，请重新审核。"));
+        }
+        verify_exact_profile(&current, &review.target)?;
+        let mut next = current.clone();
+        let row = next
+            .profiles
+            .iter_mut()
+            .find(|row| row.id == review.target.id)
+            .ok_or_else(|| invalid("连接已移除。"))?;
+        if row.profile.vault_password_ref.take().is_none() {
+            return Err(invalid("凭据关联已解除。"));
+        }
+        let profile = row.clone();
+        advance_catalog_revisions(&current, &mut next)?;
+        self.doc = persist_catalog(&self.path, next)?;
+        Ok(VaultBindingReceipt {
+            path: self.path.clone(),
+            catalog_id: self.doc.catalog_id.clone(),
+            revision: self.doc.catalog_revision.expect("unbind v6"),
+            profile,
+        })
+    }
+    /// Background binding writes the disk without mutating the cached UI
+    /// store. Accept only the exact receipt and current persisted revision.
+    pub fn reload_verified_vault_binding(
+        &mut self,
+        receipt: &VaultBindingReceipt,
+    ) -> io::Result<()> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if self.path != receipt.path
+            || self.doc.catalog_id != receipt.catalog_id
+            || current.catalog_id != receipt.catalog_id
+            || current.catalog_revision != Some(receipt.revision)
+            || self
+                .doc
+                .catalog_revision
+                .is_some_and(|rev| rev > receipt.revision)
+        {
+            return Err(invalid("凭据关联回执已过期，请重新读取配置。"));
+        }
+        verify_exact_profile(&current, &receipt.profile)?;
+        self.doc = current;
+        self.persisted = true;
+        Ok(())
+    }
+    /// Explicit refresh after a retired/unknown receipt. No success inference,
+    /// migration, creation, identity replacement or downgrade.
+    pub fn reload_current_catalog(&mut self) -> io::Result<()> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("无法读取当前连接配置。"));
+        };
+        if self.doc.catalog_id != current.catalog_id
+            || current.version < self.doc.version
+            || self
+                .doc
+                .catalog_revision
+                .is_some_and(|rev| current.catalog_revision.is_none_or(|new| new < rev))
+            || current.next_id < self.doc.next_id
+        {
+            return Err(invalid("连接配置身份或版本已变化。"));
+        }
+        self.doc = current;
+        self.persisted = true;
+        Ok(())
+    }
+
     pub fn theme(&self) -> Option<PreviewTheme> {
         self.doc.theme
     }
@@ -739,7 +1080,7 @@ impl ProfileStore {
             return Err(invalid("原生连接配置已变化。"));
         };
         verify_exact_profile(&catalog, expected)?;
-        let target = expected.profile.target()?;
+        let target = expected.profile.vault_password_target(reference)?;
         if !matches!(target.auth, TargetAuth::Password)
             || target.proxy.is_some()
             || reference.kind() != crate::vault::SecretKind::SshPassword
@@ -858,6 +1199,20 @@ impl ProfileStore {
     // Edit/rename must be bound to exact captured row, never label-only.
     pub fn save(&mut self, expected: &SavedProfile, profile: Profile) -> io::Result<()> {
         profile.validate()?;
+        if expected.profile.vault_password_ref != profile.vault_password_ref
+            || (expected.profile.vault_password_ref.is_some()
+                && (expected.profile.address != profile.address
+                    || expected.profile.user != profile.user
+                    || expected.profile.auth != profile.auth
+                    || expected.profile.host_key != profile.host_key
+                    || expected.profile.identity != profile.identity
+                    || expected.profile.proxy != profile.proxy
+                    || expected.profile.jump_profile_id != profile.jump_profile_id))
+        {
+            return Err(invalid(
+                "绑定凭据库密码的连接必须先明确解绑，不能通过普通编辑更换引用或连接目标。",
+            ));
+        }
         let mut next = self.doc.clone();
         let index = next
             .profiles
@@ -986,6 +1341,7 @@ impl ProfileStore {
         expected_parent: Option<&[Group]>,
         profile: Profile,
     ) -> io::Result<ProfileId> {
+        expected.profile.require_no_vault_password()?;
         let mut next = self.doc.clone();
         verify_exact_profile(&next, expected)?;
         let group = expected_parent.and_then(|p| p.last()).map(|g| &g.id);
@@ -1052,24 +1408,41 @@ impl ProfileStore {
                 "连接配置已在其他窗口修改，请重启预览程序后再编辑。",
             ));
         }
-        if self.doc.jump_route_revision.is_some()
-            || next
-                .profiles
-                .iter()
-                .any(|row| row.profile.jump_profile_id.is_some())
-        {
-            next.jump_route_revision = Some(
-                self.doc
-                    .jump_route_revision
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("SSH 跳板配置修订号已耗尽。"))?,
-            );
-        }
+        advance_catalog_revisions(&self.doc, &mut next)?;
         self.doc = persist_catalog(&self.path, next)?;
         self.persisted = true;
         Ok(())
     }
+}
+
+fn advance_catalog_revisions(current: &Catalog, next: &mut Catalog) -> io::Result<()> {
+    if current.version != next.version || current.catalog_revision != next.catalog_revision {
+        return Err(invalid("普通配置写入不能改变配置版本或修订号。"));
+    }
+    if current.version == VAULT_ID_VERSION {
+        next.catalog_revision = Some(
+            current
+                .catalog_revision
+                .ok_or_else(|| invalid("缺少配置修订号。"))?
+                .checked_add(1)
+                .ok_or_else(|| invalid("配置修订号已耗尽。"))?,
+        );
+    }
+    if current.jump_route_revision.is_some()
+        || next
+            .profiles
+            .iter()
+            .any(|row| row.profile.jump_profile_id.is_some())
+    {
+        next.jump_route_revision = Some(
+            current
+                .jump_route_revision
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| invalid("SSH 跳板配置修订号已耗尽。"))?,
+        );
+    }
+    Ok(())
 }
 
 fn verify_exact_profile(catalog: &Catalog, expected: &SavedProfile) -> io::Result<()> {
@@ -1144,10 +1517,97 @@ mod tests {
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         }
     }
 
+    #[test]
+    fn explicit_v6_upgrade_preserves_ids_organizer_and_legacy_snapshot_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let group = store.save_group(None, None, "Group", "#123456").unwrap();
+        let group_path = store.group_path(&group).unwrap();
+        let id = store
+            .insert_in_group(profile("legacy row"), Some(&group_path))
+            .unwrap();
+        let row = store.get_by_id(&id).unwrap().clone();
+        store.set_favorite(&row, false, true).unwrap();
+        store.mark_connected(&row).unwrap();
+        let binding = workspace_snapshot::binding(&row).unwrap();
+        let before = store.doc.clone();
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["version"], ID_VERSION);
+        assert!(wire.get("catalog_revision").is_none());
+        assert!(
+            wire["profiles"][0]["profile"]
+                .get("vault_password_ref")
+                .is_none()
+        );
+        assert_eq!(store.enable_vault_bindings().unwrap(), 1);
+        assert_eq!(store.enable_vault_bindings().unwrap(), 1);
+        assert!(
+            store.doc.catalog_id == before.catalog_id
+                && store.doc.next_id == before.next_id
+                && store.doc.profiles == before.profiles
+                && store.doc.organizer == before.organizer
+                && store.doc.theme == before.theme
+                && store.doc.jump_route_revision == before.jump_route_revision
+        );
+        assert_eq!(
+            workspace_snapshot::binding(store.get_by_id(&id).unwrap()).unwrap(),
+            binding
+        );
+        store.set_favorite(&row, true, false).unwrap();
+        assert_eq!(store.vault_catalog_revision(), Some(2));
+        store.mark_connected(&row).unwrap();
+        assert_eq!(store.vault_catalog_revision(), Some(3));
+        assert_eq!(
+            ProfileStore::at(path).unwrap().vault_catalog_revision(),
+            Some(3)
+        );
+    }
+    #[test]
+    fn strict_v5_new_field_and_v6_revision_validation_no_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        store.insert(profile("row")).unwrap();
+        let original = fs::read(&path).unwrap();
+        let v5: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        for bad in ["field", "revision"] {
+            let mut wire = v5.clone();
+            if bad == "field" {
+                wire["profiles"][0]["profile"]["vault_password_ref"] = serde_json::Value::Null;
+            } else {
+                wire["catalog_revision"] = serde_json::Value::Null;
+            }
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(ProfileStore::at(path.clone()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(&path, &original).unwrap();
+        store.enable_vault_bindings().unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for revision in [serde_json::Value::Null, serde_json::json!(0)] {
+            let mut bad = wire.clone();
+            bad["catalog_revision"] = revision;
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(ProfileStore::at(path.clone()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        let mut max = wire;
+        max["catalog_revision"] = serde_json::json!(u64::MAX);
+        let bytes = serde_json::to_vec(&max).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut exhausted = ProfileStore::at(path.clone()).unwrap();
+        let row = exhausted.get_record("row").unwrap().clone();
+        assert!(exhausted.mark_connected(&row).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
     #[test]
     fn writer_guard_releases_even_with_duplicated_descriptor() {
         let dir = tempfile::tempdir().unwrap();
@@ -2027,6 +2487,7 @@ mod split_tests {
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: Some(dir.into()),
         };
         let mut catalog = Catalog::empty();
@@ -2115,6 +2576,7 @@ mod saved_jump_tests {
             host_key: Fingerprint::Sha256([7; 32]).to_string(),
             proxy: None,
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         }
     }

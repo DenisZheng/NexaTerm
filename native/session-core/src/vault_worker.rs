@@ -9,7 +9,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
@@ -32,6 +32,8 @@ pub enum Operation {
         value: SecretValue,
     },
     Remove(SecretRef),
+    /// Explicit, metadata-only profile CAS mutation; no SSH authentication.
+    BindProfile(Box<ReviewedBindingAttempt>),
     Rekey {
         old: MasterPassword,
         new: MasterPassword,
@@ -51,6 +53,7 @@ impl Operation {
                 | Self::Insert { .. }
                 | Self::Replace { .. }
                 | Self::Remove(_)
+                | Self::BindProfile(_)
                 | Self::Rekey { .. }
         )
     }
@@ -84,6 +87,7 @@ pub enum Applied {
     Inserted(SecretRef),
     Replaced(SecretRef),
     Removed,
+    ProfileBound(Box<crate::profiles::VaultBindingReceipt>),
     Rekeyed,
 }
 pub enum Outcome {
@@ -161,6 +165,8 @@ struct Control {
     stop: AtomicBool,
     #[cfg(test)]
     auth_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    before_binding_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 struct Job {
     id: u64,
@@ -192,6 +198,39 @@ pub(crate) struct PasswordPermit {
     reference: SecretRef,
     requested: bool,
     revoke_token: tokio_util::sync::CancellationToken,
+}
+/// Exact profile metadata review bound to a unique native worker and epoch.
+/// It contains no value; only that same worker can admit the mutation.
+pub struct ReviewedBindingAttempt {
+    owner: Weak<Control>,
+    epoch: u64,
+    review: crate::profiles::ReviewedVaultBinding,
+}
+impl ReviewedBindingAttempt {
+    pub fn profile(&self) -> &crate::profiles::SavedProfile {
+        self.review.profile()
+    }
+    pub fn metadata(&self) -> &SecretMetadata {
+        self.review.metadata()
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.review.catalog_revision()
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn matches_owner(&self, control: &Arc<Control>, epoch: u64) -> bool {
+        self.epoch == epoch
+            && self
+                .owner
+                .upgrade()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, control))
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingReviewError {
+    ProfileChangedOrUnsupported,
+    Vault(Admission),
 }
 /// One explicit saved destination and vault reservation, sealed together.
 /// No caller can substitute a different profile with the same credential.
@@ -350,6 +389,8 @@ impl VaultWorker {
             stop: AtomicBool::new(false),
             #[cfg(test)]
             auth_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_binding_commit: Mutex::new(None),
         });
         let worker = control.clone();
         thread::Builder::new()
@@ -374,6 +415,43 @@ impl VaultWorker {
                 busy: false,
             },
         }
+    }
+    /// Review one explicit binding against the exact v6 catalog and current
+    /// native worker epoch. No plaintext or metadata value read here; the
+    /// background operation revalidates metadata under its file CAS guard.
+    pub fn review_profile_binding(
+        &self,
+        store: &crate::profiles::ProfileStore,
+        profile: &crate::profiles::SavedProfile,
+        epoch: u64,
+        metadata: SecretMetadata,
+    ) -> Result<ReviewedBindingAttempt, BindingReviewError> {
+        let validate = || {
+            let state = self.control.state.lock().map_err(|_| Admission::Closed)?;
+            if self.control.stop.load(Ordering::Acquire) {
+                return Err(Admission::Closed);
+            }
+            if state.epoch != epoch {
+                return Err(Admission::Stale);
+            }
+            if state.active.is_some() {
+                return Err(Admission::Busy);
+            }
+            if state.status != Status::Unlocked {
+                return Err(Admission::InvalidState);
+            }
+            Ok(())
+        };
+        validate().map_err(BindingReviewError::Vault)?;
+        let review = store
+            .review_vault_binding(profile, metadata)
+            .map_err(|_| BindingReviewError::ProfileChangedOrUnsupported)?;
+        validate().map_err(BindingReviewError::Vault)?;
+        Ok(ReviewedBindingAttempt {
+            owner: Arc::downgrade(&self.control),
+            epoch,
+            review,
+        })
     }
     /// Freeze one exact saved direct password destination and reserve the
     /// current vault owner/epoch/reference. Caller explicitly reviews the
@@ -450,6 +528,11 @@ impl VaultWorker {
         }
         if state.active.is_some() {
             return Err(Admission::Busy);
+        }
+        if let Operation::BindProfile(attempt) = &op
+            && !attempt.matches_owner(&self.control, expected_epoch)
+        {
+            return Err(Admission::Stale);
         }
         if !op.allowed(state.status) {
             return Err(Admission::InvalidState);
@@ -542,6 +625,7 @@ fn execute(
     vault: &Vault,
     lease: &mut Option<VaultLease>,
     op: Operation,
+    admit_binding: impl FnOnce() -> bool,
 ) -> Result<Applied, VaultError> {
     match op {
         Operation::Create(master) => {
@@ -577,6 +661,26 @@ fn execute(
                 .ok_or(VaultError::Locked)?
                 .remove(reference)?;
             Ok(Applied::Removed)
+        }
+        Operation::BindProfile(review) => {
+            // Same lock ordering as reviewed SSH auth: profile first, vault
+            // second. Both are nonblocking cooperative writer guards.
+            let prepared = review
+                .review
+                .prepare()
+                .map_err(|_| VaultError::ProfileChanged)?;
+            let _vault_guard = lease
+                .as_ref()
+                .ok_or(VaultError::Locked)?
+                .guard_metadata_for_binding(prepared.metadata())?;
+            // The short owner admission check is the irrevocable commit
+            // boundary. Do not hold Control across fsync; late lock/cancel
+            // returns Retired{committed:true} if persistence completed.
+            if !admit_binding() {
+                return Err(VaultError::Revoked);
+            }
+            let receipt = prepared.persist().map_err(|_| VaultError::Io)?;
+            Ok(Applied::ProfileBound(Box::new(receipt)))
         }
         Operation::Rekey { old, new } => {
             lease.as_ref().ok_or(VaultError::Locked)?.rekey(old, new)?;
@@ -738,7 +842,15 @@ fn run(
             drop(job.op);
             Outcome::CancelledBeforeExecution
         } else {
-            let result = execute(&vault, &mut lease, job.op);
+            let result = execute(&vault, &mut lease, job.op, || {
+                #[cfg(test)]
+                if let Some(hook) = control.before_binding_commit.lock().unwrap().take() {
+                    hook();
+                }
+                control.state.lock().is_ok_and(|state| {
+                    auth_current(&state, &control, job.id, job.epoch, &job.cancel)
+                })
+            });
             if let Some(after) = &after_operation {
                 after();
             }
@@ -864,6 +976,8 @@ mod tests {
             }),
             stop: AtomicBool::new(false),
             auth_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_binding_commit: Mutex::new(None),
         });
         drop(WorkerExit(control.clone()));
         assert!(control.stop.load(Ordering::Acquire));
@@ -1054,5 +1168,376 @@ mod tests {
         let value = SecretValue::from_string("  测试  ".into()).unwrap();
         assert_eq!(value.expose(), "  测试  ".as_bytes());
         assert!(SecretValue::from_string("x".repeat(4097)).is_err());
+    }
+    fn binding_fixture(
+        w: &VaultWorker,
+        path: &Path,
+    ) -> (crate::profiles::ProfileStore, SecretMetadata) {
+        use crate::profiles::{Profile, ProfileAuth, ProfileStore};
+        let epoch = wait_status(w, Status::Locked).epoch;
+        let mut create = w
+            .submit(epoch, Operation::Create(master("binding fixture master")))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut create).outcome,
+            Outcome::Completed(Applied::Created)
+        ));
+        let mut insert = w
+            .submit(
+                epoch,
+                Operation::Insert {
+                    kind: SecretKind::SshPassword,
+                    label: "binding metadata".into(),
+                    value: secret("synthetic no-read secret"),
+                },
+            )
+            .ok()
+            .unwrap();
+        let Outcome::Completed(Applied::Inserted(reference)) = receipt(&mut insert).outcome else {
+            panic!("insert fixture")
+        };
+        let mut store = ProfileStore::at(path.join("profiles.json")).unwrap();
+        store
+            .insert(Profile {
+                label: "binding fixture".into(),
+                address: "127.0.0.1:2222".into(),
+                user: "fixture".into(),
+                auth: ProfileAuth::Password,
+                identity: None,
+                host_key: crate::Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                vault_password_ref: None,
+                initial_dir: None,
+            })
+            .unwrap();
+        assert_eq!(store.enable_vault_bindings().unwrap(), 1);
+        (
+            store,
+            SecretMetadata {
+                reference,
+                label: "binding metadata".into(),
+            },
+        )
+    }
+    #[test]
+    fn v6_binding_metadata_only_exact_receipt_locked_unbind_and_stale_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = VaultWorker::start(tmp.path().to_owned()).unwrap();
+        let (mut store, metadata) = binding_fixture(&w, tmp.path());
+        let original = store.get_record("binding fixture").unwrap().clone();
+        let review = w
+            .review_profile_binding(&store, &original, w.snapshot().epoch, metadata.clone())
+            .unwrap();
+        let epoch = w.snapshot().epoch;
+        let mut task = w
+            .submit(epoch, Operation::BindProfile(Box::new(review)))
+            .ok()
+            .unwrap();
+        let Outcome::Completed(Applied::ProfileBound(bound)) = receipt(&mut task).outcome else {
+            panic!("binding commit")
+        };
+        assert_eq!(bound.catalog_revision(), 2);
+        assert_eq!(w.auth_read_count(), 0);
+        assert!(store.get_record("binding fixture").unwrap() == &original);
+        store.reload_verified_vault_binding(&bound).unwrap();
+        let row = store.get_record("binding fixture").unwrap().clone();
+        assert!(row.id == original.id);
+        assert_eq!(
+            row.profile.vault_password_ref.as_deref(),
+            Some(&metadata.reference)
+        );
+        assert!(row.profile.target().is_err());
+        let mut changed = row.profile.clone();
+        changed.user = "different".into();
+        assert!(store.save(&row, changed).is_err());
+        assert!(
+            store
+                .duplicate_in_group(&row, None, row.profile.clone())
+                .is_err()
+        );
+        let mut replace = w
+            .submit(
+                epoch,
+                Operation::Replace {
+                    reference: metadata.reference,
+                    label: "replacement".into(),
+                    value: secret("new"),
+                },
+            )
+            .ok()
+            .unwrap();
+        let Outcome::Completed(Applied::Replaced(newref)) = receipt(&mut replace).outcome else {
+            panic!("replace")
+        };
+        assert!(
+            w.review_saved_password(&store, &row, epoch, newref)
+                .is_err()
+        ); // no implicit new revision
+        let unused = w
+            .review_saved_password(&store, &row, epoch, metadata.reference)
+            .unwrap();
+        drop(unused);
+        w.request_lock();
+        wait_status(&w, Status::Locked);
+        let unbind = store.review_vault_unbind(&row).unwrap();
+        let unbound = store.unbind_vault_password(unbind).unwrap();
+        assert_eq!(unbound.catalog_revision(), 3);
+        assert!(unbound.profile().profile.target().is_ok());
+        assert!(unbound.profile().id == row.id);
+        assert_eq!(w.auth_read_count(), 0);
+        assert_eq!(store.vault_catalog_revision(), Some(3));
+    }
+    #[test]
+    fn v6_binding_refuses_profile_aba_before_auth_or_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = VaultWorker::start(tmp.path().to_owned()).unwrap();
+        let (mut store, metadata) = binding_fixture(&w, tmp.path());
+        let expected = store.get_record("binding fixture").unwrap().clone();
+        let review = w
+            .review_profile_binding(&store, &expected, w.snapshot().epoch, metadata)
+            .unwrap();
+        let mut changed = expected.profile.clone();
+        changed.user = "ABA-fixture".into();
+        store.save(&expected, changed).unwrap();
+        let mid = store.get_record("binding fixture").unwrap().clone();
+        store.save(&mid, expected.profile.clone()).unwrap();
+        assert!(store.get_record("binding fixture").unwrap() == &expected);
+        assert_eq!(store.vault_catalog_revision(), Some(3));
+        let mut task = w
+            .submit(w.snapshot().epoch, Operation::BindProfile(Box::new(review)))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut task).outcome,
+            Outcome::Failed(VaultError::ProfileChanged)
+        ));
+        assert_eq!(w.auth_read_count(), 0);
+        assert!(
+            store
+                .get_record("binding fixture")
+                .unwrap()
+                .profile
+                .vault_password_ref
+                .is_none()
+        );
+    }
+    #[test]
+    fn v6_binding_holds_both_cooperative_writers_and_lock_before_commit_refuses() {
+        use crate::profiles::ProfileStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let w = VaultWorker::start(tmp.path().to_owned()).unwrap();
+        let (store, metadata) = binding_fixture(&w, tmp.path());
+        let expected = store.get_record("binding fixture").unwrap().clone();
+        let external_vault = Vault::at(tmp.path().to_owned()).unwrap();
+        let lease = external_vault
+            .unlock(master("binding fixture master"))
+            .unwrap();
+        let mut external = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        let (arrive_tx, arrive_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *w.control.before_binding_commit.lock().unwrap() = Some(Box::new(move || {
+            arrive_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let review = w
+            .review_profile_binding(&store, &expected, w.snapshot().epoch, metadata.clone())
+            .unwrap();
+        let mut task = w
+            .submit(w.snapshot().epoch, Operation::BindProfile(Box::new(review)))
+            .ok()
+            .unwrap();
+        arrive_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut changed = expected.profile.clone();
+        changed.label = "other".into();
+        assert!(external.save(&expected, changed).is_err());
+        assert!(matches!(
+            lease.replace(metadata.reference, "other".into(), secret("other")),
+            Err(VaultError::Busy)
+        ));
+        w.request_lock();
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            receipt(&mut task).outcome,
+            Outcome::Retired { committed: false }
+        ));
+        wait_status(&w, Status::Locked);
+        let disk = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        assert_eq!(disk.vault_catalog_revision(), Some(1));
+        assert!(
+            disk.get_record("binding fixture")
+                .unwrap()
+                .profile
+                .vault_password_ref
+                .is_none()
+        );
+        assert_eq!(w.auth_read_count(), 0);
+    }
+    #[test]
+    fn v6_binding_retired_after_atomic_commit_receipt_and_exact_manual_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (arrive_tx, arrive_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let armed = enabled.clone();
+        let w = VaultWorker::start_inner(
+            tmp.path().to_owned(),
+            Some(Arc::new(move || {
+                if armed.swap(false, Ordering::AcqRel) {
+                    arrive_tx.send(()).unwrap();
+                    release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+            })),
+        )
+        .unwrap();
+        let (mut store, metadata) = binding_fixture(&w, tmp.path());
+        let expected = store.get_record("binding fixture").unwrap().clone();
+        let review = w
+            .review_profile_binding(&store, &expected, w.snapshot().epoch, metadata.clone())
+            .unwrap();
+        enabled.store(true, Ordering::Release);
+        let mut task = w
+            .submit(w.snapshot().epoch, Operation::BindProfile(Box::new(review)))
+            .ok()
+            .unwrap();
+        arrive_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        w.request_lock();
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            receipt(&mut task).outcome,
+            Outcome::Retired { committed: true }
+        ));
+        wait_status(&w, Status::Locked);
+        assert_eq!(store.vault_catalog_revision(), Some(1));
+        store.reload_current_catalog().unwrap();
+        assert_eq!(store.vault_catalog_revision(), Some(2));
+        assert_eq!(
+            store
+                .get_record("binding fixture")
+                .unwrap()
+                .profile
+                .vault_password_ref
+                .as_deref(),
+            Some(&metadata.reference)
+        );
+        assert_eq!(w.auth_read_count(), 0);
+    }
+    #[test]
+    fn v6_binding_rejects_stale_metadata_and_stale_receipt_or_unbind_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = VaultWorker::start(tmp.path().to_owned()).unwrap();
+        let (mut store, metadata) = binding_fixture(&w, tmp.path());
+        let expected = store.get_record("binding fixture").unwrap().clone();
+        let mut bad = metadata.clone();
+        bad.label = "not the selected label".into();
+        let review = w
+            .review_profile_binding(&store, &expected, w.snapshot().epoch, bad)
+            .unwrap();
+        let mut task = w
+            .submit(w.snapshot().epoch, Operation::BindProfile(Box::new(review)))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut task).outcome,
+            Outcome::Failed(VaultError::Stale)
+        ));
+        let locked = wait_status(&w, Status::Locked);
+        assert_eq!(store.vault_catalog_revision(), Some(1));
+        let mut unlock = w
+            .submit(
+                locked.epoch,
+                Operation::Unlock(master("binding fixture master")),
+            )
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut unlock).outcome,
+            Outcome::Completed(Applied::Unlocked)
+        ));
+        let review = w
+            .review_profile_binding(&store, &expected, w.snapshot().epoch, metadata.clone())
+            .unwrap();
+        let mut task = w
+            .submit(w.snapshot().epoch, Operation::BindProfile(Box::new(review)))
+            .ok()
+            .unwrap();
+        let Outcome::Completed(Applied::ProfileBound(bound)) = receipt(&mut task).outcome else {
+            panic!("bind")
+        };
+        let mut external =
+            crate::profiles::ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        let bound_row = external.get_record("binding fixture").unwrap().clone();
+        external.mark_connected(&bound_row).unwrap();
+        assert!(store.reload_verified_vault_binding(&bound).is_err());
+        assert_eq!(store.vault_catalog_revision(), Some(1));
+        store.reload_current_catalog().unwrap();
+        assert_eq!(store.vault_catalog_revision(), Some(3));
+        let bound_row = store.get_record("binding fixture").unwrap().clone();
+        let detach = store.review_vault_unbind(&bound_row).unwrap();
+        store.set_favorite(&bound_row, false, true).unwrap();
+        assert!(store.unbind_vault_password(detach).is_err());
+        assert_eq!(
+            store
+                .get_record("binding fixture")
+                .unwrap()
+                .profile
+                .vault_password_ref
+                .as_deref(),
+            Some(&metadata.reference)
+        );
+        assert_eq!(w.auth_read_count(), 0);
+    }
+    #[test]
+    fn v6_binding_review_cannot_move_between_worker_instances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = VaultWorker::start(tmp.path().to_owned()).unwrap();
+        let (store, metadata) = binding_fixture(&first, tmp.path());
+        let expected = store.get_record("binding fixture").unwrap().clone();
+        let attempt = first
+            .review_profile_binding(&store, &expected, first.snapshot().epoch, metadata.clone())
+            .unwrap();
+        let other = VaultWorker::start(tmp.path().to_owned()).unwrap();
+        let epoch = wait_status(&other, Status::Locked).epoch;
+        let mut unlock = other
+            .submit(epoch, Operation::Unlock(master("binding fixture master")))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut unlock).outcome,
+            Outcome::Completed(Applied::Unlocked)
+        ));
+        assert_eq!(epoch, attempt.epoch());
+        assert!(matches!(
+            other.submit(epoch, Operation::BindProfile(Box::new(attempt))),
+            Err(Admission::Stale)
+        ));
+        let stale = first
+            .review_profile_binding(&store, &expected, first.snapshot().epoch, metadata)
+            .unwrap();
+        first.request_lock();
+        let locked = wait_status(&first, Status::Locked);
+        let mut unlock = first
+            .submit(
+                locked.epoch,
+                Operation::Unlock(master("binding fixture master")),
+            )
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            receipt(&mut unlock).outcome,
+            Outcome::Completed(Applied::Unlocked)
+        ));
+        assert!(matches!(
+            first.submit(locked.epoch, Operation::BindProfile(Box::new(stale))),
+            Err(Admission::Stale)
+        ));
+        assert_eq!(store.vault_catalog_revision(), Some(1));
+        assert_eq!(first.auth_read_count() + other.auth_read_count(), 0);
     }
 }

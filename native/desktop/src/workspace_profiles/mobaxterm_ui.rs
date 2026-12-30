@@ -122,7 +122,11 @@ impl ImportDraft {
     }
     pub(super) fn validate_save(&self, profile: &Profile, connect: bool) -> io::Result<()> {
         let reject = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if connect || profile.proxy.is_some() || profile.jump_profile_id.is_some() {
+        if connect
+            || profile.proxy.is_some()
+            || profile.jump_profile_id.is_some()
+            || profile.vault_password_ref.is_some()
+        {
             return Err(reject(
                 "导入草稿只允许仅保存直连配置；不会连接或设置其他路由。",
             ));
@@ -517,6 +521,7 @@ mod tests {
             host_key: PIN.into(),
             proxy: None,
             jump_profile_id: None,
+            vault_password_ref: None,
             initial_dir: None,
         }
     }
