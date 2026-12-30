@@ -1,6 +1,6 @@
 # 实验性 X11 forwarding 身份认证 / owner core（未接入）
 
-**此独立 auth/lease 切片完成时没有原生 X11 功能入口、真实 X server provider、SSH X11 request/handler、凭据读取或实际跨平台互操作。** 后续真实 russh 请求/handler 的合成 transport 切片见 [NATIVE-X11-SSH-TRANSPORT.md](NATIVE-X11-SSH-TRANSPORT.md)，仍无生产 provider / GUI。 本切片 `session_core::x11` 只实现独立协议 admission/验证/重写/本地流生命周期，并可用于未来经过审查的 transport。实验性按钮仍应保持禁用，不以本地合成验证声称 Tauri 功能已完全对齐。
+**此独立 auth/lease 切片完成时没有原生 X11 功能入口、真实 X server provider、SSH X11 request/handler、凭据读取或实际跨平台互操作。** 后续真实 russh 请求/handler 的合成 transport 切片见 [NATIVE-X11-SSH-TRANSPORT.md](NATIVE-X11-SSH-TRANSPORT.md)，随后已有 [Linux 本地 provider](NATIVE-X11-LINUX-PROVIDER.md) 核心，GUI 仍未接入。 本切片 `session_core::x11` 只实现独立协议 admission/验证/重写/本地流生命周期，并可用于未来经过审查的 transport。实验性按钮仍应保持禁用，不以本地合成验证声称 Tauri 功能已完全对齐。
 
 ## 固定源码参考与为什么局部重用
 
@@ -24,9 +24,9 @@
 | macOS（Intel/ARM） | Deferred | 仅真实 XQuartz 安装及正确 launchd socket（不是任意 Unix path）；macOS 版本/架构、MIT cookie、Xauthority 与 display identity、实际窗口、关闭与 sibling 需独立测试 |
 | Windows x64 | Deferred | 仅明确本地可信 X server（如 VcXsrv）+ loopback + 真实 xauth，拒绝 non-loopback/无 cookie/default localhost fallback，实际显示与资源关闭需独立真机验收；WSL/WSLg 不等同 Windows native X server |
 
-实际 provider 尚未实现：必须在 fake auth 验证之后，从确认的当前本机 display 解析唯一确切 real cookie（不能像旧 Tauri 仅以 display number 匹配第一个条目），绑定 local display/authority identity，拒绝歧义、无 auth、错误协议或读取失败。审查系统可执行 `/usr/bin/xauth`（显式已知绝对路径，不遍历任意 PATH），使用结构化固定参数、短时有界 stdout/stderr、无秘密日志、可杀并回收所持有的确切子进程；不要执行 `xhost +`、改 Xauthority、自动创建无认证 server 或替用户修改 DISPLAY。后续 xauth numeric record/本地 display provider 应使用 synthetic fixture 验证，不读用户真实 Xauthority。本模块不运行/依赖 xauth。若实际平台缺失这些条件，明确不可用而不是降级。
+本阶段已有独立 Linux 生产 provider 核心，见 [Linux local provider](NATIVE-X11-LINUX-PROVIDER.md)。该文档中的授权边界保持不变：仅 fake auth 验证后读取唯一匹配的真实 cookie；无系统环境/default/无认证 fallback，不运行 xauth、不修改 Xauthority 或用户环境。GPUI 入口和真实 X server 验收仍待完成。
 
-未来 transport：在 `Pin` handler 上精确绑定 per-session weak Dispatch，明确用户批准的可信 host key、连接 generation 后发送 `request_x11(want_reply=true,single_connection=false,proto=MIT-MAGIC-COOKIE-1,fake_cookie,screen)` 并实际等待匹配 `ChannelMsg::Success`；拒绝/超时/未确认撤销。russh 0.61.1 的 owned String request boundary 必须确认不输出 fake token（现有 log max_level_info，但仍需源码审计）。incoming 未激活/超额应在 callback 同步关闭真实 SSH channel，不信 originator 字符串，不开放额外 listener、不自动注入 `DISPLAY` 或 shell 命令；已获 lease 的 worker 持有 exact channel，退出/reconnect/owner revoke 先停止 X11 再释放 SSH；SSH mux、jump、proxy、reverse forward、SFTP/exec 不能自动继承。明确关闭、重连、多个同 display pane、撕裂 channel/owner、响应匹配、负例零 provider、X server 不可用等证据。不要将 X11 与 RDP/VNC 外部 launcher 混为一谈。
+Transport 边界（当前 transport 合成 SSH 验证见 [SSH transport](NATIVE-X11-SSH-TRANSPORT.md)）：在 `Pin` handler 上精确绑定 per-session weak Dispatch，明确用户批准的可信 host key、连接 generation 后发送 `request_x11(want_reply=true,single_connection=false,proto=MIT-MAGIC-COOKIE-1,fake_cookie,screen)` 并实际等待匹配 `ChannelMsg::Success`；拒绝/超时/未确认撤销。russh 0.61.1 的 owned String request boundary 必须确认不输出 fake token（现有 log max_level_info，但仍需源码审计）。incoming 未激活/超额应在 callback 同步关闭真实 SSH channel，不信 originator 字符串，不开放额外 listener、不自动注入 `DISPLAY` 或 shell 命令；已获 lease 的 worker 持有 exact channel，退出/reconnect/owner revoke 先停止 X11 再释放 SSH；SSH mux、jump、proxy、reverse forward、SFTP/exec 不能自动继承。明确关闭、重连、多个同 display pane、撕裂 channel/owner、响应匹配、负例零 provider、X server 不可用等证据。不要将 X11 与 RDP/VNC 外部 launcher 混为一谈。
 
 **安全边界：** 一旦用户允许某可信 SSH 主机使用本地 X11 forwarding，该远端可以获知 fake cookie，并经当前转发接近本地 X server，可能看到或影响本地窗口、键盘、剪贴板等（取决于 display/server 的实际隔离能力）。cookie rewriting 不会让已授权恶意远端变得安全，不可承诺沙箱。默认关闭、显式审阅本地 display/远端 host fingerprint、一 session 一 owner、可立即撤销；建议用户使用隔离的本地 X server 实例。不能通过关闭认证扩大兼容性。
 

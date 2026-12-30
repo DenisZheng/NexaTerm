@@ -92,6 +92,8 @@ pub struct PaneSession {
     stop_error: Option<&'static str>,
     notice: Option<PasteError>,
     generation: u64,
+    log_pane_id: Option<u64>,
+    log_capture: Option<crate::session_log::CaptureSlot>,
     observed_ready_generation: Option<u64>,
     pending_ready: Option<Instant>,
     batch: Option<crate::batch_launch::BatchLaunch>,
@@ -479,6 +481,8 @@ impl PaneSession {
             stop_error: None,
             notice: None,
             generation: 0,
+            log_pane_id: None,
+            log_capture: None,
             observed_ready_generation: None,
             pending_ready: None,
             batch: None,
@@ -533,6 +537,88 @@ impl PaneSession {
 
     pub fn snapshot(&self) -> Arc<Frame> {
         self.frame.clone()
+    }
+
+    /// Bind the actual view identity once; it cannot be relabeled on tab move or reconnect.
+    pub fn bind_output_log_pane(&mut self, pane: u64) -> bool {
+        if self.log_pane_id.is_some() || pane == 0 {
+            return false;
+        }
+        self.log_pane_id = Some(pane);
+        true
+    }
+    pub fn output_log_owner(&self) -> Option<crate::session_log::Owner> {
+        let pane = self.log_pane_id?;
+        let connection = self.connection.as_ref()?;
+        if self.state != PaneStatus::Connected
+            || *connection.status.borrow() != Status::Connected
+            || connection
+                .cancel
+                .as_ref()
+                .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+        {
+            return None;
+        }
+        Some(crate::session_log::Owner {
+            pane,
+            generation: self.generation,
+        })
+    }
+    /// Only a current, explicitly reviewed destination can begin a capture.
+    /// Old unacknowledged receipts block new captures, even after reconnect.
+    pub fn start_output_log(
+        &mut self,
+        reviewed: crate::session_log::ReviewedDestination,
+    ) -> Result<crate::session_log::Ticket, crate::session_log::Admission> {
+        use crate::session_log::{Admission, CaptureSlot};
+        let owner = self.output_log_owner().ok_or(Admission::Stale)?;
+        if reviewed.owner() != owner {
+            return Err(Admission::Stale);
+        }
+        if self.log_capture.is_some() {
+            return Err(Admission::Busy);
+        }
+        let mut slot = CaptureSlot::new(owner);
+        let ticket = self
+            .connection
+            .as_ref()
+            .ok_or(Admission::Stale)?
+            .output_log
+            .start(&mut slot, owner, reviewed)?;
+        self.log_capture = Some(slot);
+        Ok(ticket)
+    }
+    pub fn output_log_status(&self) -> Option<crate::session_log::Status> {
+        self.log_capture.as_ref()?.active_status()
+    }
+    pub fn stop_output_log(
+        &mut self,
+        ticket: crate::session_log::Ticket,
+    ) -> Result<crate::session_log::Status, crate::session_log::Admission> {
+        let slot = self
+            .log_capture
+            .as_ref()
+            .ok_or(crate::session_log::Admission::Stale)?;
+        let status = slot.stop(ticket)?;
+        if let Some(connection) = &self.connection {
+            connection.output_log.retire(ticket);
+        }
+        Ok(status)
+    }
+    pub fn clear_output_log(
+        &mut self,
+        ticket: crate::session_log::Ticket,
+    ) -> Result<(), crate::session_log::Admission> {
+        let slot = self
+            .log_capture
+            .as_mut()
+            .ok_or(crate::session_log::Admission::Stale)?;
+        slot.clear(ticket)?;
+        if let Some(connection) = &self.connection {
+            connection.output_log.retire(ticket);
+        }
+        self.log_capture = None;
+        Ok(())
     }
 
     pub fn generation(&self) -> u64 {
@@ -1382,6 +1468,7 @@ mod tests {
             cancel: Some(cancel),
             require_connected_input: false,
             x11_revocation: None,
+            output_log: Default::default(),
         });
         let mut task = pane
             .reviewed_ssh_input(0, CommandText::new("echo fixture", true).unwrap())
@@ -1432,6 +1519,7 @@ mod tests {
             cancel: Some(cancel),
             require_connected_input: false,
             x11_revocation: None,
+            output_log: Default::default(),
         });
         let command = CommandText::new("echo 雪", true).unwrap();
         assert_eq!(pane.queue_ssh_command(3, &command), QueueReceipt::Stale);

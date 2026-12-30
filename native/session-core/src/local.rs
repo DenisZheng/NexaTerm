@@ -58,6 +58,7 @@ struct Worker {
     status: watch::Sender<Status>,
     notices: watch::Sender<Option<PasteError>>,
     cancel: oneshot::Receiver<()>,
+    output_log: crate::session_log::router::Router,
 }
 
 impl Connection {
@@ -70,9 +71,12 @@ impl Connection {
         let (notices_tx, notices) = watch::channel(None);
         let (_, cwd) = watch::channel(crate::RemoteDirectories::default());
         let (cancel, cancelled) = oneshot::channel();
+        let output_log = crate::session_log::router::Router::default();
+        let worker_output = output_log.clone();
         thread::Builder::new()
             .name("nexaterm-local-pty".into())
             .spawn(move || {
+                let capture_scope = crate::session_log::router::ReceiveScope(worker_output.clone());
                 let mut worker = Worker {
                     input: keys,
                     history: history_requests,
@@ -81,8 +85,10 @@ impl Connection {
                     status: status_tx,
                     notices: notices_tx,
                     cancel: cancelled,
+                    output_log: worker_output,
                 };
                 let result = worker.run(&program);
+                drop(capture_scope);
                 worker.status.send_replace(match result {
                     Ok(code) => Status::Closed(code),
                     Err(error) => Status::Failed(error),
@@ -103,6 +109,7 @@ impl Connection {
             cancel: Some(cancel),
             require_connected_input: false,
             x11_revocation: None,
+            output_log,
         })
     }
 }
@@ -194,6 +201,7 @@ fn read_thread(
     mut stream: Box<dyn Read + Send>,
     tx: SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    output_log: crate::session_log::router::Router,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("nexaterm-local-read".into())
@@ -211,6 +219,7 @@ fn read_thread(
                         if stop.load(Ordering::Acquire) {
                             continue;
                         }
+                        output_log.emit(&buffer[..n]);
                         let mut chunk = buffer[..n].to_vec();
                         loop {
                             if stop.load(Ordering::Acquire) {
@@ -294,7 +303,8 @@ impl Worker {
         let stopped = Arc::new(AtomicBool::new(false));
         let (output_tx, output) = sync_channel(16);
         let (write_tx, write_rx) = sync_channel(8);
-        let reader = read_thread(read, output_tx, stopped.clone()).map_err(|_| IO_CLOSED)?;
+        let reader = read_thread(read, output_tx, stopped.clone(), self.output_log.clone())
+            .map_err(|_| IO_CLOSED)?;
         let writer = match write_thread(write, write_rx, stopped.clone()) {
             Ok(writer) => writer,
             Err(_) => {

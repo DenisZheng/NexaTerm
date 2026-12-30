@@ -120,6 +120,7 @@ struct Worker {
     status: watch::Sender<Status>,
     notices: watch::Sender<Option<PasteError>>,
     cancel: oneshot::Receiver<()>,
+    output_log: crate::session_log::router::Router,
 }
 
 impl Connection {
@@ -142,9 +143,12 @@ impl Connection {
         let (notices_tx, notices) = watch::channel(None);
         let (_, cwd) = watch::channel(RemoteDirectories::default());
         let (cancel, cancelled) = oneshot::channel();
+        let output_log = crate::session_log::router::Router::default();
+        let worker_output = output_log.clone();
         thread::Builder::new()
             .name("nexaterm-local-serial".into())
             .spawn(move || {
+                let capture_scope = crate::session_log::router::ReceiveScope(worker_output.clone());
                 let mut worker = Worker {
                     input: keys,
                     history: history_requests,
@@ -153,8 +157,10 @@ impl Connection {
                     status: status_tx,
                     notices: notices_tx,
                     cancel: cancelled,
+                    output_log: worker_output,
                 };
                 let result = run(&mut worker);
+                drop(capture_scope);
                 worker.status.send_replace(match result {
                     Ok(()) => Status::Closed(None),
                     Err(error) => Status::Failed(error),
@@ -175,6 +181,7 @@ impl Connection {
             cancel: Some(cancel),
             require_connected_input: false,
             x11_revocation: None,
+            output_log,
         })
     }
 }
@@ -295,6 +302,7 @@ impl Worker {
                 Ok(n) => {
                     // Serial output is display-only. In particular, a DSR/DA
                     // request from a connected device cannot write to the wire.
+                    self.output_log.emit(&rx[..n]);
                     let _ = terminal.feed(&rx[..n]);
                     dirty = true;
                 }
@@ -393,6 +401,7 @@ mod tests {
                 status,
                 notices,
                 cancel,
+                output_log: Default::default(),
             };
             let mut port = FakePort {
                 written: Vec::new(),

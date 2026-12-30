@@ -75,7 +75,14 @@ impl server::Handler for Peer {
             gate.notified().await;
         }
         if self.echo {
-            session.data(id, data.to_vec())?;
+            // Fixture-only marker: prove outgoing bytes are not logged as
+            // receive output. No shell command or real remote process runs.
+            let reply = if data == b"outgoing-fixture-marker" {
+                b"actual-server-output".to_vec()
+            } else {
+                data.to_vec()
+            };
+            session.data(id, reply)?;
         }
         Ok(())
     }
@@ -351,4 +358,132 @@ async fn reviewed_input_actual_channel_timeout_after_partial_is_not_success() {
         Err(Admission::NotConnected)
     ));
     f.done().await;
+}
+
+#[tokio::test]
+async fn output_log_actual_shell_receive_only_and_exact_generation() {
+    use session_core::session_log::{Admission, DEFAULT_LOG_BYTES, PreparedDestination};
+    let mut fixture = Fixture::start(2 * 1024 * 1024, None, 2).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    assert!(pane.bind_output_log_pane(101));
+    assert!(!pane.bind_output_log_pane(202));
+    wait_pane(&mut pane, |s| s == &PaneStatus::Connected).await;
+    async fn wait_render(pane: &mut PaneSession, marker: &str) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                pane.poll(Some(size()));
+                if pane.frame().rows.iter().any(|row| {
+                    row.iter()
+                        .map(|r| r.text.as_str())
+                        .collect::<String>()
+                        .contains(marker)
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    async fn wait_log(pane: &PaneSession) -> session_core::session_log::Status {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let status = pane.output_log_status().unwrap();
+                if !status.state.active() {
+                    return status;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    assert!(pane.input(Input::Bytes(b"before-capture".to_vec())));
+    assert_eq!(fixture.gather(14).await, b"before-capture");
+    wait_render(&mut pane, "before-capture").await;
+    let tmp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let root = tmp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = tmp.path().to_path_buf();
+    let first = root.join("first.log");
+    let invalid = root.join("wrong.log");
+    let owner = pane.output_log_owner().unwrap();
+    let mut wrong = owner;
+    wrong.pane = 202;
+    let review = PreparedDestination::prepare(invalid.clone())
+        .unwrap()
+        .review(wrong, true, DEFAULT_LOG_BYTES)
+        .unwrap();
+    assert!(matches!(
+        pane.start_output_log(review),
+        Err(Admission::Stale)
+    ));
+    assert!(!invalid.exists());
+    let review = PreparedDestination::prepare(first.clone())
+        .unwrap()
+        .review(owner, true, DEFAULT_LOG_BYTES)
+        .unwrap();
+    let ticket = pane.start_output_log(review).unwrap();
+    let second = root.join("second.log");
+    let review = PreparedDestination::prepare(second.clone())
+        .unwrap()
+        .review(owner, true, DEFAULT_LOG_BYTES)
+        .unwrap();
+    assert!(matches!(
+        pane.start_output_log(review),
+        Err(Admission::Busy)
+    ));
+    assert!(!second.exists());
+    assert!(pane.input(Input::Bytes(b"outgoing-fixture-marker".to_vec())));
+    assert_eq!(
+        fixture.gather(b"outgoing-fixture-marker".len()).await,
+        b"outgoing-fixture-marker"
+    );
+    wait_render(&mut pane, "actual-server-output").await;
+    pane.stop_output_log(ticket).unwrap();
+    let status = wait_log(&pane).await;
+    assert_eq!(status.state, session_core::session_log::State::Stopped);
+    assert!(pane.input(Input::Bytes(b"after-capture".to_vec())));
+    assert_eq!(fixture.gather(13).await, b"after-capture");
+    wait_render(&mut pane, "after-capture").await;
+    assert_eq!(std::fs::read(&first).unwrap(), b"actual-server-output");
+    pane.clear_output_log(ticket).unwrap();
+    let review = PreparedDestination::prepare(second.clone())
+        .unwrap()
+        .review(owner, true, DEFAULT_LOG_BYTES)
+        .unwrap();
+    let second_ticket = pane.start_output_log(review).unwrap();
+    assert!(pane.input(Input::Bytes(b"closing-fixture".to_vec())));
+    assert_eq!(fixture.gather(15).await, b"closing-fixture");
+    wait_render(&mut pane, "closing-fixture").await;
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, |s| matches!(s, PaneStatus::Closed(_))).await;
+    assert_eq!(wait_log(&pane).await.ticket, second_ticket);
+    assert_eq!(std::fs::read(&second).unwrap(), b"closing-fixture");
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, |s| s == &PaneStatus::Connected).await;
+    let newer = pane.output_log_owner().unwrap();
+    assert_ne!(owner.generation, newer.generation);
+    let review = PreparedDestination::prepare(invalid.clone())
+        .unwrap()
+        .review(newer, true, DEFAULT_LOG_BYTES)
+        .unwrap();
+    assert!(matches!(
+        pane.start_output_log(review),
+        Err(Admission::Busy)
+    ));
+    pane.clear_output_log(second_ticket).unwrap();
+    let review = PreparedDestination::prepare(invalid.clone())
+        .unwrap()
+        .review(owner, true, DEFAULT_LOG_BYTES)
+        .unwrap();
+    assert!(matches!(
+        pane.start_output_log(review),
+        Err(Admission::Stale)
+    ));
+    assert!(!invalid.exists());
+    assert!(pane.disconnect());
+    fixture.done().await;
 }

@@ -44,7 +44,11 @@ argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] 
 # Keep Debug/Trace compiled out for the native workspace in both profiles.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+# Exact reviewed Xauthority openat2 identity plus kernel UID/hostname.
+rustix = { version = "=1.1.6", features = ["fs", "process", "system"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -2,6 +2,7 @@
 //! terminal/session_log.rs and session_log_runtime.rs: bounded exclusive
 //! sink, strict UTF-8 streaming, acknowledged prefix draining, real receipt.
 mod path;
+pub(crate) mod router;
 pub use path::{PathError, PreparedDestination, ReviewedDestination};
 
 use std::{

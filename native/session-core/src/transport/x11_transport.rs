@@ -1,6 +1,6 @@
 //! Explicit reviewed X11 route and actual SSH channel admission. Intentionally
-//! no production constructor/provider yet: only private synthetic tests can
-//! create the opaque ReviewedAttempt. Ordinary SSH (including vault, jump,
+//! a Linux-only explicit local identity review factory; no arbitrary public
+//! provider or X11 on ordinary SSH (including vault, jump,
 //! proxy, test and forwarding) always has no X11 dispatch.
 use super::{CLOSE_LIMIT, SshChannel, StartError};
 use crate::{
@@ -30,11 +30,21 @@ trait Provider: Send + Sync {
     fn acquire(&self, display: LocalDisplay) -> AcquireFuture;
 }
 
+#[cfg(target_os = "linux")]
+impl Provider for x11::linux_provider::LinuxProvider {
+    fn acquire(&self, display: LocalDisplay) -> AcquireFuture {
+        let future = x11::linux_provider::LinuxProvider::acquire(self, display);
+        Box::pin(async move {
+            let peer = future.await.map_err(|_| X11Error::LocalAcquireFailed)?;
+            Ok(peer.map_stream(|stream| Box::new(stream) as Stream))
+        })
+    }
+}
+
 /// Opaque single-use owner approval. Public Connection entry accepts this
-/// type, but there is deliberately NO public constructor, arbitrary provider
-/// configuration or production Xauthority/socket access in this slice. A
-/// future provider/review factory must bind the full Target and reviewed local
-/// authority identity (not caller-selectable arbitrary relay destinations).
+/// type. Only the fixed Linux local review factory, or private synthetic
+/// tests, can mint it. No arbitrary provider/relay destination, no inherited
+/// X11 option on other SSH routes.
 pub struct ReviewedAttempt {
     target: Target,
     inputs: AttemptInputs,
@@ -42,6 +52,23 @@ pub struct ReviewedAttempt {
     provider: Arc<dyn Provider>,
 }
 impl ReviewedAttempt {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_linux_review(
+        target: Target,
+        inputs: AttemptInputs,
+        local: x11::linux_provider::ApprovedLocal,
+    ) -> Result<Self, x11::LinuxReviewError> {
+        use x11::linux_provider::LinuxProvider;
+        let prepared = PreparedX11::prepare(local.display())
+            .map_err(|_| x11::LinuxReviewError::PrepareFailed)?;
+        let provider = Arc::new(LinuxProvider::new(local, prepared.revocation()));
+        Ok(Self {
+            target,
+            inputs,
+            prepared,
+            provider,
+        })
+    }
     pub(crate) fn revocation(&self) -> Revocation {
         self.prepared.revocation()
     }

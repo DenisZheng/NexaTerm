@@ -8,6 +8,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use session_core::editor_format::{FormatError, format_json};
 use session_core::sftp::{
     TEXT_MAX_BYTES, TextBaseline, TextSnapshot, TextTask, UploadState, UploadTask,
 };
@@ -75,6 +76,36 @@ impl Format {
     }
 }
 
+fn strict_json_path(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .and_then(|leaf| leaf.rsplit_once('.'))
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
+}
+fn prepare_json_format(
+    path: &str,
+    format: Format,
+    text: &Rope,
+) -> Result<Option<String>, &'static str> {
+    if !strict_json_path(path) {
+        return Err("仅支持严格 .json 文件的格式化。");
+    }
+    if text.len() > TEXT_MAX_BYTES {
+        return Err("草稿超过 1 MiB，未格式化。");
+    }
+    let draft = text.to_string();
+    let formatted = format_json(&draft).map_err(|error| match error {
+        FormatError::InvalidJson => "JSON 语法或字符串转义无效，原草稿未改变。",
+        FormatError::Limit => "JSON 格式化超出长度/深度限制，原草稿未改变。",
+    })?;
+    if let Some(text) = &formatted {
+        // Verify the original on-wire BOM/newline convention fits before
+        // offering a draft change. This only creates a bounded buffer.
+        format.encode(text)?;
+    }
+    Ok(formatted)
+}
+
 fn sibling(path: &str, name: &str) -> Option<String> {
     if name.is_empty()
         || name.trim() != name
@@ -133,6 +164,7 @@ fn matching_baseline(expected: &str, observed: Option<TextSnapshot>) -> Option<T
 enum DraftAction {
     Reload,
     Discard,
+    FormatJson,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +192,7 @@ impl DraftTicket {
 struct DraftConfirmation {
     action: DraftAction,
     ticket: DraftTicket,
+    formatted: Option<String>,
 }
 
 struct Reload {
@@ -444,6 +477,7 @@ impl Document {
             || !self.idle()
             || (action == DraftAction::Reload && self.current_owner(cx).is_none())
             || (action == DraftAction::Discard && !self.dirty(cx))
+            || (action == DraftAction::FormatJson && !strict_json_path(&self.version.path))
         {
             return;
         }
@@ -467,12 +501,32 @@ impl Document {
             // notification not yet delivered.
             text: self.editor.read(cx).text().clone(),
         };
+        if action == DraftAction::FormatJson {
+            match prepare_json_format(&self.version.path, self.format, &ticket.text) {
+                Ok(Some(formatted)) => {
+                    self.draft_confirmation = Some(DraftConfirmation {
+                        action,
+                        ticket,
+                        formatted: Some(formatted),
+                    });
+                    self.notice.clear();
+                }
+                Ok(None) => self.notice = "JSON 已符合格式，无需修改。".into(),
+                Err(reason) => self.notice = reason.into(),
+            }
+            cx.notify();
+            return;
+        }
         if self.dirty(cx) {
-            self.draft_confirmation = Some(DraftConfirmation { action, ticket });
+            self.draft_confirmation = Some(DraftConfirmation {
+                action,
+                ticket,
+                formatted: None,
+            });
             self.notice.clear();
             cx.notify();
         } else {
-            self.run_draft_action(action, ticket, window, cx);
+            self.run_draft_action(action, ticket, None, window, cx);
         }
     }
 
@@ -485,8 +539,16 @@ impl Document {
         {
             return;
         }
-        let pending = self.draft_confirmation.take().unwrap();
-        self.run_draft_action(pending.action, pending.ticket, window, cx);
+        let Some(pending) = self.draft_confirmation.take() else {
+            return;
+        };
+        self.run_draft_action(
+            pending.action,
+            pending.ticket,
+            pending.formatted,
+            window,
+            cx,
+        );
     }
 
     fn cancel_draft_action(&mut self, nonce: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,6 +575,7 @@ impl Document {
         &mut self,
         action: DraftAction,
         ticket: DraftTicket,
+        formatted: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -526,6 +589,27 @@ impl Document {
             return;
         }
         match action {
+            DraftAction::FormatJson => {
+                let Some(formatted) = formatted.filter(|_| strict_json_path(&self.version.path))
+                else {
+                    self.notice = "旧格式化计划已失效，草稿未改变。".into();
+                    cx.notify();
+                    return;
+                };
+                if self.format.encode(&formatted).is_err() {
+                    self.notice = "格式化稿件超出原文件编码限制，草稿未改变。".into();
+                    cx.notify();
+                    return;
+                }
+                // Retire the confirmation before applying exactly one local
+                // undoable replace. This preserves the existing editor entity,
+                // saved version, baseline, BOM/CRLF and all remote state.
+                self.draft_nonce += 1;
+                self.editor
+                    .update(cx, |state, cx| state.replace_all(formatted, window, cx));
+                self.notice = "已格式化本地 JSON 草稿；可撤销，未保存到远端。".into();
+                cx.notify();
+            }
             DraftAction::Discard => {
                 // Deliberately local: do not perform an SFTP request, change
                 // the remote baseline, or make an unavailable baseline valid.
@@ -984,6 +1068,13 @@ impl Render for Document {
                             }),
                     )
                     .child(
+                        Button::new("editor-format-json").small().ghost().label("格式化 JSON…")
+                            .disabled(busy || presentation.is_none() || !strict_json_path(&self.version.path))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.begin_draft_action(DraftAction::FormatJson, presentation, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("editor-save").small().label("保存…")
                             .disabled(!connected || busy || !dirty || self.baseline.is_none())
                             .on_click(cx.listener(Self::prepare_replace)),
@@ -1044,9 +1135,14 @@ impl Render for Document {
                         "丢弃当前未保存的本地修改，恢复上次保存的内容；不会访问远端，也不会解除保存冲突。",
                         "确认丢弃",
                     ),
+                    DraftAction::FormatJson => (
+                        "仅调整严格 JSON 的结构空白；保留字段顺序、重复键、原始数字/转义、BOM/换行与尾部。可撤销，不访问远端、不保存。",
+                        "确认格式化本地草稿",
+                    ),
                 };
                 div().flex().flex_col().gap_1()
                     .child(div().text_sm().child(hint))
+                    .children(pending.formatted.as_ref().map(|formatted| div().text_xs().child(format!("草稿 {} B → {} B。",pending.ticket.text.len(),formatted.len()))))
                     .child(div().flex().gap_2()
                         .child(Button::new("editor-draft-confirm").small().label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1124,7 +1220,7 @@ impl Render for Document {
 mod tests {
     use super::{
         DraftBinding, DraftTicket, EntityId, FileVersion, Format, Reloaded, Rope, TEXT_MAX_BYTES,
-        TextSnapshot, first_difference, sibling,
+        TextSnapshot, first_difference, prepare_json_format, sibling, strict_json_path,
     };
 
     #[test]
@@ -1301,5 +1397,180 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn json_format_editor_plan_preserves_wire_format_tail_and_saved_baseline() {
+        let original = "\u{feff}{\"z\":1,\"z\": 2}\r\n\r\n";
+        let (format, draft) = Format::decode(original.into()).unwrap();
+        let version = FileVersion {
+            generation: 7,
+            path: "/fixture/config.JSON".into(),
+            saved: draft.clone(),
+        };
+        let text = Rope::from(draft.as_str());
+        let formatted = prepare_json_format(&version.path, format, &text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(formatted, "{\n  \"z\": 1,\n  \"z\": 2\n}\n\n");
+        assert_eq!(
+            format.encode(&formatted).unwrap(),
+            "\u{feff}{\r\n  \"z\": 1,\r\n  \"z\": 2\r\n}\r\n\r\n"
+        );
+        assert_eq!(version.saved, draft);
+        assert_ne!(formatted, version.saved);
+        assert_eq!(
+            prepare_json_format(&version.path, format, &Rope::from(formatted.as_str())),
+            Ok(None)
+        );
+        for other in ["/a.txt", "/a.jsonc", "/a.json.bak", "/json/path"] {
+            assert!(!strict_json_path(other));
+            assert!(prepare_json_format(other, format, &text).is_err());
+        }
+        assert!(prepare_json_format(&version.path, format, &Rope::from("{bad}")).is_err());
+    }
+    #[test]
+    fn json_format_editor_plan_refuses_wire_overflow_and_stale_aba() {
+        let format = Format {
+            bom: true,
+            crlf: true,
+        };
+        let input = format!("[{}0]", "0,".repeat(TEXT_MAX_BYTES / 6));
+        // LF formatted output fits the normalized cap; restoring CRLF
+        // pushes actual on-wire result above the cap.
+        let normalized = session_core::editor_format::format_json(&input)
+            .unwrap()
+            .unwrap();
+        assert!(normalized.len() <= TEXT_MAX_BYTES);
+        assert!(format.encode(&normalized).is_err());
+        assert!(prepare_json_format("/fixture.json", format, &Rope::from(input.as_str())).is_err());
+        let source = Rope::from("{\"k\":1}");
+        let binding = DraftBinding {
+            owner: EntityId::from(1_u64),
+            generation: 4,
+            observed_generation: Some(4),
+            path: "/fixture.json".into(),
+            presentation: 8,
+            revision: 1,
+        };
+        let ticket = DraftTicket {
+            nonce: 3,
+            binding: binding.clone(),
+            text: source.clone(),
+        };
+        assert!(
+            prepare_json_format(&binding.path, format, &source)
+                .unwrap()
+                .is_some()
+        );
+        assert!(ticket.matches(3, Some(&binding), &source));
+        let changed = DraftBinding {
+            revision: 3,
+            ..binding.clone()
+        };
+        assert!(!ticket.matches(3, Some(&changed), &source));
+        let changed = DraftBinding {
+            observed_generation: Some(5),
+            ..binding.clone()
+        };
+        assert!(!ticket.matches(3, Some(&changed), &source));
+        assert!(!ticket.matches(4, Some(&binding), &source));
+    }
+
+    // This deliberately uses the shipped GPUI headless Linux platform, not
+    // a fake editor or an extra test-support dependency. Run alone under a
+    // host timeout: it owns a short actual application event loop.
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    #[ignore = "explicit headless GPUI event-loop test; run separately with a timeout"]
+    fn json_format_headless_undo_redo_roundtrip() {
+        use gpui_kit::{
+            component::input::{Editor, EditorState},
+            *,
+        };
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicU8, Ordering},
+            },
+            time::Duration,
+        };
+        struct Probe {
+            editor: Entity<EditorState>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(Editor::new(&self.editor).h_full())
+            }
+        }
+        const INITIAL: &str = "{\"z\":1,\"z\":2}";
+        let formatted = session_core::editor_format::format_json(INITIAL)
+            .unwrap()
+            .unwrap();
+        let completed = Arc::new(AtomicU8::new(0));
+        let report = completed.clone();
+        gpui_kit::platform::headless().run(move |cx| {
+            gpui_kit::init(cx);
+            let timer = cx.background_executor().clone();
+            let opening = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Probe {
+                    editor: cx.new(|cx| EditorState::new(window, cx).default_value(INITIAL)),
+                })
+            });
+            cx.spawn(async move |cx| {
+                if let Ok((window, view)) = opening.await {
+                    let applied = window
+                        .update(cx, |_, window, cx| {
+                            let editor = view.read(cx).editor.clone();
+                            editor.update(cx, |state, cx| {
+                                state.focus(window, cx);
+                                state.replace_all(formatted.clone(), window, cx);
+                            });
+                            let equal = editor.read(cx).text().chars().eq(formatted.chars());
+                            window.draw(cx).clear(cx);
+                            window.dispatch_action(Box::new(gpui_kit::base::input::Undo), cx);
+                            equal
+                        })
+                        .unwrap_or(false);
+                    if applied {
+                        report.store(1, Ordering::Relaxed);
+                        timer.timer(Duration::from_millis(30)).await;
+                        let undone = window
+                            .update(cx, |_, window, cx| {
+                                let editor = view.read(cx).editor.clone();
+                                let equal = editor.read(cx).text().chars().eq(INITIAL.chars());
+                                window.draw(cx).clear(cx);
+                                window.dispatch_action(Box::new(gpui_kit::base::input::Redo), cx);
+                                equal
+                            })
+                            .unwrap_or(false);
+                        if undone {
+                            report.store(2, Ordering::Relaxed);
+                            timer.timer(Duration::from_millis(30)).await;
+                            let redone = window
+                                .update(cx, |_, _, cx| {
+                                    view.read(cx)
+                                        .editor
+                                        .read(cx)
+                                        .text()
+                                        .chars()
+                                        .eq(formatted.chars())
+                                })
+                                .unwrap_or(false);
+                            if redone {
+                                report.store(3, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            3,
+            "actual GPUI format/undo/redo"
+        );
     }
 }

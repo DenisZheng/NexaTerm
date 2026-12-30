@@ -4,6 +4,7 @@ pub mod ai_protocol;
 pub mod ai_worker;
 pub mod batch_launch;
 pub mod docker_inventory;
+pub mod editor_format;
 pub mod external_desktop;
 mod local;
 pub mod macro_protocol;
@@ -236,10 +237,12 @@ pub struct Connection {
     // Reviewed plaintext sessions cannot buffer pre-connect input.
     require_connected_input: bool,
     x11_revocation: Option<x11::Revocation>,
+    output_log: session_log::router::Router,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.output_log.close();
         if let Some(revoke) = &self.x11_revocation {
             revoke.revoke();
         }
@@ -361,9 +364,9 @@ impl Connection {
         )
     }
 
-    /// Consume one exact reviewed X11 attempt. The opaque token has no
-    /// production constructor yet: actual local Xauthority/provider review
-    /// and GUI are deliberately not exposed in this transport-only slice.
+    /// Consume one exact reviewed X11 attempt. Linux can construct the token
+    /// only by explicit local authority/display review and confirmation;
+    /// the GUI has not yet exposed that workflow. Other platforms remain disabled.
     pub fn start_reviewed_x11(
         attempt: ReviewedX11Attempt,
         viewport: Viewport,
@@ -414,12 +417,15 @@ impl Connection {
         let (cancel, cancelled) = oneshot::channel();
         let shell_ready = Arc::new(OnceLock::new());
         let worker_ready = shell_ready.clone();
+        let output_log = session_log::router::Router::default();
+        let worker_output = output_log.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         std::thread::Builder::new()
             .name("nexaterm-ssh".into())
             .spawn(move || {
+                let capture_scope = session_log::router::ReceiveScope(worker_output.clone());
                 let status = runtime.block_on(transport::run(
                     route,
                     transport::Inputs {
@@ -430,6 +436,7 @@ impl Connection {
                         history: history_requests,
                         cwd: cwd_tx,
                         shell_ready: worker_ready,
+                        output_log: worker_output,
                         batch,
                     },
                     size,
@@ -438,6 +445,7 @@ impl Connection {
                     &notices_tx,
                     cancelled,
                 ));
+                drop(capture_scope);
                 drop(guard);
                 status_tx.send_replace(status);
             })?;
@@ -456,6 +464,7 @@ impl Connection {
             cancel: Some(cancel),
             require_connected_input: false,
             x11_revocation,
+            output_log,
         })
     }
 
@@ -466,6 +475,7 @@ impl Connection {
 
     // 触发停止，但保留状态接收端以等待该连接的终态。
     pub(crate) fn cancel(&mut self) {
+        self.output_log.close();
         if let Some(revoke) = &self.x11_revocation {
             revoke.revoke();
         }

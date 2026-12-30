@@ -546,6 +546,7 @@ pub(super) struct Inputs {
     pub history: mpsc::Receiver<HistoryReply>,
     pub cwd: watch::Sender<RemoteDirectories>,
     pub shell_ready: Arc<OnceLock<Instant>>,
+    pub output_log: crate::session_log::router::Router,
     pub batch: Option<crate::batch_launch::BatchLaunch>,
 }
 
@@ -605,6 +606,7 @@ pub(super) async fn run(
         history,
         cwd,
         shell_ready,
+        output_log,
         batch,
     } = inputs;
     let mut interactive = Interactive {
@@ -614,6 +616,7 @@ pub(super) async fn run(
         cwd,
         cwd_observer,
         shell_ready,
+        output_log,
         batch,
         vault_permit: permit,
     };
@@ -632,6 +635,7 @@ pub(super) async fn run(
     };
     // Pump has ended; immediately close reviewed admissions/resolve queued
     // jobs before any bounded SFTP cleanup or disconnect handshake.
+    interactive.output_log.close();
     interactive.reviewed_input = None;
     if let Some(owner) = x11 {
         owner.close().await;
@@ -672,6 +676,7 @@ struct Interactive {
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
     shell_ready: Arc<OnceLock<Instant>>,
+    output_log: crate::session_log::router::Router,
     batch: Option<crate::batch_launch::BatchLaunch>,
     vault_permit: Option<crate::vault_worker::PasswordPermit>,
 }
@@ -719,6 +724,7 @@ async fn pump(
                 }
                 Some(ChannelMsg::Failure) if !ready => return Err("服务器拒绝启动 shell。".into()),
                 Some(ChannelMsg::Data { data }) if ready => {
+                    interactive.output_log.emit(&data);
                     let startup = initial_cwd_deadline.is_some_and(|deadline| Instant::now() < deadline);
                     let Interactive {cwd_observer, cwd, ..} = interactive;
                     cwd_observer.feed(&data, |path| {
@@ -733,6 +739,7 @@ async fn pump(
                     dirty = true;
                 }
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    if ready { interactive.output_log.emit(&data); }
                     feed(channel, terminal, &data).await?;
                     dirty = true;
                 }

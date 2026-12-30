@@ -121,6 +121,7 @@ struct Worker {
     status: watch::Sender<Status>,
     notices: watch::Sender<Option<PasteError>>,
     cancelled: oneshot::Receiver<()>,
+    output_log: crate::session_log::router::Router,
 }
 impl Connection {
     /// Consume one explicitly reviewed plaintext Telnet ticket. No credentials,
@@ -134,12 +135,15 @@ impl Connection {
         let (notices_tx, notices) = watch::channel(None);
         let (_, cwd) = watch::channel(RemoteDirectories::default());
         let (cancel, cancelled) = oneshot::channel();
+        let output_log = crate::session_log::router::Router::default();
+        let worker_output = output_log.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         thread::Builder::new()
             .name("nexaterm-telnet".into())
             .spawn(move || {
+                let capture_scope = crate::session_log::router::ReceiveScope(worker_output.clone());
                 let mut worker = Worker {
                     input: keys,
                     history: history_requests,
@@ -148,11 +152,13 @@ impl Connection {
                     status: status_tx,
                     notices: notices_tx,
                     cancelled,
+                    output_log: worker_output,
                 };
                 let outcome = runtime.block_on(worker.run(reviewed));
                 // DNS resolution can use OS blocking work. Await teardown on this
                 // isolated thread; the GUI does not block or reuse this transport.
                 drop(runtime);
+                drop(capture_scope);
                 worker.status.send_replace(outcome);
             })?;
         Ok(Self {
@@ -170,6 +176,7 @@ impl Connection {
             cancel: Some(cancel),
             require_connected_input: true,
             x11_revocation: None,
+            output_log,
         })
     }
 }
@@ -321,6 +328,7 @@ impl Worker {
                         .map_err(|_| "Telnet 协商超过协议上限，会话已停止。")?;
                     wire.extend(data.replies);
                     if !data.terminal.is_empty() {
+                        self.output_log.emit(&data.terminal);
                         append_replies(&mut wire, terminal.feed(&data.terminal))?;
                         dirty = true;
                     }
@@ -649,6 +657,7 @@ mod tests {
             cancel: Some(cancel),
             require_connected_input: true,
             x11_revocation: None,
+            output_log: Default::default(),
         };
         assert_eq!(
             c.input(Input::Bytes(b"not connected".to_vec())),

@@ -1,9 +1,9 @@
 //! Isolated X11 SSH forwarding admission/authentication core.
 //!
-//! This module does not open an SSH session, execute xauth, launch an X server,
-//! inspect credentials, connect a local display, or configure an environment.
-//! A future authenticated transport must own one ForwardOwner per exact SSH
-//! session generation and supply a narrowly vetted local provider. X11 access
+//! This core does not itself open SSH sessions, invoke xauth, launch X servers or
+//! configure environments. Linux provider is separately scoped under a review.
+//! The authenticated transport owns one ForwardOwner per exact SSH
+//! session generation and supplies a narrowly vetted local provider. X11 access
 //! to a local display is sensitive: never enable it for an untrusted server.
 use rand::{TryRng, rngs::SysRng};
 use std::{
@@ -23,6 +23,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_provider;
+#[cfg(target_os = "linux")]
+pub use linux_provider::{LinuxReview, LinuxReviewError};
+
 const AUTH_PROTOCOL: &[u8] = b"MIT-MAGIC-COOKIE-1";
 const COOKIE_BYTES: usize = 16;
 const HEADER_BYTES: usize = 12;
@@ -37,8 +42,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability {
-    /// Only a strict Unix local display target can be represented. No real
-    /// provider/transport integration exists yet, even on Linux.
+    /// Strict Linux local Unix provider and transport compiled. This is not
+    /// a live display/authority check or real-device/GUI acceptance.
     LinuxLocalUnixCore,
     DeferredPlatform,
 }
@@ -371,7 +376,7 @@ pub struct Dispatch {
 /// MUST be cancellation-safe (no detached xauth/connection after future drop),
 /// derive the actual local socket from LocalDisplay and check its identity.
 /// This generic core does NOT itself open/verify a real Unix socket or xauth;
-/// the future transport must expose only a narrowly audited production provider.
+/// the transport exposes only the separately reviewed Linux production provider.
 pub struct LocalPeer<S> {
     display: LocalDisplay,
     stream: S,
@@ -383,6 +388,14 @@ impl<S> LocalPeer<S> {
             display,
             stream,
             cookie,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn map_stream<T>(self, map: impl FnOnce(S) -> T) -> LocalPeer<T> {
+        LocalPeer {
+            display: self.display,
+            stream: map(self.stream),
+            cookie: self.cookie,
         }
     }
 }
