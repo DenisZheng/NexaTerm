@@ -100,6 +100,7 @@ impl Connection {
             files: None,
             exec: None,
             reviewed_input: None,
+            display_requests: None,
             sizes,
             frames,
             status,

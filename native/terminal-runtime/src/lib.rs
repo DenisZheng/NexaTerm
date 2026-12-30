@@ -73,6 +73,8 @@ pub struct Run {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub rows: Vec<Vec<Run>>,
+    pub display: display::DisplayConfig,
+    pub display_revision: u64,
     pub cursor_cell: CellPoint,
     pub cursor_shape: display::RenderCursorShape,
     pub cursor_color: Option<[u8; 3]>,
@@ -104,6 +106,8 @@ pub struct Terminal {
     term: Term<TerminalEvents>,
     viewport: Viewport,
     display: display::DisplayConfig,
+    display_revision: u64,
+    config: Config,
     events: TerminalEvents,
     mouse_pressed: Option<CellPoint>,
 }
@@ -120,9 +124,11 @@ impl Terminal {
         };
         Self {
             parser: Processor::new(),
-            term: Term::new(config, &viewport, events.clone()),
+            term: Term::new(config.clone(), &viewport, events.clone()),
             viewport,
             display,
+            display_revision: 0,
+            config,
             events,
             mouse_pressed: None,
         }
@@ -190,8 +196,28 @@ impl Terminal {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
+    /// Apply to the existing parser/grid. Keep Alacritty's dynamic OSC colors
+    /// and explicit cursor override, all other Config fields, and geometry.
+    pub fn set_visual(
+        &mut self,
+        expected_revision: u64,
+        visual: display::VisualSettings,
+    ) -> Option<u64> {
+        if self.display_revision != expected_revision || self.synchronizing() {
+            return None;
+        }
+        let revision = self.display_revision.checked_add(1)?;
+        let next = self.display.with_visual(visual);
+        if next.cursor != self.display.cursor {
+            self.config.default_cursor_style = next.cursor.default_style();
+            self.term.set_options(self.config.clone());
+        }
+        self.display = next;
+        self.display_revision = revision;
+        Some(revision)
+    }
     pub fn frame(&self) -> Frame {
-        frame(&self.term, self.display)
+        frame(&self.term, self.display, self.display_revision)
     }
 }
 
@@ -222,7 +248,11 @@ fn resolve_color(
     Some([rgb.r, rgb.g, rgb.b])
 }
 
-fn frame(terminal: &Term<TerminalEvents>, display: display::DisplayConfig) -> Frame {
+fn frame(
+    terminal: &Term<TerminalEvents>,
+    display: display::DisplayConfig,
+    display_revision: u64,
+) -> Frame {
     let grid = terminal.grid();
     let cursor = terminal.renderable_content().cursor;
     let display_offset = grid.display_offset();
@@ -313,6 +343,8 @@ fn frame(terminal: &Term<TerminalEvents>, display: display::DisplayConfig) -> Fr
         });
     Frame {
         rows,
+        display,
+        display_revision,
         copy_rows,
         alternate_screen: terminal.mode().contains(TermMode::ALT_SCREEN),
         cursor_shape: cursor.shape,
@@ -376,6 +408,73 @@ mod tests {
         assert_eq!(terminal.frame().cursor_shape, RenderCursorShape::Beam);
         terminal.resize(Viewport::new(40, 7));
         assert_eq!(terminal.feed(b"[14t"), vec!["[4;126;280t"]);
+    }
+
+    #[test]
+    fn live_visual_preserves_parser_grid_truecolor_remote_overrides_and_modes() {
+        use display::{CursorMode, DisplayConfig, RenderCursorShape, Scheme, VisualSettings};
+        let cfg = DisplayConfig::new(16, CursorMode::Block, Scheme::Native).unwrap();
+        let mut t = Terminal::with_display(Viewport::new(20, 5), cfg);
+        t.feed(b"\x1b[31mI\x1b[38;2;248;113;113mT\x1b[32mO\x1b[0m\x1b]4;2;rgb:11/22/33\x07\x1b]11;rgb:33/44/55\x07\x1b]12;rgb:aa/bb/cc\x07\x1b[4 q\x1b[?1h\x1b[?2004h");
+        let history = t.history_text().unwrap();
+        let before = t.frame();
+        assert_eq!(before.cursor_shape, RenderCursorShape::Underline);
+        let next = VisualSettings {
+            cursor: CursorMode::Bar,
+            scheme: Scheme::NexaTerm,
+        };
+        assert_eq!(t.set_visual(0, next), Some(1));
+        let after = t.frame();
+        assert_eq!(after.display_revision, 1);
+        assert_eq!(after.grid_dimensions(), before.grid_dimensions());
+        assert_eq!(after.cursor_cell, before.cursor_cell);
+        assert_eq!(t.history_text().unwrap(), history);
+        assert!(t.application_cursor() && t.bracketed_paste());
+        assert_eq!(after.display.metrics(), cfg.metrics());
+        assert_eq!(after.cursor_shape, RenderCursorShape::Underline);
+        assert_eq!(after.default_background, [0x33, 0x44, 0x55]);
+        assert_eq!(after.cursor_color, Some([0xaa, 0xbb, 0xcc]));
+        assert!(
+            after.rows[0]
+                .iter()
+                .any(|r| r.text.contains('I') && r.foreground == Some([0xef, 0x44, 0x44]))
+        );
+        assert!(
+            after.rows[0]
+                .iter()
+                .any(|r| r.text.contains('T') && r.foreground == Some([0xf8, 0x71, 0x71]))
+        );
+        assert!(
+            after.rows[0]
+                .iter()
+                .any(|r| r.text.contains('O') && r.foreground == Some([0x11, 0x22, 0x33]))
+        );
+        assert_eq!(
+            t.feed(b"\x1b]4;1;?\x07"),
+            vec!["\x1b]4;1;rgb:efef/4444/4444\x07"]
+        );
+        assert_eq!(
+            t.feed(b"\x1b]4;2;?\x07"),
+            vec!["\x1b]4;2;rgb:1111/2222/3333\x07"]
+        );
+        assert_eq!(t.feed(b"\x1b[14t"), vec!["\x1b[4;120;180t"]);
+        assert_eq!(t.set_visual(0, next), None);
+        t.feed(b"\x1b[?25l");
+        assert_eq!(t.frame().cursor_shape, RenderCursorShape::Hidden);
+        t.feed(b"\x1b[?25h\x1b[0 q");
+        assert_eq!(t.frame().cursor_shape, RenderCursorShape::Beam);
+        t.feed(b"\x1b[?1049hALT");
+        assert_eq!(t.set_visual(1, cfg.visual()), Some(2));
+        assert!(t.frame().alternate_screen);
+        assert!(
+            t.frame()
+                .rows
+                .iter()
+                .flatten()
+                .any(|r| r.text.contains("ALT"))
+        );
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(t.history_text().unwrap(), history);
     }
 
     #[test]

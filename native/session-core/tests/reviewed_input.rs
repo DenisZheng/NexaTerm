@@ -10,7 +10,13 @@ use session_core::{
     multi_exec::CommandText,
     reviewed_input::{Admission, Receipt, Task},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use terminal_runtime::Viewport;
 use tokio::{
     net::TcpListener,
@@ -25,6 +31,7 @@ struct Peer {
     gate: Option<Arc<Notify>>,
     channel: Option<Channel<server::Msg>>,
     echo: bool,
+    resize_count: Arc<AtomicUsize>,
 }
 impl server::Handler for Peer {
     type Error = russh::Error;
@@ -64,6 +71,18 @@ impl server::Handler for Peer {
     ) -> Result<(), Self::Error> {
         session.channel_success(id)
     }
+    async fn window_change_request(
+        &mut self,
+        _: ChannelId,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.resize_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
     async fn data(
         &mut self,
         id: ChannelId,
@@ -79,6 +98,9 @@ impl server::Handler for Peer {
             // receive output. No shell command or real remote process runs.
             let reply = if data == b"outgoing-fixture-marker" {
                 b"actual-server-output".to_vec()
+            } else if data == b"display-fixture-style" {
+                b"\x1b[31mI\x1b[38;2;248;113;113mT\x1b[32mO\x1b[0m\x1b]4;2;rgb:11/22/33\x07\x1b[4 q"
+                    .to_vec()
             } else {
                 data.to_vec()
             };
@@ -92,6 +114,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
     seen: mpsc::UnboundedReceiver<Vec<u8>>,
     task: JoinHandle<()>,
+    resize_count: Arc<AtomicUsize>,
 }
 impl Fixture {
     async fn start(window: u32, gate: Option<Arc<Notify>>, attempts: usize) -> Self {
@@ -117,6 +140,8 @@ impl Fixture {
             ..Default::default()
         });
         let (seen, events) = mpsc::unbounded_channel();
+        let resize_count = Arc::new(AtomicUsize::new(0));
+        let counter = resize_count.clone();
         let task = tokio::spawn(async move {
             for _ in 0..attempts {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -126,6 +151,7 @@ impl Fixture {
                     gate: gate.clone(),
                     channel: None,
                     echo: gate.is_none(),
+                    resize_count: counter.clone(),
                 };
                 if let Ok(session) = server::run_stream(cfg.clone(), stream, peer).await {
                     let _ = session.await;
@@ -137,6 +163,7 @@ impl Fixture {
             _tmp: tmp,
             seen: events,
             task,
+            resize_count,
         }
     }
     async fn bytes(&mut self) -> Vec<u8> {
@@ -545,6 +572,127 @@ async fn reviewed_fixed_special_keys_actual_bytes_and_distinct_panes() {
     );
     pane_a.disconnect();
     pane_b.disconnect();
+    a.done().await;
+    b.done().await;
+}
+
+#[tokio::test]
+async fn same_grid_live_visual_actual_two_ssh_panes_without_resize_or_new_bytes() {
+    use session_core::live_display::Error;
+    use terminal_runtime::display::{CursorMode, RenderCursorShape, Scheme, VisualSettings};
+    let mut a = Fixture::start(2 * 1024 * 1024, None, 2).await;
+    let mut b = Fixture::start(2 * 1024 * 1024, None, 1).await;
+    let mut pa = PaneSession::new(a.target.clone());
+    let mut pb = PaneSession::new(b.target.clone());
+    wait_pane(&mut pa, |s| s == &PaneStatus::Connected).await;
+    wait_pane(&mut pb, |s| s == &PaneStatus::Connected).await;
+    let generation = pa.generation();
+    assert!(pa.live_display_ready(generation));
+    assert!(pa.input(Input::Bytes(b"display-fixture-style".to_vec())));
+    assert_eq!(a.bytes().await, b"display-fixture-style");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            pa.poll(Some(size()));
+            if pa
+                .frame()
+                .rows
+                .iter()
+                .flatten()
+                .any(|r| r.text.contains('I') && r.foreground == Some([0xf8, 0x71, 0x71]))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = pa.snapshot();
+    let count_a = a.resize_count.load(Ordering::SeqCst);
+    let count_b = b.resize_count.load(Ordering::SeqCst);
+    let visual = VisualSettings {
+        scheme: Scheme::NexaTerm,
+        cursor: CursorMode::Bar,
+    };
+    assert!(matches!(
+        pa.request_live_display(generation + 1, 0, visual),
+        Err(Error::Stale)
+    ));
+    let mut task = pa.request_live_display(generation, 0, visual).unwrap();
+    let r = timeout(Duration::from_secs(5), async {
+        loop {
+            pa.poll(Some(size()));
+            if let Some(r) = task.poll() {
+                break r.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (r.generation, r.revision, r.visual),
+        (generation, 1, visual)
+    );
+    pa.poll(Some(size()));
+    assert_eq!(pa.frame().display_revision, 1);
+    assert_eq!(pa.frame().grid_dimensions(), before.grid_dimensions());
+    assert_eq!(pa.frame().cursor_cell, before.cursor_cell);
+    assert_eq!(pa.frame().cursor_shape, RenderCursorShape::Underline);
+    assert!(
+        pa.frame()
+            .rows
+            .iter()
+            .flatten()
+            .any(|r| r.text.contains('I') && r.foreground == Some([0xef, 0x44, 0x44]))
+    );
+    assert!(
+        pa.frame()
+            .rows
+            .iter()
+            .flatten()
+            .any(|r| r.text.contains('T') && r.foreground == Some([0xf8, 0x71, 0x71]))
+    );
+    assert!(
+        pa.frame()
+            .rows
+            .iter()
+            .flatten()
+            .any(|r| r.text.contains('O') && r.foreground == Some([0x11, 0x22, 0x33]))
+    );
+    assert!(matches!(
+        pa.request_live_display(generation, 0, visual),
+        Err(Error::Stale)
+    ));
+    pb.poll(Some(size()));
+    assert_eq!(pb.frame().display_revision, 0);
+    assert_eq!(pb.frame().display.scheme, Scheme::Native);
+    assert!(
+        timeout(Duration::from_millis(120), a.seen.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(120), b.seen.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(a.resize_count.load(Ordering::SeqCst), count_a);
+    assert_eq!(b.resize_count.load(Ordering::SeqCst), count_b);
+    assert!(pa.input(Input::Bytes(b"same-channel".to_vec())));
+    assert_eq!(a.bytes().await, b"same-channel");
+    pa.disconnect();
+    wait_pane(&mut pa, |s| matches!(s, PaneStatus::Closed(_))).await;
+    assert!(pa.reconnect());
+    wait_pane(&mut pa, |s| s == &PaneStatus::Connected).await;
+    assert_ne!(pa.generation(), generation);
+    assert_eq!(pa.frame().display_revision, 0);
+    assert!(matches!(
+        pa.request_live_display(generation, 1, visual),
+        Err(Error::Stale)
+    ));
+    pa.disconnect();
+    pb.disconnect();
     a.done().await;
     b.done().await;
 }

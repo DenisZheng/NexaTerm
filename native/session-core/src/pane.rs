@@ -1252,6 +1252,31 @@ impl PaneSession {
             .request_special(expected_generation, key)
     }
 
+    /// Same-grid transient style; first slice only direct ordinary connected SSH.
+    pub fn live_display_ready(&self, generation: u64) -> bool {
+        self.reviewed_input_connection(generation)
+            .is_ok_and(|c| c.display_requests.is_some())
+    }
+    pub fn request_live_display(
+        &self,
+        generation: u64,
+        expected: u64,
+        visual: terminal_runtime::display::VisualSettings,
+    ) -> Result<crate::live_display::Task, crate::live_display::Error> {
+        use crate::live_display::Error;
+        if self.generation != generation || self.frame.display_revision != expected {
+            return Err(Error::Stale);
+        }
+        let connection = self
+            .reviewed_input_connection(generation)
+            .map_err(|_| Error::Unsupported)?;
+        let sender = connection
+            .display_requests
+            .as_ref()
+            .ok_or(Error::Unsupported)?;
+        crate::live_display::request(sender, generation, expected, visual)
+    }
+
     /// Eligibility check for the explicit macro UI; does not queue any input.
     pub fn reviewed_input_ready(&self, generation: u64) -> bool {
         self.reviewed_input_connection(generation)
@@ -1655,6 +1680,7 @@ mod tests {
             files: Some(files),
             exec: None,
             reviewed_input: Some(client),
+            display_requests: None,
             sizes,
             frames,
             status,
@@ -1706,6 +1732,7 @@ mod tests {
             files: Some(files),
             exec: None,
             reviewed_input: None,
+            display_requests: None,
             sizes,
             frames,
             status,

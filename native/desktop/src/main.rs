@@ -99,13 +99,27 @@ fn color([r, g, b]: [u8; 3]) -> u32 {
 
 fn terminal_surface() -> Div {
     let display = terminal_runtime::display::process_display();
+    terminal_surface_colors(display, display.background(), display.foreground())
+}
+fn terminal_frame_surface(frame: &Frame) -> Div {
+    terminal_surface_colors(
+        frame.display,
+        color(frame.default_background),
+        color(frame.default_foreground),
+    )
+}
+fn terminal_surface_colors(
+    display: terminal_runtime::display::DisplayConfig,
+    background: u32,
+    foreground: u32,
+) -> Div {
     div()
         .size_full()
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(display.background()))
-        .text_color(rgb(display.foreground()))
+        .bg(rgb(background))
+        .text_color(rgb(foreground))
         .font_family("Consolas")
         .text_size(px(f32::from(display.font_size())))
         .line_height(px(line_height()))
@@ -230,7 +244,7 @@ impl Render for Root {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         match self {
             Self::Workspace(view) => div().size_full().child(view.clone()),
-            Self::Replay(frame) => terminal_surface().children(render_rows(frame)),
+            Self::Replay(frame) => terminal_frame_surface(frame).children(render_rows(frame)),
             Self::Error(error) => terminal_surface().whitespace_normal().child(*error),
         }
     }

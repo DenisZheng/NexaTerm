@@ -1011,7 +1011,10 @@ impl Workspace {
         }
         if self.active_tab != Some(id) {
             for pane in self.panes() {
-                pane.update(cx, |p, _| p.invalidate_special_review());
+                pane.update(cx, |p, _| {
+                    p.invalidate_special_review();
+                    p.invalidate_display_review();
+                });
             }
             self.suspend_macro(window, cx);
             self.cancel_pending_jump_reviews(cx);
@@ -1469,7 +1472,10 @@ impl Workspace {
             return false;
         }
         for pane in self.panes() {
-            pane.update(cx, |p, _| p.invalidate_special_review());
+            pane.update(cx, |p, _| {
+                p.invalidate_special_review();
+                p.invalidate_display_review();
+            });
         }
         // Any close epoch change invalidates parked plaintext reviews.
         self.cancel_pending_telnet_reviews(cx);

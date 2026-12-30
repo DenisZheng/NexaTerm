@@ -1,5 +1,5 @@
-//! The running process keeps one immutable display configuration. A settings
-//! save changes next-launch preferences, never the geometry of a live pane.
+//! Process display is an immutable launch default. The worker can apply a
+//! same-grid transient visual choice to its own live Terminal.
 pub use alacritty_terminal::vte::ansi::CursorShape as RenderCursorShape;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
 use std::sync::OnceLock;
@@ -26,6 +26,12 @@ impl CursorMode {
 pub enum Scheme {
     Native,
     NexaTerm,
+}
+/// Same-grid live settings only. Geometry and fonts require separate measured admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VisualSettings {
+    pub cursor: CursorMode,
+    pub scheme: Scheme,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metrics {
@@ -54,6 +60,19 @@ impl DisplayConfig {
             cursor,
             scheme,
         })
+    }
+    pub fn visual(self) -> VisualSettings {
+        VisualSettings {
+            cursor: self.cursor,
+            scheme: self.scheme,
+        }
+    }
+    pub(crate) fn with_visual(self, visual: VisualSettings) -> Self {
+        Self {
+            cursor: visual.cursor,
+            scheme: visual.scheme,
+            ..self
+        }
     }
     pub fn font_size(self) -> u8 {
         self.font_size

@@ -543,6 +543,7 @@ pub(super) struct Inputs {
     pub requests: crate::sftp::Worker,
     pub exec: crate::remote_exec::Worker,
     pub reviewed_input: Option<crate::reviewed_input::Worker>,
+    pub display_requests: Option<mpsc::Receiver<crate::live_display::Request>>,
     pub history: mpsc::Receiver<HistoryReply>,
     pub cwd: watch::Sender<RemoteDirectories>,
     pub shell_ready: Arc<OnceLock<Instant>>,
@@ -603,6 +604,7 @@ pub(super) async fn run(
         requests,
         exec,
         reviewed_input,
+        display_requests,
         history,
         cwd,
         shell_ready,
@@ -612,6 +614,7 @@ pub(super) async fn run(
     let mut interactive = Interactive {
         keys,
         reviewed_input,
+        display_requests,
         history,
         cwd,
         cwd_observer,
@@ -637,6 +640,7 @@ pub(super) async fn run(
     // jobs before any bounded SFTP cleanup or disconnect handshake.
     interactive.output_log.close();
     interactive.reviewed_input = None;
+    interactive.display_requests = None;
     if let Some(owner) = x11 {
         owner.close().await;
     }
@@ -672,6 +676,7 @@ async fn feed(channel: &SshChannel, terminal: &mut Terminal, data: &[u8]) -> Res
 struct Interactive {
     keys: mpsc::Receiver<Input>,
     reviewed_input: Option<crate::reviewed_input::Worker>,
+    display_requests: Option<mpsc::Receiver<crate::live_display::Request>>,
     history: mpsc::Receiver<HistoryReply>,
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
@@ -784,6 +789,10 @@ async fn pump(
                     }
                 }
                 None => return Ok(code),
+            },
+            request=async {interactive.display_requests.as_mut().expect("display lane").recv().await}, if ready && interactive.display_requests.is_some() && !terminal.synchronizing()=>match request {
+                Some(request)=>{if request.apply(terminal,frames){dirty=false;}},
+                None=>interactive.display_requests=None,
             },
             changed = sizes.changed(), if ready => {
                 if changed.is_err() { return Ok(code); }

@@ -44,6 +44,8 @@ mod ssh_passphrase;
 
 #[path = "ssh_keyword.rs"]
 mod ssh_keyword;
+#[path = "ssh_live_display.rs"]
+mod ssh_live_display;
 #[path = "ssh_output_log.rs"]
 mod ssh_output_log;
 #[path = "ssh_pointer.rs"]
@@ -53,7 +55,7 @@ mod ssh_special_key;
 
 use crate::ime_state::{ImeState, ImeTicket};
 use crate::ssh_selection::Selection;
-use crate::{TERMINAL_LINE, render_keyword_rows, terminal_foreground, terminal_surface};
+use crate::{TERMINAL_LINE, render_keyword_rows, terminal_foreground, terminal_frame_surface};
 #[cfg(windows)]
 use crate::{
     cell_width,
@@ -176,6 +178,9 @@ pub struct SshView {
     auth_prompt: Option<ssh_passphrase::AuthPrompt>,
     special_review: Option<Rc<Cell<bool>>>,
     special_attempt: Option<ssh_special_key::KeyAttempt>,
+    display_review: Option<Rc<Cell<bool>>>,
+    pending_display: Option<ssh_live_display::Pending>,
+    display_notice: Option<&'static str>,
     focus: FocusHandle,
 }
 
@@ -399,6 +404,9 @@ impl SshView {
             auth_prompt: None,
             special_review: None,
             special_attempt: None,
+            display_review: None,
+            pending_display: None,
+            display_notice: None,
             focus,
         };
         view.start_polling(window, cx);
@@ -415,12 +423,14 @@ impl SshView {
 
     pub(crate) fn mark_split_left(&mut self, cx: &mut Context<Self>) {
         self.invalidate_special_review();
+        self.invalidate_display_review();
         self.label = "窗格 A · ";
         cx.notify();
     }
 
     pub(crate) fn join_split_right(&mut self, shared: SharedIme, cx: &mut Context<Self>) {
         self.invalidate_special_review();
+        self.invalidate_display_review();
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
         self.ime = shared;
@@ -430,12 +440,14 @@ impl SshView {
 
     pub(crate) fn mark_single(&mut self, cx: &mut Context<Self>) {
         self.invalidate_special_review();
+        self.invalidate_display_review();
         self.label = "";
         cx.notify();
     }
 
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_special_review();
+        self.invalidate_display_review();
         self.cancel_pending_jump(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
@@ -889,6 +901,7 @@ impl SshView {
             if connected && self.session.status() != &PaneStatus::Connected {
                 self.keywords = None;
                 self.invalidate_special_review();
+                self.invalidate_display_review();
                 self.abandon_ime();
                 self.reset_pointer();
             }
@@ -901,6 +914,7 @@ impl SshView {
             self.finish_restore_attempt();
         }
         self.poll_special_key(cx);
+        self.poll_live_display(cx);
         let log = self.log_status();
         if log != self.last_output_log {
             self.last_output_log = log;
@@ -911,12 +925,15 @@ impl SshView {
             || self
                 .special_key_status()
                 .is_some_and(|s| s.outcome.is_none())
+            || self.pending_display.is_some()
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_special_review();
+        self.invalidate_display_review();
         self.clear_auth_prompt(window, cx);
         if self.session.reconnect() {
+            self.display_notice = None;
             self.keywords = None;
             self.selection = None;
             self.notice = None;
@@ -929,6 +946,7 @@ impl SshView {
 
     fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_special_review();
+        self.invalidate_display_review();
         self.clear_auth_prompt(window, cx);
         if self.session.disconnect() {
             self.keywords = None;
@@ -1327,7 +1345,7 @@ impl Render for SshView {
         .map(|button| button.custom(control_style).xsmall().compact().flex_none());
         let status = if self.history_loading {
             format!("{status} · 正在读取历史…")
-        } else if let Some(notice) = self.notice {
+        } else if let Some(notice) = self.notice.or(self.display_notice) {
             format!("{status} · {notice}")
         } else if self.selection.is_some() {
             format!("{status} · 选区快照")
@@ -1424,7 +1442,7 @@ impl Render for SshView {
             .ime_marked()
             .map(|marked| (self.session.frame().cursor_cell, marked.text));
 
-        terminal_surface()
+        terminal_frame_surface(shown)
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
@@ -1545,6 +1563,8 @@ impl Render for SshView {
                         let keyword_allowed = model.is_ssh() && connected;
                         let loading = model.history_loading;
                         let special_allowed = model.special_key_ready(generation);
+                        let display_allowed = model.live_display_ready(generation);
+                        let display = pane.clone();
                         let interrupt = pane.clone();
                         let suspend = pane.clone();
                         let eof = pane.clone();
@@ -1563,6 +1583,15 @@ impl Render for SshView {
                                         .update(app, |pane, cx| pane.paste(generation, window, cx));
                                 },
                             ))
+                            .item(
+                                PopupMenuItem::new("当前窗格显示…")
+                                    .disabled(!display_allowed)
+                                    .on_click(move |_, window, app| {
+                                        let _ = display.update(app, |p, cx| {
+                                            p.open_live_display(generation, window, cx)
+                                        });
+                                    }),
+                            )
                             .item(
                                 PopupMenuItem::new("关键词高亮…")
                                     .disabled(!keyword_allowed)

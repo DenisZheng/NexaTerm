@@ -44,10 +44,7 @@ impl Selection {
                     size: size(px(columns.len() as f32 * cell_width()), px(line_height())),
                 };
                 // 使用终端蓝色 ANSI 色阶，保留底层字形可读性。
-                window.paint_quad(fill(
-                    rect,
-                    rgba(terminal_runtime::display::process_display().selection_overlay()),
-                ));
+                window.paint_quad(fill(rect, rgba(self.frame.display.selection_overlay())));
             }
         }
     }

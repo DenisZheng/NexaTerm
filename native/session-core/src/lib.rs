@@ -6,6 +6,7 @@ pub mod batch_launch;
 pub mod docker_inventory;
 pub mod editor_format;
 pub mod external_desktop;
+pub mod live_display;
 mod local;
 pub mod macro_protocol;
 pub mod mcp_managed;
@@ -227,6 +228,7 @@ pub struct Connection {
     files: Option<sftp::Client>,
     exec: Option<remote_exec::Client>,
     reviewed_input: Option<reviewed_input::Client>,
+    display_requests: Option<mpsc::Sender<live_display::Request>>,
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
@@ -406,6 +408,12 @@ impl Connection {
         } else {
             (None, None)
         };
+        let (display_requests, display_worker) = if reviewed {
+            let (tx, rx) = mpsc::channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (files, requests) = sftp::pair();
@@ -434,6 +442,7 @@ impl Connection {
                         requests,
                         exec: exec_worker,
                         reviewed_input: reviewed_worker,
+                        display_requests: display_worker,
                         history: history_requests,
                         cwd: cwd_tx,
                         shell_ready: worker_ready,
@@ -456,6 +465,7 @@ impl Connection {
             files: Some(files),
             exec: Some(exec),
             reviewed_input,
+            display_requests,
             sizes,
             frames,
             status,
