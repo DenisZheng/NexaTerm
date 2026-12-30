@@ -25,8 +25,9 @@ authentication decisions and exact target catalog CAS.
   Metadata size and format parameters are public; ciphertext leakage still
   enables offline password guessing. No private keys, credentials, identity
   paths, Vault refs, or unreviewed settings are added by this envelope.
-  Future remote publication requires its own typed encrypted namespace, not
-  opaque-nonsecret publication.
+  Remote publication uses the separate
+  [typed encrypted namespace adapter](NATIVE-WEBDAV-ENCRYPTED-PROFILE-BACKUP.md),
+  not opaque-nonsecret publication. Actual user-selected upload UI is separate.
 
 ## Binary wire layout (V1)
 

@@ -682,7 +682,7 @@ impl Workspace {
         cx.notify();
     }
     fn vault_surface_clear(&self) -> bool {
-        !self.telnet_setup_open()
+        !self.launcher_panel_open()
             && self.closing.is_none()
             && self.close_notice.is_none()
             && !self.ai_ui.panel_open()

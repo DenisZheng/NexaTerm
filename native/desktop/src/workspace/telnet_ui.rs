@@ -88,9 +88,6 @@ fn backspace_label(mode: BackspaceMode) -> &'static str {
     }
 }
 impl Workspace {
-    pub(super) fn telnet_setup_open(&self) -> bool {
-        self.telnet_setup.is_some()
-    }
     fn telnet_owner(&self, window: &Window, cx: &App) -> Owner {
         Owner {
             tab: self.active_tab,
@@ -102,7 +99,7 @@ impl Workspace {
             window: window.window_handle().window_id(),
         }
     }
-    fn telnet_surface_clear(&self, cx: &App) -> bool {
+    pub(super) fn launcher_surface_clear(&self, cx: &App) -> bool {
         !(self.ai_ui.panel_open()
             || self.vault_ui.panel_open()
             || self.display_settings.panel_open()
@@ -135,8 +132,8 @@ impl Workspace {
                 .is_some_and(|p| !p.read(cx).quick_search_allowed()))
     }
     pub(super) fn can_open_telnet(&self, w: &mut Window, cx: &mut App) -> bool {
-        !self.telnet_setup_open()
-            && self.telnet_surface_clear(cx)
+        !self.launcher_panel_open()
+            && self.launcher_surface_clear(cx)
             && w.is_window_active()
             && !w.has_active_dialog(cx)
             && !cx.has_active_drag()
@@ -203,7 +200,8 @@ impl Workspace {
                 && p.owner == self.telnet_owner(w, cx)
                 && p.scope.contains_focused(w, cx)
                 && !p.composing(cx)
-                && self.telnet_surface_clear(cx)
+                && self.external_desktop.is_none()
+                && self.launcher_surface_clear(cx)
                 && w.is_window_active()
                 && !w.has_active_dialog(cx)
                 && !cx.has_active_drag()
@@ -222,7 +220,8 @@ impl Workspace {
             return;
         };
         if p.owner != self.telnet_owner(w, cx)
-            || !self.telnet_surface_clear(cx)
+            || self.external_desktop.is_some()
+            || !self.launcher_surface_clear(cx)
             || !w.is_window_active()
             || w.has_active_dialog(cx)
             || cx.has_active_drag()

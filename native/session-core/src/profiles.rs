@@ -261,6 +261,7 @@ const LEGACY_ID_VERSION: u32 = 4;
 const ID_VERSION: u32 = 5;
 const VAULT_ID_VERSION: u32 = 6;
 
+pub mod ai_catalog;
 mod batch_plan;
 pub mod command_history;
 pub mod command_library;

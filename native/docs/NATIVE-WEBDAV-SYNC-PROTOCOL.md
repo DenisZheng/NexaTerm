@@ -1,4 +1,6 @@
-# 原生 WebDAV 快照事务协议 V1（仅无秘密 opaque 内容）
+# 原生 WebDAV 快照事务协议 V1（无秘密 opaque 命名空间）
+
+共享事务现另有[原生加密便携连接元数据命名空间](NATIVE-WEBDAV-ENCRYPTED-PROFILE-BACKUP.md)，其公开类型与 opaque API 完全隔离；本文所述 opaque wire 不变。
 
 基线：Tauri `98fb921538c98163c545f67cdf0bb770ae5327be` 的 `src-tauri/src/webdav_sync.rs`、`sync_snapshot.rs`、`sync_import_transaction.rs`；原生增量 base tree `1874e3f1b2ce549dfbff1e6c88e471bf6b063ae4`。Tauri 的 `mxterm-sync` protocol 2/3 manifest 使用固定 `data.enc`/`secrets.enc`、SQLite schema 和独立加密信息，旧上传先覆盖 data/secrets 再上传 `manifest.json`；导入另用数据库事务和 Vault 恢复日志。原生独立数据与此 wire 协议 **不直接兼容**。不修改、读取或迁移 Tauri/原生 ProfileStore、Vault、真实用户数据文件，也不提供本地应用/数据库写入接口。
 
@@ -27,7 +29,7 @@ Manifest JSON（严格 struct，未知/重复字段、缺失字段、无效 JSON
 }
 ```
 
-`bytes` 为 1–4 MiB，sha256 为精确小写 64 hex，ID 为精确小写 32 hex。示例对象内容为非秘密 `abc`。未知 format/version/payload kind/version、路径穿越形态、长度及摘要异常均失败。此版仅接受调用者明确确认的无秘密 opaque 字节(`NonSecretPayload::reviewed`)，没有导出真实连接配置、密钥/口令、Vault、文件及加密能力；代码不能自动判断任意字节是否藏有秘密，真实敏感数据不可传入。SHA256 只验证已观察 manifest 与对象的数据一致性，不证明恶意服务端/攻击者未同时替换 manifest 和对象，亦非加密/身份签名。未来真实数据格式、安全加密和完整本地事务需要独立版本与安全验收，绝不复用 `opaque-nonsecret` 标签冒充已支持秘密同步。
+`bytes` 为 1–4 MiB，sha256 为精确小写 64 hex，ID 为精确小写 32 hex。示例对象内容为非秘密 `abc`。未知 format/version/payload kind/version、路径穿越形态、长度及摘要异常均失败。此版仅接受调用者明确确认的无秘密 opaque 字节(`NonSecretPayload::reviewed`)，没有导出真实连接配置、密钥/口令、Vault、文件及加密能力；代码不能自动判断任意字节是否藏有秘密，真实敏感数据不可传入。SHA256 只验证已观察 manifest 与对象的数据一致性，不证明恶意服务端/攻击者未同时替换 manifest 和对象，亦非加密/身份签名。加密便携元数据采用独立 namespace/type；真实凭据同步和完整本地事务仍需独立安全验收，绝不复用 `opaque-nonsecret` 标签冒充已支持秘密同步。
 
 ## 显式 scope、认证和观察
 

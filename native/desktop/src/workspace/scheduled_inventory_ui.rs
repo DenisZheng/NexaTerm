@@ -263,7 +263,7 @@ impl ScheduledUi {
 }
 impl Workspace {
     fn scheduled_surface_clear(&self, cx: &App) -> bool {
-        !(self.telnet_setup_open()
+        !(self.launcher_panel_open()
             || self.ai_ui.panel_open()
             || self.display_settings.panel_open()
             || self.vault_ui.panel_open()

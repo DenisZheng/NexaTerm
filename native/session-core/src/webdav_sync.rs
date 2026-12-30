@@ -1,6 +1,6 @@
 //! 原生独立 WebDAV 快照协议：先建立不可变对象、读回校验，再条件发布 manifest。
-//! 当前只允许调用者明确提供的非秘密 opaque 测试/业务字节；不接入原生或 Tauri 的
-//! ProfileStore、Vault、数据库、密钥、导入/导出、目录发现或自动同步。
+//! 原 opaque API 保留非秘密业务字节；独立 profile_backup namespace 仅允许已加密
+//! portable DTO。共享条件发布事务，不接入 Tauri、ProfileStore、Vault、密钥或自动同步。
 use crate::webdav::{
     BasicCredential, EntityTag, Operation, Outcome, PreparedRequest, PutCondition, PutType,
     StrongEtag, WebDavEndpoint, WebDavResponse, send_reviewed,
@@ -15,8 +15,45 @@ const FORMAT: &str = "nexaterm-native-sync";
 const FORMAT_VERSION: u16 = 1;
 const PAYLOAD_KIND: &str = "opaque-nonsecret";
 const PAYLOAD_VERSION: u16 = 1;
+const BACKUP_FORMAT_VERSION: u16 = 1;
+const BACKUP_PAYLOAD_VERSION: u16 = 1;
 const MANIFEST_LIMIT: usize = 16 * 1024;
 pub const SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
+
+pub mod profile_backup;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Domain {
+    #[default]
+    Opaque,
+    EncryptedProfileBackup,
+}
+impl Domain {
+    const fn format(self) -> &'static str {
+        match self {
+            Self::Opaque => FORMAT,
+            Self::EncryptedProfileBackup => "nexaterm-native-profile-backup",
+        }
+    }
+    const fn payload_kind(self) -> &'static str {
+        match self {
+            Self::Opaque => PAYLOAD_KIND,
+            Self::EncryptedProfileBackup => "encrypted-portable-metadata",
+        }
+    }
+    const fn protocol_version(self) -> u16 {
+        match self {
+            Self::Opaque => FORMAT_VERSION,
+            Self::EncryptedProfileBackup => BACKUP_FORMAT_VERSION,
+        }
+    }
+    const fn payload_version(self) -> u16 {
+        match self {
+            Self::Opaque => PAYLOAD_VERSION,
+            Self::EncryptedProfileBackup => BACKUP_PAYLOAD_VERSION,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Problem {
@@ -25,6 +62,7 @@ pub enum Problem {
     Limit,
     InvalidManifest,
     UnsupportedManifest,
+    InvalidEncryptedEnvelope,
     ManifestMissing,
     StrongEtagRequired,
     SizeMismatch,
@@ -59,15 +97,24 @@ impl Problem {
 #[derive(Clone)]
 pub struct SyncScope(Arc<Scope>);
 struct Scope {
+    domain: Domain,
     endpoint: WebDavEndpoint,
     collection: String,
     username: Option<Zeroizing<String>>,
 }
 impl SyncScope {
     pub fn anonymous(endpoint: WebDavEndpoint, collection: &str) -> Result<Self, Problem> {
-        Self::new(endpoint, collection, None)
+        Self::new_for(Domain::Opaque, endpoint, collection, None)
     }
     pub fn basic(
+        endpoint: WebDavEndpoint,
+        collection: &str,
+        username: String,
+    ) -> Result<Self, Problem> {
+        Self::basic_for(Domain::Opaque, endpoint, collection, username)
+    }
+    fn basic_for(
+        domain: Domain,
         endpoint: WebDavEndpoint,
         collection: &str,
         username: String,
@@ -76,9 +123,10 @@ impl SyncScope {
         if !BasicCredential::valid_username(&username) {
             return Err(Problem::CredentialOwner);
         }
-        Self::new(endpoint, collection, Some(username))
+        Self::new_for(domain, endpoint, collection, Some(username))
     }
-    fn new(
+    fn new_for(
+        domain: Domain,
         endpoint: WebDavEndpoint,
         collection: &str,
         username: Option<Zeroizing<String>>,
@@ -92,6 +140,7 @@ impl SyncScope {
             return Err(Problem::InvalidScope);
         }
         let scope = Self(Arc::new(Scope {
+            domain,
             endpoint,
             collection: collection.to_owned(),
             username,
@@ -125,8 +174,8 @@ impl SyncScope {
     }
     fn root(&self) -> Vec<String> {
         vec![
-            FORMAT.into(),
-            format!("v{FORMAT_VERSION}"),
+            self.0.domain.format().into(),
+            format!("v{}", self.0.domain.protocol_version()),
             self.0.collection.clone(),
         ]
     }
@@ -220,31 +269,41 @@ struct WirePayload {
 /// 已严格校验的 manifest 元数据；对象路径完全由受限 snapshot_id 派生。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Manifest {
+    domain: Domain,
     snapshot_id: SnapshotId,
     bytes: usize,
     sha256: [u8; 32],
 }
 impl Manifest {
+    #[cfg(test)]
     fn create(id: SnapshotId, bytes: &[u8]) -> Result<Self, Problem> {
+        Self::create_for(Domain::Opaque, id, bytes)
+    }
+    fn create_for(domain: Domain, id: SnapshotId, bytes: &[u8]) -> Result<Self, Problem> {
         if !(1..=SNAPSHOT_LIMIT).contains(&bytes.len()) {
             return Err(Problem::Limit);
         }
         Ok(Self {
+            domain,
             snapshot_id: id,
             bytes: bytes.len(),
             sha256: Sha256::digest(bytes).into(),
         })
     }
+    #[cfg(test)]
     fn parse(bytes: &[u8]) -> Result<Self, Problem> {
+        Self::parse_for(Domain::Opaque, bytes)
+    }
+    fn parse_for(domain: Domain, bytes: &[u8]) -> Result<Self, Problem> {
         if bytes.is_empty() || bytes.len() > MANIFEST_LIMIT {
             return Err(Problem::Limit);
         }
         let wire: WireManifest =
             serde_json::from_slice(bytes).map_err(|_| Problem::InvalidManifest)?;
-        if wire.format != FORMAT
-            || wire.protocol_version != FORMAT_VERSION
-            || wire.payload.kind != PAYLOAD_KIND
-            || wire.payload.version != PAYLOAD_VERSION
+        if wire.format != domain.format()
+            || wire.protocol_version != domain.protocol_version()
+            || wire.payload.kind != domain.payload_kind()
+            || wire.payload.version != domain.payload_version()
         {
             return Err(Problem::UnsupportedManifest);
         }
@@ -253,6 +312,7 @@ impl Manifest {
             return Err(Problem::Limit);
         }
         Ok(Self {
+            domain,
             snapshot_id: SnapshotId::parse(&wire.snapshot_id)?,
             bytes: len,
             sha256: decode_hex(&wire.payload.sha256)?,
@@ -260,12 +320,12 @@ impl Manifest {
     }
     fn wire(&self) -> Result<Vec<u8>, Problem> {
         let wire = WireManifest {
-            format: FORMAT.into(),
-            protocol_version: FORMAT_VERSION,
+            format: self.domain.format().into(),
+            protocol_version: self.domain.protocol_version(),
             snapshot_id: self.snapshot_id.hex(),
             payload: WirePayload {
-                kind: PAYLOAD_KIND.into(),
-                version: PAYLOAD_VERSION,
+                kind: self.domain.payload_kind().into(),
+                version: self.domain.payload_version(),
                 bytes: self.bytes as u64,
                 sha256: hex(&self.sha256),
             },
@@ -367,7 +427,8 @@ pub async fn observe(
     let state = match response.status {
         404 => Observed::Missing,
         200 => {
-            let manifest = Manifest::parse(response.body().ok_or(Problem::MissingBody)?)?;
+            let manifest =
+                Manifest::parse_for(scope.0.domain, response.body().ok_or(Problem::MissingBody)?)?;
             let EntityTag::Strong(etag) = response.etag else {
                 return Err(Problem::StrongEtagRequired);
             };
@@ -423,6 +484,9 @@ pub async fn download(
     let Observed::Present { manifest, .. } = observed.state else {
         return Err(Problem::ManifestMissing);
     };
+    if manifest.domain != observed.scope.0.domain {
+        return Err(Problem::InvalidScope);
+    }
     let request = observed.scope.object_request(
         &manifest.snapshot_id,
         Operation::Get {
@@ -444,18 +508,28 @@ pub struct PublishPlan {
     commit: PreparedRequest,
 }
 impl PublishPlan {
-    pub fn prepare(
+    pub fn prepare(observation: Observation, payload: NonSecretPayload) -> Result<Self, Problem> {
+        if observation.scope.0.domain != Domain::Opaque {
+            return Err(Problem::InvalidScope);
+        }
+        Self::prepare_bytes(observation, payload.0)
+    }
+    // Only typed public adapters can reach this private shared state machine.
+    fn prepare_bytes(
         observation: Observation,
-        mut payload: NonSecretPayload,
+        mut bytes: Zeroizing<Vec<u8>>,
     ) -> Result<Self, Problem> {
-        let manifest = Manifest::create(SnapshotId::random(), &payload.0)?;
         let Observation { scope, state } = observation;
+        let manifest = Manifest::create_for(scope.0.domain, SnapshotId::random(), &bytes)?;
         let prior = match state {
             Observed::Missing => None,
             Observed::Present {
                 manifest: old,
                 etag,
             } => {
+                if old.domain != manifest.domain {
+                    return Err(Problem::InvalidScope);
+                }
                 if old.snapshot_id == manifest.snapshot_id {
                     return Err(Problem::Conflict);
                 }
@@ -469,7 +543,7 @@ impl PublishPlan {
         let create_object = scope.object_request(
             &manifest.snapshot_id,
             Operation::Put {
-                bytes: std::mem::take(&mut *payload.0),
+                bytes: std::mem::take(&mut *bytes),
                 condition: PutCondition::CreateOnly,
                 content_type: PutType::OctetStream,
             },
@@ -761,6 +835,7 @@ mod tests {
     }
     #[derive(Default)]
     struct State {
+        domain: Domain,
         objects: BTreeMap<String, Vec<u8>>,
         manifest: Option<(Vec<u8>, String)>,
         calls: Vec<Call>,
@@ -770,16 +845,18 @@ mod tests {
     }
     impl State {
         fn seed_old(&mut self) -> Manifest {
-            let old = Manifest::create(SnapshotId([1; 16]), OLD_DATA).unwrap();
-            self.objects
-                .insert(old.snapshot_id.hex(), OLD_DATA.to_vec());
+            self.seed_snapshot(OLD_DATA)
+        }
+        fn seed_snapshot(&mut self, data: &[u8]) -> Manifest {
+            let old = Manifest::create_for(self.domain, SnapshotId([1; 16]), data).unwrap();
+            self.objects.insert(old.snapshot_id.hex(), data.to_vec());
             self.manifest = Some((old.wire().unwrap(), OLD_TAG.into()));
             old
         }
         fn current(&self) -> Option<Manifest> {
             self.manifest
                 .as_ref()
-                .map(|(bytes, _)| Manifest::parse(bytes).unwrap())
+                .map(|(bytes, _)| Manifest::parse_for(self.domain, bytes).unwrap())
         }
         fn old_valid(&self, old: &Manifest) -> bool {
             self.current().as_ref() == Some(old)
@@ -799,7 +876,12 @@ mod tests {
             }
             self.calls.push(request.call.clone());
             let call = &request.call;
-            if call.path == MANIFEST {
+            let prefix = format!(
+                "/dav/{}/v{}/fixture/",
+                self.domain.format(),
+                self.domain.protocol_version()
+            );
+            if call.path == format!("{prefix}manifest.json") {
                 match call.method.as_str() {
                     "GET" => {
                         assert!(call.if_none.is_none() && call.if_match.is_none());
@@ -820,8 +902,8 @@ mod tests {
                         if !allowed || matches!(self.fault, Some(Fault::RejectCommit)) {
                             return Some(Reply::new("412 Precondition Failed", vec![], None));
                         }
-                        let candidate =
-                            Manifest::parse(&request.body).expect("strict wire from candidate");
+                        let candidate = Manifest::parse_for(self.domain, &request.body)
+                            .expect("strict wire from candidate");
                         let object = self
                             .objects
                             .get(&candidate.snapshot_id.hex())
@@ -833,7 +915,7 @@ mod tests {
                             self.calls.iter().any(|call| call.method == "GET"
                                 && call.path
                                     == format!(
-                                        "{PREFIX}objects/{}.blob",
+                                        "{prefix}objects/{}.blob",
                                         candidate.snapshot_id.hex()
                                     )),
                             "must verify object via actual GET before manifest PUT"
@@ -856,7 +938,7 @@ mod tests {
             }
             let id = call
                 .path
-                .strip_prefix(&format!("{PREFIX}objects/"))
+                .strip_prefix(&format!("{prefix}objects/"))
                 .and_then(|p| p.strip_suffix(".blob"))
                 .expect("only native object namespace");
             SnapshotId::parse(id).expect("safe object ID derived from manifest");
@@ -1558,6 +1640,470 @@ mod tests {
                 Err(Problem::ResponseTooLarge(200))
             ));
             assert_eq!(fixture.state.lock().unwrap().calls.len(), 6);
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    // Same actual TCP fixture as the opaque suite with an explicit, isolated
+    // encrypted domain. No external host or real profile/secret involved.
+    use crate::profiles::portable::{
+        PortableDocument,
+        encrypted::{BackupPassword, BundleError, SealedPortableMetadata},
+    };
+    use profile_backup as backup;
+    const BACKUP_PREFIX: &str = "/dav/nexaterm-native-profile-backup/v1/fixture/";
+    const BACKUP_MANIFEST: &str = "/dav/nexaterm-native-profile-backup/v1/fixture/manifest.json";
+    const FIXTURE_PASSWORD: &str = "synthetic backup passphrase only";
+    const FIXTURE_METADATA: &[u8] = br#"{"format":"nexaterm-native-portable-metadata","version":1,"capture":"0123456789abcdef0123456789abcdef","source_revision":2,"rows":[{"row":1,"label":"SYNTHETIC-PRIVATE-MARKER","address":"private-test.example:22","user":"fixture-account","host_key":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","auth":"prompt_password","route":"direct","group":null,"favorite":true,"remote_initial_dir":"/synthetic/remote"}],"groups":[],"preferences":{"theme":null,"recent_limit":null}}"#;
+    fn backup_password() -> BackupPassword {
+        BackupPassword::from_string(FIXTURE_PASSWORD.into()).unwrap()
+    }
+    fn sealed_fixture() -> SealedPortableMetadata {
+        SealedPortableMetadata::seal(
+            PortableDocument::parse_untrusted_metadata(FIXTURE_METADATA).unwrap(),
+            backup_password(),
+        )
+        .unwrap()
+    }
+    fn backup_state() -> State {
+        State {
+            domain: Domain::EncryptedProfileBackup,
+            ..Default::default()
+        }
+    }
+    fn backup_anon(fixture: &Fixture) -> backup::BackupScope {
+        backup::BackupScope::anonymous(fixture.endpoint.clone(), "fixture").unwrap()
+    }
+    fn backup_basic(fixture: &Fixture) -> backup::BackupScope {
+        backup::BackupScope::basic(fixture.endpoint.clone(), "fixture", "fixture-user".into())
+            .unwrap()
+    }
+    fn backup_anonymous(scope: &backup::BackupScope) -> backup::BackupCredential {
+        scope.authorize(None).unwrap()
+    }
+    fn backup_basic_auth(scope: &backup::BackupScope) -> backup::BackupCredential {
+        scope
+            .authorize(Some(
+                BasicCredential::new("fixture-user".into(), "fixture-password".into()).unwrap(),
+            ))
+            .unwrap()
+    }
+    fn backup_auth(scope: &backup::BackupScope) -> backup::BackupPublishCredentials {
+        backup::BackupPublishCredentials {
+            create_object: backup_anonymous(scope),
+            read_object: backup_anonymous(scope),
+            commit_manifest: backup_anonymous(scope),
+        }
+    }
+    async fn backup_observed(scope: &backup::BackupScope) -> backup::BackupObservation {
+        backup::observe(scope, backup_anonymous(scope), &CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_strict_domain_and_manifest_rejections_before_write() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let sealed = sealed_fixture();
+            let encrypted_manifest = Manifest::create_for(
+                Domain::EncryptedProfileBackup, SnapshotId([7; 16]), sealed.as_bytes(),
+            ).unwrap();
+            let bytes = encrypted_manifest.wire().unwrap();
+            assert_eq!(Manifest::parse_for(Domain::EncryptedProfileBackup, &bytes).unwrap(), encrypted_manifest);
+            assert_eq!(Manifest::parse(&bytes).err(), Some(Problem::UnsupportedManifest));
+            let opaque = Manifest::create(SnapshotId([8;16]), OLD_DATA).unwrap().wire().unwrap();
+            assert_eq!(Manifest::parse_for(Domain::EncryptedProfileBackup, &opaque).err(), Some(Problem::UnsupportedManifest));
+            let v:serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["format"], "nexaterm-native-profile-backup");
+            assert_eq!(v["payload"]["kind"], "encrypted-portable-metadata");
+            let mut wrong_kind = v.clone(); wrong_kind["payload"]["kind"] = serde_json::json!("opaque-nonsecret");
+            let mut wrong_version = v.clone(); wrong_version["payload"]["version"] = serde_json::json!(2);
+            let mut wrong_path = v; wrong_path["snapshot_id"] = serde_json::json!("../data.enc");
+            for (wire, tag, problem) in [
+                (opaque, OLD_TAG, Problem::UnsupportedManifest),
+                (serde_json::to_vec(&wrong_kind).unwrap(), OLD_TAG, Problem::UnsupportedManifest),
+                (serde_json::to_vec(&wrong_version).unwrap(), OLD_TAG, Problem::UnsupportedManifest),
+                (serde_json::to_vec(&wrong_path).unwrap(), OLD_TAG, Problem::InvalidManifest),
+                (bytes, "W/\"weak\"", Problem::StrongEtagRequired),
+            ] {
+                let fixture = Fixture::new(State {manifest: Some((wire,tag.into())), ..backup_state()}).await;
+                let scope = backup_anon(&fixture);
+                assert!(matches!(backup::observe(&scope,backup_anonymous(&scope),&CancellationToken::new()).await,Err(p) if p==problem));
+                {
+                    let state = fixture.state.lock().unwrap();
+                    assert_eq!(state.calls.len(),1);
+                    assert_eq!(state.calls[0].method,"GET");
+                    assert_eq!(state.calls[0].path,BACKUP_MANIFEST);
+                    assert!(state.objects.is_empty());
+                }
+                fixture.finish().await;
+            }
+            // Even the private common scope cannot use the old raw-payload
+            // constructor when marked as encrypted.
+            let fixture = Fixture::new(backup_state()).await;
+            let inner = SyncScope::new_for(Domain::EncryptedProfileBackup, fixture.endpoint.clone(), "fixture", None).unwrap();
+            let obs = observe(&inner, anonymous(&inner), &CancellationToken::new()).await.unwrap();
+            assert!(matches!(PublishPlan::prepare(obs,payload(OLD_DATA)), Err(Problem::InvalidScope)));
+            assert_eq!(fixture.state.lock().unwrap().calls.len(),1);
+            fixture.finish().await;
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_first_publish_and_explicit_decrypt_roundtrip() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let fixture = Fixture::new(State {
+                basic: true,
+                ..backup_state()
+            })
+            .await;
+            let scope = backup_basic(&fixture);
+            let cancel = CancellationToken::new();
+            let obs = backup::observe(&scope, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            assert!(obs.is_missing());
+            let encrypted = sealed_fixture();
+            let expected_len = encrypted.as_bytes().len();
+            let expected_hash = hex(&Sha256::digest(encrypted.as_bytes()));
+            let plan = backup::BackupPublishPlan::prepare(obs, encrypted).unwrap();
+            assert!(plan.prior_etag().is_none());
+            assert!(plan.manifest_target().ends_with(BACKUP_MANIFEST));
+            assert!(plan.object_target().contains(BACKUP_PREFIX));
+            let id = plan.manifest().snapshot_id();
+            let receipt = accepted(
+                backup::publish(
+                    plan,
+                    backup::BackupPublishCredentials {
+                        create_object: backup_basic_auth(&scope),
+                        read_object: backup_basic_auth(&scope),
+                        commit_manifest: backup_basic_auth(&scope),
+                    },
+                    &cancel,
+                )
+                .await,
+            );
+            assert_eq!(receipt.status, 201);
+            assert_eq!(receipt.manifest.bytes(), expected_len);
+            assert_eq!(receipt.manifest.sha256_hex(), expected_hash);
+            {
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.calls.len(), 4);
+                assert_eq!(state.calls[0].path, BACKUP_MANIFEST);
+                assert_eq!(
+                    state.calls[1].path,
+                    format!("{BACKUP_PREFIX}objects/{}.blob", id.hex())
+                );
+                assert_eq!(state.calls[1].if_none.as_deref(), Some("*"));
+                assert_eq!(state.calls[2].path, state.calls[1].path);
+                assert_eq!(state.calls[2].method, "GET");
+                assert_eq!(state.calls[3].path, BACKUP_MANIFEST);
+                assert_eq!(state.calls[3].if_none.as_deref(), Some("*"));
+                let stored = state.objects.get(&id.hex()).unwrap();
+                let manifest = &state.manifest.as_ref().unwrap().0;
+                for marker in [
+                    &b"SYNTHETIC-PRIVATE-MARKER"[..],
+                    b"private-test.example",
+                    b"fixture-account",
+                    b"/synthetic/remote",
+                    FIXTURE_PASSWORD.as_bytes(),
+                ] {
+                    assert!(!stored.windows(marker.len()).any(|p| p == marker));
+                    assert!(!manifest.windows(marker.len()).any(|p| p == marker));
+                }
+            }
+            let obs = backup::observe(&scope, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(obs.manifest(), Some(&receipt.manifest));
+            let remote = backup::download(obs, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            let doc = remote.unlock(backup_password()).unwrap();
+            assert_eq!(doc.rows()[0].label, "SYNTHETIC-PRIVATE-MARKER");
+            assert_eq!(doc.rows()[0].address, "private-test.example:22");
+            let obs = backup::observe(&scope, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            let remote = backup::download(obs, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(
+                remote
+                    .unlock(
+                        BackupPassword::from_string("incorrect fixture passphrase".into()).unwrap()
+                    )
+                    .err(),
+                Some(BundleError::AuthenticationFailed)
+            );
+            // Unlock is not a network or local catalog operation.
+            assert_eq!(fixture.state.lock().unwrap().calls.len(), 8);
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_two_writers_one_cas_no_delete_or_retry() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let old_bytes = sealed_fixture().as_bytes().to_vec();
+            let mut initial = backup_state();
+            let old = initial.seed_snapshot(&old_bytes);
+            let fixture = Fixture::new(initial).await;
+            let scope = backup_anon(&fixture);
+            let a = backup_observed(&scope).await;
+            let b = backup_observed(&scope).await;
+            let pa = backup::BackupPublishPlan::prepare(a, sealed_fixture()).unwrap();
+            let pb = backup::BackupPublishPlan::prepare(b, sealed_fixture()).unwrap();
+            assert!(pa.prior_etag().is_some() && pb.prior_etag().is_some());
+            let cancel = CancellationToken::new();
+            let (first, second) = tokio::join!(
+                backup::publish(pa, backup_auth(&scope), &cancel),
+                backup::publish(pb, backup_auth(&scope), &cancel)
+            );
+            let (winner, loser) = match (first, second) {
+                (PublishOutcome::ServerAccepted(win), PublishOutcome::Stopped(stop))
+                | (PublishOutcome::Stopped(stop), PublishOutcome::ServerAccepted(win)) => {
+                    (win, stop)
+                }
+                _ => panic!("exactly one accepted CAS"),
+            };
+            assert_eq!(winner.status, 204);
+            assert_eq!(
+                (loser.stage, loser.manifest, loser.problem),
+                (
+                    PublishStage::CommitManifest,
+                    ManifestState::ConditionRejected,
+                    Problem::Conflict
+                )
+            );
+            {
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.revision, 1);
+                assert_eq!(state.objects.len(), 3);
+                assert_eq!(state.objects.get(&old.snapshot_id.hex()), Some(&old_bytes));
+                assert_eq!(state.current(), Some(winner.manifest));
+                assert_eq!(state.calls.len(), 8);
+                assert_eq!(
+                    state
+                        .calls
+                        .iter()
+                        .filter(|c| c.path == BACKUP_MANIFEST
+                            && c.method == "PUT"
+                            && c.if_match.as_deref() == Some(OLD_TAG))
+                        .count(),
+                    2
+                );
+                assert!(state.calls.iter().all(|c| c.path.starts_with(BACKUP_PREFIX)
+                    && (c.method == "GET" || c.method == "PUT")));
+            }
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_owner_rejected_before_any_mutation_or_fallback() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut initial = State {
+                basic: true,
+                ..backup_state()
+            };
+            let old = initial.seed_snapshot(sealed_fixture().as_bytes());
+            let fixture = Fixture::new(initial).await;
+            let scope = backup_basic(&fixture);
+            let foreign = backup_basic(&fixture); // identical endpoint/account, distinct scope owner
+            let cancel = CancellationToken::new();
+            assert!(matches!(
+                scope.authorize(None),
+                Err(Problem::CredentialOwner)
+            ));
+            assert!(matches!(
+                scope.authorize(Some(
+                    BasicCredential::new("other".into(), "synthetic".into()).unwrap()
+                )),
+                Err(Problem::CredentialOwner)
+            ));
+            assert!(matches!(
+                backup::observe(&scope, backup_basic_auth(&foreign), &cancel).await,
+                Err(Problem::CredentialOwner)
+            ));
+            assert!(fixture.state.lock().unwrap().calls.is_empty());
+            let obs = backup::observe(&scope, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            assert!(matches!(
+                backup::download(obs, backup_basic_auth(&foreign), &cancel).await,
+                Err(Problem::CredentialOwner)
+            ));
+            let obs = backup::observe(&scope, backup_basic_auth(&scope), &cancel)
+                .await
+                .unwrap();
+            let plan = backup::BackupPublishPlan::prepare(obs, sealed_fixture()).unwrap();
+            let stop = stopped(
+                backup::publish(
+                    plan,
+                    backup::BackupPublishCredentials {
+                        create_object: backup_basic_auth(&scope),
+                        read_object: backup_basic_auth(&scope),
+                        commit_manifest: backup_basic_auth(&foreign),
+                    },
+                    &cancel,
+                )
+                .await,
+            );
+            assert_eq!(
+                (stop.stage, stop.object, stop.manifest, stop.problem),
+                (
+                    PublishStage::Admission,
+                    ObjectState::NotAttempted,
+                    ManifestState::NotAttempted,
+                    Problem::CredentialOwner
+                )
+            );
+            {
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.calls.len(), 2);
+                assert!(
+                    state
+                        .calls
+                        .iter()
+                        .all(|c| c.method == "GET" && c.path == BACKUP_MANIFEST)
+                );
+                assert!(state.old_valid(&old));
+            }
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_readback_failure_and_unknown_commit_no_retry() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut initial = backup_state();
+            let old = initial.seed_snapshot(sealed_fixture().as_bytes());
+            initial.fault = Some(Fault::CorruptReadback);
+            let fixture = Fixture::new(initial).await;
+            let scope = backup_anon(&fixture);
+            let cancel = CancellationToken::new();
+            let plan =
+                backup::BackupPublishPlan::prepare(backup_observed(&scope).await, sealed_fixture())
+                    .unwrap();
+            let stop = stopped(backup::publish(plan, backup_auth(&scope), &cancel).await);
+            assert_eq!(
+                (stop.stage, stop.manifest, stop.problem),
+                (
+                    PublishStage::VerifyObject,
+                    ManifestState::NotAttempted,
+                    Problem::HashMismatch
+                )
+            );
+            {
+                let mut state = fixture.state.lock().unwrap();
+                assert_eq!(state.calls.len(), 3);
+                assert!(state.old_valid(&old));
+                assert_eq!(state.objects.len(), 2);
+                state.fault = Some(Fault::DropCommitReply);
+            }
+            let plan =
+                backup::BackupPublishPlan::prepare(backup_observed(&scope).await, sealed_fixture())
+                    .unwrap();
+            let id = plan.manifest().snapshot_id();
+            let stop = stopped(backup::publish(plan, backup_auth(&scope), &cancel).await);
+            assert_eq!(
+                (stop.stage, stop.manifest),
+                (PublishStage::CommitManifest, ManifestState::MayHaveChanged)
+            );
+            {
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.calls.len(), 7);
+                assert_eq!(state.objects.len(), 3);
+                assert!(state.objects.contains_key(&old.snapshot_id.hex()));
+                assert_eq!(state.current().unwrap().snapshot_id(), id);
+                assert_eq!(
+                    state
+                        .calls
+                        .iter()
+                        .filter(|c| c.method == "PUT" && c.path == BACKUP_MANIFEST)
+                        .count(),
+                    1
+                );
+            }
+            // Only an explicit observation resolves the unknown receipt; no replay.
+            let obs = backup_observed(&scope).await;
+            assert_eq!(obs.manifest().unwrap().snapshot_id(), id);
+            assert_eq!(fixture.state.lock().unwrap().calls.len(), 8);
+            fixture.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_download_hash_first_then_envelope_then_auth() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let legitimate = sealed_fixture().as_bytes().to_vec();
+            let mut initial = backup_state();
+            let old = initial.seed_snapshot(&legitimate);
+            let fixture = Fixture::new(initial).await;
+            let scope = backup_anon(&fixture);
+            let cancel = CancellationToken::new();
+            let obs = backup_observed(&scope).await;
+            // Corrupt object, original manifest hash: reject at transport.
+            let mut changed = legitimate.clone();
+            let idx = changed.len() - 1;
+            changed[idx] ^= 1;
+            fixture
+                .state
+                .lock()
+                .unwrap()
+                .objects
+                .insert(old.snapshot_id.hex(), changed.clone());
+            assert!(matches!(
+                backup::download(obs, backup_anonymous(&scope), &cancel).await,
+                Err(Problem::HashMismatch)
+            ));
+            // A server may recalculate the manifest hash; AEAD must still reject.
+            fixture.state.lock().unwrap().seed_snapshot(&changed);
+            let remote = backup::download(
+                backup_observed(&scope).await,
+                backup_anonymous(&scope),
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                remote.unlock(backup_password()).err(),
+                Some(BundleError::AuthenticationFailed)
+            );
+            // Matching hash/length but invalid encrypted envelope: structural failure.
+            let mut invalid = legitimate;
+            invalid[0] ^= 1;
+            fixture.state.lock().unwrap().seed_snapshot(&invalid);
+            assert!(matches!(
+                backup::download(
+                    backup_observed(&scope).await,
+                    backup_anonymous(&scope),
+                    &cancel
+                )
+                .await,
+                Err(Problem::InvalidEncryptedEnvelope)
+            ));
+            {
+                let state = fixture.state.lock().unwrap();
+                assert_eq!(state.calls.len(), 6);
+                assert!(
+                    state
+                        .calls
+                        .iter()
+                        .all(|c| c.method == "GET" && c.path.starts_with(BACKUP_PREFIX))
+                );
+            }
             fixture.finish().await;
         })
         .await

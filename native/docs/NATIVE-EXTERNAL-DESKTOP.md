@@ -37,3 +37,13 @@ TigerVNC 固定使用 `-SecurityTypes=X509Vnc,X509Plain`，不会回退经典 VN
 Tauri `src-tauri/src/x11_forward.rs` 48–120、122–207、232–331：读取 xauth cookie，随机假 cookie，接收服务端 X11 SSH channel 后验证/重写 MIT-MAGIC-COOKIE-1 再转本地 Unix/TCP socket；`terminal/session.rs` 322–348、427–458 在 PTY 后 request_x11，拒绝/超时 fail closed。原实现 xauth spawn_blocking 超时不保证终止子进程，任意 TCP/Unix target 与 cloned config/Debug cookie/clear 后转发关闭需要额外审计，不能直接照搬。Native `session-core/src/transport.rs` 当前 Pin handler / PTY→shell 需单独接入。
 
 同类参考 [NyaTerm 固定 6475556，transport/x11.rs](https://github.com/nyakang/nyaterm/blob/6475556b04626acc5d33ef460af134be4e57b7ac/crates/nyaterm-transport/src/x11.rs#L633-L704)：先验证每-session假 cookie再获取本地 X server，secret zeroization、生命周期句柄。参考其思路，仍应坚持本地真实 cookie 必需、禁非本地TCP/任意 Unix socket、显式用户 opt-in/受信任SSH host+连接代次、未授权/恶意/过量 channel fail closed、超时/取消/重连和连接 sibling 隔离。不实现或分发 X server。Linux X11 socket+xauth；macOS XQuartz launchd socket；Windows VcXsrv loopback+xauth。原 Tauri A13 只有 Windows VcXsrv 真实图形操作的维护者验收及 Linux 合成 fixture；Windows 出图不是 macOS/Linux 通过。X11 forwarding 让受信任的远端图形程序接近本机 X server，存在本地窗口输入/剪贴板/画面风险；不能通过 `xhost +` 或无 cookie 方式启动。
+
+## GPUI 实验入口（后续独立切片）
+
+`desktop/src/workspace/external_desktop_ui.rs` 实际侧栏入口“RDP / VNC（外部）”。开启仅提交后台固定安装路径元数据探测，没有执行 runner（包括 `--version`）、网络连接、读密码或创建 SSH pane。协议初始未选，必须先选择 RDP 或 VNC，再选列表中具体 runner 的类型、完整绝对路径（macOS 同时显示具体 App 路径）；不可用或路径不能无损审核则禁用。TigerVNC 同名程序不能判定供应商，必须人工确认确为可信安装的 1.15.x/1.16.x。没有自定义 runner/参数/脚本/密码/用户名/私钥输入。第二步只构造审核计划并显示 core 的规范化目标、确定路径、版本承诺及上述各平台安全/可用性限制；第三步重新明确点击确认才消耗 move-only approval。
+
+审核绑定面板 token、审核 token、原始输入/协议/runner 索引/版本、当前 WindowId/TabId/pane/generation/files_context/close_epoch；输入改变、取消、窗口失活/焦点移出/IME 组合中或其他表面出现，旧按钮不得启动。Core 再检查实际 runner identity/路径，变更则显示需重新探测审核。`launcher_panel_open` / `launcher_surface_clear` 共用于 Telnet 与外部桌面，原有 AI、凭据库、显示、Monitor、Docker、定时任务、诊断、隧道、命令库、快照、文件、工作区会话入口等互斥门仍在实际 handler 内检查。MobaXterm、组连接、全局搜索等通过 profiles_visible/allows_open_connection/selection_idle 等共用门阻止。没有修改 ProfileStore/PaneSession schema 或给这些系统新增外部 runner target。
+
+运行管理使用 `Admission` 一次性 CAS 与取消 revision；取消若在 admission 前完成，start closure 永远不调用。之后取消按一次确切所持有的 Child 处理，旧请求回执不能回答最新取消；控制失败保持 owner 并展示错误，只有新用户取消可重试，不自动重新启动。Worker 独立保存实际 child 与回执，切换/关闭底层 Terminal tab 或外部客户端夺取焦点不销毁已提交的启动记录。窗口关闭尝试先请求取消并等待终态；尚未得到回执不关闭窗口，回执丢失需明确承认状态未知；macOS open 成功仅为交接提交，不杀整个 App，不从 PID 或退出码推断远端连接/认证/断开。已结束记录须主动关闭，重新创建需完整审核，旧执行按钮不能重放。不保证管理已脱离 launcher 的后代进程；GPUI/系统进程强退只能 best-effort cancel 本地所持有 Child。
+
+新增 UI 逻辑测试使用完全合成的 raw review、one-shot admission、cancel revision、控制失败/回执丢失、严格错误/交接文案，另以当前测试二进制作为无副作用 benign child 测试两个实际后台 owner 的独立取消，不启动真实 mstsc/FreeRDP/TigerVNC/open/X11/SSH。构建和测试结果应查运行日志；真实 GPUI 窗口布局、路径安装、客户端凭据提示、证书拒绝、平台真实互操作与窗口交接/退出仍待各平台验收。本切片明确保持 Linux 无真实本地控制台返回 `CredentialPromptUnavailable`，不称普通桌面启动的 FreeRDP GUI 登录已对齐。X11 仍独立未实现。

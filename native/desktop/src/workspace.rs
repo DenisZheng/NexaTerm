@@ -24,6 +24,7 @@ use crate::{
 mod ai_ui;
 mod command_library_ui;
 mod docker_inventory_ui;
+mod external_desktop_ui;
 mod global_search;
 mod group_connect;
 mod grow_split;
@@ -58,6 +59,7 @@ pub(crate) struct Workspace {
     ai_ui: ai_ui::AiUi,
     display_settings: terminal_display_ui::DisplayUi,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
+    external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
     restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
     multi_exec: Option<multi_exec::Draft>,
@@ -511,6 +513,7 @@ impl Workspace {
             ai_ui: Default::default(),
             display_settings: Default::default(),
             telnet_setup: None,
+            external_desktop: None,
             restore_lane: Default::default(),
             quick_search: None,
             multi_exec: None,
@@ -566,6 +569,7 @@ impl Workspace {
                 this.cancel_pending_jump_reviews(cx);
                 this.cancel_pending_telnet_reviews(cx);
                 this.telnet_setup = None;
+                this.retire_external_setup(cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);
                 this.snapshot_panel = None;
@@ -605,6 +609,7 @@ impl Workspace {
                         this.poll_vault(window, cx);
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
+                        this.poll_external_desktop(window, cx);
                     })
                     .is_err()
                 {
@@ -620,6 +625,9 @@ impl Workspace {
                     this.retire_mobaxterm_import(cx);
                     this.cancel_pending_telnet_reviews(cx);
                     this.telnet_setup = None;
+                    if !this.guard_external_desktop_close(cx) {
+                        return false;
+                    }
                     let ai_clear = this.guard_ai_close(window, cx);
                     let vault_clear = this.guard_vault_close(window, cx);
                     if !ai_clear || !vault_clear {
@@ -757,7 +765,7 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.telnet_setup_open()
+        !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
             && !self.vault_ui.panel_open()
@@ -797,6 +805,7 @@ impl Workspace {
     ) {
         self.cancel_pending_telnet_reviews(cx);
         self.telnet_setup = None;
+        self.retire_external_setup(cx);
         let panes = match &view {
             TerminalTab::One(pane) => vec![pane.clone()],
             TerminalTab::Split(split) => split.read(cx).panes().to_vec(),
@@ -921,6 +930,7 @@ impl Workspace {
             self.cancel_pending_jump_reviews(cx);
             self.cancel_pending_telnet_reviews(cx);
             self.telnet_setup = None;
+            self.retire_external_setup(cx);
             self.retire_vault_pane(cx);
             self.invalidate_ai_review(window, cx);
             self.grow = None;
@@ -1354,6 +1364,7 @@ impl Workspace {
         // Any close epoch change invalidates parked plaintext reviews.
         self.cancel_pending_telnet_reviews(cx);
         self.telnet_setup = None;
+        self.retire_external_setup(cx);
         self.grow = None;
         self.moving = None;
         if !matches!(target, Close::Editor(_)) {
@@ -1484,7 +1495,7 @@ impl Workspace {
     }
 
     pub(crate) fn allows_open_connection(&self) -> bool {
-        !self.telnet_setup_open()
+        !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
             && !self.vault_ui.panel_open()
@@ -1499,7 +1510,7 @@ impl Workspace {
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
-        !self.telnet_setup_open()
+        !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
             && !self.vault_ui.panel_open()
@@ -1645,7 +1656,10 @@ impl Render for Workspace {
             self.profiles.invalidate_active_organizer_drag();
         }
         let telnet_available = self.can_open_telnet(window, cx);
-        let telnet_open = self.telnet_setup_open();
+        let telnet_open = self.telnet_setup.is_some();
+        let external_desktop_available = self.can_open_external_desktop(window, cx);
+        let external_desktop_open = self.external_desktop.is_some();
+        let launcher_open = self.launcher_panel_open();
         let ai_available = self.can_open_ai(window, cx);
         let ai_open = self.ai_ui.panel_open();
         let vault_available = !ai_open && self.can_open_vault(window, cx);
@@ -1720,12 +1734,12 @@ impl Render for Workspace {
                             .label("会话")
                             .small()
                             .ghost()
-                            .disabled(telnet_open || ai_open || vault_open || display_open)
+                            .disabled(launcher_open || ai_open || vault_open || display_open)
                             .selected(
                                 !self.show_files && !self.wsl_selecting() && self.serial.is_none(),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.telnet_setup_open()
+                                if this.launcher_panel_open()
                                     || this.vault_ui.panel_open()
                                     || this.display_settings.panel_open()
                                 {
@@ -1755,7 +1769,7 @@ impl Render for Workspace {
                             .small()
                             .ghost()
                             .disabled(
-                                telnet_open
+                                launcher_open
                                     || ai_open
                                     || vault_open
                                     || display_open
@@ -1763,7 +1777,7 @@ impl Render for Workspace {
                             )
                             .selected(self.show_files)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.telnet_setup_open()
+                                if this.launcher_panel_open()
                                     || this.vault_ui.panel_open()
                                     || this.display_settings.panel_open()
                                 {
@@ -1987,6 +2001,17 @@ impl Render for Workspace {
                             .disabled(!telnet_available)
                             .on_click(cx.listener(|this, _, w, cx| this.open_telnet_setup(w, cx))),
                     )
+                    .child(
+                        Button::new("workspace-external-desktop")
+                            .small()
+                            .ghost()
+                            .label("RDP / VNC（外部）")
+                            .selected(external_desktop_open)
+                            .disabled(!external_desktop_available)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_external_desktop(w, cx)),
+                            ),
+                    )
                     .children(self.wsl_button(cx))
                     .child(self.serial_button(cx)),
             )
@@ -1996,7 +2021,9 @@ impl Render for Workspace {
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
             .children(self.render_group_connect_run(cx))
-            .child(if let Some(panel) = self.render_telnet_setup(cx) {
+            .child(if let Some(panel) = self.render_external_desktop(cx) {
+                panel
+            } else if let Some(panel) = self.render_telnet_setup(cx) {
                 panel
             } else if let Some(panel) = self.render_vault_panel(cx) {
                 panel
