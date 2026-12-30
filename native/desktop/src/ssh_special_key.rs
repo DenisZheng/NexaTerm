@@ -1,6 +1,7 @@
 //! Explicit control-byte review and exact pane-owned channel-write receipt.
 //! Physical keyboard Ctrl and command/macro lanes are unchanged.
 use super::*;
+use crate::workspace::PaneModalToken;
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use session_core::{
     macro_protocol::WriteOutcome,
@@ -151,9 +152,9 @@ impl SshView {
         };
         let endpoint = format!("{}{}@{}", self.label, user, addr);
         // Do not leave a stale Files review alive behind this pane modal.
-        if !self.retire_files_before_pane_modal(window, cx) {
+        let Some(modal) = self.begin_pane_modal(window, cx) else {
             return;
-        }
+        };
         self.invalidate_special_review();
         self.abandon_ime();
         let token = Rc::new(Cell::new(false));
@@ -179,6 +180,7 @@ impl SshView {
                 key,
                 endpoint,
                 token: token.clone(),
+                modal: modal.clone(),
                 scope,
                 dialog: None,
                 notice: None,
@@ -189,11 +191,15 @@ impl SshView {
         let token_closed = token.clone();
         let dialog = window.open_dialog(cx, move |dialog, window, _| {
             let token = token_closed.clone();
+            let modal = modal.clone();
             dialog
                 .title("明确发送 SSH 特殊键")
                 .width((window.viewport_size().width - px(48.)).clamp(px(340.), px(590.)))
                 .child(child_render.clone())
-                .on_close(move |_, _, _| token.set(true))
+                .on_close(move |_, _, _| {
+                    token.set(true);
+                    modal.close();
+                })
         });
         child.update(cx, |draft, cx| {
             draft.dialog = Some(dialog);
@@ -233,6 +239,7 @@ struct Review {
     key: SpecialKey,
     endpoint: String,
     token: Rc<Cell<bool>>,
+    modal: PaneModalToken,
     scope: FocusHandle,
     dialog: Option<DialogId>,
     notice: Option<&'static str>,
@@ -241,9 +248,16 @@ struct Review {
 impl Review {
     fn live(&self, window: &Window, cx: &App) -> bool {
         !self.token.get()
+            && !self.modal.is_closed()
             && window.is_window_active()
             && self.scope.contains_focused(window, cx)
             && self.owner.upgrade().is_some_and(|p| {
+                if !self
+                    .modal
+                    .matches(p.entity_id(), window.window_handle().window_id())
+                {
+                    return false;
+                }
                 let p = p.read(cx);
                 p.focus.is_rendered(window)
                     && p.special_key_ready(self.generation)
@@ -255,6 +269,7 @@ impl Review {
         if let Some(id) = self.dialog.take() {
             window.close_dialog_by_id(id, cx);
         }
+        self.modal.close();
         cx.notify();
     }
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {

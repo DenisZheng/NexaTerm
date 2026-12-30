@@ -3,7 +3,7 @@ use std::{collections::HashMap, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Selectable, Sizable,
+        ActiveTheme, Disableable, Selectable, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         input::InputState,
     },
@@ -35,6 +35,8 @@ mod monitor;
 mod move_split;
 mod multi_exec;
 mod network_diagnostic_ui;
+mod pane_modal;
+pub(crate) use pane_modal::PaneModalToken;
 mod scheduled_inventory_ui;
 mod serial_terminal;
 mod snapshots;
@@ -92,6 +94,7 @@ pub(crate) struct Workspace {
     #[cfg(windows)]
     pub(crate) external_copy_notice: Option<String>,
     pub(crate) files_context: u64,
+    pane_modal: pane_modal::PaneModalGate,
     pub(crate) documents: HashMap<EntityId, Entity<Document>>,
     pub(crate) shown_editor: Option<EntityId>,
     pub(crate) pending_editor: Option<PendingEditor>,
@@ -551,6 +554,7 @@ impl Workspace {
             #[cfg(windows)]
             external_copy_notice: None,
             files_context: 0,
+            pane_modal: Default::default(),
             documents: HashMap::new(),
             shown_editor: None,
             pending_editor: None,
@@ -601,6 +605,7 @@ impl Workspace {
                 executor.timer(Duration::from_millis(100)).await;
                 if this
                     .update_in(cx, |this, window, cx| {
+                        this.poll_pane_modal(window, cx);
                         this.poll_files(window, cx);
                         this.poll_editors(window, cx);
                         this.poll_saved_ready(cx);
@@ -934,23 +939,40 @@ impl Workspace {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active_tab)
     }
 
-    pub(crate) fn retire_files_for_pane_modal(
+    pub(crate) fn begin_pane_modal(
         &mut self,
         owner: EntityId,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        if self
-            .active()
-            .is_none_or(|tab| !tab.panes.iter().any(|pane| pane.entity_id() == owner))
+    ) -> Option<PaneModalToken> {
+        if !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || self
+                .active()
+                .is_none_or(|tab| !tab.panes.iter().any(|pane| pane.entity_id() == owner))
         {
-            return false;
+            return None;
         }
+        let window_id = window.window_handle().window_id();
+        // The caller creates its dialog synchronously after this method.
+        // Reconcile a previous programmatic close only when the actual
+        // window has no active dialog, not merely on focus/owner change.
+        self.pane_modal.reconcile(window_id, true);
+        let token = self.pane_modal.begin(owner, window_id)?;
         // Do not read/update the SshView: its button listener owns that
         // entity during this callback. Retain accepted transfers/receipts,
-        // but invalidate all stale unadmitted Files review/selection tickets.
+        // but invalidate stale unadmitted Files review/selection tickets.
         self.advance_files_context();
         cx.notify();
-        true
+        Some(token)
+    }
+
+    fn poll_pane_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let window_id = window.window_handle().window_id();
+        let no_active_dialog = !window.has_active_dialog(cx);
+        if self.pane_modal.reconcile(window_id, no_active_dialog) {
+            cx.notify();
+        }
     }
 
     pub(crate) fn active_title(&self) -> Option<String> {
@@ -1602,7 +1624,8 @@ impl Workspace {
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
-        !self.macro_ui.panel_open()
+        !self.pane_modal.active()
+            && !self.macro_ui.panel_open()
             && !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()

@@ -1,6 +1,7 @@
 //! Explicit receive-only log workflow for one exact pane. Choosing/preparing
 //! never creates a file; the user must review path and risk before start.
 use super::*;
+use crate::workspace::PaneModalToken;
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use session_core::session_log::{
     Admission, Creation, DEFAULT_LOG_BYTES, Owner, PreparedDestination, State, Status, Ticket,
@@ -42,25 +43,24 @@ impl SshView {
         self.pane_modal_workspace = Some((workspace, window));
     }
 
-    pub(super) fn retire_files_before_pane_modal(
+    pub(super) fn begin_pane_modal(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let Some((workspace, bound_window)) = self.pane_modal_workspace.clone() else {
-            return false;
-        };
+    ) -> Option<PaneModalToken> {
+        let (workspace, bound_window) = self.pane_modal_workspace.clone()?;
         if bound_window != window.window_handle().window_id() {
-            return false;
+            return None;
         }
         // The pane listener owns this SshView entity; Workspace only checks
-        // its exact tab membership and retires Files review authority.
+        // exact tab membership and takes the window-bound Files admission gate.
         let owner = cx.entity_id();
         workspace
             .update(cx, |workspace, cx| {
-                workspace.retire_files_for_pane_modal(owner, cx)
+                workspace.begin_pane_modal(owner, window, cx)
             })
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn log_status(&self) -> Option<Status> {
@@ -115,15 +115,14 @@ impl SshView {
             return;
         }
         // A pane button may open the modal while Files is visible.
-        if !self.retire_files_before_pane_modal(window, cx) {
+        let Some(closed) = self.begin_pane_modal(window, cx) else {
             return;
-        }
+        };
         self.abandon_ime();
         let owner = cx.entity();
         let weak = owner.downgrade();
         let receipt = self.log_status().map(|s| s.ticket);
         let reviewed_owner = self.session.output_log_owner();
-        let closed = Rc::new(Cell::new(false));
         let child = cx.new(|cx| {
             let sub = cx.observe(&owner, |_, _, cx| cx.notify());
             LogDialog {
@@ -146,7 +145,7 @@ impl SshView {
                 .title("当前窗格会话日志")
                 .width((window.viewport_size().width - px(48.)).clamp(px(360.), px(630.)))
                 .child(child_render.clone())
-                .on_close(move |_, _, _| closed.set(true))
+                .on_close(move |_, _, _| closed.close())
         });
         child.update(cx, |draft, _| draft.dialog = Some(dialog));
         cx.notify();
@@ -158,17 +157,23 @@ struct LogDialog {
     receipt: Option<Ticket>,
     prepared: Option<PreparedDestination>,
     choosing: bool,
-    closed: Rc<Cell<bool>>,
+    closed: PaneModalToken,
     dialog: Option<DialogId>,
     notice: Option<&'static str>,
     _subscription: Subscription,
 }
 impl LogDialog {
     fn available(&self, window: &Window, cx: &App) -> bool {
-        !self.closed.get()
+        !self.closed.is_closed()
             && self.reviewed_owner.is_some()
             && self.receipt.is_none()
             && self.owner.upgrade().is_some_and(|p| {
+                if !self
+                    .closed
+                    .matches(p.entity_id(), window.window_handle().window_id())
+                {
+                    return false;
+                }
                 let p = p.read(cx);
                 p.focus.is_rendered(window)
                     && p.session.output_log_owner() == self.reviewed_owner
@@ -273,11 +278,11 @@ impl LogDialog {
         cx.notify();
     }
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.closed.set(true);
         self.prepared = None;
         if let Some(id) = self.dialog.take() {
             window.close_dialog_by_id(id, cx);
         }
+        self.closed.close();
         cx.notify();
     }
 }
@@ -308,7 +313,7 @@ impl Render for LogDialog {
                         .label("停止记录")
                         .disabled(status.state == State::Stopping)
                         .on_click(cx.listener(move |d, _, _, cx| {
-                            if !d.closed.get() && d.receipt == Some(ticket) {
+                            if !d.closed.is_closed() && d.receipt == Some(ticket) {
                                 let _ = d.owner.update(cx, |p, cx| p.stop_log(ticket, cx));
                                 cx.notify();
                             }
@@ -320,7 +325,7 @@ impl Render for LogDialog {
                     Button::new("log-ack")
                         .label("已核对回执，清除记录状态（不删除文件）")
                         .on_click(cx.listener(move |d, _, w, cx| {
-                            if !d.closed.get()
+                            if !d.closed.is_closed()
                                 && d.receipt == Some(ticket)
                                 && d.owner
                                     .update(cx, |p, cx| p.acknowledge_log(ticket, cx))
