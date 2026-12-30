@@ -237,19 +237,16 @@ fn ordinary(metadata: &fs::Metadata, directory: bool) -> bool {
         }
     }
     if directory {
-        metadata.is_dir()
-    } else {
-        if !metadata.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
-        }
-        true
+        return metadata.is_dir();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
     }
 }
 
