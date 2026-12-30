@@ -405,7 +405,7 @@ impl WorkspaceSnapshotStore {
 /// Fresh catalog lookup; no delayed lookups by label and no runtime session
 /// objects ever enter the disk model. The current row is in-memory review data.
 pub enum Candidate {
-    Ready(SavedProfile),
+    Ready(Box<SavedProfile>),
     Missing,
     Changed,
 }
@@ -463,7 +463,7 @@ impl WorkspaceReview {
                 .candidates
                 .iter()
                 .filter_map(|p| match p {
-                    Candidate::Ready(row) => Some(row.clone()),
+                    Candidate::Ready(row) => Some(row.as_ref().clone()),
                     _ => None,
                 })
                 .collect();
@@ -510,7 +510,9 @@ impl ProfileStore {
             let mut candidates = Vec::new();
             for pane in &tab.panes {
                 let candidate = match current.iter().find(|row| row.id == pane.profile_id) {
-                    Some(row) if pane.matches_saved_target(row)? => Candidate::Ready(row.clone()),
+                    Some(row) if pane.matches_saved_target(row)? => {
+                        Candidate::Ready(Box::new(row.clone()))
+                    }
                     Some(_) => Candidate::Changed, // user must choose fresh target separately
                     None => Candidate::Missing,
                 };
