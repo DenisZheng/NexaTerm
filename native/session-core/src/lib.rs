@@ -8,6 +8,7 @@ pub mod editor_format;
 pub mod external_desktop;
 mod local;
 pub mod macro_protocol;
+pub mod mcp_managed;
 pub mod mcp_protocol;
 pub mod migration;
 pub mod mobaxterm_import;

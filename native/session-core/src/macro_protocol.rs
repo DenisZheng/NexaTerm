@@ -299,6 +299,149 @@ impl Recorder {
     }
 }
 
+/// A visible, inert plan row. An authored or edited row is not evidence
+/// that its command has ever been accepted by an SSH channel.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum DraftOrigin {
+    Recorded,
+    Authored,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct DraftStep {
+    step: Step,
+    origin: DraftOrigin,
+}
+impl DraftStep {
+    pub fn step(&self) -> &Step {
+        &self.step
+    }
+    pub fn origin(&self) -> DraftOrigin {
+        self.origin
+    }
+}
+
+/// User-only, in-memory editing. No transport, command queue or persistence
+/// handle. ReviewedPlan validation is shared with the actual playback path.
+pub enum DraftEdit {
+    Append(Step),
+    Replace {
+        index: usize,
+        expected: DraftStep,
+        step: Step,
+    },
+    Delay {
+        index: usize,
+        expected: DraftStep,
+        delay: Duration,
+    },
+    Remove {
+        index: usize,
+        expected: DraftStep,
+    },
+}
+pub struct DraftPlan {
+    owner: Owner,
+    rows: Vec<DraftStep>,
+}
+impl DraftPlan {
+    pub fn new(owner: Owner) -> Self {
+        Self {
+            owner,
+            rows: Vec::new(),
+        }
+    }
+    pub fn rows(&self) -> &[DraftStep] {
+        &self.rows
+    }
+    pub fn steps(&self) -> Vec<Step> {
+        self.rows.iter().map(|row| row.step.clone()).collect()
+    }
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+    pub fn edit(&mut self, current: &Owner, action: DraftEdit) -> Result<(), Validation> {
+        if current != &self.owner {
+            return Err(Validation::Owner);
+        }
+        let mut candidate = self.rows.clone();
+        let authored = |step| DraftStep {
+            step,
+            origin: DraftOrigin::Authored,
+        };
+        match action {
+            DraftEdit::Append(step) => candidate.push(authored(step)),
+            DraftEdit::Replace {
+                index,
+                expected,
+                step,
+            } => {
+                if candidate.get(index) != Some(&expected) {
+                    return Err(Validation::Steps);
+                }
+                candidate[index] = authored(step);
+            }
+            DraftEdit::Delay {
+                index,
+                expected,
+                delay,
+            } => {
+                if candidate.get(index) != Some(&expected) {
+                    return Err(Validation::Steps);
+                }
+                let step = Step::new(expected.step.command, delay)?;
+                candidate[index] = authored(step);
+            }
+            DraftEdit::Remove { index, expected } => {
+                if candidate.get(index) != Some(&expected) {
+                    return Err(Validation::Steps);
+                }
+                candidate.remove(index);
+            }
+        }
+        if !candidate.is_empty() {
+            ReviewedPlan::new(
+                self.owner.clone(),
+                candidate.iter().map(|row| row.step.clone()).collect(),
+            )?;
+        }
+        self.rows = candidate;
+        Ok(())
+    }
+    /// Only copies the Recorder's own accepted-step list; a manual edit
+    /// can never create a recorded row. The caller keeps actual recording
+    /// mutually exclusive with authoring and playback.
+    pub fn copy_recorded(
+        &mut self,
+        current: &Owner,
+        recorder: &Recorder,
+    ) -> Result<(), Validation> {
+        if current != &self.owner || recorder.owner.as_ref() != Some(current) {
+            return Err(Validation::Owner);
+        }
+        if self
+            .rows
+            .iter()
+            .any(|row| row.origin != DraftOrigin::Recorded)
+        {
+            return Err(Validation::Pending);
+        }
+        let steps = recorder.steps();
+        if !steps.is_empty() {
+            ReviewedPlan::new(self.owner.clone(), steps.to_vec())?;
+        }
+        self.rows = steps
+            .iter()
+            .cloned()
+            .map(|step| DraftStep {
+                step,
+                origin: DraftOrigin::Recorded,
+            })
+            .collect();
+        Ok(())
+    }
+}
+
 /// Exact one-owner plan, reviewed anew before playback. No profile or
 /// recipient title resolution. Private command strings are not Debug.
 pub struct ReviewedPlan {
@@ -474,6 +617,150 @@ mod tests {
     }
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+    #[test]
+    fn manual_draft_is_inert_and_only_reviewed_exact_owner_can_start_playback() {
+        let own = owner();
+        let mut draft = DraftPlan::new(own.clone());
+        let recorder = Recorder::default();
+        let step = Step::new("echo manual".into(), ms(20)).unwrap();
+        assert!(matches!(
+            draft.edit(&owner(), DraftEdit::Append(step.clone())),
+            Err(Validation::Owner)
+        ));
+        assert!(draft.rows().is_empty());
+        draft.edit(&own, DraftEdit::Append(step.clone())).unwrap();
+        assert!(recorder.steps().is_empty());
+        assert!(draft.rows()[0].origin() == DraftOrigin::Authored);
+        assert!(draft.rows()[0].step() == &step);
+        let old = draft.rows()[0].clone();
+        draft
+            .edit(
+                &own,
+                DraftEdit::Delay {
+                    index: 0,
+                    expected: old.clone(),
+                    delay: ms(40),
+                },
+            )
+            .unwrap();
+        assert!(draft.rows()[0].step().command() == "echo manual");
+        assert_eq!(draft.rows()[0].step().delay(), ms(40));
+        assert!(matches!(
+            draft.edit(
+                &own,
+                DraftEdit::Remove {
+                    index: 0,
+                    expected: old
+                }
+            ),
+            Err(Validation::Steps)
+        ));
+        let reviewed = ReviewedPlan::new(own.clone(), draft.steps()).unwrap();
+        let mut unrelated = Playback::start(reviewed, ms(0));
+        assert!(matches!(
+            unrelated.next(Some(&owner()), ms(100)),
+            Next::Done(Finish::StaleOwner)
+        ));
+        let reviewed = ReviewedPlan::new(own.clone(), draft.steps()).unwrap();
+        let mut playback = Playback::start(reviewed, ms(0));
+        assert!(matches!(playback.next(Some(&own), ms(39)), Next::Wait(_)));
+        assert!(matches!(
+            playback.next(Some(&own), ms(40)),
+            Next::Dispatch(_)
+        ));
+        // All draft edits are purely local and never touch the Recorder or transport.
+        assert!(recorder.steps().is_empty());
+    }
+    #[test]
+    fn recording_provenance_cannot_be_forged_by_manual_edit_or_unaccepted_receipt() {
+        let own = owner();
+        let mut draft = DraftPlan::new(own.clone());
+        let mut recorder = Recorder::default();
+        recorder.start(own.clone()).unwrap();
+        let ticket = recorder.begin(&own, "echo recorded", true, ms(10)).unwrap();
+        draft.copy_recorded(&own, &recorder).unwrap();
+        assert!(draft.rows().is_empty());
+        assert!(recorder.finish(&own, &ticket, WriteOutcome::ChannelAccepted));
+        draft.copy_recorded(&own, &recorder).unwrap();
+        assert!(draft.rows()[0].origin() == DraftOrigin::Recorded);
+        let original = draft.rows()[0].clone();
+        draft
+            .edit(
+                &own,
+                DraftEdit::Replace {
+                    index: 0,
+                    expected: original,
+                    step: Step::new("echo changed".into(), ms(0)).unwrap(),
+                },
+            )
+            .unwrap();
+        assert!(draft.rows()[0].origin() == DraftOrigin::Authored);
+        assert!(matches!(
+            draft.copy_recorded(&own, &recorder),
+            Err(Validation::Pending)
+        ));
+        assert_eq!(draft.rows()[0].step().command(), "echo changed");
+        assert!(matches!(
+            draft.copy_recorded(&owner(), &recorder),
+            Err(Validation::Owner)
+        ));
+    }
+    #[test]
+    fn manual_draft_obeys_atomic_step_delay_byte_and_privacy_limits() {
+        let own = owner();
+        let mut draft = DraftPlan::new(own.clone());
+        for _ in 0..5 {
+            draft
+                .edit(
+                    &own,
+                    DraftEdit::Append(Step::new("echo x".into(), MAX_DELAY).unwrap()),
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            draft.edit(
+                &own,
+                DraftEdit::Append(Step::new("echo y".into(), ms(1)).unwrap())
+            ),
+            Err(Validation::Delay)
+        ));
+        assert_eq!(draft.rows().len(), 5);
+        assert!(matches!(
+            Step::new("password=synthetic".into(), ms(0)),
+            Err(Validation::Sensitive)
+        ));
+        assert!(matches!(
+            Step::new("echo x".into(), MAX_DELAY + ms(1)),
+            Err(Validation::Delay)
+        ));
+        draft.clear();
+        for _ in 0..MAX_STEPS {
+            draft
+                .edit(
+                    &own,
+                    DraftEdit::Append(Step::new("echo x".into(), ms(0)).unwrap()),
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            draft.edit(
+                &own,
+                DraftEdit::Append(Step::new("echo y".into(), ms(0)).unwrap())
+            ),
+            Err(Validation::Steps)
+        ));
+        assert_eq!(draft.rows().len(), MAX_STEPS);
+        draft.clear();
+        let step = Step::new("x".repeat(MAX_COMMAND_BYTES), ms(0)).unwrap();
+        for _ in 0..TOTAL_BYTES / MAX_COMMAND_BYTES {
+            draft.edit(&own, DraftEdit::Append(step.clone())).unwrap();
+        }
+        assert!(matches!(
+            draft.edit(&own, DraftEdit::Append(step)),
+            Err(Validation::Limit)
+        ));
+        assert_eq!(draft.rows().len(), TOTAL_BYTES / MAX_COMMAND_BYTES);
     }
     #[test]
     fn recorder_masks_known_secrets_and_requires_exact_actual_channel_receipt() {

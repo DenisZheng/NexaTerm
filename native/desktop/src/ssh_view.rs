@@ -38,6 +38,8 @@ mod ssh_passphrase;
 
 #[path = "ssh_keyword.rs"]
 mod ssh_keyword;
+#[path = "ssh_output_log.rs"]
+mod ssh_output_log;
 #[path = "ssh_pointer.rs"]
 mod ssh_pointer;
 
@@ -157,6 +159,9 @@ pub struct SshView {
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
     history_loading: bool,
+    output_log_workspace: Option<(WeakEntity<crate::workspace::Workspace>, WindowId)>,
+    output_log_path: Option<(session_core::session_log::Ticket, PathBuf)>,
+    last_output_log: Option<session_core::session_log::Status>,
     keywords: Option<(u64, terminal_runtime::keyword::Matcher)>,
     auth_prompt: Option<ssh_passphrase::AuthPrompt>,
     focus: FocusHandle,
@@ -310,7 +315,7 @@ impl SshView {
     }
 
     fn build(
-        session: PaneSession,
+        mut session: PaneSession,
         label: &'static str,
         initially_focused: bool,
         ime: SharedIme,
@@ -327,6 +332,7 @@ impl SshView {
             cx.notify();
         })
         .detach();
+        let _ = session.bind_output_log_pane(cx.entity_id().as_u64());
         let mut view = Self {
             label,
             ime,
@@ -350,6 +356,9 @@ impl SshView {
             notice: None,
             polling: None,
             history_loading: false,
+            output_log_workspace: None,
+            output_log_path: None,
+            last_output_log: None,
             keywords: None,
             auth_prompt: None,
             focus,
@@ -833,7 +842,13 @@ impl SshView {
         if self.session.status().can_reconnect() {
             self.finish_restore_attempt();
         }
-        !self.session.status().can_reconnect() && !self.session.status().awaits_secret()
+        let log = self.log_status();
+        if log != self.last_output_log {
+            self.last_output_log = log;
+            cx.notify();
+        }
+        (!self.session.status().can_reconnect() && !self.session.status().awaits_secret())
+            || log.is_some_and(|s| s.state.active())
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1291,6 +1306,20 @@ impl Render for SshView {
                     }
                 }))
         });
+        let log_button = (self.session.output_log_owner().is_some() || self.log_status().is_some())
+            .then(|| {
+                let label = match self.log_status() {
+                    Some(s) if s.state.active() => "日志记录中…",
+                    Some(_) => "日志回执…",
+                    None => "会话日志…",
+                };
+                Button::new("pane-output-log")
+                    .label(label)
+                    .xsmall()
+                    .compact()
+                    .flex_none()
+                    .on_click(cx.listener(|pane, _, window, cx| pane.open_output_log(window, cx)))
+            });
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -1334,6 +1363,7 @@ impl Render for SshView {
                             .overflow_hidden()
                             .child(format!("{focus_marker}{}{status}", self.label)),
                     )
+                    .children(log_button)
                     .children(action)
                     .children(cancel_restored_auth)
                     .children(cancel_jump)

@@ -120,6 +120,7 @@ enum CloseBlock {
     BatchReceipt,
     TreeReceipt,
     TransferReceipt,
+    OutputLog,
     ForwardActive,
     ForwardUnknown,
 }
@@ -616,6 +617,13 @@ impl Workspace {
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
                         this.poll_external_desktop(window, cx);
+                        // A closing pane's log writer may finish without a new terminal frame.
+                        // Refresh the close-barrier receipt while it exists.
+                        if this.close_notice.is_some_and(|target| {
+                            this.close_state(target, cx).0 == Some(CloseBlock::OutputLog)
+                        }) {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -870,6 +878,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
+        let workspace = cx.entity().downgrade();
+        let window_id = window.window_handle().window_id();
+        pane.update(cx, |pane, _| {
+            pane.bind_output_log_workspace(workspace, window_id);
+        });
         if pane.read(cx).is_ssh() {
             let jump = cx.new(|cx| InputState::new(window, cx).placeholder("远程绝对路径"));
             self.files
@@ -903,6 +916,25 @@ impl Workspace {
 
     fn active(&self) -> Option<&Tab> {
         self.tabs.iter().find(|tab| Some(tab.id) == self.active_tab)
+    }
+
+    pub(crate) fn retire_files_for_output_log(
+        &mut self,
+        owner: EntityId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .active()
+            .is_none_or(|tab| !tab.panes.iter().any(|pane| pane.entity_id() == owner))
+        {
+            return false;
+        }
+        // Do not read/update the SshView: its button listener owns that
+        // entity during this callback. Retain accepted transfers/receipts,
+        // but invalidate all stale unadmitted Files review/selection tickets.
+        self.advance_files_context();
+        cx.notify();
+        true
     }
 
     pub(crate) fn active_title(&self) -> Option<String> {
@@ -1361,6 +1393,15 @@ impl Workspace {
             && self.transfers.iter().any(Transfer::needs_acknowledgement)
         {
             blocked = Some(CloseBlock::TransferReceipt);
+        }
+        if blocked.is_none()
+            && !matches!(target, Close::Editor(_))
+            && self
+                .panes()
+                .iter()
+                .any(|p| owners.contains(&p.entity_id()) && p.read(cx).log_status().is_some())
+        {
+            blocked = Some(CloseBlock::OutputLog);
         }
         if blocked.is_none() && target == Close::Window {
             if self.forwarding.has_active() {
@@ -2291,6 +2332,7 @@ impl Render for Workspace {
                     CloseBlock::ForwardUnknown => {
                         "远端反向监听撤销未确认；核对服务器状态或明确知悉后才能关闭。"
                     }
+                    CloseBlock::OutputLog => "请停止相关窗格的会话日志并确认写入回执后再关闭。",
                     CloseBlock::RemotePending => "正在等待远端文件操作，请等待结果后再关闭。",
                     CloseBlock::RemoteUnknown => {
                         "远端文件操作结果未确认。请核对原目录，或确认已知悉后再关闭。"
@@ -2308,6 +2350,66 @@ impl Render for Workspace {
                     .px_2()
                     .py_1()
                     .child(message)
+                    .when(reason == CloseBlock::OutputLog, |row| {
+                        let owners = self.close_owners(target);
+                        let logs = self
+                            .panes()
+                            .into_iter()
+                            .filter_map(|pane| {
+                                if !owners.contains(&pane.entity_id()) {
+                                    return None;
+                                }
+                                let status = pane.read(cx).log_status()?;
+                                let text = pane.read(cx).log_description(status);
+                                Some((pane, status, text))
+                            })
+                            .collect::<Vec<_>>();
+                        row.child(
+                            div()
+                                .id("close-output-logs")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .max_w(px(500.))
+                                .max_h(px(150.))
+                                .overflow_y_scroll()
+                                .children(logs.into_iter().map(|(pane, status, description)| {
+                                    let id = pane.entity_id();
+                                    let ticket = status.ticket;
+                                    let active = status.state.active();
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .text_xs()
+                                        .child(description)
+                                        .child(
+                                            Button::new(("close-output-log-action", id))
+                                                .small()
+                                                .label(if active {
+                                                    "停止该记录"
+                                                } else {
+                                                    "已核对回执（不删除文件）"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.close_epoch == close_epoch
+                                                        && this.close_notice == Some(target)
+                                                        && this.close_owners(target).contains(&id)
+                                                    {
+                                                        pane.update(cx, |p, cx| {
+                                                            if active {
+                                                                p.stop_log(ticket, cx);
+                                                            } else {
+                                                                p.acknowledge_log(ticket, cx);
+                                                            }
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                })),
+                        )
+                    })
                     .when(reason == CloseBlock::ForwardActive, |row| {
                         let expected = self.forwarding.active_ids();
                         row.child(

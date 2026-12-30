@@ -169,7 +169,13 @@ pub struct SnapshotGrant {
 }
 impl SnapshotGrant {
     fn active(&self) -> bool {
-        self.live.load(Ordering::Acquire) && Instant::now() < self.expires
+        self.active_at(Instant::now())
+    }
+    pub(crate) fn active_at(&self, now: Instant) -> bool {
+        self.live.load(Ordering::Acquire) && now < self.expires
+    }
+    pub(crate) fn deadline(&self) -> Instant {
+        self.expires
     }
 }
 
@@ -293,8 +299,9 @@ impl Reply {
 /// One independent stdio session. Not a general MCP client or HTTP server.
 pub struct Session {
     state: State,
-    grant: Option<SnapshotGrant>,
+    grant: Option<Arc<SnapshotGrant>>,
     seen: BTreeSet<RequestKey>,
+    managed_policy: bool,
 }
 impl Default for Session {
     fn default() -> Self {
@@ -302,15 +309,34 @@ impl Default for Session {
             state: State::New,
             grant: None,
             seen: BTreeSet::new(),
+            managed_policy: false,
         }
     }
 }
 impl Session {
     pub fn with_grant(grant: SnapshotGrant) -> Self {
         Self {
-            grant: Some(grant),
+            grant: Some(Arc::new(grant)),
             ..Self::default()
         }
+    }
+    // The transport policy is the only crate-internal bridge. Sharing the
+    // immutable grant preserves the same expiry/revocation, not a new consent.
+    pub(crate) fn managed(grant: Arc<SnapshotGrant>) -> Self {
+        Self {
+            grant: Some(grant),
+            managed_policy: true,
+            ..Self::default()
+        }
+    }
+    pub(crate) fn negotiated(&self) -> bool {
+        matches!(self.state, State::AwaitInitialized | State::Ready)
+    }
+    pub(crate) fn managed_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if !self.managed_policy || self.state == State::Closed || frame.len() > MAX_FRAME {
+            return None;
+        }
+        self.reply(frame).map(|reply| self.encode(reply))
     }
     fn active_rows(&self) -> Option<&[ConnectionProjection]> {
         self.grant
@@ -455,7 +481,7 @@ impl Session {
                     id,
                     json!({
                         "status":{"enabled":true,"expose_connections":active,"ssh_operations_enabled":false,
-                        "allow_dangerous_commands":false,"stdio_only":true,"remote_enabled":false,
+                        "allow_dangerous_commands":false,"stdio_only":!self.managed_policy,"remote_enabled":false,
                         "tools":names,"read_only_snapshot":true,"fixture_scope":true},
                         "summary":summary
                     }),
@@ -985,7 +1011,7 @@ mod tests {
         drop(owner);
         assert!(s.active_rows().is_none());
         let (mut s, _owner) = approved();
-        s.grant.as_mut().unwrap().expires = Instant::now();
+        Arc::get_mut(s.grant.as_mut().unwrap()).unwrap().expires = Instant::now();
         assert!(s.active_rows().is_none());
     }
     #[test]
