@@ -308,15 +308,15 @@ pub(crate) fn open_path(
         {
             return Err(SelectedFileError::UnsafeFile);
         }
-        if !directory {
-            if !same_read_metadata(
+        if !directory
+            && !same_read_metadata(
                 &before,
                 &file
                     .metadata()
                     .map_err(|_| SelectedFileError::Unavailable)?,
-            ) {
-                return Err(SelectedFileError::FileChanged);
-            }
+            )
+        {
+            return Err(SelectedFileError::FileChanged);
         }
         if last {
             return Ok(OpenedPath {
