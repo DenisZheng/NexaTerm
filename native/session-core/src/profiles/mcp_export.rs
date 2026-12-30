@@ -221,7 +221,16 @@ mod tests {
     #[test]
     fn external_catalog_aba_and_competing_creator_refused() {
         let (_tmp, root, store, row) = fixture();
-        let path = root.join("selected.nxpmcp");
+        // Keep the reviewed destination alive during both catalog mutations.
+        // On Windows its retained read-only directory handles do not share
+        // writes/deletes; use a separate ordinary destination directory so
+        // catalog replacement can actually exercise the ABA check.
+        let destination_tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let destination_root = destination_tmp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let destination_root = destination_tmp.path().to_path_buf();
+        let path = destination_root.join("selected.nxpmcp");
         let draft = review(&store, &row);
         let dest = Destination::review(&path).unwrap();
         let mut other = ProfileStore::at(root.join("profiles.json")).unwrap();
