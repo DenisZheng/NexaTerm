@@ -71,6 +71,9 @@ fn active_settings() -> DisplaySettings {
 }
 impl Workspace {
     fn display_surface_clear(&self, cx: &App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         !(self.launcher_panel_open()
             || self.ai_ui.panel_open()
             || self.vault_ui.panel_open()

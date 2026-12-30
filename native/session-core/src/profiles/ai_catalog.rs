@@ -321,6 +321,14 @@ impl AiCatalog {
             None => Err(stale()),
         }
     }
+    /// Fresh disk CAS before dispatch using a selected stored provider, even
+    /// for an explicitly empty history. Read-only, no implicit reload.
+    pub fn verify_provider(&self, expected: &ProviderRow) -> io::Result<()> {
+        if !self.doc.providers.contains(expected) {
+            return Err(stale());
+        }
+        self.verify_disk()
+    }
     pub fn save_provider(
         &mut self,
         expected: Option<&ProviderRow>,

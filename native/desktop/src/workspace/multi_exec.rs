@@ -193,6 +193,9 @@ impl Workspace {
     }
 
     fn multi_exec_surface_clear(&self, cx: &App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         self.profiles_visible()
             && self.profiles.selection_idle()
             && self.allows_open_connection()

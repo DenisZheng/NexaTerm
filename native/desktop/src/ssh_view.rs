@@ -414,6 +414,34 @@ impl SshView {
         Some((generation, user, address))
     }
 
+    pub(crate) fn macro_input_ready(&self, generation: u64) -> bool {
+        self.quick_search_allowed()
+            && self.docker_inventory_route_supported()
+            && self
+                .saved_origin
+                .as_ref()
+                .is_none_or(|s| s.profile.vault_password_ref.is_none())
+            && self.session.reviewed_input_ready(generation)
+    }
+
+    pub(crate) fn macro_input(
+        &mut self,
+        generation: u64,
+        command: session_core::multi_exec::CommandText,
+        cx: &mut Context<Self>,
+    ) -> Result<session_core::reviewed_input::Task, session_core::reviewed_input::Admission> {
+        if !self.macro_input_ready(generation) {
+            return Err(session_core::reviewed_input::Admission::Unsupported);
+        }
+        let result = self.session.reviewed_ssh_input(generation, command);
+        if result.is_ok() {
+            self.selection = None;
+            self.notice = None;
+            cx.notify();
+        }
+        result
+    }
+
     pub(crate) fn queue_multi_exec(
         &mut self,
         generation: u64,

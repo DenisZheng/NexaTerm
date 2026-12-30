@@ -338,6 +338,9 @@ impl Workspace {
     }
 
     pub(super) fn can_open_snapshots(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()

@@ -104,6 +104,9 @@ pub(super) struct LibraryView {
 
 impl Workspace {
     pub(super) fn can_open_command_library(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         if self.launcher_panel_open()
             || self.ai_ui.panel_open()
             || self.vault_ui.panel_open()

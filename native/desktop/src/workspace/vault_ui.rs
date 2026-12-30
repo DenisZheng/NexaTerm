@@ -682,6 +682,9 @@ impl Workspace {
         cx.notify();
     }
     fn vault_surface_clear(&self) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         !self.launcher_panel_open()
             && self.closing.is_none()
             && self.close_notice.is_none()

@@ -1019,6 +1019,24 @@ impl PaneSession {
         expected_generation: u64,
         command: crate::multi_exec::CommandText,
     ) -> Result<crate::reviewed_input::Task, crate::reviewed_input::Admission> {
+        let connection = self.reviewed_input_connection(expected_generation)?;
+        connection
+            .reviewed_input
+            .as_ref()
+            .ok_or(crate::reviewed_input::Admission::Unsupported)?
+            .request(expected_generation, command)
+    }
+
+    /// Eligibility check for the explicit macro UI; does not queue any input.
+    pub fn reviewed_input_ready(&self, generation: u64) -> bool {
+        self.reviewed_input_connection(generation)
+            .is_ok_and(|connection| connection.reviewed_input.is_some())
+    }
+
+    fn reviewed_input_connection(
+        &self,
+        expected_generation: u64,
+    ) -> Result<&Connection, crate::reviewed_input::Admission> {
         use crate::reviewed_input::Admission;
         if self.generation != expected_generation {
             return Err(Admission::Stale);
@@ -1048,11 +1066,7 @@ impl PaneSession {
         {
             return Err(Admission::Closed);
         }
-        connection
-            .reviewed_input
-            .as_ref()
-            .ok_or(Admission::Unsupported)?
-            .request(expected_generation, command)
+        Ok(connection)
     }
 
     // 返回事件是否被当前连接消费。失败时撤销当前连接，不丢给另一格，也不重放。

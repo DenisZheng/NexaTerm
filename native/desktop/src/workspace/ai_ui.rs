@@ -1,14 +1,18 @@
 //! Explicit, one-shot AI request. Workspace-local drafts, review, credential
 //! and result are different lifetimes. No terminal capture/command execution.
 use super::*;
+#[path = "ai_catalog_ui.rs"]
+mod catalog_ui;
+use catalog_ui::{SaveOrigin, Selection, same_recipient};
 use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent, Textarea, TextareaState},
 };
 use session_core::{
     ai_http::{ApiKey, StreamOutcome},
-    ai_protocol::{ApiFormat, ContextBlock, PreparedRequest, Provider},
+    ai_protocol::{ApiFormat, ContextBlock, Message, PreparedRequest, Provider, Role},
     ai_worker::{AiWorker, Outcome, Snapshot, TaskId},
+    profiles::ai_catalog::{AiCatalog, AuthMode, Conversation, ProviderInput, ProviderRow},
 };
 use std::rc::Rc;
 
@@ -23,14 +27,24 @@ struct Raw {
     context: String,
 }
 impl Raw {
+    #[cfg(test)]
     fn prepare(&self) -> Option<PreparedRequest> {
+        self.prepare_selected(&Selection::default(), None)
+    }
+    fn prepare_selected(
+        &self,
+        selection: &Selection,
+        catalog: Option<&AiCatalog>,
+    ) -> Option<PreparedRequest> {
         let provider = Provider::new(self.format, &self.endpoint, &self.model).ok()?;
         let contexts = if self.context.is_empty() {
             vec![]
         } else {
             vec![ContextBlock::new("手工输入的上下文".into(), self.context.clone()).ok()?]
         };
-        PreparedRequest::prepare(provider, vec![], self.question.clone(), contexts, true).ok()
+        selection
+            .prepare(catalog, provider, self.question.clone(), contexts)
+            .ok()
     }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -49,6 +63,7 @@ struct Review {
     ticket: Rc<()>,
     owner: Owner,
     raw: Raw,
+    selection: Selection,
     request: PreparedRequest,
     preview: Entity<TextareaState>,
     auth: Option<AuthChoice>,
@@ -81,6 +96,11 @@ fn review_identity_matches(
         && expected_owner == owner
         && expected_raw == raw
 }
+#[derive(Clone, Eq, PartialEq)]
+enum DeleteTarget {
+    Provider(ProviderRow),
+    Conversation(Conversation),
+}
 struct Panel {
     ticket: Rc<()>,
     epoch: u64,
@@ -90,6 +110,14 @@ struct Panel {
     model: Entity<InputState>,
     question: Entity<TextareaState>,
     context: Entity<TextareaState>,
+    provider_name: Entity<InputState>,
+    provider_auth: AuthMode,
+    catalog: Option<AiCatalog>,
+    selection: Selection,
+    include_owner: Option<Owner>,
+    editing: Option<ProviderRow>,
+    delete: Option<(Rc<()>, DeleteTarget)>,
+    history_preview: Option<Entity<TextareaState>>,
     review: Option<Review>,
     notice: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
@@ -105,7 +133,8 @@ impl Panel {
         }
     }
     fn composing(&self, cx: &App) -> bool {
-        self.endpoint.read(cx).is_composing()
+        self.provider_name.read(cx).is_composing()
+            || self.endpoint.read(cx).is_composing()
             || self.model.read(cx).is_composing()
             || self.question.read(cx).is_composing()
             || self.context.read(cx).is_composing()
@@ -115,6 +144,34 @@ impl Panel {
                 .and_then(|r| r.key.as_ref())
                 .is_some_and(|k| k.read(cx).is_composing())
     }
+    fn metadata(&self, cx: &App) -> ProviderInput {
+        ProviderInput {
+            name: self.provider_name.read(cx).value().to_string(),
+            format: self.format,
+            endpoint: self.endpoint.read(cx).value().to_string(),
+            model: self.model.read(cx).value().to_string(),
+            auth: self.provider_auth,
+        }
+    }
+    fn clear_context(&self, w: &mut Window, cx: &mut App) {
+        self.question.update(cx, |i, cx| i.set_value("", w, cx));
+        self.context.update(cx, |i, cx| i.set_value("", w, cx));
+    }
+    fn retire_selection(&mut self, w: &mut Window, cx: &mut App) {
+        if self.selection.provider.is_some() || self.selection.conversation.is_some() {
+            self.clear_context(w, cx);
+        }
+        self.selection.select_provider(None);
+        self.include_owner = None;
+        self.history_preview = None;
+        self.delete = None;
+    }
+}
+struct LocalSaveReview {
+    ticket: Rc<()>,
+    revision: u64,
+    title: String,
+    preview: Entity<TextareaState>,
 }
 struct Run {
     panel: Rc<()>,
@@ -125,6 +182,9 @@ struct Run {
     cancelling: bool,
     // None follows newest bytes; user can explicitly browse older pages.
     page: Option<usize>,
+    save_origin: Option<SaveOrigin>,
+    save_review: Option<LocalSaveReview>,
+    saved: bool,
 }
 #[derive(Default)]
 pub(super) struct AiUi {
@@ -150,6 +210,52 @@ fn visible_text(s: &str) -> String {
         }
     }
     result
+}
+fn auth_label(a: AuthMode) -> &'static str {
+    match a {
+        AuthMode::Anonymous => "明确无认证",
+        AuthMode::PromptEachRequest => "每次输入一次性 API Key",
+    }
+}
+fn format_label(f: ApiFormat) -> &'static str {
+    match f {
+        ApiFormat::OpenaiCompatible => "OpenAI 兼容",
+        ApiFormat::Anthropic => "Anthropic",
+    }
+}
+fn provider_label(p: &ProviderRow) -> String {
+    let c = p.config();
+    format!(
+        "{} · ID {} · 版本 {} · {} · {} · {} · {}",
+        visible_text(&c.name),
+        p.id(),
+        p.revision(),
+        format_label(c.format),
+        visible_text(&c.endpoint),
+        visible_text(&c.model),
+        auth_label(c.auth)
+    )
+}
+fn original_label(c: &Conversation) -> String {
+    let r = &c.recipient;
+    format!(
+        "原接收方 ID {} · 版本 {} · {} · {} · {} · {}",
+        r.provider_id(),
+        r.provider_revision(),
+        format_label(r.format),
+        visible_text(&r.endpoint),
+        visible_text(&r.model),
+        auth_label(r.auth)
+    )
+}
+fn allowed_auth(selection: &Selection, choice: AuthChoice) -> bool {
+    selection.provider.as_ref().is_none_or(|p| {
+        matches!(
+            (p.config().auth, choice),
+            (AuthMode::Anonymous, AuthChoice::NoAuth)
+                | (AuthMode::PromptEachRequest, AuthChoice::Key)
+        )
+    })
 }
 fn pages(s: &str) -> usize {
     s.len().div_ceil(PAGE_BYTES).max(1)
@@ -204,6 +310,9 @@ impl Workspace {
         }
     }
     fn ai_surface_clear(&self, cx: &App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         !(self.launcher_panel_open()
             || self.vault_ui.panel_open()
             || self.display_settings.panel_open()
@@ -266,8 +375,10 @@ impl Workspace {
                 .rows(4)
                 .placeholder("可选：手工粘贴本次上下文")
         });
+        let provider_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("本地服务名称（不含秘密）"));
         let mut subscriptions = Vec::new();
-        for field in [&endpoint, &model] {
+        for field in [&endpoint, &model, &provider_name] {
             let token = ticket.clone();
             subscriptions.push(cx.subscribe_in(
                 field,
@@ -275,6 +386,10 @@ impl Workspace {
                 move |this, _, e: &InputEvent, w, cx| {
                     if matches!(e, InputEvent::Change) && this.ai_panel_matches(&token) {
                         this.invalidate_ai_review(w, cx);
+                        if let Some(p) = this.ai_ui.panel.as_mut() {
+                            p.retire_selection(w, cx);
+                        }
+                        cx.notify();
                     }
                 },
             ));
@@ -306,6 +421,14 @@ impl Workspace {
             model,
             question,
             context,
+            provider_name,
+            provider_auth: AuthMode::PromptEachRequest,
+            catalog: None,
+            selection: Selection::default(),
+            include_owner: None,
+            editing: None,
+            delete: None,
+            history_preview: None,
             review: None,
             notice: None,
             _subscriptions: subscriptions,
@@ -340,13 +463,25 @@ impl Workspace {
         })
     }
     pub(super) fn invalidate_ai_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.ai_ui.panel.as_mut()
-            && let Some(review) = p.review.take()
-        {
-            if let Some(key) = review.key {
-                key.update(cx, |i, cx| i.set_value("", window, cx));
+        let mut changed = false;
+        if let Some(p) = self.ai_ui.panel.as_mut() {
+            changed |= p.selection.included.take().is_some();
+            p.include_owner = None;
+            changed |= p.delete.take().is_some();
+            if let Some(review) = p.review.take() {
+                if let Some(key) = review.key {
+                    key.update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                changed = true;
             }
-            p.notice = Some("审核失效；一次性密钥已清空，需重新审核。");
+            if changed {
+                p.notice = Some("审核失效；一次性密钥/历史发送许可已清空，需重新审核。");
+            }
+        }
+        if let Some(run) = self.ai_ui.run.as_mut() {
+            changed |= run.save_review.take().is_some();
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -361,8 +496,16 @@ impl Workspace {
         let Some(p) = self.ai_ui.panel.as_mut() else {
             return;
         };
+        if p.selection.included.is_some() && p.include_owner != Some(owner) {
+            p.selection.included = None;
+            p.include_owner = None;
+            p.notice = Some("窗口/会话范围变化，历史许可已撤销；须重新明确审核。");
+            cx.notify();
+            return;
+        }
+        p.delete = None;
         let raw = p.raw(cx);
-        let Some(request) = raw.prepare() else {
+        let Some(request) = raw.prepare_selected(&p.selection, p.catalog.as_ref()) else {
             p.notice = Some("配置/问题/上下文不合法或超限；未派发。");
             cx.notify();
             return;
@@ -375,6 +518,7 @@ impl Workspace {
             ticket: Rc::new(()),
             owner,
             raw,
+            selection: p.selection.clone(),
             request,
             preview,
             auth: None,
@@ -402,7 +546,8 @@ impl Workspace {
             && self.ai_ui.worker.task().is_none()
             && self.ai_ui.panel.as_ref().is_some_and(|p| {
                 p.review.as_ref().is_some_and(|r| {
-                    r.matches(review, self.ai_owner(cx), &p.raw(cx), p.composing(cx))
+                    r.selection == p.selection
+                        && r.matches(review, self.ai_owner(cx), &p.raw(cx), p.composing(cx))
                 })
             })
     }
@@ -422,6 +567,9 @@ impl Workspace {
             return;
         }
         let p = self.ai_ui.panel.as_mut().unwrap();
+        if !allowed_auth(&p.selection, choice) {
+            return;
+        }
         p.scope.focus(window, cx);
         let r = p.review.as_mut().unwrap();
         if let Some(key) = r.key.take() {
@@ -455,9 +603,31 @@ impl Workspace {
             self.invalidate_ai_review(window, cx);
             return;
         }
+        let valid = self.ai_ui.panel.as_ref().is_some_and(|p| {
+            p.review.as_ref().is_some_and(|r| {
+                r.raw
+                    .prepare_selected(&p.selection, p.catalog.as_ref())
+                    .is_some_and(|fresh| {
+                        fresh.provider() == r.request.provider() && fresh.body() == r.request.body()
+                    })
+                    && r.auth
+                        .is_some_and(|choice| allowed_auth(&p.selection, choice))
+            })
+        });
+        if !valid {
+            self.invalidate_ai_review(window, cx);
+            if let Some(p) = self.ai_ui.panel.as_mut() {
+                p.notice = Some("配置或会话已变化，或认证未选；未派发。请刷新并重新审核。");
+            }
+            cx.notify();
+            return;
+        }
         let p = self.ai_ui.panel.as_mut().unwrap();
         p.scope.focus(window, cx);
         let r = p.review.take().unwrap();
+        let save_origin = r.selection.save_origin(&r.request);
+        p.selection.included = None;
+        p.include_owner = None;
         // Move-only key is constructed solely here, after final review match.
         let auth = match r.auth {
             Some(AuthChoice::NoAuth) => Some(None),
@@ -488,6 +658,9 @@ impl Workspace {
                     result: None,
                     cancelling: false,
                     page: None,
+                    save_origin,
+                    save_review: None,
+                    saved: false,
                 });
                 p.notice = Some("已派发单次后台任务。不会重试或向终端发送任何内容。");
             }
@@ -497,12 +670,28 @@ impl Workspace {
     }
     pub(super) fn poll_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.ai_ui.panel.as_ref()
+            && ((p.selection.included.is_some() && p.include_owner != Some(self.ai_owner(cx)))
+                || (self
+                    .ai_ui
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.save_review.is_some())
+                    && (!window.is_window_active()
+                        || !p.scope.contains_focused(window, cx)
+                        || window.has_active_dialog(cx)
+                        || cx.has_active_drag()
+                        || !self.ai_surface_clear(cx))))
+        {
+            self.invalidate_ai_review(window, cx);
+        }
+        if let Some(p) = self.ai_ui.panel.as_ref()
             && let Some(r) = p.review.as_ref()
             && (!window.is_window_active()
                 || !p.scope.contains_focused(window, cx)
                 || window.has_active_dialog(cx)
                 || cx.has_active_drag()
                 || !self.ai_surface_clear(cx)
+                || r.selection != p.selection
                 || !r.matches(&r.ticket, self.ai_owner(cx), &p.raw(cx), p.composing(cx)))
         {
             self.invalidate_ai_review(window, cx);
@@ -564,6 +753,681 @@ impl Workspace {
         } else {
             true
         }
+    }
+    fn ai_catalog_idle(&self, t: &Rc<()>, w: &mut Window, cx: &mut App) -> bool {
+        self.ai_live(t, w, cx)
+            && self.ai_ui.worker.task().is_none()
+            && self
+                .ai_ui
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.review.is_none())
+    }
+    fn ai_load_catalog(&mut self, t: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        p.retire_selection(w, cx);
+        p.editing = None;
+        match p.catalog.as_mut() {
+            Some(store) => {
+                p.notice = Some(if store.reload().is_ok() {
+                    "已明确刷新本地目录；未选择服务或历史。"
+                } else {
+                    "刷新失败；保留原文件，不允许用旧审核发送。"
+                })
+            }
+            None => match AiCatalog::open() {
+                Ok(store) => {
+                    p.catalog = Some(store);
+                    p.notice = Some("已读取本地目录；未发起网络请求。");
+                }
+                Err(_) => p.notice = Some("本地 AI 目录读取失败；原文件保留。"),
+            },
+        }
+        cx.notify();
+    }
+    fn ai_pick_provider(
+        &mut self,
+        t: &Rc<()>,
+        row: &ProviderRow,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        if p.catalog
+            .as_ref()
+            .is_none_or(|s| s.verify_provider(row).is_err())
+        {
+            p.notice = Some("服务配置已变化，须刷新。");
+            p.retire_selection(w, cx);
+            cx.notify();
+            return;
+        }
+        p.clear_context(w, cx);
+        let cfg = row.config();
+        p.selection.select_provider(Some(row.clone()));
+        p.editing = Some(row.clone());
+        p.delete = None;
+        p.history_preview = None;
+        p.format = cfg.format;
+        p.provider_auth = cfg.auth;
+        p.endpoint
+            .update(cx, |i, cx| i.set_value(cfg.endpoint.clone(), w, cx));
+        p.model
+            .update(cx, |i, cx| i.set_value(cfg.model.clone(), w, cx));
+        p.provider_name
+            .update(cx, |i, cx| i.set_value(cfg.name.clone(), w, cx));
+        p.notice = Some("已选择精确服务版本；历史和旧问题/上下文已清空。未发起网络请求。");
+        cx.notify();
+    }
+    fn ai_new_provider(&mut self, t: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        p.retire_selection(w, cx);
+        p.clear_context(w, cx);
+        p.editing = None;
+        p.provider_auth = AuthMode::PromptEachRequest;
+        p.endpoint.update(cx, |i, cx| i.set_value("", w, cx));
+        p.model.update(cx, |i, cx| i.set_value("", w, cx));
+        p.provider_name.update(cx, |i, cx| i.set_value("", w, cx));
+        p.notice = Some("手工/新建服务草稿，未选择历史。");
+        cx.notify();
+    }
+    fn ai_save_provider(
+        &mut self,
+        t: &Rc<()>,
+        expected: Option<&ProviderRow>,
+        config: &ProviderInput,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        if p.editing.as_ref() != expected || p.metadata(cx) != *config {
+            return;
+        }
+        let Some(catalog) = p.catalog.as_mut() else {
+            return;
+        };
+        match catalog.save_provider(expected, config.clone()) {
+            Ok(row) => {
+                // New revision is deliberately not automatically selected for
+                // sending; user must choose it explicitly.
+                p.retire_selection(w, cx);
+                p.editing = Some(row);
+                p.notice = Some("元数据已本地保存；请明确选择新版本。无密钥、无网络请求。");
+            }
+            Err(_) => {
+                p.notice = Some("元数据保存失败或回执不确定；保留原记录，请刷新核对，不自动重试。")
+            }
+        }
+        cx.notify();
+    }
+    fn ai_pick_conversation(
+        &mut self,
+        t: &Rc<()>,
+        row: &Conversation,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        if p.catalog
+            .as_ref()
+            .is_none_or(|s| !s.conversations().contains(row))
+        {
+            return;
+        }
+        // Viewing a local record is not permission to transmit it.
+        p.selection.select_conversation(Some(row.clone()));
+        p.delete = None;
+        p.scope.focus(w, cx);
+        let preview = cx.new(|cx| TextareaState::new(w, cx).rows(8));
+        let text = row
+            .turns()
+            .iter()
+            .enumerate()
+            .map(|(i, turn)| {
+                format!(
+                    "第 {} 轮\n用户：\n{}\n助手：\n{}\n",
+                    i + 1,
+                    visible_text(&turn.user),
+                    visible_text(&turn.assistant)
+                )
+            })
+            .collect::<String>();
+        preview.update(cx, |i, cx| i.set_value(text, w, cx));
+        p.history_preview = Some(preview);
+        p.notice = Some("仅本地查看；未包含历史、未请求服务。");
+        cx.notify();
+    }
+    fn ai_include_history(
+        &mut self,
+        t: &Rc<()>,
+        row: &Conversation,
+        dest: &ProviderRow,
+        cross: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let owner = self.ai_owner(cx);
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        let Some(store) = p.catalog.as_ref() else {
+            return;
+        };
+        p.selection.included = None;
+        p.include_owner = None;
+        p.notice = Some(if p.selection.include(store, row, dest, cross).is_ok() {
+            p.include_owner = Some(owner);
+            "本次已明确选择历史；请审核完整外发 JSON 后另行确认。"
+        } else {
+            "历史或接收方已变化，未允许包含；请刷新。"
+        });
+        cx.notify();
+    }
+    fn ai_delete_review(
+        &mut self,
+        t: &Rc<()>,
+        target: DeleteTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        let Some(s) = p.catalog.as_ref() else {
+            return;
+        };
+        let exists = match &target {
+            DeleteTarget::Provider(row) => s.providers().contains(row),
+            DeleteTarget::Conversation(row) => s.conversations().contains(row),
+        };
+        if exists {
+            p.selection.included = None;
+            p.delete = Some((Rc::new(()), target));
+            cx.notify();
+        }
+    }
+    fn ai_delete_confirm(
+        &mut self,
+        t: &Rc<()>,
+        token: &Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_catalog_idle(t, w, cx) {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        if p.delete
+            .as_ref()
+            .is_none_or(|(nonce, _)| !Rc::ptr_eq(nonce, token))
+        {
+            return;
+        }
+        let (_, target) = p.delete.take().unwrap();
+        let Some(s) = p.catalog.as_mut() else {
+            return;
+        };
+        let outcome = match &target {
+            DeleteTarget::Provider(row) => s.delete_provider(row),
+            DeleteTarget::Conversation(row) => s.delete_conversation(row),
+        };
+        p.retire_selection(w, cx);
+        p.editing = None;
+        p.notice = Some(if outcome.is_ok() {
+            "本地记录已删除；删除服务元数据不删除历史。"
+        } else {
+            "删除失败或回执不确定；请刷新核对，不重试。"
+        });
+        cx.notify();
+    }
+    fn ai_save_review(&mut self, t: &Rc<()>, task: TaskId, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.ai_live(t, w, cx) {
+            return;
+        }
+        let Some(run) = self.ai_ui.run.as_mut().filter(|r| {
+            r.task == task && Rc::ptr_eq(&r.panel, t) && !r.saved && r.save_review.is_none()
+        }) else {
+            return;
+        };
+        let (Some(origin), Some(result)) = (run.save_origin.as_ref(), run.result.as_ref()) else {
+            return;
+        };
+        if result.task != task || result.outcome != Some(Outcome::Stream(StreamOutcome::Completed))
+        {
+            return;
+        }
+        // Bound both exact fields before preview. No truncation or partial save.
+        if Message::new(Role::User, origin.user.clone()).is_err()
+            || Message::new(Role::Assistant, result.output.clone()).is_err()
+        {
+            if let Some(p) = self.ai_ui.panel.as_mut() {
+                p.notice = Some("完整问答超出本地保存限制或不合法；不能保存，不截断。");
+            }
+            cx.notify();
+            return;
+        }
+        let p = self.ai_ui.panel.as_ref().unwrap();
+        p.scope.focus(w, cx);
+        let title = origin.existing.as_ref().map_or_else(
+            || format!("对话 {}-{}", task.epoch, task.id),
+            |c| c.title.clone(),
+        );
+        let preview = cx.new(|cx| TextareaState::new(w, cx).rows(8));
+        let text = format!(
+            "服务：{}\n{}\n标题：{}\n用户（实际发送的完整问题和已审核上下文）：\n{}\n助手（完整协议完成回复）：\n{}",
+            provider_label(&origin.provider),
+            if origin.existing.is_some() {
+                "明确追加同接收方原会话"
+            } else {
+                "新建独立会话；不复制旧历史"
+            },
+            visible_text(&title),
+            visible_text(&origin.user),
+            visible_text(&result.output)
+        );
+        preview.update(cx, |i, cx| i.set_value(text, w, cx));
+        run.save_review = Some(LocalSaveReview {
+            ticket: Rc::new(()),
+            revision: result.revision,
+            title,
+            preview,
+        });
+        cx.notify();
+    }
+    fn ai_save_confirm(
+        &mut self,
+        t: &Rc<()>,
+        task: TaskId,
+        token: &Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_live(t, w, cx) {
+            return;
+        }
+        let Some(run) = self
+            .ai_ui
+            .run
+            .as_mut()
+            .filter(|r| r.task == task && Rc::ptr_eq(&r.panel, t) && !r.saved)
+        else {
+            return;
+        };
+        if run
+            .save_review
+            .as_ref()
+            .is_none_or(|r| !Rc::ptr_eq(&r.ticket, token))
+        {
+            return;
+        }
+        let review = run.save_review.take().unwrap();
+        let (Some(origin), Some(result)) = (run.save_origin.as_ref(), run.result.as_ref()) else {
+            return;
+        };
+        if result.task != task
+            || result.revision != review.revision
+            || result.outcome != Some(Outcome::Stream(StreamOutcome::Completed))
+        {
+            return;
+        }
+        let p = self.ai_ui.panel.as_mut().unwrap();
+        let Some(store) = p.catalog.as_mut() else {
+            return;
+        };
+        // On unknown commit, do not retry this run's save (could duplicate).
+        run.saved = true;
+        p.notice = Some(match origin.save(store, review.title, result) {
+            Ok(Some(_)) => "已明确保存此次完整问答（无认证密钥）。",
+            _ => "保存失败或回执不确定；本次不重复保存，请清除回执后明确刷新核对。",
+        });
+        cx.notify();
+    }
+    fn render_ai_save(&self, run: &Run, cx: &Context<Self>) -> AnyElement {
+        let panel = run.panel.clone();
+        let task = run.task;
+        if run.saved {
+            return div()
+                .text_xs()
+                .child("本次保存已处理；不重复保存，结果见提示。")
+                .into_any_element();
+        }
+        if run
+            .result
+            .as_ref()
+            .is_none_or(|s| s.outcome != Some(Outcome::Stream(StreamOutcome::Completed)))
+            || run.save_origin.is_none()
+        {
+            return div()
+                .text_xs()
+                .child("未完成的回复或未选择本地服务版本不保存。")
+                .into_any_element();
+        }
+        if let Some(r) = &run.save_review {
+            let token = r.ticket.clone();
+            let cancel = panel.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .child("本地明文记录；请确认不含任何秘密。当前仅预览，不保存。"),
+                )
+                .child(Textarea::new(&r.preview).readonly(true))
+                .child(
+                    Button::new("ai-confirm-save-turn")
+                        .small()
+                        .primary()
+                        .label("明确保存此次完整问答到本地")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.ai_save_confirm(&panel, task, &token, w, cx)
+                        })),
+                )
+                .child(
+                    Button::new("ai-cancel-save-turn")
+                        .small()
+                        .label("取消本地保存审核")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.ai_panel_matches(&cancel) {
+                                this.invalidate_ai_review(w, cx);
+                            }
+                        })),
+                )
+                .into_any_element();
+        }
+        Button::new("ai-review-save-turn")
+            .small()
+            .label("审核本地保存完整问答（可选）")
+            .on_click(cx.listener(move |this, _, w, cx| this.ai_save_review(&panel, task, w, cx)))
+            .into_any_element()
+    }
+    fn render_ai_catalog(&self, p: &Panel, cx: &Context<Self>) -> AnyElement {
+        let t = p.ticket.clone();
+        let reload = t.clone();
+        let new = t.clone();
+        let mut d = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .p_1()
+            .child(
+                div()
+                    .text_xs()
+                    .child("本地服务 / 历史（无网络、无 API Key 存储；对话明文）"),
+            )
+            .child(
+                Button::new("ai-load-catalog")
+                    .small()
+                    .label(if p.catalog.is_some() {
+                        "明确刷新本地配置/对话"
+                    } else {
+                        "明确读取本地配置/对话"
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.ai_load_catalog(&reload, w, cx)),
+                    ),
+            )
+            .child(
+                Button::new("ai-new-provider")
+                    .small()
+                    .label("手工请求 / 新建本地服务")
+                    .on_click(cx.listener(move |this, _, w, cx| this.ai_new_provider(&new, w, cx))),
+            );
+        let Some(store) = p.catalog.as_ref() else {
+            return d.into_any_element();
+        };
+        d = d.child(Input::new(&p.provider_name)).child(
+            div().flex().flex_wrap().gap_1().children(
+                [AuthMode::Anonymous, AuthMode::PromptEachRequest]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, mode)| {
+                        let t = t.clone();
+                        Button::new(("ai-catalog-auth", i))
+                            .small()
+                            .label(auth_label(mode))
+                            .selected(p.provider_auth == mode)
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if this.ai_catalog_idle(&t, w, cx) {
+                                    let p = this.ai_ui.panel.as_mut().unwrap();
+                                    if p.provider_auth != mode {
+                                        p.provider_auth = mode;
+                                        p.retire_selection(w, cx);
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                    }),
+            ),
+        );
+        let config = p.metadata(cx);
+        let edit = p.editing.clone();
+        let save = t.clone();
+        d = d
+            .child(
+                div()
+                    .text_xs()
+                    .child("下方端点/模型/协议为当前服务草稿；保存仅写非秘密元数据。"),
+            )
+            .child(
+                Button::new("ai-save-provider")
+                    .small()
+                    .label(if edit.is_some() {
+                        "明确更新原服务版本"
+                    } else {
+                        "明确新建本地服务"
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.ai_save_provider(&save, edit.as_ref(), &config, w, cx)
+                    })),
+            );
+        for (i, row) in store.providers().iter().enumerate() {
+            let select = t.clone();
+            let remove = t.clone();
+            let a = row.clone();
+            let b = row.clone();
+            d = d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_1()
+                    .child(div().text_xs().child(provider_label(row)))
+                    .child(
+                        Button::new(("ai-provider-select", i))
+                            .small()
+                            .label("选择精确服务版本")
+                            .selected(p.selection.provider.as_ref() == Some(row))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.ai_pick_provider(&select, &a, w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("ai-provider-delete", i))
+                            .small()
+                            .ghost()
+                            .label("审核删除服务元数据")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.ai_delete_review(
+                                    &remove,
+                                    DeleteTarget::Provider(b.clone()),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+        }
+        if let Some(row) = p.selection.provider.as_ref() {
+            d = d.child(
+                div()
+                    .text_xs()
+                    .child(format!("当前选用：{}", provider_label(row))),
+            );
+        }
+        for (i, row) in store.conversations().iter().enumerate() {
+            let pick = t.clone();
+            let remove = t.clone();
+            let a = row.clone();
+            let b = row.clone();
+            d = d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_1()
+                    .child(div().text_xs().child(format!(
+                        "{} · {} 轮 · {}",
+                        visible_text(&row.title),
+                        row.turns().len(),
+                        original_label(row)
+                    )))
+                    .child(
+                        Button::new(("ai-history-local", i))
+                            .small()
+                            .label("仅本地查看")
+                            .selected(p.selection.conversation.as_ref() == Some(row))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.ai_pick_conversation(&pick, &a, w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("ai-history-delete", i))
+                            .small()
+                            .ghost()
+                            .label("审核删除本地对话")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.ai_delete_review(
+                                    &remove,
+                                    DeleteTarget::Conversation(b.clone()),
+                                    w,
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+        }
+        if let Some(c) = p.selection.conversation.as_ref() {
+            let clear = t.clone();
+            d = d
+                .child(div().text_xs().child(original_label(c)))
+                .children(
+                    p.history_preview
+                        .as_ref()
+                        .map(|p| Textarea::new(p).readonly(true)),
+                )
+                .child(
+                    Button::new("ai-history-clear")
+                        .small()
+                        .label("不发送/清除历史选择")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.ai_catalog_idle(&clear, w, cx) {
+                                let p = this.ai_ui.panel.as_mut().unwrap();
+                                p.selection.select_conversation(None);
+                                p.history_preview = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+            if let Some(dest) = p.selection.provider.as_ref() {
+                let cross = !same_recipient(c, dest);
+                let token = t.clone();
+                let c = c.clone();
+                let dest2 = dest.clone();
+                d = d
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(format!("本次接收方：{}", provider_label(dest))),
+                    )
+                    .child(div().text_xs().child(if cross {
+                        "警告：接收方不同。允许后完整旧历史才进入本次审核；可单独继续不含历史。"
+                    } else {
+                        "相同服务版本仍可能使用不同账户/API Key，包含历史需明确同意。"
+                    }))
+                    .child(
+                        Button::new("ai-include-history")
+                            .small()
+                            .primary()
+                            .label(if cross {
+                                "我明确允许把完整旧历史传给上述不同接收方"
+                            } else {
+                                "明确包含该完整历史（本次）"
+                            })
+                            .selected(p.selection.included.is_some())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.ai_include_history(&token, &c, &dest2, cross, w, cx)
+                            })),
+                    );
+            } else {
+                d = d.child(
+                    div()
+                        .text_xs()
+                        .child("仅本地查看，须先明确选择当前保存服务版本才能审核历史。"),
+                );
+            }
+        }
+        if let Some((nonce, target)) = &p.delete {
+            let token = nonce.clone();
+            let t2 = t.clone();
+            let cancel = t.clone();
+            let text = match target {
+                DeleteTarget::Provider(row) => {
+                    format!("删除服务元数据：{}（保留历史）", provider_label(row))
+                }
+                DeleteTarget::Conversation(row) => format!(
+                    "删除本地对话：{} · {}",
+                    visible_text(&row.title),
+                    original_label(row)
+                ),
+            };
+            d = d
+                .child(div().text_xs().child(text))
+                .child(
+                    Button::new("ai-delete-confirm")
+                        .small()
+                        .primary()
+                        .label("明确确认删除本地记录")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.ai_delete_confirm(&t2, &token, w, cx)
+                        })),
+                )
+                .child(
+                    Button::new("ai-delete-cancel")
+                        .small()
+                        .label("取消删除")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.ai_panel_matches(&cancel) {
+                                this.invalidate_ai_review(w, cx);
+                            }
+                        })),
+                );
+        }
+        d.into_any_element()
     }
     fn render_ai_run(&self, r: &Run, cx: &Context<Self>) -> AnyElement {
         let panel = r.panel.clone();
@@ -641,7 +1505,7 @@ impl Workspace {
                     ),
                 );
         if done {
-            row = row.child(
+            row = row.child(self.render_ai_save(r, cx)).child(
                 Button::new("ai-clear-result")
                     .small()
                     .label("明确清除本次结果")
@@ -665,7 +1529,7 @@ impl Workspace {
         let close = ticket.clone();
         let mut d=div().id("native-ai-panel").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
             .child(div().text_sm().child("AI 助手 · 单次请求"))
-            .child(div().text_xs().child("仅发送明确审核的手工问题/上下文。不会读取终端、聊天历史或执行命令；不保存密钥、聊天或服务配置。"))
+            .child(div().text_xs().child("仅发送明确审核的手工问题/上下文。不会自动读取终端、附加历史或执行命令。服务元数据和完整对话仅按明确选择本地保存；不保存 API Key。"))
             .children(p.notice.map(|s|div().text_xs().child(s)));
         if let Some(run) = self.ai_ui.run.as_ref() {
             d = d.child(self.render_ai_run(run, cx));
@@ -684,6 +1548,23 @@ impl Workspace {
                     visible_text(r.request.provider().model()),
                     r.request.body().len()
                 )))
+                .children(
+                    r.selection
+                        .provider
+                        .as_ref()
+                        .map(|p| div().text_xs().child(provider_label(p))),
+                )
+                .children(r.selection.included.as_ref().map(|i| {
+                    div().text_xs().child(format!(
+                        "{} · {}",
+                        if i.cross {
+                            "已明确允许跨接收方历史传输"
+                        } else {
+                            "已明确包含历史（账户可能因 API Key 变化）"
+                        },
+                        original_label(&i.conversation)
+                    ))
+                }))
                 .child(Textarea::new(&r.preview).readonly(true))
                 .child(div().text_xs().child(
                     if r.request.provider().endpoint().starts_with("http://") {
@@ -707,6 +1588,7 @@ impl Workspace {
                                     } else {
                                         "单次 API Key"
                                     })
+                                    .disabled(!allowed_auth(&r.selection, choice))
                                     .selected(r.auth == Some(choice))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         this.ai_auth(&t, &rev, choice, w, cx)
@@ -738,6 +1620,7 @@ impl Workspace {
         } else {
             let review = ticket.clone();
             d = d
+                .child(self.render_ai_catalog(p, cx))
                 .child(
                     div().flex().flex_wrap().gap_1().children(
                         [ApiFormat::OpenaiCompatible, ApiFormat::Anthropic]
@@ -763,8 +1646,11 @@ impl Workspace {
                                                 .is_some_and(|p| p.review.is_none())
                                             && let Some(p) = this.ai_ui.panel.as_mut()
                                         {
-                                            p.format = format;
-                                            p.notice = None;
+                                            if p.format != format {
+                                                p.format = format;
+                                                p.retire_selection(w, cx);
+                                                p.notice = None;
+                                            }
                                             cx.notify();
                                         }
                                     }))

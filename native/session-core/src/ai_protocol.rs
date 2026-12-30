@@ -273,6 +273,18 @@ impl PreparedRequest {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+
+    /// Exact final user message from the canonical reviewed body, including
+    /// explicitly attached context. Used only for opt-in local conversation
+    /// saving. Never extract system or earlier history as the current turn.
+    pub fn current_user_content(&self) -> Option<String> {
+        let body: Value = serde_json::from_slice(&self.body).ok()?;
+        let message = body.get("messages")?.as_array()?.last()?;
+        if message.get("role")?.as_str()? != "user" {
+            return None;
+        }
+        Some(message.get("content")?.as_str()?.to_owned())
+    }
 }
 
 /// Incremental SSE decoder. Split UTF-8 and CR/LF across chunks; bound total

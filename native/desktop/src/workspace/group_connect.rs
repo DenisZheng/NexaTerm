@@ -92,6 +92,9 @@ impl BatchUi {
 
 impl Workspace {
     fn group_surface_clear(&self) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         #[cfg(windows)]
         if self.external_copy_busy {
             return false;

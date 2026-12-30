@@ -100,6 +100,9 @@ impl Workspace {
         }
     }
     pub(super) fn launcher_surface_clear(&self, cx: &App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         !(self.ai_ui.panel_open()
             || self.vault_ui.panel_open()
             || self.display_settings.panel_open()

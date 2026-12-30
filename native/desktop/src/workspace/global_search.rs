@@ -106,6 +106,9 @@ impl Workspace {
         }
     }
     fn search_surface_clear(&self, cx: &App) -> bool {
+        if self.macro_ui.panel_open() {
+            return false;
+        }
         self.profiles_visible()
             && self.multi_exec.is_none()
             && self.profiles.selection_idle()
