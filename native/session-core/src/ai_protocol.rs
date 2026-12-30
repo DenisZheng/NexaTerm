@@ -418,6 +418,17 @@ impl SseDecoder {
                 if c.get("index").is_some_and(|i| i.as_u64() != Some(0)) {
                     return Err(AiError::InvalidStream);
                 }
+                // A transport end marker cannot turn an explicitly clipped or
+                // unsupported answer into a completed conversation turn.
+                match c.get("finish_reason") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(reason)) => match reason.as_str() {
+                        "stop" => {}
+                        "tool_calls" | "function_call" => return Err(AiError::UnsupportedTool),
+                        _ => return Err(AiError::IncompleteStream),
+                    },
+                    _ => return Err(AiError::InvalidStream),
+                }
                 let d = c
                     .get("delta")
                     .and_then(Value::as_object)
@@ -463,7 +474,19 @@ impl SseDecoder {
                         _ => return Err(AiError::InvalidStream),
                     }
                 }
-                Some("ping" | "message_start" | "message_delta" | "content_block_stop") => None,
+                Some("message_delta") => {
+                    match v.get("delta").and_then(|d| d.get("stop_reason")) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(reason)) => match reason.as_str() {
+                            "end_turn" | "stop_sequence" => {}
+                            "tool_use" => return Err(AiError::UnsupportedTool),
+                            _ => return Err(AiError::IncompleteStream),
+                        },
+                        _ => return Err(AiError::InvalidStream),
+                    }
+                    None
+                }
+                Some("ping" | "message_start" | "content_block_stop") => None,
                 _ => return Err(AiError::InvalidStream),
             },
         };
@@ -618,6 +641,59 @@ mod tests {
         assert_eq!(out, "AB");
         assert!(stream.completed());
     }
+    #[test]
+    fn explicit_non_success_reason_cannot_be_completed_by_end_marker() {
+        for (format, first, terminal, reason_event, reasons) in [
+            (
+                ApiFormat::OpenaiCompatible,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                "data: [DONE]\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"REASON\"}]}\n\n",
+                ["length", "content_filter", "tool_calls", "future_reason"],
+            ),
+            (
+                ApiFormat::Anthropic,
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"REASON\"}}\n\n",
+                ["max_tokens", "refusal", "tool_use", "pause_turn"],
+            ),
+        ] {
+            for (i, reason) in reasons.into_iter().enumerate() {
+                let mut stream = SseDecoder::new(format);
+                let mut out = String::new();
+                stream.feed(first.as_bytes(), |v| out.push_str(v)).unwrap();
+                let trailer = reason_event.replace("REASON", reason) + terminal;
+                let expected = if i == 2 {
+                    AiError::UnsupportedTool
+                } else {
+                    AiError::IncompleteStream
+                };
+                assert_eq!(
+                    stream.feed(trailer.as_bytes(), |v| out.push_str(v)),
+                    Err(expected)
+                );
+                assert_eq!(out, "partial");
+                assert!(!stream.completed());
+                assert_eq!(
+                    stream.feed(terminal.as_bytes(), |_| {}),
+                    Err(AiError::Retired)
+                );
+                assert_eq!(stream.finish(), Err(AiError::Retired));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_anthropic_end_turn_is_complete() {
+        let mut stream = SseDecoder::new(ApiFormat::Anthropic);
+        stream.feed(
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            |_| panic!("No delta"),
+        ).unwrap();
+        assert!(stream.completed());
+    }
+
     #[test]
     fn malformed_provider_error_tool_limit_cancel_never_success() {
         for (wire, err) in [

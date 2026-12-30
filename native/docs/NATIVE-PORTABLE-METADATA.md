@@ -13,7 +13,17 @@ adapter, auto-sync, application launch, or key/credential migration.
    `confirm_portable_export` on the same store. The whole catalog and its
    monotonic V6 revision must still match the originally reviewed view, including
    a re-read under the normal writer lock; edits and edit/revert (ABA) invalidate
-   the review. An existing V5 store first requires a separate explicit upgrade.
+   the review. An existing V5 store first requires a separate explicit
+   **portable metadata** upgrade; this also applies to key-only, routed, or
+   persisted empty V5 catalogs. The separate V5→V6 Vault-binding review still
+   requires an eligible direct password profile. The portable review changes
+   no credentials or references. Preserve a quiescent pre-upgrade V5 file if
+   old-reader rollback is needed; the V6 catalog is incompatible with the old
+   V5 reader, and the preserved snapshot cannot include subsequent edits.
+   Cancellation before confirmation leaves the catalog unchanged. Confirming
+   the exact upgrade only changes local schema and revision; it never resumes
+   a picker, export/import, or remote operation. Begin a fresh review afterward.
+   A genuinely missing import target still creates V5 when separately approved.
 3. The confirmed read-only document may be sealed using the independent
    [authenticated-encryption envelope](NATIVE-PORTABLE-METADATA-ENCRYPTION.md).
    The lower-level `encode_for_sealing` produces a move-only,

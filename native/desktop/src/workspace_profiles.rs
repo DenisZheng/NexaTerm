@@ -24,6 +24,7 @@ pub(crate) mod batch_connect;
 mod connection_test;
 mod mobaxterm_ui;
 mod organizer_ui;
+mod portable_backup_ui;
 use organizer_ui::OrganizerUi;
 
 pub(crate) struct Profiles {
@@ -38,6 +39,7 @@ pub(crate) struct Profiles {
     choosing_migration: bool,
     migration_page: usize,
     mobaxterm: mobaxterm_ui::ImportUi,
+    portable_backup: portable_backup_ui::BackupUi,
     split: Option<SplitDraft>,
     organizer_ui: OrganizerUi,
 }
@@ -370,6 +372,7 @@ impl Profiles {
             choosing_migration: false,
             migration_page: 0,
             mobaxterm: mobaxterm_ui::ImportUi::default(),
+            portable_backup: portable_backup_ui::BackupUi::default(),
             split: None,
             organizer_ui: OrganizerUi::default(),
         }
@@ -395,6 +398,7 @@ impl Profiles {
             && self.migration.is_none()
             && !self.choosing_migration
             && self.mobaxterm.idle()
+            && self.portable_backup.idle()
             && self.split.is_none()
             && self.organizer_ui.idle()
     }
@@ -1028,6 +1032,7 @@ impl Workspace {
             && self.profiles.migration.is_none()
             && !self.profiles.choosing_migration
             && self.profiles.mobaxterm.idle()
+            && self.profiles.portable_backup.idle()
             && self.profiles.organizer_ui.idle()
     }
 
@@ -1319,6 +1324,9 @@ impl Workspace {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
+        if let Some(panel) = self.render_portable_backup(cx) {
+            return base.child(panel).into_any_element();
+        }
         if let Some(panel) = self.render_mobaxterm_import(cx) {
             return base.child(panel).into_any_element();
         }
@@ -1377,7 +1385,8 @@ impl Workspace {
                                 }),
                             ),
                     )
-                    .child(self.mobaxterm_import_button(cx)),
+                    .child(self.mobaxterm_import_button(cx))
+                    .child(self.portable_backup_buttons(cx)),
             )
             .children(
                 self.profiles

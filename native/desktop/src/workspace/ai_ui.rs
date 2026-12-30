@@ -506,7 +506,9 @@ impl Workspace {
         p.delete = None;
         let raw = p.raw(cx);
         let Some(request) = raw.prepare_selected(&p.selection, p.catalog.as_ref()) else {
-            p.notice = Some("配置/问题/上下文不合法或超限；未派发。");
+            p.selection.included = None;
+            p.include_owner = None;
+            p.notice = Some("配置或会话已变化，或内容不合法；未派发，须重新审核。");
             cx.notify();
             return;
         };

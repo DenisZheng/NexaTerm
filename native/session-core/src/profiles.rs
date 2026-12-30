@@ -652,6 +652,17 @@ impl ReviewedVaultUpgrade {
         self.catalog.profiles.len()
     }
 }
+/// Purpose-specific consent to make a persisted V5 catalog revision-bound
+/// for portable metadata. This ticket grants no credential operation.
+pub struct ReviewedPortableUpgrade {
+    path: PathBuf,
+    catalog: Catalog,
+}
+impl ReviewedPortableUpgrade {
+    pub fn profile_count(&self) -> usize {
+        self.catalog.profiles.len()
+    }
+}
 /// Explicit locked/missing-vault unbind; no vault read or secret selection.
 pub struct ReviewedVaultUnbind {
     path: PathBuf,
@@ -917,6 +928,54 @@ impl ProfileStore {
         };
         if self.path != review.path
             || !self.persisted
+            || current != self.doc
+            || current != review.catalog
+            || current.version != ID_VERSION
+        {
+            return Err(invalid("连接配置已变化，请重新审核升级。"));
+        }
+        let mut next = current;
+        next.version = VAULT_ID_VERSION;
+        next.catalog_revision = Some(1);
+        self.doc = persist_catalog(&self.path, next)?;
+        Ok(1)
+    }
+
+    /// Read-only UI availability hint; the review and commit recheck disk.
+    pub fn portable_upgrade_available(&self) -> bool {
+        self.persisted && self.doc.version == ID_VERSION
+    }
+
+    /// Portable metadata needs a revision-bound catalog even if there are
+    /// no profiles eligible for saved Vault password binding. Never create
+    /// a missing catalog or migrate a legacy document via this action.
+    pub fn review_portable_upgrade(&self) -> io::Result<ReviewedPortableUpgrade> {
+        if !self.portable_upgrade_available() {
+            return Err(invalid("需要当前已保存的 V5 连接库。"));
+        }
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if catalog != self.doc || catalog.version != ID_VERSION {
+            return Err(invalid("连接配置已变化，请重新打开。"));
+        }
+        Ok(ReviewedPortableUpgrade {
+            path: self.path.clone(),
+            catalog,
+        })
+    }
+
+    pub fn enable_reviewed_portable_metadata(
+        &mut self,
+        review: ReviewedPortableUpgrade,
+    ) -> io::Result<u64> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化。"));
+        };
+        if self.path != review.path
+            || !self.portable_upgrade_available()
             || current != self.doc
             || current != review.catalog
             || current.version != ID_VERSION
@@ -1608,6 +1667,79 @@ mod tests {
         assert_eq!(store.enable_reviewed_vault_bindings(review).unwrap(), 1);
         assert_eq!(store.vault_catalog_revision(), Some(1));
         assert!(store.review_vault_upgrade().is_err());
+    }
+    #[test]
+    fn portable_upgrade_is_explicit_for_key_proxy_and_persisted_empty() {
+        for mode in ["key", "proxy", "empty"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("profiles.json");
+            let mut store = ProfileStore::at(path.clone()).unwrap();
+            assert!(!store.portable_upgrade_available());
+            assert!(store.review_portable_upgrade().is_err());
+            assert!(!path.exists());
+            let mut row = profile("metadata");
+            if mode == "proxy" {
+                row.auth = ProfileAuth::Password;
+                row.identity = None;
+                row.proxy = Some(Box::new(crate::proxy::ProxyRoute {
+                    kind: crate::proxy::ProxyKind::Socks5,
+                    address: "proxy.example:1080".into(),
+                    auth_mode: crate::proxy::ProxyAuthMode::NoAuth,
+                }));
+            }
+            store.insert(row).unwrap();
+            if mode == "empty" {
+                store
+                    .remove(&store.get_record("metadata").unwrap().clone())
+                    .unwrap();
+            }
+            assert!(store.portable_upgrade_available());
+            assert!(store.review_vault_upgrade().is_err());
+            let before = fs::read(&path).unwrap();
+            let previous = store.doc.clone();
+            // Cancellation drops the ticket, without touching the catalog.
+            drop(store.review_portable_upgrade().unwrap());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let review = store.review_portable_upgrade().unwrap();
+            assert_eq!(review.profile_count(), previous.profiles.len());
+            assert_eq!(store.enable_reviewed_portable_metadata(review).unwrap(), 1);
+            let mut expected = previous;
+            expected.version = VAULT_ID_VERSION;
+            expected.catalog_revision = Some(1);
+            assert!(store.doc == expected);
+            let after = fs::read(&path).unwrap();
+            assert!(!store.portable_upgrade_available());
+            assert!(store.review_portable_upgrade().is_err());
+            assert!(ProfileStore::at(path.clone()).unwrap().doc == expected);
+            assert_eq!(fs::read(&path).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn portable_upgrade_refuses_stale_or_replaced_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        store.insert(profile("key")).unwrap();
+        let review = store.review_portable_upgrade().unwrap();
+        let row = store.get_record("key").unwrap().clone();
+        store.set_favorite(&row, false, true).unwrap();
+        let edited = fs::read(&path).unwrap();
+        assert!(store.enable_reviewed_portable_metadata(review).is_err());
+        assert_eq!(fs::read(&path).unwrap(), edited);
+        let review = store.review_portable_upgrade().unwrap();
+        let legacy = serde_json::to_vec(&serde_json::json!({
+            "version": VERSION,
+            "profiles": [profile("legacy")]
+        }))
+        .unwrap();
+        fs::write(&path, &legacy).unwrap();
+        assert!(store.review_portable_upgrade().is_err());
+        assert!(store.enable_reviewed_portable_metadata(review).is_err());
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        fs::remove_file(&path).unwrap();
+        assert!(store.review_portable_upgrade().is_err());
+        assert!(!path.exists());
     }
     #[test]
     fn explicit_v6_upgrade_preserves_ids_organizer_and_legacy_snapshot_binding() {

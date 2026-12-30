@@ -113,7 +113,15 @@ fn terminal_surface() -> Div {
         .p(px(PADDING))
 }
 fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
-    frame.rows.iter().map(move |runs| {
+    render_keyword_rows(frame, None)
+}
+fn render_keyword_rows<'a>(
+    frame: &'a Frame,
+    keywords: Option<&'a terminal_runtime::keyword::Matcher>,
+) -> impl Iterator<Item = Div> + 'a {
+    frame.rows.iter().enumerate().map(move |(row, runs)| {
+        let styled = keywords.and_then(|m| frame.keyword_row(row, m));
+        let runs = styled.as_deref().unwrap_or(runs);
         div()
             .flex()
             .flex_none()

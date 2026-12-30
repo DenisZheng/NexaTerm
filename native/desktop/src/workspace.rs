@@ -601,6 +601,7 @@ impl Workspace {
                         this.poll_global_search(window, cx);
                         this.poll_profile_test(window, cx);
                         this.poll_mobaxterm_import(window, cx);
+                        this.poll_portable_backup(window, cx);
                         this.poll_multi_exec(window, cx);
                         this.poll_group_connect(window, cx);
                         this.poll_snapshot_recorder(cx);
@@ -627,6 +628,9 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
+                    if !this.guard_portable_backup_close(window, cx) {
+                        return false;
+                    }
                     this.retire_mobaxterm_import(cx);
                     this.cancel_pending_telnet_reviews(cx);
                     this.telnet_setup = None;
@@ -1666,6 +1670,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_mobaxterm_import(window, cx);
+        self.poll_portable_backup(window, cx);
         if !self.profiles_visible() || !self.profiles.selection_idle() {
             self.profiles.invalidate_active_organizer_drag();
         }

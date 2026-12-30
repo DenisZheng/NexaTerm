@@ -25,3 +25,7 @@
 - TLS regression fixture identities are generated in test memory using pinned dev-only rcgen 0.13.2 (MIT OR Apache-2.0) and yasna 0.5.2 (MIT OR Apache-2.0). Registry archive checksums matched Cargo.lock. rcgen LICENSE copied from the checked archive; yasna archive lacks standalone notices, copied exact published commit `b7e65f9a4c317494cce2d18ea02b3d6eaaea7985` LICENSE-APACHE blob `16fe87b06e802f094b3fbb0894b137bca2b16ef1` and LICENSE-MIT blob `eaa67b3cb827ab4ece77b37e2de875657fc3cdee`. Notices normalized only for trailing whitespace and line endings. No production trust override or stored key.
 
 - Macro privacy patterns: directly reuse already locked regex 1.13.2; actual Apache/MIT license texts included.
+
+- Native X11 authentication core: directly reuses already locked `subtle 2.6.1` for constant-time cookie comparison; actual upstream license retained. No new crate version.
+
+- `subtle` license text is unchanged apart from trailing-space normalization in the upstream last line.

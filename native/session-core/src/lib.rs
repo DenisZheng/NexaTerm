@@ -21,6 +21,7 @@ pub mod remote_exec;
 pub mod remote_monitor;
 pub mod reviewed_input;
 pub mod scheduled_inventory;
+mod selected_file;
 pub mod serial;
 pub mod session_log;
 pub mod sftp;
@@ -35,6 +36,7 @@ pub mod webdav;
 pub mod webdav_sync;
 #[cfg(any(windows, test))]
 pub mod wsl;
+pub mod x11;
 
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};

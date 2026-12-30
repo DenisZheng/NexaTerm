@@ -169,7 +169,7 @@ impl FileStamp {
     }
 }
 
-fn object_identity(file: &File) -> io::Result<(u64, u64)> {
+pub(crate) fn object_identity(file: &File) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     let identity = {
         use std::os::unix::fs::MetadataExt;

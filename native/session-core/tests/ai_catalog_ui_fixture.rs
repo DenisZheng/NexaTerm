@@ -44,7 +44,11 @@ fn prepare(
 fn no_request(l: &TcpListener) {
     assert!(matches!(l.accept(), Err(e) if e.kind()==ErrorKind::WouldBlock));
 }
-fn receive(l: TcpListener, marker: &'static str) -> thread::JoinHandle<String> {
+fn receive(
+    l: TcpListener,
+    marker: &'static str,
+    finish_reason: Option<&'static str>,
+) -> thread::JoinHandle<String> {
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let (mut socket, _) = loop {
@@ -93,16 +97,24 @@ fn receive(l: TcpListener, marker: &'static str) -> thread::JoinHandle<String> {
             raw.extend_from_slice(&buf[..n]);
         }
         let body = String::from_utf8(raw[head..head + len].to_vec()).unwrap();
+        let trailer = finish_reason.map_or_else(String::new, |reason| {
+            format!("data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n")
+        });
         let response = format!(
-            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{marker}\"}}}}]}}\n\ndata: [DONE]\n\n"
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{marker}\"}}}}]}}\n\n{trailer}data: [DONE]\n\n"
         );
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len()).as_bytes()).unwrap();
         socket.write_all(response.as_bytes()).unwrap();
         body
     })
 }
-fn request(l: &TcpListener, req: PreparedRequest, marker: &'static str) -> (String, Snapshot) {
-    let server = receive(l.try_clone().unwrap(), marker);
+fn request_with_reason(
+    l: &TcpListener,
+    req: PreparedRequest,
+    marker: &'static str,
+    finish_reason: Option<&'static str>,
+) -> (String, Snapshot) {
+    let server = receive(l.try_clone().unwrap(), marker, finish_reason);
     let mut worker = AiWorker::default();
     let task = worker.start(1, req, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -115,14 +127,68 @@ fn request(l: &TcpListener, req: PreparedRequest, marker: &'static str) -> (Stri
         assert!(Instant::now() < deadline, "fixture worker timed out");
         thread::sleep(Duration::from_millis(10));
     };
-    assert_eq!(
-        result.outcome,
-        Some(Outcome::Stream(StreamOutcome::Completed))
-    );
     assert_eq!(result.output, marker);
     assert!(worker.clear(task));
     (server.join().unwrap(), result)
 }
+fn request(l: &TcpListener, req: PreparedRequest, marker: &'static str) -> (String, Snapshot) {
+    let (wire, result) = request_with_reason(l, req, marker, None);
+    assert_eq!(
+        result.outcome,
+        Some(Outcome::Stream(StreamOutcome::Completed))
+    );
+    (wire, result)
+}
+
+#[test]
+fn explicit_truncation_or_filter_cannot_save_complete_turn() {
+    use session_core::ai_protocol::AiError;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("native-ai-catalog.json");
+    let mut store = AiCatalog::at(path.clone()).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let p = store.save_provider(None, cfg("A", &l)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut s = Selection::default();
+    s.select_provider(Some(p.clone()));
+    for reason in ["length", "content_filter"] {
+        let req = prepare(&s, &store, &p, "question", vec![]);
+        let origin = s.save_origin(&req).unwrap();
+        let (_, partial) = request_with_reason(&l, req, "PARTIAL", Some(reason));
+        assert_eq!(
+            partial.outcome,
+            Some(Outcome::Stream(StreamOutcome::Protocol(
+                AiError::IncompleteStream
+            )))
+        );
+        assert!(
+            origin
+                .save(&mut store, "partial".into(), &partial)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        assert!(store.conversations().is_empty());
+        no_request(&l);
+    }
+    let req = prepare(&s, &store, &p, "question", vec![]);
+    let origin = s.save_origin(&req).unwrap();
+    let (_, complete) = request_with_reason(&l, req, "COMPLETE", Some("stop"));
+    assert_eq!(
+        complete.outcome,
+        Some(Outcome::Stream(StreamOutcome::Completed))
+    );
+    assert!(
+        origin
+            .save(&mut store, "complete".into(), &complete)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.conversations().len(), 1);
+    no_request(&l);
+}
+
 #[test]
 fn selection_makes_no_requests_and_cross_recipient_needs_explicit_review() {
     let d = tempfile::tempdir().unwrap();

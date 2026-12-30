@@ -3,14 +3,7 @@
 use crate::profiles::{Profile, valid_address};
 use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
 use sha2::{Digest, Sha256};
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    fs::{File, Metadata},
-    io::Read,
-    net::Ipv6Addr,
-    path::{Component, Path},
-};
+use std::{borrow::Cow, collections::BTreeMap, net::Ipv6Addr, path::Path};
 use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -20,8 +13,6 @@ const MAX_FIELDS: usize = 256;
 const MAX_FIELD: usize = 4096;
 const MAX_NAME: usize = 256;
 const MAX_FOLDER: usize = 1024;
-const MAX_PATH: usize = 4096;
-const MAX_PATH_COMPONENTS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewError {
@@ -160,244 +151,23 @@ impl Preview {
 /// 输入必须来自显式文件选择。已有配置仅为调用者提供的只读快照；不会打开配置库。
 /// 返回独立预览，不含 profile、命令、密钥路径、密码或认证指纹。
 pub fn preview_selected_file(path: &Path, existing: &[&Profile]) -> Result<Preview, PreviewError> {
-    validate_selected_path(path)?;
-    let mut file = open_selected(path)?;
-    let before = file.metadata().map_err(|_| PreviewError::Unavailable)?;
-    let size = usize::try_from(before.len()).map_err(|_| PreviewError::Limit)?;
-    if size > MAX_BYTES {
-        return Err(PreviewError::Limit);
-    }
-    // 已选中的 INI 可能含有其他节的凭据；限制分配并在释放时清零。
-    let mut bytes = Zeroizing::new(Vec::with_capacity(size + 1));
-    (&mut file)
-        .take(size as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| PreviewError::Unavailable)?;
-    if bytes.len() != size
-        || !same_read_metadata(
-            &before,
-            &file.metadata().map_err(|_| PreviewError::Unavailable)?,
-        )
-    {
-        return Err(PreviewError::FileChanged);
-    }
+    let bytes = crate::selected_file::read_regular(path, &["mxtsessions", "ini"], MAX_BYTES)
+        .map_err(file_error)?;
     parse_bytes(&bytes, existing)
 }
 
+#[cfg(all(test, windows))]
 fn validate_selected_path(path: &Path) -> Result<(), PreviewError> {
-    let text = path.to_str().ok_or(PreviewError::InvalidPath)?;
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || text.len() > MAX_PATH
-        || text.chars().any(char::is_control)
-        || text.ends_with(std::path::MAIN_SEPARATOR)
-        || path.components().count() > MAX_PATH_COMPONENTS
-        || path.components().any(|part| part == Component::ParentDir)
-        || !path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("mxtsessions") || ext.eq_ignore_ascii_case("ini")
-            })
-    {
-        return Err(PreviewError::InvalidPath);
-    }
-    #[cfg(windows)]
-    {
-        use std::path::Prefix;
-        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
-            || text.ends_with('/')
-        {
-            return Err(PreviewError::InvalidPath);
-        }
-        for part in path.components() {
-            if let Component::Normal(leaf) = part {
-                let leaf = leaf.to_str().ok_or(PreviewError::InvalidPath)?;
-                let stem = leaf
-                    .split('.')
-                    .next()
-                    .unwrap_or_default()
-                    .trim_end()
-                    .to_ascii_uppercase();
-                if leaf.contains([':', '<', '>', '"', '|', '?', '*'])
-                    || leaf.ends_with([' ', '.'])
-                    || matches!(
-                        stem.as_str(),
-                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                    )
-                    || ["COM", "LPT"].iter().any(|prefix| {
-                        stem.strip_prefix(*prefix).is_some_and(|suffix| {
-                            matches!(
-                                suffix,
-                                "1" | "2"
-                                    | "3"
-                                    | "4"
-                                    | "5"
-                                    | "6"
-                                    | "7"
-                                    | "8"
-                                    | "9"
-                                    | "¹"
-                                    | "²"
-                                    | "³"
-                            )
-                        })
-                    })
-                {
-                    return Err(PreviewError::InvalidPath);
-                }
-            }
-        }
-    }
-    Ok(())
+    crate::selected_file::validate_path(path, &["mxtsessions", "ini"]).map_err(file_error)
 }
-
-#[cfg(unix)]
-fn open_selected(path: &Path) -> Result<File, PreviewError> {
-    // 与 local_tree_manifest 相同的逐段 no-follow 策略，直接使用打开的父目录
-    // 描述符，避免父目录和叶子被替换成 symlink/FIFO 后打开其目标。
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut parent = File::from(
-        open("/", flags | OFlags::DIRECTORY, Mode::empty())
-            .map_err(|_| PreviewError::Unavailable)?,
-    );
-    let mut parts = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .peekable();
-    while let Some(name) = parts.next() {
-        let directory = parts.peek().is_some();
-        let expected = if directory {
-            FileType::Directory
-        } else {
-            FileType::RegularFile
-        };
-        let before = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|_| PreviewError::Unavailable)?;
-        if FileType::from_raw_mode(before.st_mode) != expected {
-            return Err(PreviewError::UnsafeFile);
-        }
-        let file = File::from(
-            openat(
-                &parent,
-                name,
-                if directory {
-                    flags | OFlags::DIRECTORY
-                } else {
-                    flags
-                },
-                Mode::empty(),
-            )
-            .map_err(|_| PreviewError::UnsafeFile)?,
-        );
-        let after = fstat(&file).map_err(|_| PreviewError::Unavailable)?;
-        if FileType::from_raw_mode(after.st_mode) != expected
-            || (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
-        {
-            return Err(PreviewError::FileChanged);
-        }
-        if !directory {
-            return Ok(file);
-        }
-        parent = file;
-    }
-    Err(PreviewError::InvalidPath)
-}
-
-#[cfg(windows)]
-fn open_selected(path: &Path) -> Result<File, PreviewError> {
-    use std::{
-        fs,
-        os::windows::{
-            fs::{MetadataExt, OpenOptionsExt},
-            io::AsRawHandle,
-        },
-        path::PathBuf,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_TYPE_DISK,
-        GetFileType,
-    };
-    // 逐段拒绝重解析点，保留目录句柄且不共享删除，避免路径替换。
-    let mut directory_handles = Vec::new();
-    let mut prefix = PathBuf::new();
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
-        prefix.push(component.as_os_str());
-        if matches!(component, Component::Prefix(_)) {
-            continue;
-        }
-        let directory = components.peek().is_some();
-        let before = fs::symlink_metadata(&prefix).map_err(|_| PreviewError::Unavailable)?;
-        let valid = |meta: &Metadata| {
-            meta.file_attributes() & 0x400 == 0
-                && if directory {
-                    meta.is_dir()
-                } else {
-                    meta.is_file()
-                }
-        };
-        if !valid(&before) {
-            return Err(PreviewError::UnsafeFile);
-        }
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(
-                FILE_FLAG_OPEN_REPARSE_POINT
-                    | if directory {
-                        FILE_FLAG_BACKUP_SEMANTICS
-                    } else {
-                        0
-                    },
-            )
-            .open(&prefix)
-            .map_err(|_| PreviewError::UnsafeFile)?;
-        // SAFETY: File 持有句柄直至调用结束；仅查询对象类型。
-        if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
-            || !valid(&file.metadata().map_err(|_| PreviewError::Unavailable)?)
-        {
-            return Err(PreviewError::UnsafeFile);
-        }
-        if !directory {
-            if !same_read_metadata(
-                &before,
-                &file.metadata().map_err(|_| PreviewError::Unavailable)?,
-            ) {
-                return Err(PreviewError::FileChanged);
-            }
-            return Ok(file);
-        }
-        directory_handles.push(file);
-    }
-    Err(PreviewError::InvalidPath)
-}
-
-fn same_read_metadata(before: &Metadata, after: &Metadata) -> bool {
-    if !before.is_file()
-        || !after.is_file()
-        || before.len() != after.len()
-        || !matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (
-            before.dev(),
-            before.ino(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
-    }
-    #[cfg(windows)]
-    {
-        matches!((before.created(), after.created()), (Ok(a), Ok(b)) if a == b)
+fn file_error(error: crate::selected_file::SelectedFileError) -> PreviewError {
+    use crate::selected_file::SelectedFileError::*;
+    match error {
+        InvalidPath => PreviewError::InvalidPath,
+        UnsafeFile => PreviewError::UnsafeFile,
+        Unavailable => PreviewError::Unavailable,
+        FileChanged => PreviewError::FileChanged,
+        Limit => PreviewError::Limit,
     }
 }
 

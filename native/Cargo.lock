@@ -6807,6 +6807,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha2 0.11.3",
  "ssh-key",
+ "subtle",
  "tempfile",
  "terminal-runtime",
  "tokio",
@@ -7444,6 +7445,7 @@ name = "terminal-runtime"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "regex",
 ]
 
 [[package]]

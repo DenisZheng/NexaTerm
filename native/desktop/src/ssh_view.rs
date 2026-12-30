@@ -36,12 +36,14 @@ use ssh_telnet::TelnetLink;
 #[path = "ssh_passphrase.rs"]
 mod ssh_passphrase;
 
+#[path = "ssh_keyword.rs"]
+mod ssh_keyword;
 #[path = "ssh_pointer.rs"]
 mod ssh_pointer;
 
 use crate::ime_state::{ImeState, ImeTicket};
 use crate::ssh_selection::Selection;
-use crate::{TERMINAL_LINE, render_rows, terminal_foreground, terminal_surface};
+use crate::{TERMINAL_LINE, render_keyword_rows, terminal_foreground, terminal_surface};
 #[cfg(windows)]
 use crate::{
     cell_width,
@@ -155,6 +157,7 @@ pub struct SshView {
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
     history_loading: bool,
+    keywords: Option<(u64, terminal_runtime::keyword::Matcher)>,
     auth_prompt: Option<ssh_passphrase::AuthPrompt>,
     focus: FocusHandle,
 }
@@ -347,6 +350,7 @@ impl SshView {
             notice: None,
             polling: None,
             history_loading: false,
+            keywords: None,
             auth_prompt: None,
             focus,
         };
@@ -817,6 +821,7 @@ impl SshView {
         let connected = self.session.status() == &PaneStatus::Connected;
         if self.session.poll(size) {
             if connected && self.session.status() != &PaneStatus::Connected {
+                self.keywords = None;
                 self.abandon_ime();
                 self.reset_pointer();
             }
@@ -834,6 +839,7 @@ impl SshView {
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_auth_prompt(window, cx);
         if self.session.reconnect() {
+            self.keywords = None;
             self.selection = None;
             self.notice = None;
             self.reset_pointer();
@@ -846,6 +852,7 @@ impl SshView {
     fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_auth_prompt(window, cx);
         if self.session.disconnect() {
+            self.keywords = None;
             self.abandon_ime();
             self.reset_pointer();
             self.selection = None;
@@ -1352,7 +1359,7 @@ impl Render for SshView {
                     .on_scroll(cx.listener(Self::wheel))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
-                    .children(render_rows(shown))
+                    .children(render_keyword_rows(shown, self.current_keywords()))
                     .children({
                         #[cfg(windows)]
                         let overlay = preedit.map(|(cursor, text)| {
@@ -1418,6 +1425,8 @@ impl Render for SshView {
                         let copy = pane.clone();
                         let paste = pane.clone();
                         let history = pane.clone();
+                        let keyword = pane.clone();
+                        let keyword_allowed = model.is_ssh() && connected;
                         let loading = model.history_loading;
                         menu.action_context(menu_focus.clone())
                             .item(
@@ -1434,6 +1443,15 @@ impl Render for SshView {
                                         .update(app, |pane, cx| pane.paste(generation, window, cx));
                                 },
                             ))
+                            .item(
+                                PopupMenuItem::new("关键词高亮…")
+                                    .disabled(!keyword_allowed)
+                                    .on_click(move |_, window, app| {
+                                        let _ = keyword.update(app, |pane, cx| {
+                                            pane.open_keywords(generation, window, cx)
+                                        });
+                                    }),
+                            )
                             .item(
                                 PopupMenuItem::new("查找／导出滚动区…")
                                     .disabled(!connected || loading)

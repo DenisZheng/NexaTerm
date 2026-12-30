@@ -4,6 +4,7 @@ pub mod display;
 
 mod history;
 pub use history::HistoryText;
+pub mod keyword;
 mod mouse;
 mod selection;
 pub use mouse::{MouseInput, MouseKind, MouseOutcome};
@@ -277,13 +278,20 @@ fn frame(terminal: &Term<TerminalEvents>, display: display::DisplayConfig) -> Fr
             if cell.flags.contains(Flags::HIDDEN) {
                 run.text.extend(std::iter::repeat_n(' ', width));
                 for _ in 0..width {
-                    copy.push(' ', &[], 1);
+                    copy.push(' ', &[], 1, false);
                 }
             } else {
                 let extra = cell.zerowidth().unwrap_or_default();
                 run.text.push(cell.c);
                 run.text.extend(extra);
-                copy.push(cell.c, extra, width);
+                copy.push(
+                    cell.c,
+                    extra,
+                    width,
+                    !cell.flags.contains(Flags::INVERSE)
+                        && cell.fg == Color::Named(NamedColor::Foreground)
+                        && cell.bg == Color::Named(NamedColor::Background),
+                );
             }
             run.columns += width;
         }

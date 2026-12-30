@@ -34,6 +34,8 @@ dirs = "6"
 rand = "0.10"
 tempfile = "3"
 zeroize = "=1.9.2"
+# Reuse already locked subtle for constant-time X11 cookie authentication.
+subtle = "=2.6.1"
 base64 = "=0.22.1"
 # Existing lockfile crypto versions; explicit zeroization features for native vault.
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }

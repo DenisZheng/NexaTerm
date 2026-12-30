@@ -9,8 +9,9 @@ pub struct CellPoint {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct CopyRow {
-    text: String,
-    starts: Vec<u32>,
+    pub(super) text: String,
+    pub(super) starts: Vec<u32>,
+    pub(super) keyword_eligible: Vec<bool>,
     wrapped: bool,
     edge_spacer: bool,
 }
@@ -20,12 +21,21 @@ impl CopyRow {
         Self {
             text: String::with_capacity(columns),
             starts: Vec::with_capacity(columns),
+            keyword_eligible: Vec::with_capacity(columns),
             wrapped,
             edge_spacer,
         }
     }
 
-    pub(super) fn push(&mut self, ch: char, combining: &[char], width: usize) {
+    pub(super) fn push(
+        &mut self,
+        ch: char,
+        combining: &[char],
+        width: usize,
+        keyword_eligible: bool,
+    ) {
+        self.keyword_eligible
+            .extend(std::iter::repeat_n(keyword_eligible, width));
         self.starts
             .extend(std::iter::repeat_n(self.text.len() as u32, width));
         self.text.push(ch);

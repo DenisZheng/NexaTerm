@@ -6,3 +6,4 @@ publish.workspace = true
 
 [dependencies]
 alacritty_terminal = { version = "=0.26.0", default-features = false }
+regex = "=1.13.2"

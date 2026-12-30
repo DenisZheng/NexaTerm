@@ -19,6 +19,7 @@ use tempfile::NamedTempFile;
 use zeroize::{Zeroize, Zeroizing};
 
 pub mod encrypted;
+pub mod local_file;
 
 const FORMAT: &str = "nexaterm-native-portable-metadata";
 const VERSION: u16 = 1;
@@ -1566,6 +1567,47 @@ mod tests {
         );
     }
     #[test]
+    fn portable_key_only_upgrade_requires_fresh_export_and_import_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = store(&dir, "source.json");
+        source
+            .insert(key(
+                "Key",
+                "key.example:22",
+                dir.path().join("synthetic-key"),
+            ))
+            .unwrap();
+        assert!(source.review_vault_upgrade().is_err());
+        assert!(matches!(
+            source.review_portable_export(all(&source)),
+            Err(PortableError::NeedV6)
+        ));
+        let before = fs::read(&source.path).unwrap();
+        drop(source.review_portable_upgrade().unwrap());
+        assert_eq!(fs::read(&source.path).unwrap(), before);
+        let review = source.review_portable_upgrade().unwrap();
+        source.enable_reviewed_portable_metadata(review).unwrap();
+        let upgraded = fs::read(&source.path).unwrap();
+        let bytes = encoded(&source);
+        assert_eq!(fs::read(&source.path).unwrap(), upgraded);
+
+        let mut target = store(&dir, "target.json");
+        target
+            .insert(key(
+                "Other",
+                "other.example:22",
+                dir.path().join("other-key"),
+            ))
+            .unwrap();
+        assert!(matches!(
+            target.review_portable_import(imported(&bytes)),
+            Err(PortableError::NeedV6)
+        ));
+        let review = target.review_portable_upgrade().unwrap();
+        target.enable_reviewed_portable_metadata(review).unwrap();
+        assert!(target.review_portable_import(imported(&bytes)).is_ok());
+    }
+    #[test]
     fn portable_missing_catalog_requires_consent_noclobber_and_v5_explicit_upgrade() {
         let dir = tempfile::tempdir().unwrap();
         let mut source = store(&dir, "source.json");
@@ -1615,8 +1657,11 @@ mod tests {
             fresh.review_portable_import(imported(&bytes)),
             Err(PortableError::NeedV6)
         ));
-        fresh.enable_vault_bindings().unwrap();
+        let upgrade = fresh.review_portable_upgrade().unwrap();
+        assert_eq!(fresh.enable_reviewed_portable_metadata(upgrade).unwrap(), 1);
         assert!(fresh.review_portable_import(imported(&bytes)).is_ok());
+        // Fresh export review works too; no prior review or file operation is resumed.
+        assert!(fresh.review_portable_export(all(&fresh)).is_ok());
     }
     #[test]
     fn portable_entire_selection_validated_before_any_write_and_source_unsafe_metadata_refused() {
