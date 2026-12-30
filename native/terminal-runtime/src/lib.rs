@@ -6,6 +6,7 @@ mod history;
 pub use history::HistoryText;
 pub mod keyword;
 mod mouse;
+pub mod search;
 mod selection;
 pub use mouse::{MouseInput, MouseKind, MouseOutcome};
 pub use selection::CellPoint;
@@ -17,7 +18,10 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::{Config, TermMode, cell::Flags};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
 
 pub const FIXTURE: &str = concat!(
@@ -84,6 +88,13 @@ pub struct Frame {
     pub remote_mouse: bool,
     copy_rows: Vec<CopyRow>,
     alternate_screen: bool,
+    grid_stamp: Option<search::GridStamp>,
+}
+
+impl Frame {
+    pub fn grid_stamp(&self) -> Option<search::GridStamp> {
+        self.grid_stamp
+    }
 }
 
 #[derive(Clone, Default)]
@@ -110,6 +121,24 @@ pub struct Terminal {
     config: Config,
     events: TerminalEvents,
     mouse_pressed: Option<CellPoint>,
+    grid_stamp: Option<search::GridStamp>,
+}
+
+static NEXT_TERMINAL_OWNER: AtomicU64 = AtomicU64::new(1);
+fn next_grid_stamp() -> Option<search::GridStamp> {
+    let mut owner = NEXT_TERMINAL_OWNER.load(Ordering::Relaxed);
+    loop {
+        let next = owner.checked_add(1)?;
+        match NEXT_TERMINAL_OWNER.compare_exchange_weak(
+            owner,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return search::GridStamp::new(u128::from(owner), 0),
+            Err(current) => owner = current,
+        }
+    }
 }
 
 impl Terminal {
@@ -131,10 +160,14 @@ impl Terminal {
             config,
             events,
             mouse_pressed: None,
+            grid_stamp: next_grid_stamp(),
         }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+        if !bytes.is_empty() {
+            self.advance_grid_stamp();
+        }
         let was_alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
         self.parser.advance(&mut self.term, bytes);
         if was_alternate != self.term.mode().contains(TermMode::ALT_SCREEN)
@@ -156,6 +189,7 @@ impl Terminal {
             .sync_timeout()
             .is_some_and(|end| now >= end)
         {
+            self.advance_grid_stamp();
             self.parser.stop_sync(&mut self.term);
         }
         self.replies()
@@ -184,8 +218,11 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, viewport: Viewport) {
-        self.viewport = viewport;
-        self.term.resize(viewport);
+        if self.viewport != viewport {
+            self.advance_grid_stamp();
+            self.viewport = viewport;
+            self.term.resize(viewport);
+        }
     }
 
     pub fn application_cursor(&self) -> bool {
@@ -216,8 +253,19 @@ impl Terminal {
         self.display_revision = revision;
         Some(revision)
     }
+    pub fn grid_stamp(&self) -> Option<search::GridStamp> {
+        self.grid_stamp
+    }
+    fn advance_grid_stamp(&mut self) {
+        self.grid_stamp = self.grid_stamp.and_then(search::GridStamp::next);
+    }
     pub fn frame(&self) -> Frame {
-        frame(&self.term, self.display, self.display_revision)
+        frame(
+            &self.term,
+            self.display,
+            self.display_revision,
+            self.grid_stamp,
+        )
     }
 }
 
@@ -252,6 +300,7 @@ fn frame(
     terminal: &Term<TerminalEvents>,
     display: display::DisplayConfig,
     display_revision: u64,
+    grid_stamp: Option<search::GridStamp>,
 ) -> Frame {
     let grid = terminal.grid();
     let cursor = terminal.renderable_content().cursor;
@@ -345,6 +394,7 @@ fn frame(
         rows,
         display,
         display_revision,
+        grid_stamp,
         copy_rows,
         alternate_screen: terminal.mode().contains(TermMode::ALT_SCREEN),
         cursor_shape: cursor.shape,
@@ -426,6 +476,7 @@ mod tests {
         assert_eq!(t.set_visual(0, next), Some(1));
         let after = t.frame();
         assert_eq!(after.display_revision, 1);
+        assert_eq!(after.grid_stamp(), before.grid_stamp());
         assert_eq!(after.grid_dimensions(), before.grid_dimensions());
         assert_eq!(after.cursor_cell, before.cursor_cell);
         assert_eq!(t.history_text().unwrap(), history);
@@ -495,16 +546,46 @@ mod tests {
         let baseline = terminal.frame();
         terminal.feed(b"\x1b[?2026h\rnew");
         assert!(terminal.synchronizing());
-        assert_eq!(terminal.frame(), baseline);
+        let mut buffered = terminal.frame();
+        assert_ne!(buffered.grid_stamp(), baseline.grid_stamp());
+        buffered.grid_stamp = baseline.grid_stamp;
+        assert_eq!(buffered, baseline);
         terminal.finish_expired_sync(Instant::now() + std::time::Duration::from_secs(1));
         assert!(!terminal.synchronizing());
         assert_eq!(terminal.frame().rows[0][0].text.trim_end(), "new");
     }
 
     #[test]
+    fn stamp_tracks_actual_sync_expiry_and_only_changed_resize() {
+        use std::time::Duration;
+        let size = Viewport::new(20, 4);
+        let mut terminal = Terminal::new(size);
+        let initial = terminal.grid_stamp().unwrap();
+        terminal.feed(b"");
+        terminal.resize(size);
+        terminal.finish_expired_sync(Instant::now());
+        assert_eq!(terminal.grid_stamp(), Some(initial));
+        terminal.feed(b"\x1b[?2026hhello");
+        let buffered = terminal.grid_stamp().unwrap();
+        assert_eq!(buffered.revision(), initial.revision() + 1);
+        terminal.finish_expired_sync(Instant::now() + Duration::from_secs(1));
+        let flushed = terminal.grid_stamp().unwrap();
+        assert_eq!(flushed.revision(), buffered.revision() + 1);
+        terminal.resize(Viewport::new(21, 4));
+        assert_eq!(
+            terminal.grid_stamp().unwrap().revision(),
+            flushed.revision() + 1
+        );
+    }
+
+    #[test]
     fn fragmented_utf8_and_escape_sequences_match_whole_stream() {
         let bytes = FIXTURE.as_bytes();
-        assert_eq!(replay(bytes.chunks(1)), replay([bytes]));
+        let mut fragmented = replay(bytes.chunks(1));
+        let whole = replay([bytes]);
+        assert_ne!(fragmented.grid_stamp(), whole.grid_stamp());
+        fragmented.grid_stamp = whole.grid_stamp;
+        assert_eq!(fragmented, whole);
     }
 
     #[test]

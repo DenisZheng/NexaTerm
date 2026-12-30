@@ -5,7 +5,7 @@ use crate::{
     Connection, Input, PasteError, RemoteDirectories, Status,
     proxy::ProxyEndpoint,
     telnet_protocol::{BackspaceMode, EnterMode, Parser, encode_user_input, escape_terminal_reply},
-    transport::HistoryReply,
+    terminal_local::Request as LocalTerminalRequest,
 };
 use std::{
     io,
@@ -115,7 +115,7 @@ impl Reviewed {
 }
 struct Worker {
     input: mpsc::Receiver<Input>,
-    history: mpsc::Receiver<HistoryReply>,
+    history: mpsc::Receiver<LocalTerminalRequest>,
     sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: watch::Sender<Status>,
@@ -288,7 +288,7 @@ impl Worker {
             Read(io::Result<usize>),
             Input(Option<Input>),
             Resize(Result<(), watch::error::RecvError>),
-            History(Option<HistoryReply>),
+            History(Option<LocalTerminalRequest>),
             Tick,
         }
         let mut buffer = [0u8; 8192];
@@ -373,9 +373,9 @@ impl Worker {
                     }
                     dirty = true;
                 }
-                Event::History(Some(reply)) => {
-                    if !reply.is_closed() {
-                        let _ = reply.send(terminal.history_text());
+                Event::History(Some(request)) => {
+                    if request.apply(terminal, &self.sizes, &self.frames, false) {
+                        dirty = false;
                     }
                 }
                 Event::Tick => {
@@ -491,7 +491,12 @@ mod tests {
             let mut negotiated = [0u8; 6];
             peer.read_exact(&mut negotiated).await.unwrap();
             assert_eq!(negotiated, [255, 253, 1, 255, 254, 39]);
-            peer.write_all(b"READY\r\n\x1b[H\x1b[6n").await.unwrap();
+            // Search scans recent rows first with a wall-clock budget. Keep the
+            // fixture match in the newest rows; the preceding large NAWS
+            // negotiation is still exercised without relying on scan speed.
+            peer.write_all(b"\x1b[149;1HREADY\r\n\x1b[H\x1b[6n")
+                .await
+                .unwrap();
             let mut reply = [0u8; 6];
             peer.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"\x1b[1;1R");
@@ -502,6 +507,46 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(history.as_str().contains("READY"));
+            let stamp = c.frames.borrow().as_ref().unwrap().grid_stamp().unwrap();
+            let mut search = c
+                .request_search(
+                    1,
+                    stamp,
+                    terminal_runtime::search::SearchQuery::new("READY", true).unwrap(),
+                )
+                .unwrap();
+            let plan = timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(result) = search.poll() {
+                        break result.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                plan.count(),
+                1,
+                "search completeness: {:?}",
+                plan.completeness()
+            );
+            let mut navigation = c.request_search_navigation(1, plan, 0).unwrap();
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(result) = navigation.poll() {
+                        break result.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                timeout(Duration::from_millis(60), peer.read(&mut one))
+                    .await
+                    .is_err()
+            );
             c.input(Input::Bytes(vec![b'x', b'\r', b'\n', 0x7f, 255]))
                 .unwrap();
             let mut key = [0u8; 6];
@@ -590,6 +635,133 @@ mod tests {
         })
         .await
         .expect("bounded cancellation fixture");
+    }
+
+    #[tokio::test]
+    async fn telnet_loopback_log_decoded_receive_only_and_eof_receipt() {
+        use crate::{
+            PaneSession, PaneStatus,
+            session_log::{DEFAULT_LOG_BYTES, PreparedDestination, State},
+        };
+        timeout(Duration::from_secs(12), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut pane =
+                PaneSession::new_parked_telnet(config(listener.local_addr().unwrap().port()));
+            assert!(pane.bind_output_log_pane(1013));
+            let size = Viewport::new(80, 24);
+            assert!(pane.admit_telnet(
+                pane.generation(),
+                pane.pending_telnet_review().unwrap(),
+                Some(size),
+                true
+            ));
+            let (mut peer, _) = listener.accept().await.unwrap();
+            async fn wait_pane(
+                p: &mut PaneSession,
+                size: Viewport,
+                check: impl Fn(&PaneSession) -> bool,
+            ) {
+                timeout(Duration::from_secs(4), async {
+                    while !check(p) {
+                        p.poll(Some(size));
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("bounded Telnet log fixture");
+            }
+            fn has(p: &PaneSession, marker: &str) -> bool {
+                p.frame().rows.iter().any(|r| {
+                    r.iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .contains(marker)
+                })
+            }
+            wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+            peer.write_all(b"BEFORE_TELNET\r\n").await.unwrap();
+            wait_pane(&mut pane, size, |p| has(p, "BEFORE_TELNET")).await;
+            let tmp = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            let root = tmp.path().canonicalize().unwrap();
+            #[cfg(not(unix))]
+            let root = tmp.path().to_path_buf();
+            let owner = pane.output_log_owner().unwrap();
+            let first = root.join("telnet-first.log");
+            let review = PreparedDestination::prepare(first.clone())
+                .unwrap()
+                .review(owner, true, DEFAULT_LOG_BYTES)
+                .unwrap();
+            let ticket = pane.start_output_log(review).unwrap();
+            wait_pane(&mut pane, size, |p| {
+                p.output_log_status()
+                    .is_some_and(|s| s.state == State::Recording)
+            })
+            .await;
+            assert!(pane.input(Input::Bytes(b"OUTBOUND_TELNET".to_vec())));
+            let mut user = [0u8; 15];
+            peer.read_exact(&mut user).await.unwrap();
+            assert_eq!(&user, b"OUTBOUND_TELNET");
+            // The explicit plaintext Telnet fixture negotiates options and
+            // subnegotiation; none of that protocol syntax is terminal data.
+            for byte in [
+                255, 251, 1, 255, 251, 39, 255, 250, 39, b'N', b'O', b'T', 255, 240,
+            ] {
+                peer.write_all(&[byte]).await.unwrap();
+            }
+            let mut negotiation = [0u8; 6];
+            peer.read_exact(&mut negotiation).await.unwrap();
+            assert_eq!(negotiation, [255, 253, 1, 255, 254, 39]);
+            let during = b"DURING_TELNET\r\n\x1b[H\x1b[6n";
+            peer.write_all(during).await.unwrap();
+            let mut response = [0u8; 6];
+            peer.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"\x1b[1;1R");
+            wait_pane(&mut pane, size, |p| has(p, "DURING_TELNET")).await;
+            pane.stop_output_log(ticket).unwrap();
+            wait_pane(&mut pane, size, |p| {
+                p.output_log_status().is_some_and(|s| !s.state.active())
+            })
+            .await;
+            let status = pane.output_log_status().unwrap();
+            assert_eq!(
+                (status.ticket, status.state, status.bytes_written),
+                (ticket, State::Stopped, during.len() as u64)
+            );
+            peer.write_all(b"\x1b[10;1HAFTER_TELNET").await.unwrap();
+            wait_pane(&mut pane, size, |p| has(p, "AFTER_TELNET")).await;
+            assert_eq!(std::fs::read(&first).unwrap(), during);
+            pane.clear_output_log(ticket).unwrap();
+            let second = root.join("telnet-eof.log");
+            let review = PreparedDestination::prepare(second.clone())
+                .unwrap()
+                .review(owner, true, DEFAULT_LOG_BYTES)
+                .unwrap();
+            let ticket = pane.start_output_log(review).unwrap();
+            wait_pane(&mut pane, size, |p| {
+                p.output_log_status()
+                    .is_some_and(|s| s.state == State::Recording)
+            })
+            .await;
+            let closing = b"\x1b[12;1HCLOSE_TELNET";
+            peer.write_all(closing).await.unwrap();
+            wait_pane(&mut pane, size, |p| has(p, "CLOSE_TELNET")).await;
+            peer.shutdown().await.unwrap();
+            wait_pane(&mut pane, size, |p| {
+                p.status() == &PaneStatus::Closed(None)
+                    && p.output_log_status().is_some_and(|s| !s.state.active())
+            })
+            .await;
+            let status = pane.output_log_status().unwrap();
+            assert_eq!(
+                (status.ticket, status.state, status.bytes_written),
+                (ticket, State::Stopped, closing.len() as u64)
+            );
+            assert_eq!(std::fs::read(second).unwrap(), closing);
+            pane.clear_output_log(ticket).unwrap();
+        })
+        .await
+        .expect("bounded Telnet output log fixture");
     }
 
     #[tokio::test]

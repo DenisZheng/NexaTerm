@@ -536,15 +536,13 @@ async fn open_terminal(
     Ok((channel, terminal, x11))
 }
 
-pub(super) type HistoryReply = oneshot::Sender<Option<terminal_runtime::HistoryText>>;
-
 pub(super) struct Inputs {
     pub keys: mpsc::Receiver<Input>,
     pub requests: crate::sftp::Worker,
     pub exec: crate::remote_exec::Worker,
     pub reviewed_input: Option<crate::reviewed_input::Worker>,
     pub display_requests: Option<mpsc::Receiver<crate::live_display::Request>>,
-    pub history: mpsc::Receiver<HistoryReply>,
+    pub history: mpsc::Receiver<crate::terminal_local::Request>,
     pub cwd: watch::Sender<RemoteDirectories>,
     pub shell_ready: Arc<OnceLock<Instant>>,
     pub output_log: crate::session_log::router::Router,
@@ -677,7 +675,7 @@ struct Interactive {
     keys: mpsc::Receiver<Input>,
     reviewed_input: Option<crate::reviewed_input::Worker>,
     display_requests: Option<mpsc::Receiver<crate::live_display::Request>>,
-    history: mpsc::Receiver<HistoryReply>,
+    history: mpsc::Receiver<crate::terminal_local::Request>,
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
     shell_ready: Arc<OnceLock<Instant>>,
@@ -754,10 +752,8 @@ async fn pump(
                 None | Some(ChannelMsg::Close) => return Ok(code),
                 _ => {}
             },
-            Some(reply) = interactive.history.recv(), if ready && !terminal.synchronizing() => {
-                if !reply.is_closed() {
-                    let _ = reply.send(terminal.history_text());
-                }
+            Some(request) = interactive.history.recv(), if ready && !terminal.synchronizing() => {
+                if request.apply(terminal,sizes,frames,false){dirty=false;}
             }
             job = async {interactive.reviewed_input.as_mut().expect("enabled reviewed lane").recv().await}, if ready && interactive.reviewed_input.is_some() => match job {
                 Some(mut job) => {

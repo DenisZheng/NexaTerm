@@ -10,7 +10,10 @@ pub use serialport::{DataBits, FlowControl, Parity, StopBits};
 use terminal_runtime::{Frame, Terminal, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Connection, Input, PasteError, RemoteDirectories, Status, transport::HistoryReply};
+use crate::{
+    Connection, Input, PasteError, RemoteDirectories, Status,
+    terminal_local::Request as LocalTerminalRequest,
+};
 
 const IO_TIMEOUT: Duration = Duration::from_millis(25);
 const WRITE_CHUNK: usize = 1024;
@@ -114,7 +117,7 @@ pub fn list_ports() -> Result<Vec<String>, String> {
 
 struct Worker {
     input: mpsc::Receiver<Input>,
-    history: mpsc::Receiver<HistoryReply>,
+    history: mpsc::Receiver<LocalTerminalRequest>,
     sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: watch::Sender<Status>,
@@ -322,9 +325,10 @@ impl Worker {
                 dirty = false;
             }
             if !terminal.synchronizing()
-                && let Ok(reply) = self.history.try_recv()
+                && let Ok(request) = self.history.try_recv()
+                && request.apply(terminal, &self.sizes, &self.frames, true)
             {
-                let _ = reply.send(terminal.history_text());
+                dirty = false;
             }
         }
     }
@@ -422,6 +426,156 @@ mod tests {
     }
 
     #[test]
+    fn serial_fake_port_receive_only_output_log_and_worker_close_receipt() {
+        use crate::session_log::{
+            CaptureSlot, DEFAULT_LOG_BYTES, Owner, PreparedDestination, State,
+            router::{ReceiveScope, Router},
+        };
+        use std::sync::mpsc as std_mpsc;
+        // Actual serial pump reads this controlled fake port; no physical device.
+        struct LogPort {
+            receive: std_mpsc::Receiver<Vec<u8>>,
+            written: std_mpsc::Sender<Vec<u8>>,
+        }
+        impl Read for LogPort {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.receive.recv_timeout(Duration::from_millis(5)) {
+                    Ok(bytes) => {
+                        assert!(bytes.len() <= buf.len());
+                        buf[..bytes.len()].copy_from_slice(&bytes);
+                        Ok(bytes.len())
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => Err(io::ErrorKind::TimedOut.into()),
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(io::ErrorKind::BrokenPipe.into())
+                    }
+                }
+            }
+        }
+        impl Write for LogPort {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.written
+                    .send(buf.to_vec())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("serial pump must not flush")
+            }
+        }
+        let size = Viewport::new(80, 24);
+        let (input_tx, input) = mpsc::channel(64);
+        let (_hist_tx, history) = mpsc::channel(1);
+        let (_size_tx, sizes) = watch::channel(size);
+        let (frames, shown) = watch::channel(None);
+        let (status, _) = watch::channel(Status::Connecting);
+        let (notices, _) = watch::channel(None);
+        let (cancel_tx, cancel) = oneshot::channel();
+        let (incoming, receive) = std_mpsc::channel();
+        let (written, wire) = std_mpsc::channel();
+        let router = Router::default();
+        let worker_router = router.clone();
+        let thread = std::thread::spawn(move || {
+            let _capture = ReceiveScope(worker_router.clone());
+            let mut worker = Worker {
+                input,
+                history,
+                sizes,
+                frames,
+                status,
+                notices,
+                cancel,
+                output_log: worker_router,
+            };
+            let mut port = LogPort { receive, written };
+            let mut terminal = Terminal::new(size);
+            worker.pump(&mut port, &mut terminal, SerialBackspace::Backspace)
+        });
+        let wait = |check: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !check() {
+                assert!(Instant::now() < deadline, "serial log fixture timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let has = |marker: &str| {
+            shown.borrow().as_ref().is_some_and(|frame| {
+                frame.rows.iter().any(|r| {
+                    r.iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .contains(marker)
+                })
+            })
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = tmp.path().canonicalize().unwrap();
+        #[cfg(not(unix))]
+        let root = tmp.path().to_path_buf();
+        let owner = Owner {
+            pane: 1012,
+            generation: 1,
+        };
+        let mut slot = CaptureSlot::new(owner);
+        incoming.send(b"BEFORE_SERIAL\r\n".to_vec()).unwrap();
+        wait(&|| has("BEFORE_SERIAL"));
+        let first = root.join("serial-first.log");
+        let review = PreparedDestination::prepare(first.clone())
+            .unwrap()
+            .review(owner, true, DEFAULT_LOG_BYTES)
+            .unwrap();
+        let ticket = router.start(&mut slot, owner, review).unwrap();
+        wait(&|| {
+            slot.status(ticket)
+                .is_some_and(|s| s.state == State::Recording)
+        });
+        input_tx
+            .try_send(Input::Bytes(b"OUTBOUND_SERIAL".to_vec()))
+            .unwrap();
+        assert_eq!(
+            wire.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"OUTBOUND_SERIAL"
+        );
+        let during = b"DURING_SERIAL\r\n\x1b[6n";
+        incoming.send(during.to_vec()).unwrap();
+        wait(&|| has("DURING_SERIAL"));
+        assert!(matches!(
+            wire.recv_timeout(Duration::from_millis(100)),
+            Err(std_mpsc::RecvTimeoutError::Timeout)
+        ));
+        router.retire(ticket);
+        wait(&|| slot.status(ticket).is_some_and(|s| !s.state.active()));
+        let stopped = slot.status(ticket).unwrap();
+        assert_eq!(
+            (stopped.state, stopped.bytes_written),
+            (State::Stopped, during.len() as u64)
+        );
+        incoming.send(b"AFTER_SERIAL\r\n".to_vec()).unwrap();
+        wait(&|| has("AFTER_SERIAL"));
+        assert_eq!(std::fs::read(&first).unwrap(), during);
+        slot.clear(ticket).unwrap();
+        let second = root.join("serial-close.log");
+        let review = PreparedDestination::prepare(second.clone())
+            .unwrap()
+            .review(owner, true, DEFAULT_LOG_BYTES)
+            .unwrap();
+        let ticket = router.start(&mut slot, owner, review).unwrap();
+        wait(&|| {
+            slot.status(ticket)
+                .is_some_and(|s| s.state == State::Recording)
+        });
+        incoming.send(b"CLOSE_SERIAL\r\n".to_vec()).unwrap();
+        wait(&|| has("CLOSE_SERIAL"));
+        cancel_tx.send(()).unwrap();
+        thread.join().unwrap().unwrap();
+        wait(&|| slot.status(ticket).is_some_and(|s| !s.state.active()));
+        assert_eq!(slot.status(ticket).unwrap().state, State::Stopped);
+        assert_eq!(std::fs::read(second).unwrap(), b"CLOSE_SERIAL\r\n");
+        slot.clear(ticket).unwrap();
+    }
+
+    #[test]
     fn default_configuration_never_selects_a_device() {
         assert!(SerialConfig::default().validate().is_err());
     }
@@ -477,7 +631,7 @@ mod tests {
         wait(|| *connection.status.borrow() == Status::Connected);
         assert!(connection.files.is_none());
         // DSR is received and displayed/parsed without generating a serial write.
-        peer.write_all(b"serial-fixture\x1b[6n").unwrap();
+        peer.write_all(b"serial-fixture\x1b[6n\x1b[?1000h").unwrap();
         wait(|| {
             connection.frames.borrow().as_ref().is_some_and(|frame| {
                 frame.rows.iter().any(|row| {
@@ -488,6 +642,39 @@ mod tests {
                 })
             })
         });
+        let stamp = connection
+            .frames
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .grid_stamp()
+            .unwrap();
+        let mut search = connection
+            .request_search(
+                1,
+                stamp,
+                terminal_runtime::search::SearchQuery::new("serial-fixture", true).unwrap(),
+            )
+            .unwrap();
+        let mut plan = None;
+        wait(|| {
+            if let Some(result) = search.poll() {
+                plan = Some(result.unwrap());
+            }
+            plan.is_some()
+        });
+        let plan = plan.unwrap();
+        assert_eq!(plan.count(), 1);
+        let mut navigation = connection.request_search_navigation(1, plan, 0).unwrap();
+        let mut navigated = false;
+        wait(|| {
+            if let Some(result) = navigation.poll() {
+                result.unwrap();
+                navigated = true;
+            }
+            navigated
+        });
+        assert!(!connection.frames.borrow().as_ref().unwrap().remote_mouse);
         let mut byte = [0; 1];
         assert_eq!(
             peer.read(&mut byte).unwrap_err().kind(),

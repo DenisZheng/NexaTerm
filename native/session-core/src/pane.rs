@@ -929,6 +929,40 @@ impl PaneSession {
         }
     }
 
+    /// Bound to the exact observed pane generation and terminal frame.
+    pub fn request_search(
+        &self,
+        generation: u64,
+        expected: terminal_runtime::search::GridStamp,
+        query: terminal_runtime::search::SearchQuery,
+    ) -> Result<crate::terminal_local::SearchTask, SendError> {
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection))
+                if self.generation == generation && self.frame().grid_stamp() == Some(expected) =>
+            {
+                connection.request_search(generation, expected, query)
+            }
+            _ => Err(SendError::Closed),
+        }
+    }
+
+    pub fn request_search_navigation(
+        &self,
+        generation: u64,
+        plan: Arc<terminal_runtime::search::SearchPlan>,
+        index: usize,
+    ) -> Result<crate::terminal_local::NavigationTask, SendError> {
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection))
+                if self.generation == generation
+                    && self.frame().grid_stamp() == Some(plan.stamp()) =>
+            {
+                connection.request_search_navigation(generation, plan, index)
+            }
+            _ => Err(SendError::Closed),
+        }
+    }
+
     pub fn take_notice(&mut self) -> Option<PasteError> {
         self.notice.take()
     }
@@ -1843,6 +1877,97 @@ mod tests {
         assert!(pane.poll(None));
         assert_eq!(pane.status(), &PaneStatus::PasswordRejected);
         assert!(pane.secret.is_none() && pane.connection.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "explicit native Unix PTY fixture; run on PTY-capable host, never uses user shell or startup files"]
+    fn local_pty_receive_only_output_log_explicit_no_echo() {
+        use crate::session_log::{DEFAULT_LOG_BYTES, PreparedDestination, State};
+        use portable_pty::CommandBuilder;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "/bin/stty -echo -echonl opost onlcr || exit 90; printf 'BEFORE_LOCAL\\n'; IFS= read -r ignored || exit 91; printf 'DURING_LOCAL\\n'; IFS= read -r ignored || exit 92; printf 'AFTER_LOCAL\\n'; IFS= read -r ignored || exit 93; printf 'CLOSE_LOCAL\\n'"]);
+        command.env_clear();
+        command.env("PATH", "/usr/bin:/bin");
+        command.env("HOME", &root);
+        command.env("TERM", "xterm-256color");
+        command.cwd(&root);
+        let mut pane = PaneSession::new_local();
+        pane.local_program = crate::local::LocalProgram::Fixture(command);
+        assert!(pane.bind_output_log_pane(1011));
+        let size = Viewport::new(80, 24);
+        let wait = |pane: &mut PaneSession, condition: &dyn Fn(&PaneSession) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                pane.poll(Some(size));
+                if condition(pane) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "PTY fixture timed out: {:?}",
+                    pane.status()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let has = |pane: &PaneSession, marker: &str| {
+            pane.frame().rows.iter().any(|r| {
+                r.iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>()
+                    .contains(marker)
+            })
+        };
+        wait(&mut pane, &|p| {
+            p.status() == &PaneStatus::Connected && has(p, "BEFORE_LOCAL")
+        });
+        let owner = pane.output_log_owner().unwrap();
+        let first = root.join("local-first.log");
+        let review = PreparedDestination::prepare(first.clone())
+            .unwrap()
+            .review(owner, true, DEFAULT_LOG_BYTES)
+            .unwrap();
+        let ticket = pane.start_output_log(review).unwrap();
+        wait(&mut pane, &|p| {
+            p.output_log_status()
+                .is_some_and(|s| s.state == State::Recording)
+        });
+        assert!(pane.input(Input::Bytes(b"NO_ECHO_LOCAL_INPUT_1\r".to_vec())));
+        wait(&mut pane, &|p| has(p, "DURING_LOCAL"));
+        pane.stop_output_log(ticket).unwrap();
+        wait(&mut pane, &|p| {
+            p.output_log_status().is_some_and(|s| !s.state.active())
+        });
+        let stopped = pane.output_log_status().unwrap();
+        assert_eq!(stopped.ticket, ticket);
+        assert_eq!(stopped.state, State::Stopped);
+        assert_eq!(stopped.bytes_written, b"DURING_LOCAL\r\n".len() as u64);
+        assert!(pane.input(Input::Bytes(b"NO_ECHO_LOCAL_INPUT_2\r".to_vec())));
+        wait(&mut pane, &|p| has(p, "AFTER_LOCAL"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"DURING_LOCAL\r\n");
+        pane.clear_output_log(ticket).unwrap();
+        let second = root.join("local-close.log");
+        let review = PreparedDestination::prepare(second.clone())
+            .unwrap()
+            .review(owner, true, DEFAULT_LOG_BYTES)
+            .unwrap();
+        let ticket = pane.start_output_log(review).unwrap();
+        wait(&mut pane, &|p| {
+            p.output_log_status()
+                .is_some_and(|s| s.state == State::Recording)
+        });
+        assert!(pane.input(Input::Bytes(b"NO_ECHO_LOCAL_INPUT_3\r".to_vec())));
+        wait(&mut pane, &|p| {
+            p.status() == &PaneStatus::Closed(Some(0))
+                && p.output_log_status().is_some_and(|s| !s.state.active())
+        });
+        let stopped = pane.output_log_status().unwrap();
+        assert_eq!((stopped.ticket, stopped.state), (ticket, State::Stopped));
+        assert_eq!(std::fs::read(second).unwrap(), b"CLOSE_LOCAL\r\n");
+        pane.clear_output_log(ticket).unwrap();
     }
 
     // Add to pane.rs's existing #[cfg(test)] module.

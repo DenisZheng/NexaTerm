@@ -8,6 +8,7 @@ pub mod editor_format;
 pub mod external_desktop;
 pub mod live_display;
 mod local;
+pub mod local_profiles;
 pub mod macro_protocol;
 pub mod mcp_managed;
 pub mod mcp_protocol;
@@ -31,6 +32,7 @@ pub mod session_log;
 pub mod sftp;
 pub mod telnet;
 pub mod telnet_protocol;
+pub mod terminal_local;
 #[cfg(test)]
 mod tls_fixture;
 mod transport;
@@ -223,7 +225,7 @@ impl RemoteDirectories {
 }
 
 pub struct Connection {
-    history: mpsc::Sender<transport::HistoryReply>,
+    history: mpsc::Sender<terminal_local::Request>,
     input: mpsc::Sender<Input>,
     files: Option<sftp::Client>,
     exec: Option<remote_exec::Client>,
@@ -534,11 +536,31 @@ impl Connection {
     /// 只取本连接保留的历史；队列繁忙不会撤销 SSH。
     pub fn request_history(&self) -> Result<HistoryRequest, SendError> {
         let (reply, request) = oneshot::channel();
-        self.history.try_send(reply).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => SendError::Full,
-            mpsc::error::TrySendError::Closed(_) => SendError::Closed,
-        })?;
+        self.history
+            .try_send(terminal_local::Request::History(reply))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => SendError::Full,
+                mpsc::error::TrySendError::Closed(_) => SendError::Closed,
+            })?;
         Ok(request)
+    }
+
+    pub(crate) fn request_search(
+        &self,
+        generation: u64,
+        expected: terminal_runtime::search::GridStamp,
+        query: terminal_runtime::search::SearchQuery,
+    ) -> Result<terminal_local::SearchTask, SendError> {
+        terminal_local::search(&self.history, generation, expected, query)
+    }
+
+    pub(crate) fn request_search_navigation(
+        &self,
+        generation: u64,
+        plan: Arc<terminal_runtime::search::SearchPlan>,
+        index: usize,
+    ) -> Result<terminal_local::NavigationTask, SendError> {
+        terminal_local::navigate(&self.history, generation, plan, index)
     }
 
     // 只覆盖完整画面。已解析的 SSH 字节始终保留在终端模型中。

@@ -797,6 +797,61 @@ async fn pty_keys_query_resize_exit_and_final_output() {
 }
 
 #[tokio::test]
+async fn actual_live_search_navigation_is_local_and_exact_owner() {
+    use terminal_runtime::search::SearchQuery;
+    let mut fixture = Fixture::new(false).await;
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(80, 24);
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Connected && has_marker(p, "fixture $")
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    let generation = pane.generation();
+    let stamp = pane.frame().grid_stamp().unwrap();
+    let query = SearchQuery::new("fixture $", true).unwrap();
+    assert!(
+        pane.request_search(generation + 1, stamp, query.clone())
+            .is_err()
+    );
+    let mut search = pane.request_search(generation, stamp, query).unwrap();
+    let plan = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(result) = search.poll() {
+                break result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(plan.count(), 1);
+    let mut nav = pane.request_search_navigation(generation, plan, 0).unwrap();
+    let receipt = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(result) = nav.poll() {
+                break result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.stamp, stamp);
+    pane.poll(Some(size));
+    assert_eq!(pane.frame().grid_stamp(), Some(stamp));
+    assert!(
+        timeout(Duration::from_millis(80), fixture.events.recv())
+            .await
+            .is_err()
+    );
+    drop(pane);
+    fixture.done().await;
+}
+
+#[tokio::test]
 async fn wrong_fingerprint_rejected_before_auth_or_reading_identity() {
     let fixture = Fixture::new(false).await;
     let mut target = fixture.target.clone();

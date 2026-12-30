@@ -15,7 +15,9 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use terminal_runtime::{Frame, Terminal, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Connection, Input, PasteError, Status, transport::HistoryReply};
+use crate::{
+    Connection, Input, PasteError, Status, terminal_local::Request as LocalTerminalRequest,
+};
 
 const TICK: Duration = Duration::from_millis(10);
 const EXIT_DRAIN: Duration = Duration::from_millis(180);
@@ -30,6 +32,9 @@ type FrameSender = watch::Sender<Option<Arc<Frame>>>;
 pub(crate) enum LocalProgram {
     #[default]
     Default,
+    // Test-only explicit shell; never resolves the user's default shell or startup files.
+    #[cfg(all(test, unix))]
+    Fixture(CommandBuilder),
     #[cfg(windows)]
     Wsl(crate::wsl::WslLaunch),
 }
@@ -38,6 +43,8 @@ impl LocalProgram {
     fn command(&self) -> Result<CommandBuilder, String> {
         match self {
             Self::Default => default_command(),
+            #[cfg(all(test, unix))]
+            Self::Fixture(command) => Ok(command.clone()),
             #[cfg(windows)]
             Self::Wsl(launch) => {
                 let mut command = launch.command().map_err(|error| error.to_string())?;
@@ -52,7 +59,7 @@ impl LocalProgram {
 
 struct Worker {
     input: mpsc::Receiver<Input>,
-    history: mpsc::Receiver<HistoryReply>,
+    history: mpsc::Receiver<LocalTerminalRequest>,
     sizes: SizeReceiver,
     frames: FrameSender,
     status: watch::Sender<Status>,
@@ -436,9 +443,10 @@ impl Worker {
                 dirty = false;
             }
             if !terminal.synchronizing()
-                && let Ok(reply) = self.history.try_recv()
+                && let Ok(request) = self.history.try_recv()
+                && request.apply(terminal, &self.sizes, &self.frames, false)
             {
-                let _ = reply.send(terminal.history_text());
+                dirty = false;
             }
             if let Some((code, until)) = exited
                 && (output_closed || Instant::now() >= until)
