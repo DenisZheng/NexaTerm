@@ -1011,6 +1011,50 @@ impl PaneSession {
         }
     }
 
+    /// One move-only reviewed direct SSH channel input. Actual receipt comes
+    /// from the transport, not from this local admission. Caller additionally
+    /// owns exact visible pane/IME/command review and must not replay on error.
+    pub fn reviewed_ssh_input(
+        &self,
+        expected_generation: u64,
+        command: crate::multi_exec::CommandText,
+    ) -> Result<crate::reviewed_input::Task, crate::reviewed_input::Admission> {
+        use crate::reviewed_input::Admission;
+        if self.generation != expected_generation {
+            return Err(Admission::Stale);
+        }
+        if self.is_saved_jump()
+            || self.is_saved_vault()
+            || self.restore_controlled
+            || self.batch.is_some()
+            || self
+                .target
+                .as_ref()
+                .is_none_or(|target| target.proxy.is_some())
+            || !self.is_ssh()
+        {
+            return Err(Admission::Unsupported);
+        }
+        if self.state != PaneStatus::Connected {
+            return Err(Admission::NotConnected);
+        }
+        let connection = self.connection.as_ref().ok_or(Admission::NotConnected)?;
+        if *connection.status.borrow() != Status::Connected
+            || connection.shell_ready().is_none()
+            || connection
+                .cancel
+                .as_ref()
+                .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+        {
+            return Err(Admission::Closed);
+        }
+        connection
+            .reviewed_input
+            .as_ref()
+            .ok_or(Admission::Unsupported)?
+            .request(expected_generation, command)
+    }
+
     // 返回事件是否被当前连接消费。失败时撤销当前连接，不丢给另一格，也不重放。
     pub fn input(&mut self, input: Input) -> bool {
         if self.state != PaneStatus::Connected {
@@ -1246,6 +1290,96 @@ mod tests {
     use crate::Fingerprint;
 
     #[test]
+    fn reviewed_ssh_write_refuses_inert_local_proxy_and_restore_paths() {
+        use crate::multi_exec::CommandText;
+        use crate::reviewed_input::Admission;
+        let command = || CommandText::new("echo fixture", true).unwrap();
+        let target = Target {
+            address: "never-used.invalid:22".into(),
+            user: "fixture".into(),
+            auth: TargetAuth::Password,
+            host_key: Fingerprint::Sha256([0; 32]),
+            proxy: None,
+        };
+        let direct = PaneSession::new(target.clone());
+        assert!(matches!(
+            direct.reviewed_ssh_input(direct.generation(), command()),
+            Err(Admission::NotConnected)
+        ));
+        let restored = PaneSession::new_parked_ssh(target.clone());
+        assert!(matches!(
+            restored.reviewed_ssh_input(restored.generation(), command()),
+            Err(Admission::Unsupported)
+        ));
+        let mut proxy = target;
+        proxy.proxy = Some(crate::proxy::ProxyRoute {
+            kind: crate::proxy::ProxyKind::Socks5,
+            address: "127.0.0.1:1080".into(),
+            auth_mode: crate::proxy::ProxyAuthMode::NoAuth,
+        });
+        let routed = PaneSession::new(proxy);
+        assert!(matches!(
+            routed.reviewed_ssh_input(routed.generation(), command()),
+            Err(Admission::Unsupported)
+        ));
+        let local = PaneSession::new_local();
+        assert!(matches!(
+            local.reviewed_ssh_input(local.generation(), command()),
+            Err(Admission::Unsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reviewed_input_owner_drop_retires_pending_before_worker_claim() {
+        use crate::{macro_protocol::WriteOutcome, multi_exec::CommandText};
+        use tokio::sync::{mpsc, oneshot, watch};
+        let mut pane = PaneSession::new(Target {
+            address: "never-used.invalid:22".into(),
+            user: "fixture".into(),
+            auth: TargetAuth::Password,
+            host_key: Fingerprint::Sha256([0; 32]),
+            proxy: None,
+        });
+        let (input, _keys) = mpsc::channel(64);
+        let (history, _history_rx) = mpsc::channel(1);
+        let (files, _requests) = crate::sftp::pair();
+        let (sizes, _sizes_rx) = watch::channel(Viewport::new(40, 12));
+        let (_frame_tx, frames) = watch::channel(None);
+        let (_status_tx, status) = watch::channel(Status::Connected);
+        let (_notice_tx, notices) = watch::channel(None);
+        let (_cwd_tx, cwd) = watch::channel(crate::RemoteDirectories::default());
+        let (cancel, _cancelled) = oneshot::channel();
+        let (client, mut worker) = crate::reviewed_input::pair();
+        let ready = Arc::new(std::sync::OnceLock::new());
+        ready.set(Instant::now()).unwrap();
+        pane.state = PaneStatus::Connected;
+        pane.connection = Some(Connection {
+            history,
+            input,
+            files: Some(files),
+            exec: None,
+            reviewed_input: Some(client),
+            sizes,
+            frames,
+            status,
+            shell_ready: Some(ready),
+            notices,
+            cwd,
+            cancel: Some(cancel),
+            require_connected_input: false,
+        });
+        let mut task = pane
+            .reviewed_ssh_input(0, CommandText::new("echo fixture", true).unwrap())
+            .ok()
+            .unwrap();
+        drop(pane);
+        let mut job = worker.recv().await.unwrap();
+        assert!(job.claim().is_none());
+        drop(job);
+        assert_eq!(task.poll().unwrap().outcome, WriteOutcome::NotAdmitted);
+    }
+
+    #[test]
     fn explicit_command_actual_bounded_queue_reports_full_and_closed_without_stopping() {
         use crate::multi_exec::{CommandText, QueueReceipt};
         use tokio::sync::{mpsc, oneshot, watch};
@@ -1273,6 +1407,7 @@ mod tests {
             input,
             files: Some(files),
             exec: None,
+            reviewed_input: None,
             sizes,
             frames,
             status,

@@ -14,16 +14,18 @@ adapter, auto-sync, application launch, or key/credential migration.
    monotonic V6 revision must still match the originally reviewed view, including
    a re-read under the normal writer lock; edits and edit/revert (ABA) invalidate
    the review. An existing V5 store first requires a separate explicit upgrade.
-3. The confirmed read-only document may be passed to the future independent
-   authenticated-encryption layer. `encode_for_sealing` produces a move-only,
+3. The confirmed read-only document may be sealed using the independent
+   [authenticated-encryption envelope](NATIVE-PORTABLE-METADATA-ENCRYPTION.md).
+   The lower-level `encode_for_sealing` produces a move-only,
    zeroizing, bounded plaintext buffer. Host/user/label/pin/group/directory are
    private infrastructure metadata. Do **not** put this plaintext into
    `opaque-nonsecret` WebDAV objects, logs, plaintext backups, or telemetry.
-   No such adapter is provided here. Arbitrary text entered by users may itself
+   No remote/file adapter is provided here. Arbitrary text entered by users may itself
    be sensitive; the allowlist does not certify redaction.
 4. `parse_untrusted_metadata` validates schema/format/version/limits/canonical
    addresses and SHA256 pins/group topology. It proves neither origin nor trust.
-   A future sealed backup must verify authenticated encryption first.
+   The encrypted envelope verifies authenticated encryption first; its decoded
+   DTO still requires review.
 5. `review_portable_import` binds the document to the chosen target store and
    exact full catalog/revision. Each row displays name/target/pin conflicts,
    blocked route/credential modes and local key selection requirements.

@@ -93,6 +93,7 @@ impl Connection {
             input,
             files: None,
             exec: None,
+            reviewed_input: None,
             sizes,
             frames,
             status,

@@ -459,6 +459,7 @@ pub(super) struct Inputs {
     pub keys: mpsc::Receiver<Input>,
     pub requests: crate::sftp::Worker,
     pub exec: crate::remote_exec::Worker,
+    pub reviewed_input: Option<crate::reviewed_input::Worker>,
     pub history: mpsc::Receiver<HistoryReply>,
     pub cwd: watch::Sender<RemoteDirectories>,
     pub shell_ready: Arc<OnceLock<Instant>>,
@@ -514,6 +515,7 @@ pub(super) async fn run(
         keys,
         requests,
         exec,
+        reviewed_input,
         history,
         cwd,
         shell_ready,
@@ -521,6 +523,7 @@ pub(super) async fn run(
     } = inputs;
     let mut interactive = Interactive {
         keys,
+        reviewed_input,
         history,
         cwd,
         cwd_observer,
@@ -541,6 +544,9 @@ pub(super) async fn run(
         () = &mut files => (Ok(None), true),
         () = &mut exec => (Ok(None), false),
     };
+    // Pump has ended; immediately close reviewed admissions/resolve queued
+    // jobs before any bounded SFTP cleanup or disconnect handshake.
+    interactive.reviewed_input = None;
     exec_stop.cancel();
     frames.send_replace(Some(Arc::new(terminal.frame())));
     if !files_done {
@@ -572,6 +578,7 @@ async fn feed(channel: &SshChannel, terminal: &mut Terminal, data: &[u8]) -> Res
 
 struct Interactive {
     keys: mpsc::Receiver<Input>,
+    reviewed_input: Option<crate::reviewed_input::Worker>,
     history: mpsc::Receiver<HistoryReply>,
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
@@ -651,6 +658,19 @@ async fn pump(
                     let _ = reply.send(terminal.history_text());
                 }
             }
+            job = async {interactive.reviewed_input.as_mut().expect("enabled reviewed lane").recv().await}, if ready && interactive.reviewed_input.is_some() => match job {
+                Some(mut job) => {
+                    if let Some(bytes)=job.claim(){
+                        initial_cwd_deadline=None;
+                        dirty |= terminal.follow_output();
+                        // Job Drop covers timeout, channel error or cancellation
+                        // of this future after admission without a known result.
+                        write(channel,bytes).await?;
+                        job.channel_accepted();
+                    }
+                }
+                None => interactive.reviewed_input=None,
+            },
             input = interactive.keys.recv(), if ready => match input {
                 Some(input) => {
                     if matches!(&input, Input::Bytes(_) | Input::Cursor(_) | Input::Paste(_)) {

@@ -25,6 +25,9 @@ impl CommandText {
         Some(Self(bytes))
     }
 
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
     }

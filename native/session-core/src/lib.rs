@@ -4,6 +4,7 @@ pub mod ai_protocol;
 pub mod ai_worker;
 pub mod batch_launch;
 pub mod docker_inventory;
+pub mod external_desktop;
 mod local;
 pub mod macro_protocol;
 pub mod migration;
@@ -18,6 +19,7 @@ pub mod proxy;
 mod remote_cwd;
 pub mod remote_exec;
 pub mod remote_monitor;
+pub mod reviewed_input;
 pub mod scheduled_inventory;
 pub mod serial;
 pub mod session_log;
@@ -219,6 +221,7 @@ pub struct Connection {
     input: mpsc::Sender<Input>,
     files: Option<sftp::Client>,
     exec: Option<remote_exec::Client>,
+    reviewed_input: Option<reviewed_input::Client>,
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
@@ -229,6 +232,16 @@ pub struct Connection {
     cancel: Option<oneshot::Sender<()>>,
     // Reviewed plaintext sessions cannot buffer pre-connect input.
     require_connected_input: bool,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Revoke before automatic field destruction/oneshot cancellation,
+        // so queued reviewed jobs cannot win after local owner teardown.
+        if let Some(reviewed) = &self.reviewed_input {
+            reviewed.close();
+        }
+    }
 }
 
 impl Connection {
@@ -355,6 +368,15 @@ impl Connection {
             })?),
             None => None,
         };
+        // Only ordinary direct SSH transport owns the reviewed write lane.
+        let reviewed = batch.is_none()
+            && matches!(&route,transport::ConnectionRoute::Regular(attempt) if attempt.0.proxy.is_none() && attempt.2.is_none());
+        let (reviewed_input, reviewed_worker) = if reviewed {
+            let (client, worker) = reviewed_input::pair();
+            (Some(client), Some(worker))
+        } else {
+            (None, None)
+        };
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (files, requests) = sftp::pair();
@@ -379,6 +401,7 @@ impl Connection {
                         keys,
                         requests,
                         exec: exec_worker,
+                        reviewed_input: reviewed_worker,
                         history: history_requests,
                         cwd: cwd_tx,
                         shell_ready: worker_ready,
@@ -398,6 +421,7 @@ impl Connection {
             input,
             files: Some(files),
             exec: Some(exec),
+            reviewed_input,
             sizes,
             frames,
             status,
@@ -416,6 +440,9 @@ impl Connection {
 
     // 触发停止，但保留状态接收端以等待该连接的终态。
     pub(crate) fn cancel(&mut self) {
+        if let Some(reviewed) = &self.reviewed_input {
+            reviewed.close();
+        }
         if let Some(files) = &self.files {
             files.stop();
         }

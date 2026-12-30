@@ -16,7 +16,9 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+pub mod encrypted;
 
 const FORMAT: &str = "nexaterm-native-portable-metadata";
 const VERSION: u16 = 1;
@@ -116,6 +118,25 @@ struct Wire {
     groups: Vec<PortableGroup>,
     preferences: PortablePreferences,
 }
+// Metadata is not a credential value, but can disclose infrastructure. Best-effort wipe
+// the owned DTO strings as well as the bounded serializer/decrypt buffers.
+impl Drop for Wire {
+    fn drop(&mut self) {
+        self.format.zeroize();
+        self.capture.zeroize();
+        for row in &mut self.rows {
+            row.label.zeroize();
+            row.address.zeroize();
+            row.user.zeroize();
+            row.host_key.zeroize();
+            row.remote_initial_dir.zeroize();
+        }
+        for group in &mut self.groups {
+            group.name.zeroize();
+            group.color.zeroize();
+        }
+    }
+}
 /// 完整严格校验的可移植审阅对象；不是 Profile、可连接配置、权限或已认证文件。
 /// 公开只读视图，无 serde/Debug 直接整对象导出。
 pub struct PortableDocument(Wire);
@@ -145,12 +166,26 @@ impl PortableDocument {
     /// 当前只提供 in-memory 受限序列化。不得将这个含私密基础设施元数据的
     /// 明文用于 `opaque-nonsecret`、日志或实际远端发布；后续需独立认证加密封装。
     pub fn encode_for_sealing(self) -> Result<PlaintextForSealing, PortableError> {
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&self.0).map_err(|_| PortableError::InvalidDocument)?,
-        );
-        if bytes.len() > MAX_BYTES {
-            return Err(PortableError::Limit);
-        }
+        self.encode_bounded(MAX_BYTES)
+    }
+    // A fixed preallocated buffer avoids leaving serialized private metadata in old
+    // heap allocations if Vec grows. The cursor cannot extend the buffer.
+    fn encode_bounded(self, limit: usize) -> Result<PlaintextForSealing, PortableError> {
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(limit)
+            .map_err(|_| PortableError::Limit)?;
+        bytes.resize(limit, 0);
+        let mut writer = io::Cursor::new(bytes.as_mut_slice());
+        serde_json::to_writer(&mut writer, &self.0).map_err(|err| {
+            if err.is_io() {
+                PortableError::Limit
+            } else {
+                PortableError::InvalidDocument
+            }
+        })?;
+        let written = writer.position() as usize;
+        bytes.truncate(written);
         Ok(PlaintextForSealing(bytes))
     }
     /// 只验证格式，不证明来源可信。未来加密层应在认证解密后再调用；不写任何本地数据。
