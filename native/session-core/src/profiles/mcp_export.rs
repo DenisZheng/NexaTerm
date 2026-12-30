@@ -1,0 +1,266 @@
+//! Explicit read-only projection export from an exact persisted V5/V6 catalog.
+use super::portable::local_file::{BackupFileError, BackupFileReceipt, NewBackupDestination};
+use super::*;
+use crate::mcp_protocol::{
+    ConnectionProjection, MAX_ROWS, SnapshotReview,
+    offline_snapshot::{EXTENSION, MAX_DOCUMENT, OfflineError, OfflineSnapshotReview},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportError {
+    NeedSavedCatalog,
+    Stale,
+    InvalidSelection,
+    Declined,
+    Snapshot(OfflineError),
+    File(BackupFileError),
+}
+pub struct Destination(NewBackupDestination);
+impl Destination {
+    pub fn review(path: &Path) -> Result<Self, ExportError> {
+        NewBackupDestination::review_extension(path, &[EXTENSION])
+            .map(Self)
+            .map_err(ExportError::File)
+    }
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+pub struct ExportReview {
+    path: PathBuf,
+    catalog: Catalog,
+    disclosure: OfflineSnapshotReview,
+}
+pub struct ExportReceipt {
+    pub file: BackupFileReceipt,
+    pub expires_at: u64,
+}
+impl ProfileStore {
+    pub fn review_mcp_export(
+        &self,
+        selected: &[SavedProfile],
+        recipient: String,
+        seconds: u16,
+    ) -> Result<ExportReview, ExportError> {
+        if !self.persisted || !matches!(self.doc.version, ID_VERSION | VAULT_ID_VERSION) {
+            return Err(ExportError::NeedSavedCatalog);
+        }
+        if selected.is_empty() || selected.len() > MAX_ROWS {
+            return Err(ExportError::InvalidSelection);
+        }
+        let _guard = writer_lock(&self.path).map_err(|_| ExportError::Stale)?;
+        let DiskDocument::Current(catalog) =
+            read_profiles(&self.path).map_err(|_| ExportError::Stale)?
+        else {
+            return Err(ExportError::Stale);
+        };
+        if self.doc != catalog {
+            return Err(ExportError::Stale);
+        }
+        let rows = selected
+            .iter()
+            .map(|row| {
+                if !catalog.profiles.contains(row) {
+                    return Err(ExportError::Stale);
+                }
+                let (host, port) = row
+                    .profile
+                    .address
+                    .rsplit_once(':')
+                    .ok_or(ExportError::InvalidSelection)?;
+                ConnectionProjection::new(
+                    row.id.as_str().into(),
+                    row.profile.label.clone(),
+                    host.into(),
+                    port.parse().map_err(|_| ExportError::InvalidSelection)?,
+                    row.profile.user.clone(),
+                )
+                .map_err(|_| ExportError::InvalidSelection)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let snapshot = SnapshotReview::new(rows).map_err(|_| ExportError::InvalidSelection)?;
+        let disclosure = OfflineSnapshotReview::new(snapshot, recipient, seconds)
+            .map_err(ExportError::Snapshot)?;
+        Ok(ExportReview {
+            path: self.path.clone(),
+            catalog,
+            disclosure,
+        })
+    }
+}
+impl ExportReview {
+    pub fn preview(&self) -> &str {
+        self.disclosure.snapshot_preview()
+    }
+    pub fn recipient(&self) -> &str {
+        self.disclosure.recipient()
+    }
+    pub fn ttl_seconds(&self) -> u64 {
+        self.disclosure.ttl().as_secs()
+    }
+    pub fn revision(&self) -> Option<u64> {
+        self.catalog.catalog_revision
+    }
+    /// No write before explicit confirmation and exact re-read while holding the
+    /// cooperating catalog lock. This makes a historical disclosure, not a live grant.
+    pub fn write(
+        self,
+        destination: Destination,
+        confirmed: bool,
+    ) -> Result<ExportReceipt, ExportError> {
+        if !confirmed {
+            return Err(ExportError::Declined);
+        }
+        let _guard = writer_lock(&self.path).map_err(|_| ExportError::Stale)?;
+        let DiskDocument::Current(current) =
+            read_profiles(&self.path).map_err(|_| ExportError::Stale)?
+        else {
+            return Err(ExportError::Stale);
+        };
+        if current != self.catalog {
+            return Err(ExportError::Stale);
+        }
+        let approved = self
+            .disclosure
+            .approve(true)
+            .map_err(ExportError::Snapshot)?;
+        let expires_at = approved.expires_at();
+        let file = destination
+            .0
+            .write_bounded(approved.as_bytes(), MAX_DOCUMENT)
+            .map_err(ExportError::File)?;
+        Ok(ExportReceipt { file, expires_at })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_protocol::offline_snapshot::SelectedOfflineSnapshot;
+    fn profile(label: &str) -> Profile {
+        Profile {
+            label: label.into(),
+            address: "[::1]:2222".into(),
+            user: "fixture-user".into(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(std::env::temp_dir().join("UNEXPORTED_KEY_PATH")),
+            host_key: Fingerprint::Sha256([7; 32]).to_string(),
+            proxy: None,
+            jump_profile_id: None,
+            vault_password_ref: None,
+            initial_dir: Some("/UNEXPORTED_REMOTE_DIR".into()),
+        }
+    }
+    fn fixture() -> (tempfile::TempDir, PathBuf, ProfileStore, SavedProfile) {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = tmp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = tmp.path().to_path_buf();
+        let mut store = ProfileStore::at(root.join("profiles.json")).unwrap();
+        store.insert(profile("SELECTED")).unwrap();
+        store.insert(profile("UNSELECTED")).unwrap();
+        let row = store.get_record("SELECTED").unwrap().clone();
+        let draft = review(&store, &row);
+        assert_eq!(draft.revision(), None);
+        let v5_path = root.join("v5.nxpmcp");
+        let receipt = draft
+            .write(Destination::review(&v5_path).unwrap(), true)
+            .unwrap();
+        assert!(SelectedOfflineSnapshot::read(&v5_path, &receipt.file.sha256).is_ok());
+        assert_eq!(store.vault_catalog_revision(), None);
+        store.enable_vault_bindings().unwrap();
+        (tmp, root, store, row)
+    }
+    fn review(store: &ProfileStore, row: &SavedProfile) -> ExportReview {
+        store
+            .review_mcp_export(std::slice::from_ref(row), "fixture-client".into(), 300)
+            .unwrap()
+    }
+    #[test]
+    fn explicit_new_file_only_exact_projection_and_reader() {
+        let (_tmp, root, store, row) = fixture();
+        let path = root.join("selected.nxpmcp");
+        let before = std::fs::read(root.join("profiles.json")).unwrap();
+        let draft = review(&store, &row);
+        assert!(draft.preview().contains("SELECTED"));
+        assert!(!draft.preview().contains("UNEXPORTED"));
+        let dest = Destination::review(&path).unwrap();
+        assert!(!path.exists());
+        assert!(matches!(
+            draft.write(dest, false),
+            Err(ExportError::Declined)
+        ));
+        assert!(!path.exists());
+        let receipt = review(&store, &row)
+            .write(Destination::review(&path).unwrap(), true)
+            .unwrap();
+        assert_eq!(receipt.file.path, path);
+        let wire = std::fs::read_to_string(&path).unwrap();
+        assert!(wire.contains("fixture-client"));
+        assert!(
+            !wire.contains("UNSELECTED")
+                && !wire.contains("UNEXPORTED")
+                && !wire.contains("SHA256:")
+        );
+        assert!(SelectedOfflineSnapshot::read(&path, &receipt.file.sha256).is_ok());
+        assert!(matches!(
+            Destination::review(&path),
+            Err(ExportError::File(BackupFileError::Occupied))
+        ));
+        assert_eq!(before, std::fs::read(root.join("profiles.json")).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+    #[test]
+    fn external_catalog_aba_and_competing_creator_refused() {
+        let (_tmp, root, store, row) = fixture();
+        let path = root.join("selected.nxpmcp");
+        let draft = review(&store, &row);
+        let dest = Destination::review(&path).unwrap();
+        let mut other = ProfileStore::at(root.join("profiles.json")).unwrap();
+        let original = other.get_record("UNSELECTED").unwrap().clone();
+        let mut changed = original.profile.clone();
+        changed.label = "OTHER".into();
+        other.save(&original, changed).unwrap();
+        let changed = other.get_record("OTHER").unwrap().clone();
+        other.save(&changed, original.profile).unwrap();
+        assert!(matches!(draft.write(dest, true), Err(ExportError::Stale)));
+        assert!(!path.exists());
+        let draft = review(&other, &row);
+        let dest = Destination::review(&path).unwrap();
+        std::fs::write(&path, b"competitor").unwrap();
+        assert!(matches!(
+            draft.write(dest, true),
+            Err(ExportError::File(BackupFileError::Occupied))
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), b"competitor");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_destination_and_replaced_parent() {
+        let (_tmp, root, store, row) = fixture();
+        let parent = root.join("child");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("selected.nxpmcp");
+        let dest = Destination::review(&path).unwrap();
+        std::fs::rename(&parent, root.join("old")).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(matches!(
+            review(&store, &row).write(dest, true),
+            Err(ExportError::File(BackupFileError::Changed))
+        ));
+        assert!(!path.exists());
+        std::os::unix::fs::symlink(root.join("uncreated"), &path).unwrap();
+        assert!(matches!(
+            Destination::review(&path),
+            Err(ExportError::File(BackupFileError::Occupied))
+        ));
+    }
+}

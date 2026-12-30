@@ -13,6 +13,7 @@ use session_core::profiles::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod mcp_snapshot_ui;
 mod webdav_ui;
 const PAGE: usize = 20;
 #[derive(Clone)]
@@ -102,6 +103,7 @@ pub(super) enum BackupUi {
     Writing(Ticket),
     ApplyReady(Ticket, Box<ImportPlan>, usize, bool, String),
     Remote(Box<webdav_ui::RemoteUi>),
+    Mcp(Box<mcp_snapshot_ui::McpUi>),
 }
 impl BackupUi {
     pub(super) fn idle(&self) -> bool {
@@ -115,6 +117,7 @@ impl BackupUi {
             Self::ImportPassword(d) => Some(&d.ticket),
             Self::ImportReview(d) => Some(&d.ticket),
             Self::Remote(d) => Some(&d.ticket),
+            Self::Mcp(d) => Some(&d.ticket),
             Self::MetadataUpgrade(t, _)
             | Self::ChoosingImport(t)
             | Self::Working(t, _)
@@ -282,6 +285,10 @@ impl Workspace {
             self.poll_remote_backup(window, cx);
             return;
         }
+        if matches!(self.profiles.portable_backup, BackupUi::Mcp(_)) {
+            self.poll_mcp_snapshot(window, cx);
+            return;
+        }
         let ui = &self.profiles.portable_backup;
         if ui.idle() || matches!(ui, BackupUi::Writing(_)) {
             return;
@@ -303,6 +310,11 @@ impl Workspace {
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             return self.guard_remote_backup_close(window, cx);
         }
+        if matches!(&self.profiles.portable_backup, BackupUi::Mcp(d) if d.writing()) {
+            self.profiles.message = Some("MCP 明文文件正在写入，请等待收据。".into());
+            cx.notify();
+            return false;
+        }
         if matches!(self.profiles.portable_backup, BackupUi::Writing(_)) {
             self.profiles.message = Some("加密文件正在写入，请等待明确收据。".into());
             cx.notify();
@@ -315,6 +327,9 @@ impl Workspace {
     fn cancel_backup(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             self.cancel_remote_backup(ticket, window, cx);
+            return;
+        }
+        if matches!(&self.profiles.portable_backup, BackupUi::Mcp(d) if d.writing()) {
             return;
         }
         if self.profiles.portable_backup.owns(ticket)
@@ -1165,6 +1180,16 @@ impl Workspace {
                 )
             })
             .child(
+                Button::new("mcp-snapshot-export")
+                    .small()
+                    .ghost()
+                    .label("MCP 离线快照")
+                    .disabled(disabled)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.begin_mcp_snapshot(window, cx)),
+                    ),
+            )
+            .child(
                 Button::new("portable-backup-export")
                     .small()
                     .ghost()
@@ -1228,6 +1253,9 @@ impl Workspace {
     pub(super) fn render_portable_backup(&self, cx: &Context<Self>) -> Option<Div> {
         let ui = &self.profiles.portable_backup;
         let ticket = ui.ticket()?.clone();
+        if let BackupUi::Mcp(d) = ui {
+            return Some(self.render_mcp_snapshot(d, cx));
+        }
         let cancel = ticket.clone();
         let base=div().flex().flex_col().gap_2().p_1()
             .child(div().flex().items_center().gap_2().child(div().flex_1().text_sm().child("加密连接元数据备份"))
@@ -1235,7 +1263,7 @@ impl Workspace {
             .child(div().text_xs().child("仅便携连接元数据；不包含 SSH/API 密码、私钥文件/路径、Vault 引用或自动连接。原生加密格式不兼容旧版 Tauri。"))
             .children(self.profiles.message.iter().map(|m|div().text_xs().child(m.clone())));
         Some(match ui {
-            BackupUi::Idle => return None,
+            BackupUi::Idle | BackupUi::Mcp(_) => return None,
             BackupUi::Remote(d) => self.render_remote_backup(base, d, cx),
             BackupUi::MetadataUpgrade(t, review) => {
                 let t = t.clone();

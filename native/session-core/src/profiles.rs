@@ -266,9 +266,12 @@ mod batch_plan;
 pub mod command_history;
 pub mod command_library;
 pub mod forward_rules;
+pub mod mcp_export;
 pub mod portable;
 pub mod terminal_display;
 pub mod workspace_snapshot;
+#[cfg(target_os = "linux")]
+pub mod x11_review;
 pub use batch_plan::{GroupConnectPlan, MAX_BATCH_ACTIVE, MAX_BATCH_NEW};
 mod temporary;
 pub use temporary::TemporaryOrigin;

@@ -73,6 +73,12 @@ struct SavedVaultPane {
     attempt: Option<crate::vault_worker::ReviewedPasswordAttempt>,
 }
 
+#[cfg(target_os = "linux")]
+struct SavedX11Pane {
+    target: crate::profiles::SavedProfile,
+    attempt: Option<crate::profiles::x11_review::SavedX11Attempt>,
+}
+
 struct TelnetPane {
     config: crate::telnet::Config,
     review_id: u64,
@@ -83,6 +89,8 @@ pub struct PaneSession {
     target: Option<Target>,
     saved_jump: Option<Box<SavedJumpPane>>,
     saved_vault: Option<Box<SavedVaultPane>>,
+    #[cfg(target_os = "linux")]
+    saved_x11: Option<Box<SavedX11Pane>>,
     telnet: Option<TelnetPane>,
     local_program: crate::local::LocalProgram,
     serial: Option<crate::serial::SerialConfig>,
@@ -260,6 +268,94 @@ impl PaneSession {
             }
             Err(error) => {
                 self.state = PaneStatus::Failed(error.to_string());
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new_parked_saved_x11(attempt: crate::profiles::x11_review::SavedX11Attempt) -> Self {
+        let mut pane = Self::with_target(None);
+        pane.saved_x11 = Some(Box::new(SavedX11Pane {
+            target: attempt.profile().clone(),
+            attempt: Some(attempt),
+        }));
+        pane.state = PaneStatus::Closed(None);
+        pane
+    }
+
+    pub fn is_saved_x11(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.saved_x11.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    pub fn pending_saved_x11(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.saved_x11.as_ref().is_some_and(|x| x.attempt.is_some())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    pub fn cancel_pending_saved_x11(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let removed = self
+                .saved_x11
+                .as_mut()
+                .is_some_and(|x| x.attempt.take().is_some());
+            if removed {
+                self.state = PaneStatus::Closed(None);
+            }
+            removed
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn admit_saved_x11(
+        &mut self,
+        expected_generation: u64,
+        store: &crate::profiles::ProfileStore,
+        viewport: Option<Viewport>,
+    ) -> bool {
+        let Some(attempt) = self.saved_x11.as_mut().and_then(|x| x.attempt.take()) else {
+            return false;
+        };
+        let valid = self.generation == expected_generation
+            && self.state == PaneStatus::Closed(None)
+            && self.connection.is_none()
+            && self.batch.is_none()
+            && !self.restore_controlled;
+        let Some(size) = viewport.filter(|_| valid) else {
+            self.state = PaneStatus::Failed("X11 窗格或审核已变化，请重新选择。".into());
+            return false;
+        };
+        let Some(generation) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("窗格代次已耗尽。".into());
+            return false;
+        };
+        match store.start_saved_x11(attempt, size) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = generation;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(_) => {
+                self.state =
+                    PaneStatus::Failed("X11 审核或任务启动失败；不会自动重试或直连。".into());
                 false
             }
         }
@@ -458,13 +554,17 @@ impl PaneSession {
         !self.restore_controlled
             && !self.is_saved_jump()
             && !self.is_saved_vault()
+            && !self.is_saved_x11()
             && !self.is_serial()
             && !self.is_telnet()
             && self.state.can_reconnect()
     }
 
     pub fn is_ssh(&self) -> bool {
-        self.target.is_some() || self.is_saved_jump() || self.is_saved_vault()
+        self.target.is_some()
+            || self.is_saved_jump()
+            || self.is_saved_vault()
+            || self.is_saved_x11()
     }
 
     fn with_target(target: Option<Target>) -> Self {
@@ -472,6 +572,8 @@ impl PaneSession {
             target,
             saved_jump: None,
             saved_vault: None,
+            #[cfg(target_os = "linux")]
+            saved_x11: None,
             telnet: None,
             local_program: crate::local::LocalProgram::default(),
             serial: None,
@@ -495,6 +597,7 @@ impl PaneSession {
         if !self.is_ssh()
             || self.is_saved_jump()
             || self.is_saved_vault()
+            || self.is_saved_x11()
             || self.state != PaneStatus::WaitingForLayout
             || self.generation != 0
             || self.connection.is_some()
@@ -984,6 +1087,7 @@ impl PaneSession {
     pub fn disconnect(&mut self) -> bool {
         if self.cancel_pending_saved_jump()
             || self.cancel_pending_saved_vault()
+            || self.cancel_pending_saved_x11()
             || self.cancel_pending_telnet()
         {
             return true;
@@ -1023,6 +1127,7 @@ impl PaneSession {
         }
         if self.is_saved_jump()
             || self.is_saved_vault()
+            || self.is_saved_x11()
             || !self.is_ssh()
             || self.state != PaneStatus::Connected
         {
@@ -1042,6 +1147,24 @@ impl PaneSession {
     /// Only display the actual SSH endpoint; never expose the key path or
     /// any authentication secret to the command sender.
     pub fn ssh_endpoint(&self) -> Option<(&str, &str)> {
+        #[cfg(target_os = "linux")]
+        {
+            self.non_x11_ssh_endpoint().or_else(|| {
+                self.saved_x11.as_ref().map(|s| {
+                    (
+                        s.target.profile.user.as_str(),
+                        s.target.profile.address.as_str(),
+                    )
+                })
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.non_x11_ssh_endpoint()
+        }
+    }
+
+    fn non_x11_ssh_endpoint(&self) -> Option<(&str, &str)> {
         self.target
             .as_ref()
             .map(|target| (target.user.as_str(), target.address.as_str()))
@@ -1077,6 +1200,7 @@ impl PaneSession {
         }
         if self.is_saved_jump()
             || self.is_saved_vault()
+            || self.is_saved_x11()
             || !self.is_ssh()
             || self.state != PaneStatus::Connected
         {
@@ -1129,6 +1253,7 @@ impl PaneSession {
         }
         if self.is_saved_jump()
             || self.is_saved_vault()
+            || self.is_saved_x11()
             || self.restore_controlled
             || self.batch.is_some()
             || self
@@ -1202,10 +1327,12 @@ impl PaneSession {
             }
             // A jump is never an ordinary waiting pane (and must never fall
             // through to a local shell when its direct Target is absent).
-            if self.is_saved_jump() || self.is_saved_vault() {
+            if self.is_saved_jump() || self.is_saved_vault() || self.is_saved_x11() {
                 self.cancel_pending_saved_jump();
                 self.cancel_pending_saved_vault();
-                self.state = PaneStatus::Failed("跳板必须由可见窗格单次明确审核启动。".into());
+                self.cancel_pending_saved_x11();
+                self.state =
+                    PaneStatus::Failed("专用 SSH 路由必须由可见窗格单次明确审核启动。".into());
                 return true;
             }
             // Ordinary paint/poll can never launch a restored session.
@@ -1276,6 +1403,7 @@ impl PaneSession {
         let local = !self.is_ssh();
         let saved_jump = self.is_saved_jump();
         let saved_vault = self.is_saved_vault();
+        let saved_x11 = self.is_saved_x11();
         let telnet = self.is_telnet();
         let Some(connection) = self.connection.as_mut() else {
             return false;
@@ -1346,6 +1474,10 @@ impl PaneSession {
             };
             let next = if telnet && next.awaits_secret() {
                 PaneStatus::Failed("Telnet 不支持 SSH 认证；会话已停止。".into())
+            } else if saved_x11 && next.awaits_secret() {
+                PaneStatus::Failed(
+                    "X11 当前仅支持无口令私钥；请重新选择，不自动回退或重试。".into(),
+                )
             } else if saved_vault && next.awaits_secret() {
                 PaneStatus::Failed("凭据库单次认证失败，请重新审核；不自动回退。".into())
             } else if saved_jump && next.awaits_secret() {
@@ -1369,7 +1501,7 @@ impl PaneSession {
 
 impl Drop for PaneSession {
     fn drop(&mut self) {
-        if self.is_telnet()
+        if (self.is_telnet() || self.is_saved_x11())
             && let Some(connection) = self.connection.as_mut()
         {
             connection.cancel();
@@ -1388,6 +1520,55 @@ fn blank(size: Viewport) -> Arc<Frame> {
 mod tests {
     use super::*;
     use crate::Fingerprint;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_x11_route_cannot_reconnect_or_fall_through_without_ticket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store =
+            crate::profiles::ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+        store
+            .insert(crate::profiles::Profile {
+                label: "fixture".into(),
+                address: "never-used.invalid:22".into(),
+                user: "fixture".into(),
+                auth: crate::profiles::ProfileAuth::PrivateKey,
+                identity: Some(tmp.path().join("unused-key")),
+                host_key: Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                vault_password_ref: None,
+                initial_dir: None,
+            })
+            .unwrap();
+        let target = store.get_record("fixture").unwrap().clone();
+        let mut pane = PaneSession::with_target(None);
+        pane.saved_x11 = Some(Box::new(SavedX11Pane {
+            target,
+            attempt: None,
+        }));
+        pane.state = PaneStatus::Closed(None);
+        assert!(pane.is_saved_x11() && pane.is_ssh());
+        assert!(!pane.may_reconnect() && !pane.reconnect());
+        assert!(!pane.admit_saved_x11(0, &store, Some(Viewport::new(25, 80))));
+        assert!(!pane.pending_saved_x11());
+        assert!(pane.connection.is_none());
+        assert_eq!(
+            pane.ssh_endpoint(),
+            Some(("fixture", "never-used.invalid:22"))
+        );
+        assert!(matches!(
+            pane.reviewed_ssh_input(
+                0,
+                crate::multi_exec::CommandText::new("echo fixture", true).unwrap()
+            ),
+            Err(crate::reviewed_input::Admission::Unsupported)
+        ));
+        pane.state = PaneStatus::WaitingForLayout;
+        assert!(pane.poll(Some(Viewport::new(25, 80))));
+        assert!(matches!(pane.state, PaneStatus::Failed(_)));
+        assert!(pane.connection.is_none());
+    }
 
     #[test]
     fn reviewed_ssh_write_refuses_inert_local_proxy_and_restore_paths() {

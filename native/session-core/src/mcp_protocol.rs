@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod offline_snapshot;
+
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_RESPONSE: usize = 128 * 1024;
@@ -302,6 +304,7 @@ pub struct Session {
     grant: Option<Arc<SnapshotGrant>>,
     seen: BTreeSet<RequestKey>,
     managed_policy: bool,
+    offline_export: bool,
 }
 impl Default for Session {
     fn default() -> Self {
@@ -310,6 +313,7 @@ impl Default for Session {
             grant: None,
             seen: BTreeSet::new(),
             managed_policy: false,
+            offline_export: false,
         }
     }
 }
@@ -415,7 +419,7 @@ impl Session {
                 rpc_ok(
                     echo,
                     json!({"protocolVersion":PROTOCOL_VERSION,
-                    "serverInfo":{"name":"nexaterm-native-mcp-fixture","version":"0.1.0"},
+                    "serverInfo":{"name":if self.offline_export{"nexaterm-native-mcp-offline-snapshot"}else{"nexaterm-native-mcp-fixture"},"version":"0.1.0"},
                     "capabilities":{"tools":{}}}),
                 )
             }
@@ -482,7 +486,7 @@ impl Session {
                     json!({
                         "status":{"enabled":true,"expose_connections":active,"ssh_operations_enabled":false,
                         "allow_dangerous_commands":false,"stdio_only":!self.managed_policy,"remote_enabled":false,
-                        "tools":names,"read_only_snapshot":true,"fixture_scope":true},
+                        "tools":names,"read_only_snapshot":true,"fixture_scope":!self.offline_export,"offline_snapshot":self.offline_export},
                         "summary":summary
                     }),
                 ),

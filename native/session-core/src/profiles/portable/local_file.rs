@@ -94,7 +94,13 @@ pub struct BackupFileReceipt {
 }
 impl NewBackupDestination {
     pub fn review(path: &Path) -> Result<Self, BackupFileError> {
-        selected_file::validate_path(path, EXTENSIONS).map_err(selected_error)?;
+        Self::review_extension(path, EXTENSIONS)
+    }
+    pub(crate) fn review_extension(
+        path: &Path,
+        extensions: &[&str],
+    ) -> Result<Self, BackupFileError> {
+        selected_file::validate_path(path, extensions).map_err(selected_error)?;
         let parent =
             selected_file::open_path(path.parent().ok_or(BackupFileError::InvalidPath)?, true)
                 .map_err(selected_error)?;
@@ -114,6 +120,16 @@ impl NewBackupDestination {
         self,
         sealed: SealedPortableMetadata,
     ) -> Result<BackupFileReceipt, BackupFileError> {
+        self.write_bounded(sealed.as_bytes(), MAX_BUNDLE_BYTES)
+    }
+    pub(crate) fn write_bounded(
+        self,
+        bytes: &[u8],
+        max: usize,
+    ) -> Result<BackupFileReceipt, BackupFileError> {
+        if bytes.is_empty() || bytes.len() > max {
+            return Err(BackupFileError::Limit);
+        }
         let parent_path = self.path.parent().ok_or(BackupFileError::InvalidPath)?;
         let parent = selected_file::open_path(parent_path, true).map_err(selected_error)?;
         if object_identity(&parent.file).map_err(|_| BackupFileError::Changed)?
@@ -126,14 +142,14 @@ impl NewBackupDestination {
         let mut file = create_new(&self.path, &parent.file)?;
         let result = (|| {
             let id = object_identity(&file).map_err(|_| BackupFileError::WriteUnknown)?;
-            file.write_all(sealed.as_bytes())
+            file.write_all(bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| BackupFileError::WriteUnknown)?;
             if file
                 .metadata()
                 .map_err(|_| BackupFileError::WriteUnknown)?
                 .len()
-                != sealed.as_bytes().len() as u64
+                != bytes.len() as u64
             {
                 return Err(BackupFileError::WriteUnknown);
             }
@@ -154,14 +170,14 @@ impl NewBackupDestination {
         {
             return Err(BackupFileError::WriteUnknown);
         }
-        let actual = selected_file::read_open_regular(&mut current_file.file, MAX_BUNDLE_BYTES)
+        let actual = selected_file::read_open_regular(&mut current_file.file, max)
             .map_err(|_| BackupFileError::WriteUnknown)?;
         let final_path = selected_file::open_path(&self.path, false)
             .map_err(|_| BackupFileError::WriteUnknown)?;
         if object_identity(&final_path.file).map_err(|_| BackupFileError::WriteUnknown)? != id {
             return Err(BackupFileError::WriteUnknown);
         }
-        if actual.as_slice() != sealed.as_bytes() {
+        if actual.as_slice() != bytes {
             return Err(BackupFileError::WriteUnknown);
         }
         Ok(BackupFileReceipt {
