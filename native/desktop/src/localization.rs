@@ -338,6 +338,16 @@ messages! {
     EditorFinishIme => ("Finish IME composition first; the draft is unchanged.", "请先结束输入法组合，草稿未改变。"),
     EditorFormatConfirmWarning => ("Adjust only structural whitespace in strict JSON. Preserve field order, duplicate keys, original number/escape spelling, BOM/newlines and trailing content. Undo is available. No remote access or save.", "仅调整严格 JSON 的结构空白；保留字段顺序、重复键、原始数字/转义、BOM/换行与尾部。可撤销，不访问远端、不保存。"),
     EditorFormatJson => ("Format JSON…", "格式化 JSON…"),
+    EditorMatureFormatting => ("Checking local draft formatting…", "正在核对本地草稿格式化…"),
+    EditorMatureBusy => ("Another formatter has not exited yet; try again shortly.", "上一项格式化尚未退出，请稍后重试。"),
+    EditorMatureSize => ("Draft or formatted result exceeds the 128 KiB worker limit; unchanged.", "草稿或格式化结果超过 128 KiB 限额，未改变。"),
+    EditorMatureText => ("Formatter requires BOM-free LF-normalized draft text without NUL; unchanged.", "格式化需使用不含 BOM、CR、NUL 的 LF 草稿文本，未改变。"),
+    EditorMatureTail => ("The formatter would change trailing whitespace; original draft unchanged.", "格式化会改变尾部空白，原草稿未改变。"),
+    EditorMatureRefused => ("Formatter refused the draft, timed out, or could not verify a result. Original draft unchanged.", "格式化被拒绝、超时或无法核验结果，原草稿未改变。"),
+    EditorMatureUnchanged => ("Draft already meets formatting requirements; no change needed.", "草稿已符合格式要求，无需修改。"),
+    EditorMatureCancel => ("Cancel formatting", "取消格式化"),
+    EditorMatureConfirmWarning => ("Apply the checked local formatter result. Preserve original BOM, newline convention and trailing whitespace. Undo is available. No remote access or save.", "应用已核验的本地格式化结果；保留原 BOM、换行格式及尾部空白。可撤销，不访问远端、不保存。"),
+    EditorMatureApplied => ("Local draft formatted; undo is available, and nothing was saved remotely.", "已格式化本地草稿；可撤销，未保存到远端。"),
     EditorFormatLimit => ("JSON formatting exceeded length/depth limit; original draft unchanged.", "JSON 格式化超出长度/深度限制，原草稿未改变。"),
     EditorFormatPlanStale => ("The old formatting plan is invalid; the draft is unchanged.", "旧格式化计划已失效，草稿未改变。"),
     EditorFormatWireLimit => ("Formatted draft exceeds original file encoding limits; the draft is unchanged.", "格式化稿件超出原文件编码限制，草稿未改变。"),
@@ -944,6 +954,7 @@ pub(crate) enum EditorText<'a> {
     OldGenerationWrite { path: &'a str },
     FirstDifference { line: usize },
     DraftBytes { before: usize, after: usize },
+    FormatLanguage { language: &'a str },
 }
 impl EditorText<'_> {
     fn text(self, locale: Locale) -> String {
@@ -959,6 +970,10 @@ impl EditorText<'_> {
             }
             (Self::FirstDifference { line }, Locale::SimplifiedChinese) => {
                 format!("第一个不同处位于第 {line} 行。")
+            }
+            (Self::FormatLanguage { language }, Locale::English) => format!("Format {language}…"),
+            (Self::FormatLanguage { language }, Locale::SimplifiedChinese) => {
+                format!("格式化 {language}…")
             }
             (Self::DraftBytes { before, after }, Locale::English) => {
                 format!("Draft {before} B → {after} B.")

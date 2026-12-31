@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -195,6 +198,48 @@ async fn authenticate_with_guard(
     secret: Option<AttemptSecret>,
     guard: Option<&test_connection::TestGate>,
 ) -> std::result::Result<(), StartError> {
+    authenticate_budgeted(connection, user, auth, secret, guard, None).await
+}
+
+struct AuthBudget {
+    deadline: tokio::time::Instant,
+    submitted: AtomicBool,
+}
+impl AuthBudget {
+    fn expired(&self) -> bool {
+        tokio::time::Instant::now() >= self.deadline
+    }
+    fn timeout_error(&self) -> StartError {
+        if self.submitted.load(Ordering::Acquire) {
+            StartError::from("SSH 认证超时，认证请求可能已发出；连接已停止，未重试。")
+        } else {
+            StartError::from("SSH 认证超时，未启动认证请求。")
+        }
+    }
+    fn check(&self) -> std::result::Result<(), StartError> {
+        if self.expired() {
+            Err(self.timeout_error())
+        } else {
+            Ok(())
+        }
+    }
+    fn admit(&self) -> std::result::Result<(), StartError> {
+        self.check()?;
+        self.submitted.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+async fn authenticate_budgeted(
+    connection: &mut SshClient,
+    user: String,
+    auth: TargetAuth,
+    secret: Option<AttemptSecret>,
+    guard: Option<&test_connection::TestGate>,
+    budget: Option<&AuthBudget>,
+) -> std::result::Result<(), StartError> {
+    if let Some(budget) = budget {
+        budget.check()?;
+    }
     match (auth, secret) {
         (TargetAuth::PrivateKey(identity), phrase) => {
             let phrase = match phrase {
@@ -206,8 +251,11 @@ async fn authenticate_with_guard(
                 return Err("连接测试已取消。".into());
             }
             let key = load_key(&identity, phrase).await?;
-            // 解密是同步计算；让期间到达的取消先于认证请求。
+            // 解密是同步计算；让期间到达的取消/期限先于认证请求。
             tokio::task::yield_now().await;
+            if let Some(budget) = budget {
+                budget.check()?;
+            }
             let hash = connection
                 .best_supported_rsa_hash()
                 .await
@@ -215,6 +263,9 @@ async fn authenticate_with_guard(
                 .flatten();
             if guard.is_some_and(|g| !g.permit_auth()) {
                 return Err("连接测试已取消。".into());
+            }
+            if let Some(budget) = budget {
+                budget.admit()?;
             }
             let result = connection
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
@@ -231,6 +282,9 @@ async fn authenticate_with_guard(
             // 只尝试选择的 SSH password 方法，不尝试 none、键盘交互或密钥。
             if guard.is_some_and(|g| !g.permit_auth()) {
                 return Err("连接测试已取消。".into());
+            }
+            if let Some(budget) = budget {
+                budget.admit()?;
             }
             let result = connection
                 .authenticate_password(user, password.into_protocol_secret())
@@ -327,32 +381,15 @@ async fn connect_authenticated_with_dispatches(
         return Err("连接已取消。".into());
     }
     let AttemptInputs { proxy, ssh } = inputs;
-    let config = client::Config {
-        keepalive_interval: Some(Duration::from_secs(15)),
-        nodelay: true,
-        ..Default::default()
-    };
-    let rejected = Arc::new(Mutex::new(None));
-    let pin = Pin {
-        expected: target.host_key,
-        rejected: rejected.clone(),
+    let mut connection = connect_pinned(
+        &target,
+        proxy,
+        Duration::from_secs(15),
         remote_forward,
         x11,
-    };
-    let config = Arc::new(config);
-    let result = if let Some(route) = target.proxy.as_ref() {
-        let stream = route
-            .stream(&target.address, proxy, cancel)
-            .await
-            .map_err(|e| proxy_start_error(route.auth_mode, e))?;
-        client::connect_stream(config, stream, pin).await
-    } else {
-        client::connect(config, target.address.as_str(), pin).await
-    };
-    let mut connection = result.map_err(|_| match rejected.lock().unwrap().as_ref() {
-        Some(actual) => format!("主机指纹不匹配，已拒绝登录。服务器返回：{actual}"),
-        None => "SSH 握手失败，请核对地址、端口和服务器算法。".into(),
-    })?;
+        cancel,
+    )
+    .await?;
 
     // 每次握手的可信指纹核验均先于读取私钥或消费密码。
     if let Err(error) = authenticate(&mut connection, target.user, target.auth, ssh).await {
@@ -367,8 +404,152 @@ async fn connect_authenticated_with_dispatches(
     Ok(connection)
 }
 
+pub(super) fn accepts_advanced_direct(
+    target: &Target,
+    inputs: &AttemptInputs,
+    options: crate::ssh_advanced::AdvancedOptions,
+) -> bool {
+    options.require_direct_utf8().is_ok()
+        && target.proxy.is_none()
+        && inputs.proxy.is_none()
+        && crate::profiles::valid_address(&target.address)
+        && target.host_key.is_sha256()
+        && !target.user.is_empty()
+        && !target.user.contains([':', '/'])
+        && !target
+            .user
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && validate_attempt_inputs(target, inputs).is_ok()
+}
+fn pinned_client_config(keepalive: Duration) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        keepalive_interval: Some(keepalive),
+        nodelay: true,
+        ..Default::default()
+    })
+}
+
+// Shared pinned handshake only. Legacy, proxy, and reviewed routes retain
+// their original keepalive/default and handshake/auth ordering.
+async fn connect_pinned(
+    target: &Target,
+    proxy: Option<crate::proxy::ProxyCredential>,
+    keepalive: Duration,
+    remote_forward: Option<local_forward::remote::RemoteDispatch>,
+    x11: Option<x11_transport::IncomingDispatch>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<SshClient, StartError> {
+    let config = pinned_client_config(keepalive);
+    let rejected = Arc::new(Mutex::new(None));
+    let pin = Pin {
+        expected: target.host_key,
+        rejected: rejected.clone(),
+        remote_forward,
+        x11,
+    };
+    let result = if let Some(route) = target.proxy.as_ref() {
+        let stream = route
+            .stream(&target.address, proxy, cancel)
+            .await
+            .map_err(|e| proxy_start_error(route.auth_mode, e))?;
+        client::connect_stream(config, stream, pin).await
+    } else {
+        client::connect(config, target.address.as_str(), pin).await
+    };
+    result
+        .map_err(|_| match rejected.lock().unwrap().as_ref() {
+            Some(actual) => format!("主机指纹不匹配，已拒绝登录。服务器返回：{actual}"),
+            None => "SSH 握手失败，请核对地址、端口和服务器算法。".into(),
+        })
+        .map_err(StartError::from)
+}
+
+async fn connect_advanced_direct(
+    target: Target,
+    inputs: AttemptInputs,
+    options: crate::ssh_advanced::AdvancedOptions,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<SshClient, StartError> {
+    // Defense in depth even if a future private caller bypasses public API.
+    if !accepts_advanced_direct(&target, &inputs, options) {
+        return Err("高级连接仅支持明确的可信直连 SSH / UTF-8；未发起连接。".into());
+    }
+    if cancel.is_cancelled() {
+        return Err("连接已取消。".into());
+    }
+    let AttemptInputs { ssh, .. } = inputs;
+    let deadline = tokio::time::Instant::now() + options.connect_timeout();
+    let opened = tokio::time::timeout_at(
+        deadline,
+        connect_pinned(
+            &target,
+            None,
+            options.keepalive_interval(),
+            None,
+            None,
+            cancel,
+        ),
+    )
+    .await;
+    let mut connection = match opened {
+        Ok(Ok(connection)) if tokio::time::Instant::now() < deadline => connection,
+        Ok(Ok(connection)) => {
+            let _ = timeout(
+                CLOSE_LIMIT,
+                connection.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            return Err("SSH 连接或握手超时，未启动认证。".into());
+        }
+        Ok(Err(error)) => return Err(error),
+        Err(_) => return Err("SSH 连接或握手超时，未启动认证。".into()),
+    };
+    if cancel.is_cancelled() {
+        let _ = timeout(
+            CLOSE_LIMIT,
+            connection.disconnect(Disconnect::ByApplication, "", ""),
+        )
+        .await;
+        return Err("连接已取消，未启动认证。".into());
+    }
+    // The host pin has already succeeded; only here may the key/password
+    // be touched. A timer cannot interrupt synchronous key decryption,
+    // so authenticate_budgeted checks the monotonic deadline at admission.
+    let budget = AuthBudget {
+        deadline: tokio::time::Instant::now() + options.auth_timeout(),
+        submitted: AtomicBool::new(false),
+    };
+    let authenticated = tokio::time::timeout_at(
+        budget.deadline,
+        authenticate_budgeted(
+            &mut connection,
+            target.user,
+            target.auth,
+            ssh,
+            None,
+            Some(&budget),
+        ),
+    )
+    .await;
+    let result = match authenticated {
+        Ok(result) if !budget.expired() => result,
+        _ => Err(budget.timeout_error()),
+    };
+    if let Err(error) = result {
+        let _ = timeout(
+            CLOSE_LIMIT,
+            connection.disconnect(Disconnect::ByApplication, "", ""),
+        )
+        .await;
+        return Err(error);
+    }
+    Ok(connection)
+}
+
 pub(super) enum ConnectionRoute {
     Regular(Box<(Target, AttemptInputs, Option<Target>)>),
+    AdvancedDirect(Box<(Target, AttemptInputs, crate::ssh_advanced::AdvancedOptions)>),
     Vault(Box<crate::vault_worker::ReviewedPasswordAttempt>),
     X11(Box<ReviewedX11Attempt>),
 }
@@ -400,6 +581,7 @@ async fn connect(
     ),
     StartError,
 > {
+    let advanced = matches!(&route, ConnectionRoute::AdvancedDirect(_));
     let (connection, permit, x11) = match route {
         ConnectionRoute::Regular(attempt) => {
             let (target, credentials, parent) = *attempt;
@@ -411,6 +593,11 @@ async fn connect(
                 )
             };
             (connection, None, None)
+        }
+        ConnectionRoute::AdvancedDirect(attempt) => {
+            let (target, inputs, options) = *attempt;
+            let connection = connect_advanced_direct(target, inputs, options, cancel).await?;
+            (jump::SessionOwner::direct(connection), None, None)
         }
         ConnectionRoute::Vault(attempt) => {
             let (client, permit) = vault_password::connect_reviewed_vault(*attempt, cancel)
@@ -447,6 +634,16 @@ async fn connect(
             _ = cancel.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
             _ = revoked.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
             result = open_terminal(&connection, sizes, cwd_observer, None) => result,
+        }
+    } else if advanced {
+        match timeout(
+            START_LIMIT,
+            open_terminal(&connection, sizes, cwd_observer, x11),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err("SSH 终端通道或 PTY 请求超时。".into()),
         }
     } else {
         open_terminal(&connection, sizes, cwd_observer, x11).await
@@ -559,6 +756,12 @@ pub(super) async fn run(
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
     let vault = matches!(&attempt, ConnectionRoute::Vault(_));
+    let start_limit = match &attempt {
+        ConnectionRoute::AdvancedDirect(attempt) => {
+            attempt.2.connect_timeout() + attempt.2.auth_timeout() + START_LIMIT + CLOSE_LIMIT * 3
+        }
+        _ => START_LIMIT,
+    };
     let mut cwd_observer = Observer::default();
     let cancel = tokio_util::sync::CancellationToken::new();
     let started = {
@@ -570,7 +773,7 @@ pub(super) async fn run(
                 cancel.cancel();
                 if vault {timeout(CLOSE_LIMIT + CLOSE_LIMIT, &mut future).await} else {return Status::Closed(None);}
             },
-            result = timeout(START_LIMIT, &mut future) => result,
+            result = timeout(start_limit, &mut future) => result,
         }
     };
     let (connection, mut channel, mut terminal, permit, x11) = match started {
@@ -816,6 +1019,44 @@ async fn pump(
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    #[test]
+    fn explicit_keepalive_uses_actual_pinned_client_config_without_changing_legacy_default() {
+        let explicit = crate::ssh_advanced::AdvancedOptions::new(
+            30000,
+            45000,
+            5000,
+            crate::terminal_encoding::TerminalEncoding::Utf8,
+        )
+        .unwrap();
+        let configured = pinned_client_config(explicit.keepalive_interval());
+        assert_eq!(configured.keepalive_interval, Some(Duration::from_secs(5)));
+        assert_eq!(configured.keepalive_max, 3);
+        assert!(configured.nodelay);
+        let legacy = pinned_client_config(Duration::from_secs(15));
+        assert_eq!(legacy.keepalive_interval, Some(Duration::from_secs(15)));
+        assert_eq!(legacy.keepalive_max, 3);
+        assert_eq!(START_LIMIT, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn expired_auth_budget_cannot_admit_request_after_synchronous_work() {
+        let expired = AuthBudget {
+            deadline: tokio::time::Instant::now() - Duration::from_millis(1),
+            submitted: AtomicBool::new(false),
+        };
+        assert!(
+            matches!(expired.admit(),Err(StartError::Failed(message)) if message.contains("未启动认证请求"))
+        );
+        assert!(!expired.submitted.load(Ordering::Acquire));
+        let submitted = AuthBudget {
+            deadline: tokio::time::Instant::now() - Duration::from_millis(1),
+            submitted: AtomicBool::new(true),
+        };
+        assert!(
+            matches!(submitted.check(),Err(StartError::Failed(message)) if message.contains("可能已发出"))
+        );
+    }
 
     #[test]
     fn password_partial_success_never_grants_access_or_requests_next_factor() {

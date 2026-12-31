@@ -41,6 +41,7 @@ const PASSWORD_SENTINEL: &str = "  synthetic authentication fixture 雪  ";
 #[derive(Clone, Copy)]
 enum PasswordReply {
     Password,
+    Delayed,
     OtherMethods,
 }
 
@@ -71,11 +72,16 @@ impl server::Handler for Peer {
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         let _ = self.seen.send(Seen::PasswordAttempt);
+        if matches!(self.password_reply, Some(PasswordReply::Delayed)) {
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+        }
         Ok(match self.password_reply {
-            Some(PasswordReply::Password) if user == "fixture" && password == PASSWORD_SENTINEL => {
+            Some(PasswordReply::Password | PasswordReply::Delayed)
+                if user == "fixture" && password == PASSWORD_SENTINEL =>
+            {
                 Auth::Accept
             }
-            Some(PasswordReply::Password) => Auth::Reject {
+            Some(PasswordReply::Password | PasswordReply::Delayed) => Auth::Reject {
                 proceed_with_methods: Some(MethodSet::from(
                     &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
                 )),
@@ -880,6 +886,162 @@ async fn actual_live_search_navigation_is_local_and_exact_owner() {
     );
     drop(pane);
     fixture.done().await;
+}
+
+fn advanced_options(connect_ms: u32, auth_ms: u32) -> session_core::ssh_advanced::AdvancedOptions {
+    session_core::ssh_advanced::AdvancedOptions::new(
+        connect_ms,
+        auth_ms,
+        5000,
+        session_core::terminal_encoding::TerminalEncoding::Utf8,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn advanced_direct_success_uses_existing_exact_pin_pty_input_and_close() {
+    let mut fixture = Fixture::new(false).await;
+    let mut connection = Connection::start_direct_advanced(
+        fixture.target.clone(),
+        Viewport::new(80, 24),
+        session_core::AttemptInputs::new(),
+        advanced_options(4000, 4000),
+    )
+    .unwrap();
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    assert_eq!(
+        wait_status(&mut connection, |s| *s != Status::Connecting).await,
+        Status::Connected
+    );
+    connection.input(Input::Bytes(b"exit\r".to_vec())).unwrap();
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn advanced_direct_connect_timeout_stops_stalled_handshake_before_auth() {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let target = Target {
+        address: listener.local_addr().unwrap().to_string(),
+        user: "fixture".into(),
+        auth: TargetAuth::PrivateKey(tmp.path().join("absent-key")),
+        host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .fingerprint(HashAlg::Sha256),
+        proxy: None,
+    };
+    let mut connection = Connection::start_direct_advanced(
+        target,
+        Viewport::new(80, 24),
+        session_core::AttemptInputs::new(),
+        advanced_options(1000, 4000),
+    )
+    .unwrap();
+    let (mut stalled, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let status = wait_status(&mut connection, |s| *s != Status::Connecting).await;
+    assert!(
+        matches!(status,Status::Failed(message) if message.contains("连接或握手超时") && message.contains("未启动认证"))
+    );
+    // An actual loopback socket, never an external service. Only client
+    // banner may have reached it; the transport thread drops its runtime.
+    let mut received = Vec::new();
+    let closed = timeout(Duration::from_secs(3), stalled.read_to_end(&mut received))
+        .await
+        .unwrap();
+    assert!(
+        closed.is_ok()
+            || closed.as_ref().is_err_and(|error| matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ))
+    );
+    assert!(received.len() < 1024);
+}
+
+#[tokio::test]
+async fn advanced_direct_auth_timeout_reports_possible_password_submission_without_shell() {
+    let mut fixture = Fixture::with_password(1, false, PasswordReply::Delayed).await;
+    let inputs = session_core::AttemptInputs::new()
+        .with_password(SshPassword::new(PASSWORD_SENTINEL.into()).unwrap());
+    let mut connection = Connection::start_direct_advanced(
+        fixture.target.clone(),
+        Viewport::new(80, 24),
+        inputs,
+        advanced_options(4000, 1000),
+    )
+    .unwrap();
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    let status = wait_status(&mut connection, |s| *s != Status::Connecting).await;
+    assert!(
+        matches!(status,Status::Failed(message) if message.contains("认证超时") && message.contains("可能已发出") && message.contains("未重试"))
+    );
+    // No second password, PTY or shell request. The next fixture event is closure.
+    fixture.done().await;
+}
+
+#[tokio::test]
+async fn advanced_direct_wrong_pin_never_reads_key_and_unsupported_route_never_connects() {
+    let fixture = Fixture::new(false).await;
+    let mut wrong = fixture.target.clone();
+    wrong.host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .fingerprint(HashAlg::Sha256);
+    wrong.auth = TargetAuth::PrivateKey(fixture.identity().with_file_name("does-not-exist"));
+    let mut connection = Connection::start_direct_advanced(
+        wrong,
+        Viewport::new(80, 24),
+        session_core::AttemptInputs::new(),
+        advanced_options(4000, 4000),
+    )
+    .unwrap();
+    let status = wait_status(&mut connection, |s| *s != Status::Connecting).await;
+    assert!(matches!(status,Status::Failed(message) if message.contains("指纹不匹配")));
+    fixture.done().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target {
+        address: listener.local_addr().unwrap().to_string(),
+        user: "fixture".into(),
+        auth: TargetAuth::Password,
+        host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .fingerprint(HashAlg::Sha256),
+        proxy: None,
+    };
+    let non_utf8 = session_core::ssh_advanced::AdvancedOptions::new(
+        30000,
+        45000,
+        20000,
+        session_core::terminal_encoding::TerminalEncoding::Gbk,
+    )
+    .unwrap();
+    assert!(
+        matches!(Connection::start_direct_advanced(target.clone(),Viewport::new(80,24),session_core::AttemptInputs::new(),non_utf8),Err(error) if error.kind()==std::io::ErrorKind::InvalidInput)
+    );
+    let mut proxied = target;
+    proxied.proxy = Some(session_core::proxy::ProxyRoute {
+        kind: session_core::proxy::ProxyKind::HttpConnect,
+        address: listener.local_addr().unwrap().to_string(),
+        auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
+    });
+    assert!(
+        matches!(Connection::start_direct_advanced(proxied,Viewport::new(80,24),session_core::AttemptInputs::new(),advanced_options(1000,1000)),Err(error) if error.kind()==std::io::ErrorKind::InvalidInput)
+    );
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

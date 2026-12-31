@@ -12,14 +12,16 @@ use session_core::editor_format::{FormatError, format_json};
 use session_core::sftp::{
     TEXT_MAX_BYTES, TextBaseline, TextSnapshot, TextTask, UploadState, UploadTask,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
+    editor_format_worker::Language as FormatLanguage,
     localization::{EditorText, UiMessage as M, editor_text, tr},
     ssh_view::SshView,
     workspace::Workspace,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Format {
     bom: bool,
     crlf: bool,
@@ -38,6 +40,10 @@ enum EditorValidationError {
     InvalidJson,
     FormatLimit,
     DraftSize,
+    MatureSize,
+    MatureText,
+    MatureTail,
+    MatureRefused,
 }
 impl EditorValidationError {
     fn message(self) -> M {
@@ -51,6 +57,10 @@ impl EditorValidationError {
             Self::InvalidJson => M::EditorInvalidJson,
             Self::FormatLimit => M::EditorFormatLimit,
             Self::DraftSize => M::EditorDraftTooLarge,
+            Self::MatureSize => M::EditorMatureSize,
+            Self::MatureText => M::EditorMatureText,
+            Self::MatureTail => M::EditorMatureTail,
+            Self::MatureRefused => M::EditorMatureRefused,
         }
     }
 }
@@ -139,6 +149,76 @@ fn prepare_json_format(
     Ok(formatted)
 }
 
+fn mature_language(path: &str) -> Option<FormatLanguage> {
+    FormatLanguage::for_path(path).filter(|language| *language != FormatLanguage::Json)
+}
+
+fn language_name(language: FormatLanguage) -> &'static str {
+    match language {
+        FormatLanguage::Json => "JSON",
+        FormatLanguage::JavaScript => "JS",
+        FormatLanguage::JavaScriptModule => "MJS",
+        FormatLanguage::JavaScriptCommonJs => "CJS",
+        FormatLanguage::JavaScriptJsx => "JSX",
+        FormatLanguage::TypeScript => "TS",
+        FormatLanguage::TypeScriptTsx => "TSX",
+        FormatLanguage::Jsonc => "JSONC",
+        FormatLanguage::Css => "CSS",
+        FormatLanguage::Scss => "SCSS",
+        FormatLanguage::Less => "Less",
+        FormatLanguage::Html => "HTML",
+    }
+}
+
+fn prepare_mature_source(
+    language: FormatLanguage,
+    format: Format,
+    text: &Rope,
+) -> Result<String, EditorValidationError> {
+    if language == FormatLanguage::Json {
+        return Err(EditorValidationError::MatureRefused);
+    }
+    // Check the tighter worker cap before allocating the entire Rope.
+    if text.len() > language.input_limit() {
+        return Err(EditorValidationError::MatureSize);
+    }
+    let source = text.to_string();
+    if source.starts_with('\u{feff}') || source.contains(['\r', '\0']) {
+        return Err(EditorValidationError::MatureText);
+    }
+    format.encode(&source)?;
+    Ok(source)
+}
+
+fn trailing_ascii_space(text: &str) -> &str {
+    &text[text
+        .trim_end_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
+        .len()..]
+}
+
+fn validate_mature_output(
+    language: FormatLanguage,
+    format: Format,
+    original: &Rope,
+    formatted: String,
+) -> Result<Option<String>, EditorValidationError> {
+    let source = prepare_mature_source(language, format, original)?;
+    if formatted.len() > language.input_limit() {
+        return Err(EditorValidationError::MatureSize);
+    }
+    if formatted.is_empty() || formatted.starts_with('\u{feff}') || formatted.contains(['\r', '\0'])
+    {
+        return Err(EditorValidationError::MatureText);
+    }
+    // The worker's guard verifies its exact returned text. Do not patch the
+    // result afterwards: HTML text / comments can make whitespace semantic.
+    if trailing_ascii_space(&source) != trailing_ascii_space(&formatted) {
+        return Err(EditorValidationError::MatureTail);
+    }
+    format.encode(&formatted)?;
+    Ok((source != formatted).then_some(formatted))
+}
+
 fn sibling(path: &str, name: &str) -> Option<String> {
     if name.is_empty()
         || name.trim() != name
@@ -198,6 +278,7 @@ enum DraftAction {
     Reload,
     Discard,
     FormatJson,
+    FormatMature(FormatLanguage, Format),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +312,34 @@ struct DraftConfirmation {
 struct Reload {
     ticket: DraftTicket,
     work: TextTask,
+}
+
+// One bounded worker process globally, including a job whose UI was retired.
+// The owned permit lives in the background closure until its worker returns.
+static FORMAT_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct FormatPermit;
+
+impl FormatPermit {
+    fn acquire() -> Option<Self> {
+        FORMAT_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for FormatPermit {
+    fn drop(&mut self) {
+        FORMAT_BUSY.store(false, Ordering::Release);
+    }
+}
+
+struct Formatting {
+    ticket: DraftTicket,
+    language: FormatLanguage,
+    format: Format,
+    _work: Task<()>,
 }
 
 /// Both the new editable text and the matching remote baseline are prepared
@@ -292,8 +401,10 @@ pub(crate) struct Document {
     draft_nonce: u64,
     draft_confirmation: Option<DraftConfirmation>,
     reloading: Option<Reload>,
+    formatting: Option<Formatting>,
     notice: String,
     _changes: Subscription,
+    _editor_state: Subscription,
 }
 
 impl Document {
@@ -311,6 +422,7 @@ impl Document {
         Ok(cx.new(|cx| {
             let editor = cx.new(|cx| EditorState::new(window, cx).default_value(saved.as_str()));
             let changes = cx.subscribe(&editor, Self::on_editor_change);
+            let editor_state = cx.observe(&editor, Self::on_editor_state_change);
             Self {
                 owner: owner.downgrade(),
                 workspace,
@@ -334,8 +446,10 @@ impl Document {
                 draft_nonce: 0,
                 draft_confirmation: None,
                 reloading: None,
+                formatting: None,
                 notice: String::new(),
                 _changes: changes,
+                _editor_state: editor_state,
             }
         }))
     }
@@ -391,6 +505,7 @@ impl Document {
             && self.compared.is_none()
             && self.draft_confirmation.is_none()
             && self.reloading.is_none()
+            && self.formatting.is_none()
     }
 
     /// A repeat display of the same context merely restores focus. Changing
@@ -417,8 +532,9 @@ impl Document {
         // Always retire a captured nonce, even if its request was just taken
         // out of the current slot.
         self.draft_nonce += 1;
-        let interrupted =
-            self.draft_confirmation.take().is_some() | self.reloading.take().is_some();
+        let interrupted = self.draft_confirmation.take().is_some()
+            | self.reloading.take().is_some()
+            | self.formatting.take().is_some();
         if interrupted {
             self.notice = message.to_owned();
             cx.notify();
@@ -460,6 +576,23 @@ impl Document {
         }
     }
 
+    fn mature_action_pending(&self) -> bool {
+        self.formatting.is_some()
+            || self
+                .draft_confirmation
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.action, DraftAction::FormatMature(..)))
+    }
+
+    fn on_editor_state_change(&mut self, source: Entity<EditorState>, cx: &mut Context<Self>) {
+        if source.entity_id() == self.editor.entity_id()
+            && self.mature_action_pending()
+            && source.read(cx).is_composing()
+        {
+            self.invalidate_draft_action(tr(cx, M::EditorFinishIme), cx);
+        }
+    }
+
     fn cancel_stale_draft_action(&mut self, cx: &mut Context<Self>) {
         if self
             .draft_confirmation
@@ -469,6 +602,11 @@ impl Document {
                 .reloading
                 .as_ref()
                 .is_some_and(|pending| !self.ticket_is_current(&pending.ticket, cx))
+            || self
+                .formatting
+                .as_ref()
+                .is_some_and(|pending| !self.ticket_is_current(&pending.ticket, cx))
+            || (self.mature_action_pending() && self.editor.read(cx).is_composing())
         {
             self.invalidate_draft_action(tr(cx, M::EditorDraftOrConnectionChanged), cx);
         }
@@ -496,6 +634,137 @@ impl Document {
                 .editor_presentation_for_document(owner.entity_id(), cx.entity_id())
                 == Some(presentation)
         })
+    }
+
+    fn begin_mature_format(
+        &mut self,
+        language: FormatLanguage,
+        captured_presentation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if captured_presentation.is_none()
+            || captured_presentation != self.presentation
+            || !self.authority_is_current(cx)
+            || !self.idle()
+            || self.current_owner(cx).is_none()
+            || mature_language(&self.version.path) != Some(language)
+        {
+            return;
+        }
+        if self.composing(window, cx) {
+            self.notice = tr(cx, M::EditorFinishIme).into();
+            cx.notify();
+            return;
+        }
+        let Some(binding) = self.binding(cx) else {
+            return;
+        };
+        let text = self.editor.read(cx).text().clone();
+        let format = self.format;
+        let source = match prepare_mature_source(language, format, &text) {
+            Ok(source) => source,
+            Err(error) => {
+                self.notice = tr(cx, error.message()).into();
+                cx.notify();
+                return;
+            }
+        };
+        let Some(permit) = FormatPermit::acquire() else {
+            self.notice = tr(cx, M::EditorMatureBusy).into();
+            cx.notify();
+            return;
+        };
+        self.draft_nonce += 1;
+        let nonce = self.draft_nonce;
+        let ticket = DraftTicket {
+            nonce,
+            binding,
+            text,
+        };
+        let executor = cx.background_executor().clone();
+        let work = cx.spawn_in(window, async move |this, cx| {
+            let result = executor
+                .spawn(async move {
+                    // Do not release the permit on UI cancellation while
+                    // the synchronous isolated process is still running.
+                    let _permit = permit;
+                    language.format(&source)
+                })
+                .await;
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.finish_mature_format(nonce, result, window, cx);
+                });
+            });
+        });
+        self.formatting = Some(Formatting {
+            ticket,
+            language,
+            format,
+            _work: work,
+        });
+        self.notice = tr(cx, M::EditorMatureFormatting).into();
+        cx.notify();
+    }
+
+    fn finish_mature_format(
+        &mut self,
+        nonce: u64,
+        result: Result<Option<String>, &'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .formatting
+            .as_ref()
+            .is_none_or(|pending| pending.ticket.nonce != nonce)
+        {
+            return;
+        }
+        let pending = self.formatting.take().unwrap();
+        // Async window callback may arrive before Workspace's next poll.
+        // No result can target a hidden, rebound, composing or edited draft.
+        if !self.authority_is_current(cx)
+            || !self.ticket_is_current(&pending.ticket, cx)
+            || !self.idle()
+            || self.current_owner(cx).is_none()
+            || pending.format != self.format
+            || mature_language(&self.version.path) != Some(pending.language)
+            || self.composing(window, cx)
+        {
+            self.notice = tr(cx, M::EditorActionStale).into();
+            cx.notify();
+            return;
+        }
+        // Worker errors contain private static messages; do not branch on
+        // their text. Expose a typed localized refusal without diagnostics.
+        let candidate = result
+            .map_err(|_| EditorValidationError::MatureRefused)
+            .and_then(|value| match value {
+                Some(formatted) => validate_mature_output(
+                    pending.language,
+                    pending.format,
+                    &pending.ticket.text,
+                    formatted,
+                ),
+                None => Ok(None),
+            });
+        match candidate {
+            Ok(Some(formatted)) => {
+                // Like the shipped JSON flow, require separate explicit
+                // confirmation before editing the existing editor entity.
+                self.draft_confirmation = Some(DraftConfirmation {
+                    action: DraftAction::FormatMature(pending.language, pending.format),
+                    ticket: pending.ticket,
+                    formatted: Some(formatted),
+                });
+                self.notice.clear();
+            }
+            Ok(None) => self.notice = tr(cx, M::EditorMatureUnchanged).into(),
+            Err(error) => self.notice = tr(cx, error.message()).into(),
+        }
+        cx.notify();
     }
 
     fn begin_draft_action(
@@ -597,6 +866,10 @@ impl Document {
                 .reloading
                 .as_ref()
                 .is_some_and(|pending| pending.ticket.nonce == nonce)
+            || self
+                .formatting
+                .as_ref()
+                .is_some_and(|pending| pending.ticket.nonce == nonce)
         {
             self.invalidate_draft_action(tr(cx, M::EditorActionCancelled), cx);
             if self.focus.contains_focused(window, cx) {
@@ -644,6 +917,35 @@ impl Document {
                 self.notice = tr(cx, M::EditorFormattedDraft).into();
                 cx.notify();
             }
+            DraftAction::FormatMature(language, format) => {
+                if self.current_owner(cx).is_none()
+                    || self.format != format
+                    || mature_language(&self.version.path) != Some(language)
+                {
+                    self.notice = tr(cx, M::EditorFormatPlanStale).into();
+                    cx.notify();
+                    return;
+                }
+                let result = formatted
+                    .ok_or(EditorValidationError::MatureRefused)
+                    .and_then(|formatted| {
+                        validate_mature_output(language, format, &ticket.text, formatted)
+                    });
+                match result {
+                    Ok(Some(formatted)) => {
+                        // One undoable local replacement. Do not install a
+                        // new editor, change saved/baseline/path, or write SFTP.
+                        self.draft_nonce += 1;
+                        self.editor.update(cx, |state, cx| {
+                            state.replace_all(formatted, window, cx);
+                        });
+                        self.notice = tr(cx, M::EditorMatureApplied).into();
+                    }
+                    Ok(None) => self.notice = tr(cx, M::EditorMatureUnchanged).into(),
+                    Err(error) => self.notice = tr(cx, error.message()).into(),
+                }
+                cx.notify();
+            }
             DraftAction::Discard => {
                 // Deliberately local: do not perform an SFTP request, change
                 // the remote baseline, or make an unavailable baseline valid.
@@ -678,6 +980,7 @@ impl Document {
         let should_focus = self.focus.contains_focused(window, cx);
         let editor = cx.new(|cx| EditorState::new(window, cx).default_value(text));
         self._changes = cx.subscribe(&editor, Self::on_editor_change);
+        self._editor_state = cx.observe(&editor, Self::on_editor_state_change);
         self.editor = editor;
         self.draft_revision += 1;
         if should_focus {
@@ -783,6 +1086,7 @@ impl Document {
             || self.compared.is_some()
             || self.draft_confirmation.is_some()
             || self.reloading.is_some()
+            || self.formatting.is_some()
         {
             return;
         }
@@ -1083,6 +1387,18 @@ impl Render for Document {
         let replace_editor = editor.clone();
         let busy = !self.idle();
         let presentation = self.presentation;
+        let mature = mature_language(&self.version.path);
+        let format_label = mature.map_or_else(
+            || tr(cx, M::EditorFormatJson).to_owned(),
+            |language| {
+                editor_text(
+                    cx,
+                    EditorText::FormatLanguage {
+                        language: language_name(language),
+                    },
+                )
+            },
+        );
         let cancellable = self.saving.as_ref().is_some_and(|save| {
             matches!(
                 save.observed,
@@ -1114,22 +1430,33 @@ impl Render for Document {
                             }),
                     )
                     .child(
-                        Button::new("editor-format-json")
-                            .small()
-                            .ghost()
-                            .label(tr(cx, M::EditorFormatJson))
-                            .disabled(
-                                busy || presentation.is_none()
-                                    || !strict_json_path(&self.version.path),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_draft_action(
-                                    DraftAction::FormatJson,
-                                    presentation,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        Button::new(if mature.is_some() {
+                            "editor-format-mature"
+                        } else {
+                            "editor-format-json"
+                        })
+                        .small()
+                        .ghost()
+                        .label(format_label)
+                        .disabled(
+                            busy || presentation.is_none()
+                                || (mature.is_some() && !connected)
+                                || (mature.is_none() && !strict_json_path(&self.version.path)),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if let Some(language) = mature {
+                                    this.begin_mature_format(language, presentation, window, cx);
+                                } else {
+                                    this.begin_draft_action(
+                                        DraftAction::FormatJson,
+                                        presentation,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
                     )
                     .child(
                         Button::new("editor-save")
@@ -1208,6 +1535,10 @@ impl Render for Document {
                         tr(cx, M::EditorFormatConfirmWarning),
                         tr(cx, M::EditorConfirmFormat),
                     ),
+                    DraftAction::FormatMature(..) => (
+                        tr(cx, M::EditorMatureConfirmWarning),
+                        tr(cx, M::EditorConfirmFormat),
+                    ),
                 };
                 div()
                     .flex()
@@ -1245,6 +1576,16 @@ impl Render for Document {
                                     })),
                             ),
                     )
+            }))
+            .children(self.formatting.as_ref().map(|pending| {
+                let nonce = pending.ticket.nonce;
+                Button::new("editor-format-cancel")
+                    .small()
+                    .ghost()
+                    .label(tr(cx, M::EditorMatureCancel))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.cancel_draft_action(nonce, window, cx);
+                    }))
             }))
             .children(self.reloading.as_ref().map(|pending| {
                 let nonce = pending.ticket.nonce;
@@ -1612,6 +1953,334 @@ mod tests {
         };
         assert!(!ticket.matches(3, Some(&changed), &source));
         assert!(!ticket.matches(4, Some(&binding), &source));
+    }
+
+    #[test]
+    fn mature_dispatch_and_local_validation_keep_strict_json_separate() {
+        use super::{
+            EditorValidationError, FormatLanguage, language_name, mature_language,
+            prepare_mature_source,
+        };
+        let format = Format {
+            bom: true,
+            crlf: true,
+        };
+        let extensions = [
+            ("jsonc", FormatLanguage::Jsonc),
+            ("js", FormatLanguage::JavaScript),
+            ("mjs", FormatLanguage::JavaScriptModule),
+            ("cjs", FormatLanguage::JavaScriptCommonJs),
+            ("jsx", FormatLanguage::JavaScriptJsx),
+            ("ts", FormatLanguage::TypeScript),
+            ("tsx", FormatLanguage::TypeScriptTsx),
+            ("css", FormatLanguage::Css),
+            ("scss", FormatLanguage::Scss),
+            ("less", FormatLanguage::Less),
+            ("html", FormatLanguage::Html),
+            ("HTM", FormatLanguage::Html),
+        ];
+        for (suffix, language) in extensions {
+            assert_eq!(
+                mature_language(&format!("/fixture/名字.{suffix}")),
+                Some(language)
+            );
+            assert!(!language_name(language).is_empty());
+        }
+        for path in [
+            "/fixture/a.json",
+            "/fixture/.json",
+            "/fixture/.ts",
+            "/fixture/a.sass",
+            "/fixture/a.component.html",
+            "/fixture/a.vue",
+            "/fixture/a.js.bak",
+        ] {
+            assert_eq!(mature_language(path), None);
+        }
+        let language = FormatLanguage::JavaScript;
+        let limit = language.input_limit();
+        assert_eq!(
+            prepare_mature_source(
+                language,
+                format,
+                &Rope::from("x".repeat(limit + 1).as_str())
+            ),
+            Err(EditorValidationError::MatureSize)
+        );
+        for bad in ["a\r\nb", "a\0b", "\u{feff}a"] {
+            assert_eq!(
+                prepare_mature_source(language, format, &Rope::from(bad)),
+                Err(EditorValidationError::MatureText)
+            );
+        }
+        assert_eq!(
+            prepare_mature_source(FormatLanguage::Json, format, &Rope::from("{}")),
+            Err(EditorValidationError::MatureRefused)
+        );
+        assert_eq!(
+            prepare_mature_source(language, format, &Rope::from("const a=1;\n")).unwrap(),
+            "const a=1;\n"
+        );
+    }
+
+    #[test]
+    fn mature_output_preserves_bom_newline_tail_and_saved_baseline() {
+        use super::{EditorValidationError, FormatLanguage, validate_mature_output};
+        let wire = "\u{feff}const a={x:1,y:2};\r\n\r\n";
+        let (format, source) = Format::decode(wire.into()).unwrap();
+        let actual = crate::editor_format_js_ts::format_js_family(&source, "js")
+            .unwrap()
+            .unwrap();
+        let rope = Rope::from(source.as_str());
+        let version = FileVersion {
+            generation: 7,
+            path: "/fixture/a.js".into(),
+            saved: source.clone(),
+        };
+        let plan = validate_mature_output(FormatLanguage::JavaScript, format, &rope, actual)
+            .unwrap()
+            .unwrap();
+        let encoded = format.encode(&plan).unwrap();
+        assert!(encoded.starts_with('\u{feff}'));
+        assert!(encoded.ends_with("\r\n\r\n"));
+        assert!(!encoded.replace("\r\n", "").contains('\n'));
+        assert_eq!(version.saved, source);
+        assert_ne!(plan, version.saved);
+        let raw = Rope::from("x; \t\n");
+        let control_tail = Rope::from("x; \x0b\x0c\n");
+        assert_eq!(
+            validate_mature_output(
+                FormatLanguage::JavaScript,
+                format,
+                &control_tail,
+                "x;\n".into()
+            ),
+            Err(EditorValidationError::MatureTail)
+        );
+        assert_eq!(
+            validate_mature_output(FormatLanguage::JavaScript, format, &raw, "x;\n".into()),
+            Err(EditorValidationError::MatureTail)
+        );
+        assert_eq!(
+            validate_mature_output(FormatLanguage::JavaScript, format, &raw, "x; \t\n".into()),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_mature_output(
+                FormatLanguage::JavaScript,
+                format,
+                &raw,
+                "x".repeat(FormatLanguage::JavaScript.input_limit() + 1)
+            ),
+            Err(EditorValidationError::MatureSize)
+        );
+        assert_eq!(
+            validate_mature_output(
+                FormatLanguage::JavaScript,
+                format,
+                &raw,
+                "\u{feff}x; \t\n".into()
+            ),
+            Err(EditorValidationError::MatureText)
+        );
+    }
+
+    #[test]
+    fn mature_worker_permit_and_exact_draft_ticket_prevent_stale_retargeting() {
+        use super::FormatPermit;
+        let permit = FormatPermit::acquire().expect("first permit");
+        assert!(FormatPermit::acquire().is_none());
+        // The worker owns the permit until completion; retiring the visible
+        // ticket cannot grant a second worker.
+        let binding = DraftBinding {
+            owner: EntityId::from(1_u64),
+            generation: 7,
+            observed_generation: Some(7),
+            path: "/fixture/a.ts".into(),
+            presentation: 5,
+            revision: 2,
+        };
+        let text = Rope::from("const a=1;");
+        let ticket = DraftTicket {
+            nonce: 8,
+            binding: binding.clone(),
+            text: text.clone(),
+        };
+        for stale in [
+            DraftBinding {
+                path: "/fixture/b.css".into(),
+                ..binding.clone()
+            },
+            DraftBinding {
+                revision: 4,
+                ..binding.clone()
+            },
+            DraftBinding {
+                observed_generation: Some(8),
+                ..binding.clone()
+            },
+            DraftBinding {
+                presentation: 7,
+                ..binding.clone()
+            },
+        ] {
+            assert!(!ticket.matches(8, Some(&stale), &text));
+        }
+        assert!(!ticket.matches(9, Some(&binding), &text));
+        assert!(!ticket.matches(8, None, &text));
+        assert!(!ticket.matches(8, Some(&binding), &Rope::from("const a=2;")));
+        assert!(ticket.matches(8, Some(&binding), &text));
+        drop(ticket);
+        assert!(FormatPermit::acquire().is_none());
+        drop(permit);
+        assert!(FormatPermit::acquire().is_some());
+    }
+
+    // Real GPUI edit/undo/redo with two synthetic language buffers and
+    // verified worker-parser outputs, no network or user documents.
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    #[ignore = "explicit headless GPUI event-loop test; run separately with a timeout"]
+    fn mature_format_headless_undo_redo_mixed_documents() {
+        use super::{FormatLanguage, validate_mature_output};
+        use gpui_kit::{
+            component::input::{Editor, EditorState},
+            *,
+        };
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicU8, Ordering},
+            },
+            time::Duration,
+        };
+        struct Probe {
+            editors: [Entity<EditorState>; 2],
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().flex_col().children(
+                    self.editors
+                        .iter()
+                        .map(|editor| div().flex_1().child(Editor::new(editor).h_full())),
+                )
+            }
+        }
+        let drafts = ["const a={x:1,y:2};\n", ".a{color:red;margin:0;}\n"];
+        let actual = [
+            crate::editor_format_js_ts::format_js_family(drafts[0], "js")
+                .unwrap()
+                .unwrap(),
+            crate::editor_format_css::format_css(drafts[1], raffia::Syntax::Css)
+                .unwrap()
+                .unwrap(),
+        ];
+        let languages = [FormatLanguage::JavaScript, FormatLanguage::Css];
+        let format = Format {
+            bom: false,
+            crlf: false,
+        };
+        let plans = std::array::from_fn::<_, 2, _>(|i| {
+            validate_mature_output(
+                languages[i],
+                format,
+                &Rope::from(drafts[i]),
+                actual[i].clone(),
+            )
+            .unwrap()
+            .unwrap()
+        });
+        let completed = Arc::new(AtomicU8::new(0));
+        let report = completed.clone();
+        gpui_kit::platform::headless().run(move |cx| {
+            gpui_kit::init(cx);
+            let timer = cx.background_executor().clone();
+            // open_window builds a real pair of editors.
+            let opening = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| Probe {
+                    editors: std::array::from_fn(|i| {
+                        cx.new(|cx| EditorState::new(window, cx).default_value(drafts[i]))
+                    }),
+                })
+            });
+            cx.spawn(async move |cx| {
+                if let Ok((window, view)) = opening.await {
+                    for i in 0..2 {
+                        let other = 1 - i;
+                        let other_expected = if i == 0 {
+                            drafts[other]
+                        } else {
+                            plans[other].as_str()
+                        };
+                        let applied = window
+                            .update(cx, |_, window, cx| {
+                                let editors = view.read(cx).editors.clone();
+                                editors[i].update(cx, |state, cx| {
+                                    state.focus(window, cx);
+                                    state.replace_all(plans[i].clone(), window, cx);
+                                });
+                                let equal = editors[i].read(cx).text().chars().eq(plans[i].chars())
+                                    && editors[other]
+                                        .read(cx)
+                                        .text()
+                                        .chars()
+                                        .eq(other_expected.chars());
+                                window.draw(cx).clear(cx);
+                                window.dispatch_action(Box::new(gpui_kit::base::input::Undo), cx);
+                                equal
+                            })
+                            .unwrap_or(false);
+                        if !applied {
+                            break;
+                        }
+                        report.fetch_add(1, Ordering::Relaxed);
+                        timer.timer(Duration::from_millis(30)).await;
+                        let undone = window
+                            .update(cx, |_, window, cx| {
+                                let editors = view.read(cx).editors.clone();
+                                let equal =
+                                    editors[i].read(cx).text().chars().eq(drafts[i].chars())
+                                        && editors[other]
+                                            .read(cx)
+                                            .text()
+                                            .chars()
+                                            .eq(other_expected.chars());
+                                window.draw(cx).clear(cx);
+                                window.dispatch_action(Box::new(gpui_kit::base::input::Redo), cx);
+                                equal
+                            })
+                            .unwrap_or(false);
+                        if !undone {
+                            break;
+                        }
+                        report.fetch_add(1, Ordering::Relaxed);
+                        timer.timer(Duration::from_millis(30)).await;
+                        let redone = window
+                            .update(cx, |_, _, cx| {
+                                let editors = view.read(cx).editors.clone();
+                                editors[i].read(cx).text().chars().eq(plans[i].chars())
+                                    && editors[other]
+                                        .read(cx)
+                                        .text()
+                                        .chars()
+                                        .eq(other_expected.chars())
+                            })
+                            .unwrap_or(false);
+                        if !redone {
+                            break;
+                        }
+                        report.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(
+            completed.load(Ordering::Relaxed),
+            6,
+            "actual two-editor mature format/undo/redo"
+        );
     }
 
     // This deliberately uses the shipped GPUI headless Linux platform, not

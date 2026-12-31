@@ -30,6 +30,7 @@ mod selected_file;
 pub mod serial;
 pub mod session_log;
 pub mod sftp;
+pub mod ssh_advanced;
 pub mod telnet;
 pub mod telnet_protocol;
 pub mod terminal_encoding;
@@ -299,6 +300,30 @@ impl Connection {
         Self::start_route(target, viewport, inputs, batch, None)
     }
 
+    /// Explicit ordinary direct SSH with separate phase deadlines and
+    /// keepalive. No saved/temporary profile change, proxy, reviewed jump,
+    /// vault, X11, batch, restore, forward or test route is admitted here.
+    /// The first actual pathway remains UTF-8 until legacy input/output is
+    /// integrated end to end; all unsupported choices fail before a worker.
+    pub fn start_direct_advanced(
+        target: Target,
+        viewport: Viewport,
+        inputs: AttemptInputs,
+        options: ssh_advanced::AdvancedOptions,
+    ) -> std::io::Result<Self> {
+        if !transport::accepts_advanced_direct(&target, &inputs, options) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "高级连接仅支持明确的可信直连 SSH / UTF-8 和匹配凭据；未启动传输。",
+            ));
+        }
+        Self::start_route_inner(
+            transport::ConnectionRoute::AdvancedDirect(Box::new((target, inputs, options))),
+            viewport,
+            None,
+        )
+    }
+
     /// Explicit single-hop connection from two exact, currently saved rows.
     /// Not a persisted route or password/passphrase-enabled jump chain.
     /// Review both endpoint identities before invoking this API.
@@ -389,6 +414,12 @@ impl Connection {
         viewport: Viewport,
         batch: Option<batch_launch::BatchLaunch>,
     ) -> std::io::Result<Self> {
+        if batch.is_some() && matches!(&route, transport::ConnectionRoute::AdvancedDirect(_)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "高级直连不能作为批量或恢复路线启动。",
+            ));
+        }
         let x11_revocation = match &route {
             transport::ConnectionRoute::X11(attempt) => Some(attempt.revocation()),
             _ => None,
@@ -404,7 +435,15 @@ impl Connection {
         };
         // Only ordinary direct SSH transport owns the reviewed write lane.
         let reviewed = batch.is_none()
-            && matches!(&route,transport::ConnectionRoute::Regular(attempt) if attempt.0.proxy.is_none() && attempt.2.is_none());
+            && match &route {
+                transport::ConnectionRoute::Regular(attempt) => {
+                    attempt.0.proxy.is_none() && attempt.2.is_none()
+                }
+                transport::ConnectionRoute::AdvancedDirect(attempt) => {
+                    attempt.0.proxy.is_none() && attempt.2.require_direct_utf8().is_ok()
+                }
+                _ => false,
+            };
         let (reviewed_input, reviewed_worker) = if reviewed {
             let (client, worker) = reviewed_input::pair();
             (Some(client), Some(worker))
