@@ -13,6 +13,9 @@ use std::{
     time::SystemTime,
 };
 
+mod environment;
+pub use environment::EnvironmentOverrides;
+
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 4096;
@@ -66,6 +69,7 @@ impl ShellKind {
 pub enum ProfileError {
     InvalidPath,
     InvalidArguments,
+    InvalidEnvironment,
     Unavailable,
     Changed,
     Unsupported,
@@ -76,6 +80,7 @@ impl std::fmt::Display for ProfileError {
         f.write_str(match self {
             Self::InvalidPath => "必须选择有效的绝对本地路径。",
             Self::InvalidArguments => "参数过长、含控制字符或不受此程序支持。",
+            Self::InvalidEnvironment => "本次环境变量无效、重复、超限或属于保留键。",
             Self::Unavailable => "本地程序或工作目录不存在、不是普通文件/目录或不可执行。",
             Self::Changed => "审阅后的本地程序或工作目录已变化，请重新选择并确认。",
             Self::Unsupported => "当前平台不支持此本地程序类型。",
@@ -528,13 +533,15 @@ pub(crate) fn args_ok(args: &[String]) -> bool {
 
 /// Move-only review. Not serializable; do not persist executable arguments or
 /// enter passwords in them. Custom arguments are literal separate argv items,
-/// not a command line or an environment map. The selected program can itself
-/// run arbitrary commands; user must explicitly inspect and approve the plan.
+/// not a command line. Optional literal environment overrides are move-only
+/// and must be explicitly inspected along with the path, cwd and argv. The
+/// selected program can itself run arbitrary commands.
 pub struct ShellReview {
     kind: ShellKind,
     executable: Object,
     args: Vec<String>,
     cwd: Object,
+    environment: EnvironmentOverrides,
 }
 
 impl ShellReview {
@@ -553,6 +560,7 @@ impl ShellReview {
             executable,
             args,
             cwd,
+            environment: EnvironmentOverrides::default(),
         })
     }
 
@@ -608,6 +616,16 @@ impl ShellReview {
     pub fn cwd(&self) -> &Path {
         &self.cwd.resolved
     }
+    /// Explicit per-launch overrides. No template field is updated and no
+    /// existing process environment is inspected or mutated.
+    pub fn with_environment(mut self, environment: EnvironmentOverrides) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    pub fn environment(&self) -> &EnvironmentOverrides {
+        &self.environment
+    }
     /// Consume only after a fresh explicit confirmation of all preview fields.
     pub fn confirm(self) -> ReviewedShell {
         ReviewedShell(self)
@@ -636,6 +654,9 @@ impl ReviewedShell {
         let mut command = CommandBuilder::new(&review.executable.resolved);
         command.args(review.args.iter());
         command.cwd(&review.cwd.resolved);
+        review.environment.apply(&mut command);
+        // Protected keys are applied last even though explicit overrides
+        // already reject them, preserving the fixed selected launch contract.
         #[cfg(unix)]
         command.env("TERM", "xterm-256color");
         // portable-pty Windows search_path tries extensions even for
@@ -694,6 +715,41 @@ mod tests {
         assert_eq!(command.get_cwd(), Some(&actual_cwd.into_os_string()));
         #[cfg(windows)]
         assert_eq!(command.get_env("PATHEXT"), Some(OsStr::new(".EXE")));
+    }
+
+    #[test]
+    fn reviewed_command_gets_only_explicit_literal_overrides_without_replay() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = fixture(root.path(), name());
+        let key = format!("NEXATERM_FIXTURE_{:032X}", rand::random::<u128>());
+        let value = "  nonsecret = & literal  ";
+        let empty_key = format!("{key}_EMPTY");
+        let env = EnvironmentOverrides::new(vec![
+            (key.clone(), value.into()),
+            (empty_key.clone(), String::new()),
+        ])
+        .unwrap();
+        let reviewed = ShellReview::custom(&executable, vec![], root.path())
+            .unwrap()
+            .with_environment(env);
+        assert_eq!(
+            reviewed.environment().entries().collect::<Vec<_>>(),
+            [(key.as_str(), value), (empty_key.as_str(), "")]
+        );
+        let command = reviewed.confirm().command().unwrap();
+        assert_eq!(command.get_env(&key), Some(OsStr::new(value)));
+        assert_eq!(command.get_env(&empty_key), Some(OsStr::new("")));
+        #[cfg(windows)]
+        assert_eq!(command.get_env("PATHEXT"), Some(OsStr::new(".EXE")));
+        #[cfg(unix)]
+        assert_eq!(command.get_env("TERM"), Some(OsStr::new("xterm-256color")));
+        // Fresh review has no overrides; the selected environment is neither
+        // a reusable profile nor a process-global set_var.
+        let fresh = ShellReview::custom(&executable, vec![], root.path()).unwrap();
+        assert!(fresh.environment().is_empty());
+        let fresh_command = fresh.confirm().command().unwrap();
+        assert!(fresh_command.get_env(&key).is_none());
+        assert!(fresh_command.get_env(&empty_key).is_none());
     }
 
     #[test]

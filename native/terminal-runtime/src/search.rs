@@ -370,14 +370,8 @@ impl Terminal {
                         col += 1;
                         continue;
                     }
-                    let wide = cell.flags.contains(Flags::WIDE_CHAR);
-                    let complete = !wide
-                        || (col + 1 < identity.columns
-                            && grid[Point::new(Line(line), Column(col + 1))]
-                                .flags
-                                .contains(Flags::WIDE_CHAR_SPACER));
-                    let width = 1 + usize::from(wide && complete);
-                    let eligible = complete && !cell.flags.contains(Flags::HIDDEN);
+                    let (width, eligible) =
+                        crate::projected_cell(grid, Point::new(Line(line), Column(col)));
                     let start = logical.text.len();
                     // Check byte bounds incrementally before copying a
                     // pathological cell's combining text.

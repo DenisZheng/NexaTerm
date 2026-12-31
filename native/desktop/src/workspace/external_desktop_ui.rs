@@ -466,6 +466,7 @@ impl Workspace {
             || self.external_desktop.is_some()
             || self.x11_setup_open()
             || self.language_dialog.is_some()
+            || self.local_profiles_setup.is_some()
     }
     fn external_owner(&self, w: &Window, cx: &App) -> Owner {
         Owner {

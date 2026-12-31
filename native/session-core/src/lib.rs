@@ -554,6 +554,14 @@ impl Connection {
         terminal_local::search(&self.history, generation, expected, query)
     }
 
+    pub(crate) fn request_verify_copy(
+        &self,
+        generation: u64,
+        expected: terminal_runtime::search::GridStamp,
+    ) -> Result<terminal_local::VerifyCopyTask, SendError> {
+        terminal_local::verify_copy(&self.history, generation, expected)
+    }
+
     pub(crate) fn request_select_all(
         &self,
         generation: u64,

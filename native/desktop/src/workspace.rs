@@ -30,6 +30,7 @@ mod group_connect;
 mod grow_split;
 mod jump_ui;
 mod local_forward_ui;
+mod local_profiles_ui;
 mod macros_ui;
 mod monitor;
 mod move_split;
@@ -65,6 +66,7 @@ pub(crate) struct Workspace {
     display_settings: terminal_display_ui::DisplayUi,
     language_dialog: Option<crate::language_ui::LanguageDialog>,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
+    local_profiles_setup: Option<local_profiles_ui::LocalProfilesSetup>,
     #[cfg(target_os = "linux")]
     x11_setup: Option<x11_ui::X11Setup>,
     external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
@@ -526,6 +528,7 @@ impl Workspace {
             display_settings: Default::default(),
             language_dialog: None,
             telnet_setup: None,
+            local_profiles_setup: None,
             #[cfg(target_os = "linux")]
             x11_setup: None,
             external_desktop: None,
@@ -589,6 +592,7 @@ impl Workspace {
                 this.cancel_pending_x11_reviews(cx);
                 this.retire_x11_on_deactivate(cx);
                 this.telnet_setup = None;
+                this.local_profiles_setup = None;
                 this.retire_external_setup(cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);
@@ -633,6 +637,7 @@ impl Workspace {
                         this.poll_macro(window, cx);
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
+                        this.poll_local_profiles_setup(window, cx);
                         this.poll_x11_setup(window, cx);
                         this.poll_external_desktop(window, cx);
                         // A closing pane's log writer may finish without a new terminal frame.
@@ -666,6 +671,7 @@ impl Workspace {
                     this.cancel_pending_x11_reviews(cx);
                     this.retire_x11_setup(cx);
                     this.telnet_setup = None;
+                    this.local_profiles_setup = None;
                     if !this.guard_macro_close(window, cx) {
                         return false;
                     }
@@ -852,6 +858,7 @@ impl Workspace {
         self.cancel_pending_x11_reviews(cx);
         self.retire_x11_setup(cx);
         self.telnet_setup = None;
+        self.local_profiles_setup = None;
         self.retire_external_setup(cx);
         let panes = match &view {
             TerminalTab::One(pane) => vec![pane.clone()],
@@ -976,6 +983,7 @@ impl Workspace {
     fn open_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.language_dialog.is_some()
             || self.pane_modal.active()
+            || !self.launcher_surface_clear(cx)
             || !self.can_open_display_settings(window, cx)
         {
             return;
@@ -1066,6 +1074,7 @@ impl Workspace {
             self.cancel_pending_x11_reviews(cx);
             self.retire_x11_setup(cx);
             self.telnet_setup = None;
+            self.local_profiles_setup = None;
             self.retire_external_setup(cx);
             self.retire_vault_pane(cx);
             self.invalidate_ai_review(window, cx);
@@ -1529,6 +1538,7 @@ impl Workspace {
         self.cancel_pending_x11_reviews(cx);
         self.retire_x11_setup(cx);
         self.telnet_setup = None;
+        self.local_profiles_setup = None;
         self.retire_external_setup(cx);
         self.grow = None;
         self.moving = None;
@@ -1845,6 +1855,7 @@ impl Render for Workspace {
         }
         let macro_open = self.macro_ui.panel_open();
         let macro_available = self.can_open_macro(window, cx);
+        let local_profiles_available = self.can_open_local_profiles(window, cx);
         let telnet_available = self.can_open_telnet(window, cx);
         let telnet_open = self.telnet_setup.is_some();
         let external_desktop_available = self.can_open_external_desktop(window, cx);
@@ -1858,7 +1869,10 @@ impl Render for Workspace {
             !macro_open && !ai_open && self.can_open_display_settings(window, cx);
         let display_open = self.display_settings.panel_open();
         let language_open = self.language_dialog.is_some();
-        let language_available = display_available && !self.pane_modal.active() && !language_open;
+        let language_available = display_available
+            && !self.pane_modal.active()
+            && !language_open
+            && self.launcher_surface_clear(cx);
         let quick_search_available = !macro_open && self.can_open_global_search(window, cx);
         let multi_exec_available = !macro_open && self.can_open_multi_exec(window, cx);
         let snapshot_available = !macro_open
@@ -2029,6 +2043,17 @@ impl Render for Workspace {
                             .disabled(!self.allows_open_connection())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_local(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("local-profiles-selector")
+                            .small()
+                            .ghost()
+                            .label("选择 Shell…")
+                            .selected(self.local_profiles_setup.is_some())
+                            .disabled(!local_profiles_available)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_local_profiles_setup(w, cx)),
                             ),
                     )
                     .child(
@@ -2284,6 +2309,8 @@ impl Render for Workspace {
             } else if let Some(panel) = self.render_external_desktop(cx) {
                 panel
             } else if let Some(panel) = self.render_x11_setup(cx) {
+                panel
+            } else if let Some(panel) = self.render_local_profiles_setup(cx) {
                 panel
             } else if let Some(panel) = self.render_telnet_setup(cx) {
                 panel

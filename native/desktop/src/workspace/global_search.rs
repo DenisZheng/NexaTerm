@@ -1,6 +1,7 @@
 //! Explicit workspace quick-search dialog. Selection is bound to the exact
 //! displayed query, ranked row, live profile/group snapshot and pane epoch.
 use super::*;
+use crate::localization::{UiMessage as M, tr};
 use gpui_kit::component::{
     WindowExt,
     dialog::{DialogEntrance, DialogId},
@@ -84,7 +85,7 @@ struct SearchView {
     displayed: Option<Displayed>,
     selected: usize,
     pending: Option<Pending>,
-    notice: Option<&'static str>,
+    notice: Option<M>,
     _subscription: Subscription,
 }
 
@@ -168,9 +169,8 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         let ticket = Rc::new(());
         let origin = self.search_origin(cx);
-        let query = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("名称、地址、用户名、分组或 SSH 地址")
-        });
+        let query =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::QuickSearchPlaceholder)));
         let owner = cx.weak_entity();
         let child = cx.new(|cx| {
             let subscription = cx.subscribe(
@@ -208,7 +208,7 @@ impl Workspace {
             }
             let on_closed = on_closed.clone();
             dialog
-                .title("快速打开连接")
+                .title(tr(cx, M::QuickOpen))
                 .width(px(560.))
                 .entrance(DialogEntrance::None)
                 .overlay_closable(false)
@@ -400,7 +400,7 @@ impl SearchView {
         if !owner.update(cx, |workspace, cx| {
             workspace.finish_global_search(&ticket, displayed, choice, window, cx)
         }) {
-            self.notice = Some("搜索结果或原连接已变化，请重新选择。");
+            self.notice = Some(M::QuickSearchStale);
             cx.notify();
         }
     }
@@ -448,19 +448,11 @@ impl Render for SearchView {
             .capture_key_down(cx.listener(|this, e, window, cx| this.key_down(e, window, cx)))
             .capture_key_up(cx.listener(|this, e, window, cx| this.key_up(e, window, cx)))
             .child(Input::new(&self.query))
-            .child(
-                div()
-                    .text_xs()
-                    .child("↑/↓ 选择 · Enter 打开 · Ctrl/Meta+数字 · Esc 取消"),
-            )
+            .child(div().text_xs().child(tr(cx, M::QuickSearchKeys)))
             .when(query_contains_password(&query), |r| {
-                r.child(
-                    div()
-                        .text_sm()
-                        .child("不允许地址内密码或编码 URI。请输入不含密码的地址。"),
-                )
+                r.child(div().text_sm().child(tr(cx, M::QuickSearchNoPasswords)))
             })
-            .children(self.notice.map(|n| div().text_xs().child(n)))
+            .children(self.notice.map(|n| div().text_xs().child(tr(cx, n))))
             .child(
                 div()
                     .id("global-quick-results")
@@ -510,7 +502,11 @@ impl Render for SearchView {
                                 "{}@{} · {}",
                                 row.saved.profile.user,
                                 row.saved.profile.address,
-                                row.group_label()
+                                if row.path.is_empty() {
+                                    tr(cx, M::Ungrouped).into()
+                                } else {
+                                    row.group_label()
+                                }
                             )))
                     }))
                     .children(current.quick.clone().map(|target| {
@@ -522,7 +518,7 @@ impl Render for SearchView {
                         Button::new("global-pick-temporary")
                             .small()
                             .ghost()
-                            .label(format!("临时 SSH · {title}"))
+                            .label(format!("{} · {title}", tr(cx, M::TemporarySsh)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.finish(
                                     &shown,
@@ -537,7 +533,7 @@ impl Render for SearchView {
                 Button::new("global-search-cancel")
                     .small()
                     .ghost()
-                    .label("取消")
+                    .label(tr(cx, M::Cancel))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.finish(&snapshot, None, window, cx)
                     })),

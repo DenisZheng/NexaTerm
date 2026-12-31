@@ -11,7 +11,10 @@ The existing HistoryText retained-grid projection is shared rather than
 using raw Alacritty bounds-to-string (which can expose concealed cells).
 Both preserve complete wide glyphs and combining marks, soft wraps and hard
 breaks; tabs map to display padding spaces, concealed and incomplete-wide
-cells are redacted without reading their plaintext. Static history retains
+cells are redacted without reading their plaintext. The shared projection
+redacts a whole wide glyph if either its lead or actual paired spacer is
+concealed; Frame rendering/visible selection and live search use the same
+width/visibility rule. Static history retains
 its existing primary-only behavior and public reply API. Ordinary complete
 history output remains unchanged.
 
@@ -36,3 +39,13 @@ bytes or remote commands, no persisted selection. The future GUI must show
 selection and copy as distinct explicit actions, reject stale ownership/
 generation/stamp/focus, and clearly refuse or separately review partial
 snapshot copying. No hardware GUI or IME acceptance claimed here.
+
+Explicit Copy may use PaneSession::request_verify_copy with a complete
+snapshot. It sends only the opaque stamp (no selected text) through the
+same capacity-one local lane. A pending resize, owner/stamp change,
+synchronized output, closed task or dropped unclaimed request fails.
+The returned CopyReceipt certifies the actual worker grid at its local
+validation instant, not a clipboard action or perpetual authorization.
+After receipt the GUI must still check its exact UI nonce, window,
+focus, generation and latest observed frame stamp before copying.
+No redundant text scan or wire input is needed.

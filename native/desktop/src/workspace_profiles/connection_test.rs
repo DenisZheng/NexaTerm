@@ -300,13 +300,13 @@ impl Workspace {
                     InputState::new(window, cx)
                         .masked(true)
                         .context_menu(false)
-                        .placeholder("本次代理用户名")
+                        .placeholder(tr(cx, M::AttemptProxyUsername))
                 }),
                 cx.new(|cx| {
                     InputState::new(window, cx)
                         .masked(true)
                         .context_menu(false)
-                        .placeholder("本次代理密码")
+                        .placeholder(tr(cx, M::AttemptProxyPassword))
                 }),
             ]
         });
@@ -316,8 +316,8 @@ impl Workspace {
                     .masked(true)
                     .context_menu(false)
                     .placeholder(match kind {
-                        SshPromptKind::Password => "本次 SSH 登录密码",
-                        SshPromptKind::Passphrase => "本次本地私钥口令",
+                        SshPromptKind::Password => tr(cx, M::AttemptSshPassword),
+                        SshPromptKind::Passphrase => tr(cx, M::AttemptKeyPassphrase),
                     })
             })
         });
@@ -467,7 +467,7 @@ impl Workspace {
                 if let Some(old) = draft.prompt.replace(replacement) {
                     old.clear(window, cx);
                 }
-                draft.notice = Some("单次凭据无效，已清空。代理用户名和密码各 1–255 字节、无控制字符；HTTP 用户名不可含冒号；SSH 凭据 1–4096 字节。".into());
+                draft.notice = Some(tr(cx, M::InvalidOnceCredentials).into());
             }
             self.focus_test_prompt(&run, window, cx);
             cx.notify();
@@ -527,7 +527,7 @@ impl Workspace {
             .is_some_and(|d| Rc::ptr_eq(&d.run, run))
         {
             self.invalidate_profile_test(window, cx);
-            self.profiles.message = Some("连接测试已取消；若认证请求已发送，无法撤回。".into());
+            self.profiles.message = Some(tr(cx, M::TestCancelledSentUnknown).into());
             cx.notify();
         }
     }
@@ -541,7 +541,7 @@ impl Workspace {
             .flex_col()
             .gap_1()
             .p_1()
-            .child(div().text_sm().child("SSH 连接测试（不打开终端）"))
+            .child(div().text_sm().child(tr(cx, M::TestSshConnection)))
             .child(
                 div()
                     .flex()
@@ -551,7 +551,7 @@ impl Workspace {
                         Button::new("profile-test-discover")
                             .xsmall()
                             .ghost()
-                            .label("获取未验证指纹")
+                            .label(tr(cx, M::DiscoverUnverifiedPin))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.begin_profile_test(&discover, Mode::Discover, window, cx)
                             })),
@@ -560,7 +560,7 @@ impl Workspace {
                         Button::new("profile-test-verify")
                             .xsmall()
                             .ghost()
-                            .label("核对已填指纹")
+                            .label(tr(cx, M::VerifyEnteredPin))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.begin_profile_test(&verify, Mode::Verify, window, cx)
                             })),
@@ -568,7 +568,7 @@ impl Workspace {
                     .child(
                         Button::new("profile-test-login")
                             .xsmall()
-                            .label("测试登录")
+                            .label(tr(cx, M::TestLogin))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.begin_profile_test(&login, Mode::Login, window, cx)
                             })),
@@ -584,44 +584,50 @@ impl Workspace {
         };
         let run = draft.run.clone();
         let status = if draft.task.is_some() {
-            "正在测试…".to_owned()
+            tr(cx, M::Testing).to_owned()
         } else {
             match &draft.outcome {
-                Some(TestOutcome::ObservedUnverified(pin)) => format!(
-                    "未验证：{pin}。此值来自当前网络，不代表可信主机。请通过可信渠道核对后手工填写。"
+                Some(TestOutcome::ObservedUnverified(pin)) => connection_text(
+                    cx,
+                    ConnectionText::ObservedPin {
+                        pin: &pin.to_string(),
+                    },
                 ),
-                Some(TestOutcome::PinMismatch(pin)) => {
-                    format!("主机指纹不匹配，已拒绝认证。未验证的服务器指纹：{pin}")
-                }
-                Some(TestOutcome::PinVerified) => "指纹匹配（未登录）。".into(),
-                Some(TestOutcome::Authenticated) => {
-                    "SSH 认证通过（未测试远程 shell/SFTP）。".into()
-                }
-                Some(TestOutcome::PasswordRequired) => "请输入一次性登录密码后明确继续。".into(),
-                Some(TestOutcome::PasswordRejected) => "密码被拒绝，可重新输入一次性密码。".into(),
-                Some(TestOutcome::PassphraseRequired) => "加密私钥需要本次口令。".into(),
-                Some(TestOutcome::PassphraseRejected) => "私钥口令错误，可重新输入。".into(),
-                Some(TestOutcome::TcpFailed) => "TCP 连接失败。".into(),
+                Some(TestOutcome::PinMismatch(pin)) => connection_text(
+                    cx,
+                    ConnectionText::PinMismatch {
+                        pin: &pin.to_string(),
+                    },
+                ),
+                Some(TestOutcome::PinVerified) => tr(cx, M::PinVerified).into(),
+                Some(TestOutcome::Authenticated) => tr(cx, M::Authenticated).into(),
+                Some(TestOutcome::PasswordRequired) => tr(cx, M::InputLoginPassword).into(),
+                Some(TestOutcome::PasswordRejected) => tr(cx, M::PasswordRejected).into(),
+                Some(TestOutcome::PassphraseRequired) => tr(cx, M::PassphraseRequired).into(),
+                Some(TestOutcome::PassphraseRejected) => tr(cx, M::PassphraseRejected).into(),
+                Some(TestOutcome::TcpFailed) => tr(cx, M::TcpFailed).into(),
                 Some(TestOutcome::ProxyFailed(e)) => e.to_string(),
-                Some(TestOutcome::HandshakeFailed) => "SSH 握手失败。".into(),
+                Some(TestOutcome::HandshakeFailed) => tr(cx, M::HandshakeFailed).into(),
                 Some(TestOutcome::AuthFailed(reason)) => reason.clone(),
-                Some(TestOutcome::TimedOut) => "测试超时；若请求已发送，无法撤回。".into(),
-                Some(TestOutcome::Cancelled) => "测试取消。".into(),
-                Some(TestOutcome::WorkerUnavailable) => "连接测试后台不可用。".into(),
+                Some(TestOutcome::TimedOut) => tr(cx, M::TestTimedOut).into(),
+                Some(TestOutcome::Cancelled) => tr(cx, M::TestCancelled).into(),
+                Some(TestOutcome::WorkerUnavailable) => tr(cx, M::TestWorkerUnavailable).into(),
                 None if draft.prompt.as_ref().is_some_and(|p| p.kind.proxy) => {
-                    "尚未开始网络测试，请输入本次代理用户名及密码。".into()
+                    tr(cx, M::ProxyInputBeforeTest).into()
                 }
-                None => "测试未完成。".into(),
+                None => tr(cx, M::TestIncomplete).into(),
             }
         };
         panel = panel
             .child(div().text_xs().child(draft.reviewed.address().to_owned()))
             .children(draft.reviewed.proxy().map(|p| {
-                div().text_xs().child(format!(
-                    "代理 {:?} {}；认证 {:?}；无直连回退",
-                    p.kind,
-                    p.address.escape_debug(),
-                    p.auth_mode
+                div().text_xs().child(connection_text(
+                    cx,
+                    ConnectionText::ProxyReview {
+                        kind: &format!("{:?}", p.kind),
+                        address: &p.address.escape_debug().to_string(),
+                        auth: &format!("{:?}", p.auth_mode),
+                    },
                 ))
             }))
             .child(div().text_xs().child(status))
@@ -640,25 +646,31 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .when(prompt.kind.proxy, |panel| panel.child(
-                        div().text_xs().child("代理用户名/密码将通过 HTTP Basic 或 SOCKS5 明文认证链路发送给选定代理；SSH 指纹不能验证代理身份。仅在信任该代理及网络时继续。")
-                    ))
-                    .when(prompt.kind.proxy && prompt.kind.ssh.is_some(), |panel| panel.child(
-                        div().text_xs().child("上次连接已结束；本次须重新输入代理及 SSH 两组凭据，并重新核对 SSH 指纹。")
-                    ))
+                    .when(prompt.kind.proxy, |panel| {
+                        panel.child(div().text_xs().child(tr(cx, M::ProxyPlaintextWarning)))
+                    })
+                    .when(prompt.kind.proxy && prompt.kind.ssh.is_some(), |panel| {
+                        panel.child(div().text_xs().child(tr(cx, M::FreshProxyAndSsh)))
+                    })
                     .children(prompt.proxy.as_ref().map(|fields| {
-                        div().flex().flex_col().gap_1()
-                            .child(div().text_xs().child("代理用户名"))
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().child(tr(cx, M::ProxyUsername)))
                             .child(Input::new(&fields[0]).small())
-                            .child(div().text_xs().child("代理密码"))
+                            .child(div().text_xs().child(tr(cx, M::ProxyPassword)))
                             .child(Input::new(&fields[1]).small())
                     }))
                     .children(prompt.ssh.as_ref().map(|field| {
-                        div().flex().flex_col().gap_1()
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .child(div().text_xs().child(match prompt.kind.ssh {
-                                Some(SshPromptKind::Password) => "SSH 登录密码",
-                                Some(SshPromptKind::Passphrase) => "本地私钥口令",
-                                None => "SSH 凭据",
+                                Some(SshPromptKind::Password) => tr(cx, M::SshLoginPassword),
+                                Some(SshPromptKind::Passphrase) => tr(cx, M::LocalKeyPassphrase),
+                                None => tr(cx, M::SshCredential),
                             }))
                             .child(Input::new(field).small())
                     }))
@@ -666,7 +678,7 @@ impl Workspace {
                         Button::new("profile-test-submit")
                             .xsmall()
                             .primary()
-                            .label("继续测试（单次）")
+                            .label(tr(cx, M::ContinueTestOnce))
                             .disabled(prompt.is_composing(cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_profile_test_secret(&submit, window, cx)
@@ -679,9 +691,9 @@ impl Workspace {
                 .xsmall()
                 .ghost()
                 .label(if draft.task.is_some() || draft.prompt.is_some() {
-                    "取消测试"
+                    tr(cx, M::CancelTest)
                 } else {
-                    "清除结果"
+                    tr(cx, M::ClearResult)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.cancel_profile_test(&run, window, cx)

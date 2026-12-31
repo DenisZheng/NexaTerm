@@ -305,7 +305,11 @@ impl Workspace {
     }
     pub(super) fn cancel_pending_telnet_reviews(&self, cx: &mut Context<Self>) {
         for pane in self.panes() {
-            pane.update(cx, |pane, cx| pane.cancel_pending_telnet(cx));
+            pane.update(cx, |pane, cx| {
+                pane.cancel_pending_telnet(cx);
+                // Shared parked visible-launch teardown, never an admitted worker.
+                pane.cancel_pending_reviewed_local(cx);
+            });
         }
     }
     pub(super) fn render_telnet_setup(&self, cx: &Context<Self>) -> Option<AnyElement> {

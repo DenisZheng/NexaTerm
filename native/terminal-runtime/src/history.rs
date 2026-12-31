@@ -218,15 +218,9 @@ impl Terminal {
                     {
                         continue;
                     }
-                    let wide = cell.flags.contains(Flags::WIDE_CHAR);
-                    let complete = !wide
-                        || (x + 1 < grid.columns()
-                            && grid[Point::new(line, Column(x + 1))]
-                                .flags
-                                .contains(Flags::WIDE_CHAR_SPACER));
-                    if !complete || cell.flags.contains(Flags::HIDDEN) {
+                    let (width, visible) = crate::projected_cell(grid, Point::new(line, Column(x)));
+                    if !visible {
                         // Never inspect concealed or incomplete wide text.
-                        let width = 1 + usize::from(wide && complete);
                         collector.push_cell(std::iter::repeat_n(' ', width))?;
                     } else {
                         let ch = if cell.c == '\t' { ' ' } else { cell.c };

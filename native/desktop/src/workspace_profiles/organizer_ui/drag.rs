@@ -194,7 +194,7 @@ impl Workspace {
             && lease.epoch == self.profiles.organizer_ui.drag_epoch
             && self.organizer_drag_context(window, cx) == Some(lease.context);
         if !valid {
-            self.profiles.message = Some("界面已变化，请重新拖动。".into());
+            self.profiles.message = Some(tr(cx, M::DragUiChanged).into());
             cx.notify();
             return;
         }
@@ -205,19 +205,19 @@ impl Workspace {
             || store.groups() != lease.groups.as_slice()
             || !target.valid(store)
         {
-            self.profiles.message = Some("连接或分组已变化，请重新拖动。".into());
+            self.profiles.message = Some(tr(cx, M::DragSourceChanged).into());
             cx.notify();
             return;
         }
         if drag.source.old.as_ref() == target.id() {
-            self.profiles.message = Some("所属分组未变。".into());
+            self.profiles.message = Some(tr(cx, M::DragGroupUnchanged).into());
             cx.notify();
             return;
         }
         let result = store.assign_group(&drag.source.row, drag.source.old.as_ref(), target.path());
         self.profiles.pending_delete = None;
         self.profiles.message = Some(match result {
-            Ok(()) => "连接所属分组已更新（已打开会话不受影响）。".into(),
+            Ok(()) => tr(cx, M::DragGroupUpdated).into(),
             Err(e) => e.to_string(),
         });
         cx.notify();

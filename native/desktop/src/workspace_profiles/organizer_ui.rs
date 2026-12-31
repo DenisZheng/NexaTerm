@@ -73,10 +73,10 @@ fn group_path_label(path: &[Group]) -> String {
         .join(" / ")
 }
 
-fn target_label(target: Option<&[Group]>) -> String {
+fn target_label(target: Option<&[Group]>, cx: &App) -> String {
     target
         .map(group_path_label)
-        .unwrap_or_else(|| "未分组（根目录）".into())
+        .unwrap_or_else(|| tr(cx, M::UngroupedRoot).into())
 }
 
 fn exact_group_path(store: &ProfileStore, path: &[Group]) -> bool {
@@ -132,7 +132,7 @@ impl Workspace {
                 .verify_records(std::slice::from_ref(expected))
                 .is_err()
         {
-            self.profiles.message = Some("原连接已经变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::OriginalConnectionChanged).into());
             cx.notify();
             return;
         }
@@ -172,7 +172,7 @@ impl Workspace {
         self.profiles.organizer_ui.invalidate_drag();
         if let Some(store) = &mut self.profiles.store {
             self.profiles.message = Some(match store.set_recent_limit(old, new) {
-                Ok(()) => "最近连接显示数量已保存。".into(),
+                Ok(()) => tr(cx, M::RecentLimitSaved).into(),
                 Err(err) => err.to_string(),
             });
             cx.notify();
@@ -197,7 +197,7 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|old| !store.groups().contains(old))
         {
-            self.profiles.message = Some("分组已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::GroupChanged).into());
             cx.notify();
             return;
         }
@@ -226,7 +226,7 @@ impl Workspace {
             return;
         };
         if store.get_by_id(&expected.id) != Some(&expected) {
-            self.profiles.message = Some("连接已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::ConnectionChanged).into());
             cx.notify();
             return;
         }
@@ -371,7 +371,7 @@ impl Workspace {
                     &name.read(cx).value(),
                     &color.read(cx).value(),
                 )
-                .map(|_| "分组已保存。"),
+                .map(|_| tr(cx, M::GroupSaved)),
             OrganizerDraft::Assign {
                 expected,
                 old,
@@ -379,10 +379,10 @@ impl Workspace {
                 ..
             } => store
                 .assign_group(expected, old.as_ref(), parent.as_deref())
-                .map(|_| "连接所属分组已更新。"),
-            OrganizerDraft::Delete { plan, .. } => store
-                .delete_group(plan)
-                .map(|_| "分组已删除，连接保留在未分组，已打开会话不受影响。"),
+                .map(|_| tr(cx, M::GroupAssignmentUpdated)),
+            OrganizerDraft::Delete { plan, .. } => {
+                store.delete_group(plan).map(|_| tr(cx, M::GroupDeleted))
+            }
         };
         self.profiles.message = Some(match result {
             Ok(message) => message.into(),
@@ -411,9 +411,9 @@ impl Workspace {
         self.profiles.message = Some(match store.set_favorite(expected, old, !old) {
             Ok(()) => {
                 if old {
-                    "已取消收藏。".into()
+                    tr(cx, M::FavoriteRemoved).into()
                 } else {
-                    "已收藏。".into()
+                    tr(cx, M::FavoriteAdded).into()
                 }
             }
             Err(error) => error.to_string(),
@@ -473,11 +473,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .child(format!("目标：{}", target_label(selected))),
-            )
+            .child(div().text_xs().child(format!(
+                "{}: {}",
+                tr(cx, M::Target),
+                target_label(selected, cx)
+            )))
             .child(
                 div()
                     .id("organizer-parent-choices")
@@ -489,7 +489,7 @@ impl Workspace {
                             .xsmall()
                             .ghost()
                             .selected(selected.is_none())
-                            .label("未分组（根目录）")
+                            .label(tr(cx, M::UngroupedRoot))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.organizer_parent(&root_ticket, None, cx)
                             })),
@@ -526,13 +526,13 @@ impl Workspace {
                 color,
             } => base
                 .child(div().text_sm().child(if expected.is_some() {
-                    "编辑分组"
+                    tr(cx, M::EditGroup)
                 } else {
-                    "新建分组"
+                    tr(cx, M::NewGroup)
                 }))
-                .child(div().text_xs().child("名称"))
+                .child(div().text_xs().child(tr(cx, M::Name)))
                 .child(Input::new(name).small())
-                .child(div().text_xs().child("颜色（#RRGGBB）"))
+                .child(div().text_xs().child(tr(cx, M::GroupColor)))
                 .child(Input::new(color).small())
                 .child(self.render_group_target_choices(
                     ticket,
@@ -546,11 +546,11 @@ impl Workspace {
                 parent,
                 ..
             } => base
-                .child(
-                    div()
-                        .text_sm()
-                        .child(format!("移动连接：{}", expected.profile.label)),
-                )
+                .child(div().text_sm().child(format!(
+                    "{}: {}",
+                    tr(cx, M::MoveConnection),
+                    expected.profile.label
+                )))
                 .child(self.render_group_target_choices(ticket, parent.as_deref(), None, cx)),
             OrganizerDraft::Delete { plan, .. } => {
                 let root = self
@@ -559,22 +559,28 @@ impl Workspace {
                     .as_ref()
                     .and_then(|store| store.group_path(&plan.root).ok())
                     .map(|p| group_path_label(&p))
-                    .unwrap_or_else(|| "已变化的分组".into());
-                base.child(div().text_sm().child(format!("删除分组：{root}")))
-                    .child(div().text_xs().child(format!(
-                        "删除 {} 个分组，{} 条连接移到未分组；连接及已打开会话不会删除。",
-                        plan.groups.len(),
-                        plan.members.len()
-                    )))
-                    .child(
-                        div()
-                            .id("organizer-delete-members")
-                            .max_h(px(180.))
-                            .overflow_y_scroll()
-                            .children(plan.members.iter().map(|(profile, _)| {
-                                div().text_xs().child(profile.profile.label.clone())
-                            })),
-                    )
+                    .unwrap_or_else(|| tr(cx, M::ChangedGroup).into());
+                base.child(
+                    div()
+                        .text_sm()
+                        .child(format!("{}: {root}", tr(cx, M::DeleteGroup))),
+                )
+                .child(div().text_xs().child(connection_text(
+                    cx,
+                    ConnectionText::DeleteGroups {
+                        groups: plan.groups.len(),
+                        members: plan.members.len(),
+                    },
+                )))
+                .child(
+                    div()
+                        .id("organizer-delete-members")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .children(plan.members.iter().map(|(profile, _)| {
+                            div().text_xs().child(profile.profile.label.clone())
+                        })),
+                )
             }
         };
         Some(
@@ -586,9 +592,9 @@ impl Workspace {
                         Button::new("organizer-confirm")
                             .small()
                             .label(if matches!(draft, OrganizerDraft::Delete { .. }) {
-                                "确认删除分组"
+                                tr(cx, M::ConfirmDeleteGroup)
                             } else {
-                                "保存"
+                                tr(cx, M::Save)
                             })
                             .when(
                                 matches!(draft, OrganizerDraft::Delete { .. }),
@@ -602,7 +608,7 @@ impl Workspace {
                         Button::new("organizer-cancel")
                             .small()
                             .ghost()
-                            .label("返回")
+                            .label(tr(cx, M::Back))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cancel_organizer(&cancel, cx)
                             })),
@@ -644,10 +650,10 @@ impl Workspace {
                 "{}@{}{}",
                 profile.profile.user,
                 profile.profile.address,
-                super::profile_route_suffix(&profile.profile)
+                super::profile_route_suffix_localized(&profile.profile, cx)
             )))
             .when(profile.profile.auth == ProfileAuth::Password, |row| {
-                row.child(div().text_xs().child("单次密码"))
+                row.child(div().text_xs().child(tr(cx, M::OneTimePassword)))
             })
             .child(
                 div()
@@ -656,7 +662,7 @@ impl Workspace {
                     .gap_1()
                     .child(
                         Button::new(organizer_id("profile-open", projection, id))
-                            .label("连接")
+                            .label(tr(cx, M::Connect))
                             .xsmall()
                             .disabled(!self.allows_open_connection())
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -683,7 +689,7 @@ impl Workspace {
                     })
                     .child(
                         Button::new(organizer_id("profile-edit", projection, id))
-                            .label("编辑")
+                            .label(tr(cx, M::Edit))
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -692,7 +698,7 @@ impl Workspace {
                     )
                     .child(
                         Button::new(organizer_id("profile-duplicate", projection, id))
-                            .label("复制…")
+                            .label(tr(cx, M::Duplicate))
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -701,7 +707,7 @@ impl Workspace {
                     )
                     .child(
                         Button::new(organizer_id("profile-assign", projection, id))
-                            .label("分组…")
+                            .label(tr(cx, M::GroupPicker))
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -710,7 +716,11 @@ impl Workspace {
                     )
                     .child(
                         Button::new(organizer_id("profile-favorite", projection, id))
-                            .label(if old { "取消收藏" } else { "收藏" })
+                            .label(if old {
+                                tr(cx, M::Unfavorite)
+                            } else {
+                                tr(cx, M::Favorite)
+                            })
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -719,7 +729,11 @@ impl Workspace {
                     )
                     .child(
                         Button::new(organizer_id("profile-delete", projection, id))
-                            .label(if pending { "确认删除" } else { "删除" })
+                            .label(if pending {
+                                tr(cx, M::ConfirmDelete)
+                            } else {
+                                tr(cx, M::Delete)
+                            })
                             .xsmall()
                             .ghost()
                             .on_click(
@@ -817,7 +831,7 @@ impl Workspace {
                             Button::new(organizer_id("group-new-child", "tree", &scope))
                                 .xsmall()
                                 .ghost()
-                                .label("新建子组")
+                                .label(tr(cx, M::NewSubgroup))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_group(None, Some(child_path.clone()), window, cx)
                                 })),
@@ -826,7 +840,7 @@ impl Workspace {
                             Button::new(organizer_id("group-connect-all", "tree", &scope))
                                 .xsmall()
                                 .ghost()
-                                .label("批量连接…")
+                                .label(tr(cx, M::BatchConnect))
                                 .disabled(!self.can_begin_group_connect())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.begin_group_connect(&batch_group, cx)
@@ -836,7 +850,7 @@ impl Workspace {
                             Button::new(organizer_id("group-new-profile", "tree", &scope))
                                 .xsmall()
                                 .ghost()
-                                .label("新建连接")
+                                .label(tr(cx, M::NewConnection))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.create_profile_in_group(profile_path.clone(), window, cx)
                                 })),
@@ -845,7 +859,7 @@ impl Workspace {
                             Button::new(organizer_id("group-edit", "tree", &scope))
                                 .xsmall()
                                 .ghost()
-                                .label("编辑分组")
+                                .label(tr(cx, M::EditGroup))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_group(
                                         Some(edit.clone()),
@@ -859,7 +873,7 @@ impl Workspace {
                             Button::new(organizer_id("group-delete", "tree", &scope))
                                 .xsmall()
                                 .ghost()
-                                .label("删除分组")
+                                .label(tr(cx, M::DeleteGroup))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.begin_group_delete(delete.clone(), cx)
                                 })),
@@ -893,7 +907,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let Some(store) = self.profiles.store.as_ref() else {
-            return div().text_sm().child("连接库无法读取。");
+            return div().text_sm().child(tr(cx, M::ProfileStoreUnreadable));
         };
         let searching = !query.trim().is_empty();
         let mut by_group: BTreeMap<Option<GroupId>, Vec<&SavedProfile>> = BTreeMap::new();
@@ -929,28 +943,28 @@ impl Workspace {
                 Button::new("organizer-new-root-group")
                     .small()
                     .ghost()
-                    .label("新建分组…")
+                    .label(tr(cx, M::NewGroupPicker))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.begin_group(None, None, window, cx)),
                     ),
             )
-            .child(div().text_sm().child("收藏"))
+            .child(div().text_sm().child(tr(cx, M::Favorite)))
             .when(favorites.is_empty(), |root| {
-                root.child(div().text_xs().child("暂无收藏"))
+                root.child(div().text_xs().child(tr(cx, M::NoFavorites)))
             })
             .children(
                 favorites
                     .into_iter()
                     .map(|profile| self.render_organized_profile("favorites", profile, cx)),
             )
-            .child(div().text_sm().child("最近连接"))
+            .child(div().text_sm().child(tr(cx, M::RecentConnections)))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_1()
                     .items_center()
-                    .child(div().text_xs().child("显示数量"))
+                    .child(div().text_xs().child(tr(cx, M::DisplayCount)))
                     .children(RECENT_LIMITS.into_iter().map(|value| {
                         Button::new(SharedString::from(format!(
                             "organizer-recent-limit-{value}"
@@ -965,7 +979,7 @@ impl Workspace {
                     })),
             )
             .when(recent.is_empty(), |root| {
-                root.child(div().text_xs().child("暂无最近连接"))
+                root.child(div().text_xs().child(tr(cx, M::NoRecent)))
             })
             .children(
                 recent
@@ -991,7 +1005,7 @@ impl Workspace {
                     }),
             )
             .child(self.drop_header(
-                div().p_1().text_sm().child("未分组（拖至此处移出分组）"),
+                div().p_1().text_sm().child(tr(cx, M::UngroupedDrop)),
                 Target::Root,
                 cx,
             ))
@@ -1004,9 +1018,9 @@ impl Workspace {
             )
             .when(rows.is_empty(), |root| {
                 root.child(div().text_xs().child(if searching {
-                    "没有符合搜索的连接。"
+                    tr(cx, M::NoMatchingConnections)
                 } else {
-                    "暂无保存的连接。"
+                    tr(cx, M::NoSavedYet)
                 }))
             })
     }

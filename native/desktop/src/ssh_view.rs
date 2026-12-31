@@ -48,6 +48,10 @@ mod ssh_keyword;
 mod ssh_live_display;
 #[path = "ssh_live_search.rs"]
 mod ssh_live_search;
+#[path = "ssh_reviewed_local.rs"]
+mod ssh_reviewed_local;
+use ssh_reviewed_local::LocalReviewLink;
+pub(crate) use ssh_reviewed_local::{LocalReviewPlan, local_review_preview};
 #[path = "ssh_output_log.rs"]
 mod ssh_output_log;
 #[path = "ssh_pointer.rs"]
@@ -162,6 +166,7 @@ pub struct SshView {
     jump: Option<Box<JumpLink>>,
     vault: Option<Box<VaultLink>>,
     telnet: Option<Box<TelnetLink>>,
+    reviewed_local: Option<Box<LocalReviewLink>>,
     #[cfg(target_os = "linux")]
     x11: Option<Box<X11Link>>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -403,6 +408,7 @@ impl SshView {
             jump: None,
             vault: None,
             telnet: None,
+            reviewed_local: None,
             #[cfg(target_os = "linux")]
             x11: None,
             grid_bounds: Rc::new(Cell::new(None)),
@@ -474,6 +480,7 @@ impl SshView {
         self.cancel_pending_jump(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
+        self.cancel_pending_reviewed_local(cx);
         self.cancel_pending_x11(cx);
         self.clear_auth_prompt(window, cx);
         self.abandon_ime();
@@ -1200,18 +1207,26 @@ impl Render for SshView {
         let jump_proof = self.jump_render(window, cx);
         let vault_proof = self.vault_render(window, cx);
         let telnet_proof = self.telnet_render(window, cx);
+        let reviewed_local_proof = self.reviewed_local_render(window, cx);
         let x11_proof = self.x11_render(window, cx);
         let admission_canvas = self
             .restore_canvas(restore_proof)
             .or_else(|| self.jump_canvas(jump_proof))
             .or_else(|| self.vault_canvas(vault_proof))
             .or_else(|| self.telnet_canvas(telnet_proof))
+            .or_else(|| self.reviewed_local_canvas(reviewed_local_proof))
             .or_else(|| self.x11_canvas(x11_proof));
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
         let telnet = self.session.is_telnet();
         let status = match state {
+            PaneStatus::Closed(None) if self.session.pending_reviewed_local_review().is_some() => {
+                "本地 Shell：等待明确启动确认".into()
+            }
+            PaneStatus::Closed(None) if self.session.is_reviewed_local() => {
+                "本地 Shell：已关闭/取消，请重新选择".into()
+            }
             PaneStatus::Closed(None) if self.session.pending_saved_x11() => {
                 "SSH X11：等待明确连接确认".into()
             }
@@ -1281,6 +1296,22 @@ impl Render for SshView {
             .active(rgb(TERMINAL_LINE).into());
         let action = if self.session.pending_saved_x11() {
             self.x11_connect_button(x11_proof, cx)
+        } else if let Some(review_id) = self.session.pending_reviewed_local_review() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("local-shell-start-reviewed")
+                    .label("确认启动此程序")
+                    .disabled(reviewed_local_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.start_reviewed_local(
+                            generation,
+                            review_id,
+                            reviewed_local_proof,
+                            window,
+                            cx,
+                        )
+                    })),
+            )
         } else if let Some(review_id) = self.session.pending_telnet_review() {
             let generation = self.session.generation();
             Some(
@@ -1428,6 +1459,21 @@ impl Render for SshView {
                 .flex_none()
                 .on_click(cx.listener(|pane, _, _, cx| pane.retire_vault_launch(cx)))
         });
+        let cancel_reviewed_local = self
+            .session
+            .pending_reviewed_local_review()
+            .map(|review_id| {
+                Button::new("local-shell-cancel-reviewed")
+                    .label("取消审核")
+                    .xsmall()
+                    .compact()
+                    .flex_none()
+                    .on_click(cx.listener(move |pane, _, _, cx| {
+                        if pane.session.pending_reviewed_local_review() == Some(review_id) {
+                            pane.cancel_pending_reviewed_local(cx);
+                        }
+                    }))
+            });
         let cancel_telnet = self.session.pending_telnet_review().map(|review_id| {
             Button::new("telnet-cancel-review")
                 .label("取消审核")
@@ -1507,12 +1553,14 @@ impl Render for SshView {
                     .children(cancel_jump)
                     .children(cancel_vault)
                     .children(cancel_telnet)
+                    .children(cancel_reviewed_local)
                     .children(self.x11_cancel_button(cx)),
             )
             .children(self.special_key_banner(cx))
             .children(self.jump_review_panel())
             .children(self.vault_review_panel())
             .children(self.telnet_review_panel())
+            .children(self.reviewed_local_review_panel())
             .children(self.x11_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(

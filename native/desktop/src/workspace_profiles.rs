@@ -19,7 +19,10 @@ use session_core::{
     proxy::{ProxyAuthMode, ProxyKind, ProxyRoute},
 };
 
-use crate::workspace::Workspace;
+use crate::{
+    localization::{ConnectionText, LanguageRuntime, UiMessage as M, connection_text, tr},
+    workspace::Workspace,
+};
 pub(crate) mod batch_connect;
 mod connection_test;
 mod mobaxterm_ui;
@@ -276,8 +279,23 @@ fn verify_jump_choice(
 }
 
 pub(crate) fn profile_route_suffix(profile: &Profile) -> String {
+    profile_route_suffix_for(
+        profile,
+        session_core::profiles::ui_preferences::Locale::SimplifiedChinese,
+    )
+}
+
+fn profile_route_suffix_localized(profile: &Profile, cx: &App) -> String {
+    profile_route_suffix_for(profile, crate::localization::active(cx).effective)
+}
+
+fn profile_route_suffix_for(
+    profile: &Profile,
+    locale: session_core::profiles::ui_preferences::Locale,
+) -> String {
+    use session_core::profiles::ui_preferences::Locale;
     if profile.jump_profile_id.is_some() {
-        return " · SSH 单跳（需单独审核）".into();
+        return format!(" · {}", M::SingleJumpReview.text(locale));
     }
     profile.proxy.as_ref().map_or_else(String::new, |p| {
         format!(
@@ -288,22 +306,27 @@ pub(crate) fn profile_route_suffix(profile: &Profile) -> String {
             },
             p.address.escape_debug(),
             if p.auth_mode == ProxyAuthMode::UserPassword {
-                "（单次代理认证）"
+                match locale {
+                    Locale::English => format!(" ({})", M::OneTimeProxyAuth.text(locale)),
+                    Locale::SimplifiedChinese => {
+                        format!("（{}）", M::OneTimeProxyAuth.text(locale))
+                    }
+                }
             } else {
-                ""
+                String::new()
             }
         )
     })
 }
 
-const FIELDS: [&str; 7] = [
-    "连接名称",
-    "地址:端口",
-    "用户名",
-    "私钥文件路径",
-    "主机 SHA256 指纹",
-    "远程 Files 首开目录（可选）",
-    "代理地址:端口（无代理认证）",
+const FIELDS: [M; 7] = [
+    M::ConnectionName,
+    M::AddressPort,
+    M::Username,
+    M::PrivateKeyPath,
+    M::HostSha256Pin,
+    M::InitialFilesDirectory,
+    M::ProxyAddressPort,
 ];
 
 impl Profiles {
@@ -347,7 +370,16 @@ impl Profiles {
             }
             None => {}
         }
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索连接"));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::SearchConnections)));
+        let localized_search = search.clone();
+        cx.observe_global_in::<LanguageRuntime>(window, move |_, window, cx| {
+            let placeholder = tr(cx, M::SearchConnections);
+            localized_search.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        })
+        .detach();
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.profiles.pending_delete = None;
@@ -507,7 +539,7 @@ impl Workspace {
                     .verify_profile_selection(std::slice::from_ref(row))
                     .is_err())
         {
-            self.profiles.message = Some("配置已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::ProfileChanged).into());
             cx.notify();
             return;
         }
@@ -619,7 +651,7 @@ impl Workspace {
             self.profiles
                 .search
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.profiles.message = Some("地址中不允许密码。连接时使用一次性密码输入。".into());
+            self.profiles.message = Some(tr(cx, M::PasswordInAddress).into());
             cx.notify();
         }
     }
@@ -642,7 +674,7 @@ impl Workspace {
         match self.open_temporary(profile, window, cx) {
             Ok(()) => {
                 self.profiles.form = None;
-                self.profiles.message = Some("临时 SSH 连接未保存。可在连接成功后转存。".into());
+                self.profiles.message = Some(tr(cx, M::TemporaryNotSaved).into());
                 self.profiles
                     .search
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -684,7 +716,7 @@ impl Workspace {
         let label = draft.label.read(cx).value().to_string();
         let Some(pane) = self.resolve_temporary(&source, cx) else {
             self.profiles.promote = None;
-            self.profiles.message = Some("临时会话已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::TemporaryChanged).into());
             cx.notify();
             return;
         };
@@ -713,9 +745,9 @@ impl Workspace {
         self.profiles.promote = None;
         self.profiles.message = Some(
             if bound {
-                "已保存为正式连接，未重新连接或更换终端。"
+                tr(cx, M::TemporaryPromoted)
             } else {
-                "配置已保存，当前终端未关联。"
+                tr(cx, M::ProfileSavedNotBound)
             }
             .into(),
         );
@@ -758,7 +790,7 @@ impl Workspace {
             && Rc::ptr_eq(&form.ticket, ticket)
         {
             if form.jump.is_some() && auth != ProfileAuth::PrivateKey {
-                self.profiles.message = Some("请先明确解除跳板关联，再改为密码认证。".into());
+                self.profiles.message = Some(tr(cx, M::JumpBeforePassword).into());
                 cx.notify();
                 return;
             }
@@ -801,7 +833,7 @@ impl Workspace {
             && Rc::ptr_eq(&form.ticket, ticket)
         {
             if form.jump.is_some() && kind.is_some() {
-                self.profiles.message = Some("请先明确解除跳板关联，再配置代理。".into());
+                self.profiles.message = Some(tr(cx, M::JumpBeforeProxy).into());
                 cx.notify();
                 return;
             }
@@ -893,7 +925,7 @@ impl Workspace {
                 .verify_profile_selection(std::slice::from_ref(parent))
                 .is_err()
         {
-            self.profiles.message = Some("跳板配置已变化或不符合单跳私钥限制，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::JumpChanged).into());
             cx.notify();
             return;
         }
@@ -929,7 +961,7 @@ impl Workspace {
             form.jump = None;
             form.jump_picker = false;
             form.jump_picker_ticket = Rc::new(());
-            self.profiles.message = Some("已明确解除表单跳板关联；仅保存后才生效。".into());
+            self.profiles.message = Some(tr(cx, M::JumpDetachedDraft).into());
             cx.notify();
         }
     }
@@ -1007,9 +1039,9 @@ impl Workspace {
                 self.profiles.form = None;
                 self.profiles.message = Some(
                     if profile.jump_profile_id.is_some() {
-                        "跳板配置已保存。请从列表选择该连接，再单独审核父节点和目标。"
+                        tr(cx, M::JumpSaved)
                     } else {
-                        "连接配置已保存。"
+                        tr(cx, M::ProfileSaved)
                     }
                     .into(),
                 );
@@ -1056,7 +1088,7 @@ impl Workspace {
         };
         if !valid {
             draft.selected.clear();
-            self.profiles.message = Some("配置已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::ProfileChanged).into());
         } else if let Some(index) = draft
             .selected
             .iter()
@@ -1139,7 +1171,7 @@ impl Workspace {
                 .verify_profile_selection(std::slice::from_ref(expected))
                 .is_err()
         {
-            self.profiles.message = Some("配置已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::ProfileChanged).into());
             cx.notify();
             return;
         }
@@ -1185,11 +1217,11 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         if self.profiles.current_profile(&expected.id) != Some(expected) {
             self.profiles.pending_delete = None;
-            self.profiles.message = Some("配置已变化，请重新选择。".into());
+            self.profiles.message = Some(tr(cx, M::ProfileChanged).into());
         } else if self.profiles.pending_delete.as_ref() == Some(expected) {
             if let Some(store) = &mut self.profiles.store {
                 self.profiles.message = Some(match store.remove(expected) {
-                    Ok(()) => "配置已删除，已打开的终端保持连接。".into(),
+                    Ok(()) => tr(cx, M::ProfileDeleted).into(),
                     Err(error) => error.to_string(),
                 });
             }
@@ -1216,7 +1248,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择从已备份的 NexaTerm 导出的迁移 JSON".into()),
+            prompt: Some(tr(cx, M::ChooseMigration).into()),
         });
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -1240,8 +1272,7 @@ impl Workspace {
                     }
                     Ok(None) => {}
                     Err(_) => {
-                        this.profiles.message =
-                            Some("无法读取迁移文件。请确认选择的是受支持的迁移 JSON。".into());
+                        this.profiles.message = Some(tr(cx, M::MigrationReadFailed).into());
                     }
                 }
                 cx.notify();
@@ -1277,44 +1308,110 @@ impl Workspace {
 
     fn render_migration(&self, plan: &Migration, cx: &Context<Self>) -> Div {
         let theme = match plan.theme() {
-            Some(PreviewTheme::Light) => "浅色",
-            Some(PreviewTheme::Dark) => "深色",
-            Some(PreviewTheme::System) => "跟随系统",
-            None => "保持原样",
+            Some(PreviewTheme::Light) => tr(cx, M::Light),
+            Some(PreviewTheme::Dark) => tr(cx, M::Dark),
+            Some(PreviewTheme::System) => tr(cx, M::FollowSystemTheme),
+            None => tr(cx, M::KeepOriginal),
         };
         const PAGE_SIZE: usize = 20;
         let pages = plan.profiles().len().div_ceil(PAGE_SIZE).max(1);
         let page = self.profiles.migration_page;
-        div().flex().flex_col().gap_2().p_1()
-            .child(div().text_sm().child(format!("可导入 {} 条；跳过 {} 条；外观：{theme}。", plan.profiles().len(), plan.skipped())))
-            .child(div().text_xs().child("请仅导入可信备份。不会覆盖同名连接或自动登录；含跳板、代理、密码或不明确主机密钥的条目会跳过。"))
-            .child(div().flex().gap_1()
-                .child(Button::new("import-legacy-confirm").small().primary().label("确认导入")
-                    .disabled(plan.profiles().is_empty() && plan.theme().is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.confirm_migration(cx))))
-                .child(Button::new("import-legacy-cancel").small().ghost().label("取消")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.profiles.migration = None;
-                        cx.notify();
-                    }))))
-            .when(pages > 1, |list| list.child(div().flex().items_center().gap_1()
-                .child(Button::new("import-legacy-prev").small().ghost().label("上一页").disabled(page == 0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.profiles.migration_page = this.profiles.migration_page.saturating_sub(1);
-                        cx.notify();
-                    })))
-                .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
-                .child(Button::new("import-legacy-next").small().ghost().label("下一页").disabled(page + 1 >= pages)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.profiles.migration_page = (this.profiles.migration_page + 1).min(pages - 1);
-                        cx.notify();
-                    })))))
-            .children(plan.profiles().iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).map(|profile| {
-                div().text_xs()
-                    .child(div().child(format!("{} · {}@{}{}", profile.label, profile.user, profile.address, profile_route_suffix(profile))))
-                    .child(div().child(profile.host_key.clone()))
-                    .children(profile.identity.iter().map(|path| div().child(format!("本地私钥路径：{}", path.display()))))
-            }))
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_1()
+            .child(div().text_sm().child(connection_text(
+                cx,
+                ConnectionText::MigrationPreview {
+                    count: plan.profiles().len(),
+                    skipped: plan.skipped(),
+                    theme,
+                },
+            )))
+            .child(div().text_xs().child(tr(cx, M::ImportTrustedOnly)))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        Button::new("import-legacy-confirm")
+                            .small()
+                            .primary()
+                            .label(tr(cx, M::ConfirmImport))
+                            .disabled(plan.profiles().is_empty() && plan.theme().is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_migration(cx))),
+                    )
+                    .child(
+                        Button::new("import-legacy-cancel")
+                            .small()
+                            .ghost()
+                            .label(tr(cx, M::Cancel))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.profiles.migration = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(pages > 1, |list| {
+                list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("import-legacy-prev")
+                                .small()
+                                .ghost()
+                                .label(tr(cx, M::PreviousPage))
+                                .disabled(page == 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.profiles.migration_page =
+                                        this.profiles.migration_page.saturating_sub(1);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
+                        .child(
+                            Button::new("import-legacy-next")
+                                .small()
+                                .ghost()
+                                .label(tr(cx, M::NextPage))
+                                .disabled(page + 1 >= pages)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.profiles.migration_page =
+                                        (this.profiles.migration_page + 1).min(pages - 1);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .children(
+                plan.profiles()
+                    .iter()
+                    .skip(page * PAGE_SIZE)
+                    .take(PAGE_SIZE)
+                    .map(|profile| {
+                        div()
+                            .text_xs()
+                            .child(div().child(format!(
+                                "{} · {}@{}{}",
+                                profile.label,
+                                profile.user,
+                                profile.address,
+                                profile_route_suffix_localized(profile, cx)
+                            )))
+                            .child(div().child(profile.host_key.clone()))
+                            .children(profile.identity.iter().map(|path| {
+                                div().child(connection_text(
+                                    cx,
+                                    ConnectionText::LocalKeyPath {
+                                        path: &path.display().to_string(),
+                                    },
+                                ))
+                            }))
+                    }),
+            )
     }
 
     pub(crate) fn render_profiles(&self, cx: &Context<Self>) -> AnyElement {
@@ -1332,7 +1429,7 @@ impl Workspace {
         }
         if self.profiles.choosing_migration {
             return base
-                .child(div().text_sm().child("正在读取迁移文件…"))
+                .child(div().text_sm().child(tr(cx, M::ReadingMigration)))
                 .into_any_element();
         }
         if let Some(plan) = &self.profiles.migration {
@@ -1354,7 +1451,7 @@ impl Workspace {
                     )
                     .child(
                         Button::new("profile-create")
-                            .label("新建")
+                            .label(tr(cx, M::New))
                             .small()
                             .disabled(
                                 self.profiles.store.is_none() || !self.profiles.selection_idle(),
@@ -1366,7 +1463,7 @@ impl Workspace {
                     .child(
                         Button::new("profile-quick-start")
                             .small()
-                            .label("临时连接…")
+                            .label(tr(cx, M::TemporaryConnection))
                             .disabled(!self.can_quick_connect())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.begin_temporary(None, window, cx)
@@ -1374,7 +1471,7 @@ impl Workspace {
                     )
                     .child(
                         Button::new("profile-import")
-                            .label("迁移 JSON…")
+                            .label(tr(cx, M::MigrationJson))
                             .small()
                             .disabled(
                                 self.profiles.store.is_none() || !self.profiles.selection_idle(),
@@ -1406,19 +1503,15 @@ impl Workspace {
                         .flex_col()
                         .gap_2()
                         .p_1()
-                        .child(div().text_sm().child("保存当前临时 SSH"))
+                        .child(div().text_sm().child(tr(cx, M::SaveTemporarySsh)))
                         .child(div().text_xs().child(format!(
                             "{}@{}{}",
                             profile.user,
                             profile.address,
-                            profile_route_suffix(profile)
+                            profile_route_suffix_localized(profile, cx)
                         )))
                         .child(div().text_xs().child(profile.host_key.clone()))
-                        .child(
-                            div().text_xs().child(
-                                "目标、认证方式、已打开终端及 Files 保持不变。仅新建保存配置。",
-                            ),
-                        )
+                        .child(div().text_xs().child(tr(cx, M::SaveTemporaryExplanation)))
                         .child(Input::new(&draft.label).small())
                         .child(
                             div()
@@ -1428,7 +1521,7 @@ impl Workspace {
                                     Button::new("temp-promote-confirm")
                                         .small()
                                         .primary()
-                                        .label("仅保存")
+                                        .label(tr(cx, M::SaveOnly))
                                         .disabled(
                                             self.resolve_temporary(&draft.source, cx).is_none(),
                                         )
@@ -1440,7 +1533,7 @@ impl Workspace {
                                     Button::new("temp-promote-cancel")
                                         .small()
                                         .ghost()
-                                        .label("返回")
+                                        .label(tr(cx, M::Back))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if this
                                                 .profiles
@@ -1480,142 +1573,314 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .when(temporary, |panel|panel.child(div().text_sm().child("临时 SSH（不保存）")).child(div().text_xs().child("连接仍然要求可信主机指纹及单次认证。")) )
-                .when(form.duplicate.is_some(), |panel| panel.child(div().text_sm().child("复制连接（新配置）")))
+                .when(temporary, |panel| {
+                    panel
+                        .child(div().text_sm().child(tr(cx, M::TemporarySshUnsaved)))
+                        .child(div().text_xs().child(tr(cx, M::TrustedPinAndAuth)))
+                })
+                .when(form.duplicate.is_some(), |panel| {
+                    panel.child(div().text_sm().child(tr(cx, M::DuplicateNewProfile)))
+                })
                 .children(form.mobaxterm.as_ref().map(|draft| draft.explanation()))
-                .children(form.group.as_ref().map(|path| div().text_xs().child(format!("分组：{}", path.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" / ")))))
-                .child(div().text_xs().child("SSH 认证方式"))
+                .children(form.group.as_ref().map(|path| {
+                    div().text_xs().child(format!(
+                        "{}: {}",
+                        tr(cx, M::Group),
+                        path.iter()
+                            .map(|g| g.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    ))
+                }))
+                .child(div().text_xs().child(tr(cx, M::SshAuthMethod)))
                 .child(
-                    div().flex().gap_1()
-                        .child(Button::new("profile-auth-key").small().label("私钥")
-                            .when(auth_selected && form.auth == ProfileAuth::PrivateKey, Button::primary)
-                            .disabled(form.vault_bound())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_profile_auth(&key_ticket, ProfileAuth::PrivateKey, window,cx);
-                            })))
-                        .child(Button::new("profile-auth-password").small().label("单次密码")
-                            .when(auth_selected && form.auth == ProfileAuth::Password, Button::primary)
-                            .disabled(form.jump.is_some() || form.vault_bound())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_profile_auth(&password_ticket, ProfileAuth::Password, window,cx);
-                            }))),
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("profile-auth-key")
+                                .small()
+                                .label(tr(cx, M::PrivateKey))
+                                .when(
+                                    auth_selected && form.auth == ProfileAuth::PrivateKey,
+                                    Button::primary,
+                                )
+                                .disabled(form.vault_bound())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_profile_auth(
+                                        &key_ticket,
+                                        ProfileAuth::PrivateKey,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("profile-auth-password")
+                                .small()
+                                .label(tr(cx, M::OneTimePassword))
+                                .when(
+                                    auth_selected && form.auth == ProfileAuth::Password,
+                                    Button::primary,
+                                )
+                                .disabled(form.jump.is_some() || form.vault_bound())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_profile_auth(
+                                        &password_ticket,
+                                        ProfileAuth::Password,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 )
-                .child(div().text_xs().child(if imported { "SSH 连接路由：直连（来源未声明跳板/代理）" } else { "SSH 连接路由" }))
+                .child(div().text_xs().child(if imported {
+                    tr(cx, M::ImportedDirectRoute)
+                } else {
+                    tr(cx, M::SshConnectionRoute)
+                }))
                 .children(form.jump.as_ref().map(|choice| {
                     let id = choice.id().clone();
                     let detach = form.ticket.clone();
                     let choice_ticket = form.jump_picker_ticket.clone();
                     let description = match choice {
-                        JumpChoice::Selected(parent) => format!("已选跳板：{} · {}@{}（{}）", parent.profile.label.escape_debug(), parent.profile.user.escape_debug(), parent.profile.address.escape_debug(), id.as_str()),
-                        JumpChoice::Unresolved(_) => format!("跳板 ID {} 尚未核对，请重新选择或明确解除关联。", id.as_str()),
+                        JumpChoice::Selected(parent) => connection_text(
+                            cx,
+                            ConnectionText::JumpSelected {
+                                label: &parent.profile.label.escape_debug().to_string(),
+                                user: &parent.profile.user.escape_debug().to_string(),
+                                address: &parent.profile.address.escape_debug().to_string(),
+                                id: id.as_str(),
+                            },
+                        ),
+                        JumpChoice::Unresolved(_) => {
+                            connection_text(cx, ConnectionText::JumpUnresolved { id: id.as_str() })
+                        }
                     };
-                    div().flex().flex_col().gap_1()
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .child(div().text_xs().child(description))
-                        .child(Button::new("profile-jump-detach").small().label("明确解除跳板关联")
-                            .on_click(cx.listener(move|this,_,window,cx| this.detach_jump_parent(&detach,&id,&choice_ticket,window,cx))))
+                        .child(
+                            Button::new("profile-jump-detach")
+                                .small()
+                                .label(tr(cx, M::DetachJump))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.detach_jump_parent(
+                                        &detach,
+                                        &id,
+                                        &choice_ticket,
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
                 }))
                 .when(form.can_choose_jump(), |panel| {
                     let toggle = form.ticket.clone();
-                    panel.child(Button::new("profile-jump-picker").small().ghost()
-                        .label(if form.jump_picker { "关闭跳板选择" } else { "选择已保存 SSH 跳板…" })
-                        .on_click(cx.listener(move|this,_,window,cx| this.toggle_jump_picker(&toggle,window,cx))))
+                    panel.child(
+                        Button::new("profile-jump-picker")
+                            .small()
+                            .ghost()
+                            .label(if form.jump_picker {
+                                tr(cx, M::CloseJumpPicker)
+                            } else {
+                                tr(cx, M::ChooseSavedJump)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_jump_picker(&toggle, window, cx)
+                            })),
+                    )
                 })
                 .when(form.can_choose_jump() && form.jump_picker, |panel| {
                     let profile = form.profile(cx);
                     let target = form.expected.as_ref().map(|r| &r.id);
-                    let rows = self.profiles.store.as_ref().map(|store| store.search_records(""))
+                    let rows = self
+                        .profiles
+                        .store
+                        .as_ref()
+                        .map(|store| store.search_records(""))
                         .unwrap_or_default();
-                    let candidates: Vec<_> = rows.into_iter().filter(|parent| eligible_jump_parent(parent,target,&profile)).collect();
-                    panel.child(div().flex().flex_col().gap_1()
-                        .child(div().text_xs().child("只支持已保存直连私钥节点；不读取密钥，密钥须为无口令。"))
-                        .when(candidates.is_empty(), |row| row.child(div().text_xs().child("没有符合条件的保存连接。")))
-                        .children(candidates.into_iter().map(|row| {
-                            let parent = row.clone();
-                            let ticket = form.ticket.clone();
-                            let picker = form.jump_picker_ticket.clone();
-                            Button::new(format!("profile-jump-parent-{}", row.id.as_str())).small().ghost()
-                                .label(format!("{} · {}@{}",row.profile.label.escape_debug(),row.profile.user.escape_debug(),row.profile.address.escape_debug()))
-                                .on_click(cx.listener(move|this,_,window,cx| this.choose_jump_parent(&ticket,&picker,&parent,window,cx)))
-                        })))
+                    let candidates: Vec<_> = rows
+                        .into_iter()
+                        .filter(|parent| eligible_jump_parent(parent, target, &profile))
+                        .collect();
+                    panel.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().child(tr(cx, M::JumpEligibleOnly)))
+                            .when(candidates.is_empty(), |row| {
+                                row.child(div().text_xs().child(tr(cx, M::NoEligibleSaved)))
+                            })
+                            .children(candidates.into_iter().map(|row| {
+                                let parent = row.clone();
+                                let ticket = form.ticket.clone();
+                                let picker = form.jump_picker_ticket.clone();
+                                Button::new(format!("profile-jump-parent-{}", row.id.as_str()))
+                                    .small()
+                                    .ghost()
+                                    .label(format!(
+                                        "{} · {}@{}",
+                                        row.profile.label.escape_debug(),
+                                        row.profile.user.escape_debug(),
+                                        row.profile.address.escape_debug()
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.choose_jump_parent(
+                                            &ticket, &picker, &parent, window, cx,
+                                        )
+                                    }))
+                            })),
+                    )
                 })
-                .when(!imported && form.jump_profile_id().is_none() && !form.vault_bound(), |panel| panel.child(div().flex().gap_1().children([
-                    (None, "直连"),
-                    (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
-                    (Some(ProxyKind::Socks5), "SOCKS5"),
-                ].into_iter().enumerate().map(|(i, (kind, label))| {
-                    let ticket = form.ticket.clone();
-                    Button::new(("profile-route", i)).small().label(label)
-                        .when(form.proxy_kind == kind, Button::primary)
-                        .on_click(cx.listener(move |this, _, window, cx| this.set_profile_proxy(&ticket, kind, window, cx)))
-                }))))
-                .children(form.proxy_kind.map(|_| {
-                    div().flex().flex_col().gap_1()
-                        .child(div().text_xs().child("代理认证方式"))
-                        .child(div().flex().gap_1().children([
-                            (ProxyAuthMode::NoAuth, "无认证"),
-                            (ProxyAuthMode::UserPassword, "单次用户名/密码"),
-                        ].into_iter().enumerate().map(|(i,(mode,label))| {
-                            let ticket=form.ticket.clone();
-                            Button::new(("profile-proxy-auth",i)).small().label(label)
-                                .when(form.proxy_auth_mode==mode, Button::primary)
-                                .on_click(cx.listener(move|this,_,window,cx| this.set_profile_proxy_auth_mode(&ticket,mode,window,cx)))
-                        })))
-                        .child(div().text_xs().child(if form.proxy_auth_mode==ProxyAuthMode::UserPassword {
-                            "保存认证方式，不保存用户名/密码。普通终端、连接测试及独立隧道均按当前任务明确提示；不会直连或降级。"
-                        } else { "使用所选代理，无代理认证；失败不会尝试直连。SSH 指纹与单次认证仍必需。" }))
-                }))
-                .children(form.fields.iter().enumerate().filter(|(i, _)| (*i != 3 || (auth_selected && form.auth == ProfileAuth::PrivateKey)) && (*i != 6 || form.proxy_kind.is_some())).map(|(i, field)| {
-                    div()
-                        .child(div().text_xs().child(FIELDS[i]))
-                        .child(Input::new(field).small())
-                }))
-                .when(!imported && form.jump_profile_id().is_none() && !form.vault_bound(), |panel| panel.child(self.render_profile_test(form,cx)))
-                .child(div().text_xs().child(
-                    if form.vault_bound() {
-                        "此配置关联原生凭据库密码；普通连接/测试已禁用，仅允许在凭据库中审核后连接。改变认证或路由前须明确解绑。"
-                    } else if form.auth == ProfileAuth::Password {
-                        "从可信渠道取得主机指纹。仅保存认证方式；每次连接均需输入密码，当前不支持键盘交互或额外验证。"
-                    } else {
-                        "从可信渠道取得主机指纹。预览仅保存私钥路径，终端仍由登录 shell 决定起始目录。"
+                .when(
+                    !imported && form.jump_profile_id().is_none() && !form.vault_bound(),
+                    |panel| {
+                        panel.child(
+                            div().flex().gap_1().children(
+                                [
+                                    (None, tr(cx, M::Direct)),
+                                    (Some(ProxyKind::HttpConnect), "HTTP CONNECT"),
+                                    (Some(ProxyKind::Socks5), "SOCKS5"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (kind, label))| {
+                                    let ticket = form.ticket.clone();
+                                    Button::new(("profile-route", i))
+                                        .small()
+                                        .label(label)
+                                        .when(form.proxy_kind == kind, Button::primary)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_profile_proxy(&ticket, kind, window, cx)
+                                        }))
+                                }),
+                            ),
+                        )
                     },
-                ))
+                )
+                .children(form.proxy_kind.map(|_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().child(tr(cx, M::ProxyAuthMethod)))
+                        .child(
+                            div().flex().gap_1().children(
+                                [
+                                    (ProxyAuthMode::NoAuth, tr(cx, M::NoAuth)),
+                                    (ProxyAuthMode::UserPassword, tr(cx, M::OneTimeUserPassword)),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (mode, label))| {
+                                    let ticket = form.ticket.clone();
+                                    Button::new(("profile-proxy-auth", i))
+                                        .small()
+                                        .label(label)
+                                        .when(form.proxy_auth_mode == mode, Button::primary)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.set_profile_proxy_auth_mode(
+                                                &ticket, mode, window, cx,
+                                            )
+                                        }))
+                                }),
+                            ),
+                        )
+                        .child(div().text_xs().child(
+                            if form.proxy_auth_mode == ProxyAuthMode::UserPassword {
+                                tr(cx, M::ProxyCredentialPolicy)
+                            } else {
+                                tr(cx, M::ProxyNoAuthPolicy)
+                            },
+                        ))
+                }))
+                .children(
+                    form.fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| {
+                            (*i != 3 || (auth_selected && form.auth == ProfileAuth::PrivateKey))
+                                && (*i != 6 || form.proxy_kind.is_some())
+                        })
+                        .map(|(i, field)| {
+                            div()
+                                .child(div().text_xs().child(tr(cx, FIELDS[i])))
+                                .child(Input::new(field).small())
+                        }),
+                )
+                .when(
+                    !imported && form.jump_profile_id().is_none() && !form.vault_bound(),
+                    |panel| panel.child(self.render_profile_test(form, cx)),
+                )
+                .child(div().text_xs().child(if form.vault_bound() {
+                    tr(cx, M::VaultBoundPolicy)
+                } else if form.auth == ProfileAuth::Password {
+                    tr(cx, M::TrustedPinPasswordPolicy)
+                } else {
+                    tr(cx, M::TrustedPinKeyPolicy)
+                }))
                 .child(
                     div()
                         .flex()
                         .gap_1()
-                        .when(!temporary, |row|row.child(
-                            Button::new("profile-save")
-                                .label("仅保存")
-                                .small()
-                                .when(editing || imported, Button::primary)
-                                .disabled(imported && !auth_selected)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_profile(&save_ticket, false, window, cx)
-                                })),
-                        )
-                        .when(!imported, |row| row.child(
-                            Button::new("profile-save-open")
-                                .label(if editing {
-                                    "保存并新建连接"
-                                } else {
-                                    "保存并连接"
-                                })
-                                .small()
-                                .when(!editing, Button::primary)
-                                .disabled(!self.allows_open_connection() || form.jump_profile_id().is_some() || form.vault_bound())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_profile(&connect_ticket, true, window, cx)
-                                })),
-                        )))
-                        .when(temporary, |row|row.child(Button::new("profile-temp-connect").small().primary().label("连接（不保存）").disabled(!self.allows_open_connection()).on_click(cx.listener(move |this,_,window,cx|this.launch_temporary(&temp_ticket,window,cx)))))
+                        .when(!temporary, |row| {
+                            row.child(
+                                Button::new("profile-save")
+                                    .label(tr(cx, M::SaveOnly))
+                                    .small()
+                                    .when(editing || imported, Button::primary)
+                                    .disabled(imported && !auth_selected)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_profile(&save_ticket, false, window, cx)
+                                    })),
+                            )
+                            .when(!imported, |row| {
+                                row.child(
+                                    Button::new("profile-save-open")
+                                        .label(if editing {
+                                            tr(cx, M::SaveAndNewConnection)
+                                        } else {
+                                            tr(cx, M::SaveAndConnect)
+                                        })
+                                        .small()
+                                        .when(!editing, Button::primary)
+                                        .disabled(
+                                            !self.allows_open_connection()
+                                                || form.jump_profile_id().is_some()
+                                                || form.vault_bound(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.save_profile(&connect_ticket, true, window, cx)
+                                        })),
+                                )
+                            })
+                        })
+                        .when(temporary, |row| {
+                            row.child(
+                                Button::new("profile-temp-connect")
+                                    .small()
+                                    .primary()
+                                    .label(tr(cx, M::ConnectWithoutSaving))
+                                    .disabled(!self.allows_open_connection())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.launch_temporary(&temp_ticket, window, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("profile-form-cancel")
-                                .label("返回")
+                                .label(tr(cx, M::Back))
                                 .small()
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.profiles.form.as_ref().is_some_and(|form| Rc::ptr_eq(&form.ticket, &cancel_ticket)) {
-                                        this.invalidate_profile_test(window,cx);
+                                    if this.profiles.form.as_ref().is_some_and(|form| {
+                                        Rc::ptr_eq(&form.ticket, &cancel_ticket)
+                                    }) {
+                                        this.invalidate_profile_test(window, cx);
                                         this.profiles.form = None;
                                         this.profiles.message = None;
                                         cx.notify();
@@ -1638,7 +1903,7 @@ impl Workspace {
                 base = base.child(
                     Button::new("temp-promote-start")
                         .small()
-                        .label("保存当前临时连接…")
+                        .label(tr(cx, M::SaveTemporary))
                         .disabled(self.profiles.store.is_none() || !self.profiles.selection_idle())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.begin_promote(window, cx)),
@@ -1656,7 +1921,7 @@ impl Workspace {
                             Button::new("profile-quick-candidate")
                                 .small()
                                 .ghost()
-                                .label(format!("临时 SSH：{display}"))
+                                .label(format!("{}: {display}", tr(cx, M::TemporarySsh)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_temporary_candidate(&target, window, cx)
                                 })),
@@ -1667,7 +1932,7 @@ impl Workspace {
                             Button::new("profile-quick-password-refused")
                                 .small()
                                 .ghost()
-                                .label("禁止地址内密码，清除")
+                                .label(tr(cx, M::ClearPasswordAddress))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_password_query(window, cx)
                                 })),
@@ -1689,8 +1954,8 @@ impl Workspace {
                         .flex_col()
                         .gap_1()
                         .child(match draft.mode {
-                            SplitMode::Pair => "依次选择窗格 A、B 的连接配置。",
-                            SplitMode::Quad => "依次选择左上 A、右上 B、左下 C、右下 D。",
+                            SplitMode::Pair => tr(cx, M::ChoosePair),
+                            SplitMode::Quad => tr(cx, M::ChooseQuad),
                         })
                         .children(PANE_LABELS[..count].iter().enumerate().map(|(i, label)| {
                             div().text_sm().truncate().child(format!(
@@ -1698,15 +1963,15 @@ impl Workspace {
                                 draft
                                     .selected
                                     .get(i)
-                                    .map_or("未选择", |p| p.profile.label.as_str())
+                                    .map_or(tr(cx, M::Unselected), |p| p.profile.label.as_str())
                             ))
                         }))
                         .child(
                             Button::new("profile-split-confirm")
                                 .small()
                                 .label(match draft.mode {
-                                    SplitMode::Pair => "连接双窗格",
-                                    SplitMode::Quad => "连接四窗格",
+                                    SplitMode::Pair => tr(cx, M::ConnectPair),
+                                    SplitMode::Quad => tr(cx, M::ConnectQuad),
                                 })
                                 .disabled(expected.len() != count || !self.can_choose_split())
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1717,7 +1982,7 @@ impl Workspace {
                             Button::new("profile-split-cancel")
                                 .small()
                                 .ghost()
-                                .label("取消")
+                                .label(tr(cx, M::Cancel))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.profiles.split.as_ref().is_some_and(|draft| {
                                         Rc::ptr_eq(&draft.ticket, &cancel_ticket)
@@ -1732,8 +1997,8 @@ impl Workspace {
                 base.child(
                     div().flex().gap_1().children(
                         [
-                            (SplitMode::Pair, "profile-split-start", "双窗格…"),
-                            (SplitMode::Quad, "profile-quad-start", "四窗格…"),
+                            (SplitMode::Pair, "profile-split-start", tr(cx, M::PairPanes)),
+                            (SplitMode::Quad, "profile-quad-start", tr(cx, M::QuadPanes)),
                         ]
                         .into_iter()
                         .map(|(mode, id, label)| {
@@ -1768,9 +2033,9 @@ impl Workspace {
                 .into_any_element();
         }
         let empty = if query.is_empty() {
-            "还没有保存的连接。"
+            tr(cx, M::NoSavedConnections)
         } else {
-            "没有符合搜索的连接。"
+            tr(cx, M::NoMatchingConnections)
         };
         base.child(
             div()

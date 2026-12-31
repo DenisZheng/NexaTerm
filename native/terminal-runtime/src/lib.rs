@@ -17,9 +17,12 @@ use selection::CopyRow;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::term::{Config, TermMode, cell::Flags};
+use alacritty_terminal::term::{
+    Config, TermMode,
+    cell::{Cell, Flags},
+};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb};
 use std::sync::{
     Arc, Mutex,
@@ -299,6 +302,26 @@ fn resolve_color(
     Some([rgb.r, rgb.g, rgb.b])
 }
 
+/// Whole-cell visibility and width for every projection (frame/copy, history,
+/// and live search). A wide glyph owns only an actual paired spacer. Conceal
+/// both halves if either is hidden; never consume a neighboring ordinary cell.
+fn projected_cell(grid: &Grid<Cell>, point: Point) -> (usize, bool) {
+    let head = &grid[point];
+    let wide = head.flags.contains(Flags::WIDE_CHAR);
+    let paired = wide
+        && point.column.0 + 1 < grid.columns()
+        && grid[Point::new(point.line, Column(point.column.0 + 1))]
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER);
+    let hidden = head.flags.contains(Flags::HIDDEN)
+        || paired
+            && grid[Point::new(point.line, Column(point.column.0 + 1))]
+                .flags
+                .contains(Flags::HIDDEN);
+    let width = 1 + usize::from(paired);
+    (width, (!wide || paired) && !hidden)
+}
+
 fn frame(
     terminal: &Term<TerminalEvents>,
     display: display::DisplayConfig,
@@ -353,12 +376,8 @@ fn frame(
                     row.last_mut().unwrap()
                 }
             };
-            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
-            if cell.flags.contains(Flags::HIDDEN) {
+            let (width, visible) = projected_cell(grid, point);
+            if !visible {
                 run.text.extend(std::iter::repeat_n(' ', width));
                 for _ in 0..width {
                     copy.push(' ', &[], 1, false, false);
@@ -529,6 +548,66 @@ mod tests {
         );
         t.feed(b"\x1b[?1049l");
         assert_eq!(t.history_text().unwrap(), history);
+    }
+
+    #[test]
+    fn paired_hidden_spacer_redacts_whole_wide_glyph_in_all_projections() {
+        let mut terminal = Terminal::new(Viewport::new(12, 2));
+        terminal.feed("A中界Z".as_bytes());
+        let tail = Point::new(Line(0), Column(2));
+        let grid = terminal.term.grid_mut();
+        assert!(grid[tail].flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert!(
+            !grid[Point::new(Line(0), Column(1))]
+                .flags
+                .contains(Flags::HIDDEN)
+        );
+        grid[tail].flags.insert(Flags::HIDDEN);
+        terminal.advance_grid_stamp();
+        let frame = terminal.frame();
+        assert_eq!(frame.grid_dimensions(), (12, 2));
+        assert_eq!(frame.rows[0].iter().map(|r| r.columns).sum::<usize>(), 12);
+        // No raw concealed text in render, ordinary selection, history, or select-all.
+        assert!(frame.rows[0].iter().all(|r| !r.text.contains('中')));
+        assert!(
+            frame
+                .selected_text(CellPoint { row: 0, col: 0 }, CellPoint { row: 0, col: 5 })
+                .as_deref()
+                == Some("A  界Z")
+        );
+        assert!(terminal.history_text().unwrap().as_str() == "A  界Z\n");
+        let stamp = terminal.grid_stamp().unwrap();
+        assert!(terminal.select_all(stamp).unwrap().as_str() == "A  界Z\n");
+        let hidden = search::SearchQuery::new("中", true).unwrap();
+        let adjacent = search::SearchQuery::new("界", true).unwrap();
+        assert_eq!(terminal.search_view(stamp, &hidden).unwrap().count(), 0);
+        let plan = terminal.search_view(stamp, &adjacent).unwrap();
+        assert_eq!(plan.count(), 1);
+        assert_eq!(plan.ranges(0).unwrap()[0].columns, 3..5);
+    }
+
+    #[test]
+    fn incomplete_wide_head_does_not_redact_or_consume_unrelated_next_cell() {
+        let mut terminal = Terminal::new(Viewport::new(8, 2));
+        terminal.feed("A中Z".as_bytes());
+        let next = Point::new(Line(0), Column(2));
+        let grid = terminal.term.grid_mut();
+        grid[next].flags.remove(Flags::WIDE_CHAR_SPACER);
+        grid[next].c = 'X';
+        terminal.advance_grid_stamp();
+        let frame = terminal.frame();
+        assert_eq!(frame.grid_dimensions(), (8, 2));
+        assert_eq!(frame.rows[0].iter().map(|r| r.columns).sum::<usize>(), 8);
+        assert_eq!(
+            frame
+                .selected_text(CellPoint { row: 0, col: 0 }, CellPoint { row: 0, col: 3 })
+                .as_deref(),
+            Some("A XZ")
+        );
+        let stamp = terminal.grid_stamp().unwrap();
+        assert_eq!(terminal.select_all(stamp).unwrap().as_str(), "A XZ\n");
+        let q = search::SearchQuery::new("XZ", true).unwrap();
+        assert_eq!(terminal.search_view(stamp, &q).unwrap().count(), 1);
     }
 
     #[test]

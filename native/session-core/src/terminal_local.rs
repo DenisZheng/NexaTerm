@@ -30,6 +30,20 @@ pub struct NavigationReceipt {
 pub type SearchTask = Task<Arc<SearchPlan>>;
 pub type NavigationTask = Task<NavigationReceipt>;
 pub type SelectAllTask = Task<SelectAllText>;
+pub type VerifyCopyTask = Task<CopyReceipt>;
+
+/// Worker-local validation at a specific instant, never clipboard authority.
+/// The GUI must still check its exact selection nonce, focus, generation and
+/// observed frame before performing the separately requested copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyReceipt {
+    stamp: GridStamp,
+}
+impl CopyReceipt {
+    pub fn stamp(self) -> GridStamp {
+        self.stamp
+    }
+}
 
 /// Dropping a pending job cancels it. Once claimed, a local scroll can finish
 /// in the original terminal only; a late result must not be retargeted.
@@ -90,6 +104,10 @@ impl<T> Claim<T> {
 }
 pub(crate) enum Request {
     History(oneshot::Sender<Option<terminal_runtime::HistoryText>>),
+    VerifyCopy {
+        expected: GridStamp,
+        claim: Claim<CopyReceipt>,
+    },
     SelectAll {
         expected: GridStamp,
         claim: Claim<SelectAllText>,
@@ -128,6 +146,16 @@ pub(crate) fn search(
     )?;
     Ok(task)
 }
+pub(crate) fn verify_copy(
+    sender: &mpsc::Sender<Request>,
+    generation: u64,
+    expected: GridStamp,
+) -> Result<VerifyCopyTask, SendError> {
+    let (claim, task) = Claim::new(generation);
+    send(sender, Request::VerifyCopy { expected, claim })?;
+    Ok(task)
+}
+
 pub(crate) fn select_all(
     sender: &mpsc::Sender<Request>,
     generation: u64,
@@ -162,6 +190,26 @@ impl Request {
                 if !reply.is_closed() {
                     let _ = reply.send(terminal.history_text());
                 }
+            }
+            Self::VerifyCopy { expected, claim } => {
+                if !claim.admit() {
+                    return false;
+                }
+                let result = if sizes.has_changed().unwrap_or(true) {
+                    Err(Error::Stale)
+                } else if terminal.synchronizing() {
+                    Err(Error::SelectAll(SelectAllError::Synchronizing))
+                } else if terminal.grid_stamp() != Some(expected) {
+                    Err(Error::SelectAll(SelectAllError::Stale))
+                } else {
+                    Ok(CopyReceipt { stamp: expected })
+                };
+                let result = if sizes.has_changed().unwrap_or(true) {
+                    Err(Error::Stale)
+                } else {
+                    result
+                };
+                let _ = claim.reply.send(result);
             }
             Self::SelectAll { expected, claim } => {
                 if !claim.admit() {
@@ -412,5 +460,74 @@ mod tests {
             Err(Error::SelectAll(SelectAllError::Stale))
         ));
         assert_eq!(other.frame().display_offset, 0);
+    }
+    #[test]
+    fn copy_verification_is_exact_read_only_and_cancelled_before_claim() {
+        let (mut terminal, size_tx, mut sizes, frames) = fixture();
+        let (tx, mut rx) = mpsc::channel(1);
+        let stamp = terminal.grid_stamp().unwrap();
+        let before = terminal.frame();
+        let dropped = verify_copy(&tx, 12, stamp).unwrap();
+        drop(dropped);
+        let request = rx.try_recv().unwrap();
+        if let Request::VerifyCopy { claim, .. } = &request {
+            assert_eq!(claim.state.load(Ordering::Acquire), CANCELLED);
+        } else {
+            panic!("wrong request");
+        }
+        assert!(!request.apply(&mut terminal, &sizes, &frames, false));
+        let mut task = verify_copy(&tx, 12, stamp).unwrap();
+        assert_eq!(task.generation(), 12);
+        assert!(matches!(select_all(&tx, 12, stamp), Err(SendError::Full)));
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        assert_eq!(task.poll().unwrap().unwrap().stamp(), stamp);
+        assert_eq!(terminal.frame(), before);
+        let mut task = verify_copy(&tx, 12, stamp).unwrap();
+        size_tx.send_replace(Viewport::new(13, 2));
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        assert_eq!(task.poll().unwrap(), Err(Error::Stale));
+        sizes.borrow_and_update();
+        terminal.feed(b"!");
+        let mut task = verify_copy(&tx, 12, stamp).unwrap();
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        assert_eq!(
+            task.poll().unwrap(),
+            Err(Error::SelectAll(SelectAllError::Stale))
+        );
+        let (mut other, _size_tx, other_sizes, other_frames) = fixture();
+        let mut task = verify_copy(&tx, 12, stamp).unwrap();
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut other, &other_sizes, &other_frames, false)
+        );
+        assert_eq!(
+            task.poll().unwrap(),
+            Err(Error::SelectAll(SelectAllError::Stale))
+        );
+        let current = terminal.grid_stamp().unwrap();
+        terminal.feed(b"\x1b[?2026hbuffered");
+        let mut task = verify_copy(&tx, 12, current).unwrap();
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        assert_eq!(
+            task.poll().unwrap(),
+            Err(Error::SelectAll(SelectAllError::Synchronizing))
+        );
     }
 }

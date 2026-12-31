@@ -1039,6 +1039,28 @@ impl PaneSession {
         }
     }
 
+    /// Recheck a complete previously acquired selection at explicit Copy time.
+    /// The worker verifies only its actual grid stamp, not the selection text.
+    /// The caller must still own the exact UI request/selection when copying.
+    pub fn request_verify_copy(
+        &self,
+        generation: u64,
+        selection: &terminal_runtime::SelectAllText,
+    ) -> Result<crate::terminal_local::VerifyCopyTask, SendError> {
+        if selection.completeness() != terminal_runtime::CopyCompleteness::Complete {
+            return Err(SendError::Closed);
+        }
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection))
+                if self.generation == generation
+                    && self.frame().grid_stamp() == Some(selection.stamp()) =>
+            {
+                connection.request_verify_copy(generation, selection.stamp())
+            }
+            _ => Err(SendError::Closed),
+        }
+    }
+
     /// Explicit select-all snapshot of the exact currently observed active buffer.
     pub fn request_select_all(
         &self,
@@ -1806,6 +1828,9 @@ mod tests {
     const FIXTURE_SENTINEL: &str = ".nexaterm-reviewed-pty-test-only";
     const FIXTURE_MARKER: &str = "reviewed-local-fixture-executed";
     const FIXTURE_OUTPUT: &str = "NEXATERM_REVIEWED_LOCAL_FIXTURE";
+    const FIXTURE_ENV_GATE: &str = "reviewed-local-explicit-environment";
+    const FIXTURE_ENV_KEY: &str = "NEXATERM_REVIEWED_LOCAL_FIXTURE_ENV";
+    const FIXTURE_ENV_VALUE: &str = "  synthetic = literal  ";
 
     #[cfg(unix)]
     const FIXTURE_SEARCH_GATE: &str = "reviewed-local-search-fixture";
@@ -1833,6 +1858,12 @@ mod tests {
             std::fs::read(cwd.join(FIXTURE_SENTINEL)).unwrap(),
             b"synthetic fixture"
         );
+        if cwd.join(FIXTURE_ENV_GATE).exists() {
+            assert_eq!(
+                std::env::var_os(FIXTURE_ENV_KEY).as_deref(),
+                Some(std::ffi::OsStr::new(FIXTURE_ENV_VALUE))
+            );
+        }
         let mut marker = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1895,13 +1926,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::write(root.join(FIXTURE_SENTINEL), b"synthetic fixture").unwrap();
+        std::fs::write(root.join(FIXTURE_ENV_GATE), b"explicit environment").unwrap();
         let executable = std::env::current_exe().unwrap();
         let review = crate::local_profiles::ShellReview::custom(
             &executable,
             FIXTURE_CHILD_ARGS.iter().map(|s| (*s).into()).collect(),
             root,
         )
-        .unwrap();
+        .unwrap()
+        .with_environment(
+            crate::local_profiles::EnvironmentOverrides::new(vec![(
+                FIXTURE_ENV_KEY.into(),
+                FIXTURE_ENV_VALUE.into(),
+            )])
+            .unwrap(),
+        );
         let size = Viewport::new(80, 24);
         let mut pane = PaneSession::new_parked_reviewed_local();
         let nonce = pane.pending_reviewed_local_review().unwrap();
@@ -2023,6 +2062,16 @@ mod tests {
         assert!(selected.as_str().contains(FIXTURE_SEARCH_NEEDLE));
         assert!(selected.as_str().contains(FIXTURE_SEARCH_TAIL));
         assert_eq!(pane.frame().display_offset, offset);
+        let mut verify = pane.request_verify_copy(generation, &selected).unwrap();
+        let receipt = loop {
+            pane.poll(Some(size));
+            if let Some(result) = verify.poll() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "copy verification timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(receipt.stamp(), stamp);
         // No Input request was made. The child checks its noncanonical
         // stdin for zero bytes before exiting; an accidental write fails it.
         std::fs::write(root.join(FIXTURE_SEARCH_RELEASE), b"release").unwrap();

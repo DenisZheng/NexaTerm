@@ -860,6 +860,19 @@ async fn actual_live_search_navigation_is_local_and_exact_owner() {
         terminal_runtime::CopyCompleteness::Complete
     );
     assert!(selected.as_str().contains("fixture $"));
+    assert!(pane.request_verify_copy(generation + 1, &selected).is_err());
+    let mut verify = pane.request_verify_copy(generation, &selected).unwrap();
+    let receipt = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(result) = verify.poll() {
+                break result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.stamp(), stamp);
     assert!(
         timeout(Duration::from_millis(80), fixture.events.recv())
             .await

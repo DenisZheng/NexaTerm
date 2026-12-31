@@ -2,7 +2,9 @@
 //! runtime authority; loading only validates the bounded document, never
 //! inspects its executable paths, creates panes or starts programs.
 use super::{lower_hex, ordinary_path, writer_lock};
-use crate::local_profiles::{ReviewedShell, ShellKind, ShellReview, args_ok, known_name, path_ok};
+use crate::local_profiles::{
+    EnvironmentOverrides, ReviewedShell, ShellKind, ShellReview, args_ok, known_name, path_ok,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -413,6 +415,12 @@ impl TemplateReview {
     pub fn review(&self) -> &ShellReview {
         &self.review
     }
+    /// Per-launch-only overrides; the captured exact document is unchanged
+    /// and confirmation still performs the same stale-catalog CAS check.
+    pub fn with_environment(mut self, environment: EnvironmentOverrides) -> Self {
+        self.review = self.review.with_environment(environment);
+        self
+    }
     pub fn confirm(self) -> io::Result<ReviewedShell> {
         if read(&self.path)?.as_ref() != Some(&self.doc) {
             return Err(stale());
@@ -528,6 +536,52 @@ mod tests {
         let prepared = store.prepare(&row, None).unwrap();
         assert_eq!(prepared.review().args(), ["-NoLogo", "-NoProfile"]);
         assert!(prepared.confirm().unwrap().command().is_ok());
+    }
+
+    #[test]
+    fn environment_overrides_never_persist_even_when_argv_explicitly_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let key = "NEXATERM_FIXTURE_EPHEMERAL_ENV";
+        let value = "synthetic override only";
+        let environment = || EnvironmentOverrides::new(vec![(key.into(), value.into())]).unwrap();
+        let review =
+            custom(dir.path(), vec!["explicit argv".into()]).with_environment(environment());
+        let mut store = TemplateStore::at(path.clone()).unwrap();
+        let row = store
+            .create(
+                TemplateInput::from_review(
+                    "saved",
+                    &review,
+                    ArgumentPersistence::ExplicitPlaintext,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(before.contains("explicit argv"));
+        assert!(!before.contains(key) && !before.contains(value));
+        let saved = store.prepare(&row, None).unwrap();
+        assert!(saved.review().environment().is_empty());
+        let saved = saved.with_environment(environment());
+        assert_eq!(
+            saved.review().environment().entries().collect::<Vec<_>>(),
+            [(key, value)]
+        );
+        assert_eq!(
+            saved.confirm().unwrap().command().unwrap().get_env(key),
+            Some(OsStr::new(value))
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        let pending = store
+            .prepare(&row, None)
+            .unwrap()
+            .with_environment(environment());
+        store.remove(&row).unwrap();
+        assert_eq!(
+            pending.confirm().err().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
     }
 
     #[test]

@@ -1,0 +1,785 @@
+//! Explicit local profile discovery and review. This first UI starts detected,
+//! custom and already-saved device templates; it never writes a template or
+//! automatically persists arguments.
+use super::*;
+use crate::ssh_view::{LocalReviewPlan, local_review_preview};
+use gpui_kit::component::input::{Input, InputEvent};
+use session_core::{
+    local_profiles::{DetectedShell, ShellReview, discover},
+    profiles::local_shell_templates::{Template, TemplateStore},
+};
+use std::{
+    path::Path,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+};
+
+const MAX_ARGS: usize = 32;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_ARG_TOTAL: usize = 16 * 1024;
+// Metadata access can block on a mount. Even retired windows/panels cannot
+// pile up new background discovery or preparation jobs while one is live.
+static PROFILE_JOB_BUSY: AtomicBool = AtomicBool::new(false);
+struct JobGuard;
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        PROFILE_JOB_BUSY.store(false, Ordering::Release);
+    }
+}
+fn background_job<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<Receiver<T>> {
+    PROFILE_JOB_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    let guard = JobGuard;
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("nexaterm-local-profile-review".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    Some(rx)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Owner {
+    tab: Option<TabId>,
+    pane: Option<(EntityId, u64)>,
+    context: u64,
+    close_epoch: u64,
+    window: WindowId,
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Choice {
+    Detected(usize),
+    Saved(usize),
+    Custom,
+}
+#[derive(Clone, Eq, PartialEq)]
+struct Raw {
+    choice: Option<Choice>,
+    executable: String,
+    cwd: String,
+    argv: Vec<String>,
+}
+impl Raw {
+    fn bounded(&self) -> bool {
+        self.executable.len() <= MAX_ARG_BYTES
+            && self.cwd.len() <= MAX_ARG_BYTES
+            && self.argv.len() <= MAX_ARGS
+            && self
+                .argv
+                .iter()
+                .all(|arg| arg.len() <= MAX_ARG_BYTES && !arg.chars().any(char::is_control))
+            && self.argv.iter().map(String::len).sum::<usize>() <= MAX_ARG_TOTAL
+    }
+}
+struct ArgField {
+    id: u64,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+type Discovery = (Vec<DetectedShell>, Result<Vec<Template>, String>);
+struct Preparing {
+    raw: Raw,
+    result: Receiver<Result<LocalReviewPlan, String>>,
+}
+struct Review {
+    ticket: Rc<()>,
+    raw: Raw,
+    plan: LocalReviewPlan,
+}
+fn review_matches(
+    expected: &Rc<()>,
+    actual: &Rc<()>,
+    raw: &Raw,
+    current: &Raw,
+    composing: bool,
+) -> bool {
+    !composing && Rc::ptr_eq(expected, actual) && raw == current
+}
+enum Work {
+    Detected(DetectedShell),
+    Saved(Template),
+    Custom,
+}
+impl Work {
+    fn prepare(self, raw: Raw) -> Result<LocalReviewPlan, String> {
+        match self {
+            Self::Detected(profile) => profile
+                .prepare(Path::new(&raw.cwd))
+                .map(LocalReviewPlan::Selected)
+                .map_err(|error| error.to_string()),
+            Self::Saved(row) => TemplateStore::open()
+                .and_then(|store| {
+                    let args = row.requires_one_time_args().then_some(raw.argv);
+                    store.prepare(&row, args)
+                })
+                .map(LocalReviewPlan::Saved)
+                .map_err(|error| error.to_string()),
+            Self::Custom => {
+                ShellReview::custom(Path::new(&raw.executable), raw.argv, Path::new(&raw.cwd))
+                    .map(LocalReviewPlan::Selected)
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
+}
+
+pub(super) struct LocalProfilesSetup {
+    owner: Owner,
+    ticket: Rc<()>,
+    scope: FocusHandle,
+    executable: Entity<InputState>,
+    cwd: Entity<InputState>,
+    arguments: Vec<ArgField>,
+    next_arg: u64,
+    selected: Option<Choice>,
+    detected: Vec<DetectedShell>,
+    templates: Vec<Template>,
+    scan: Option<Receiver<Discovery>>,
+    preparing: Option<Preparing>,
+    review: Option<Review>,
+    notice: Option<String>,
+    template_notice: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+impl LocalProfilesSetup {
+    fn accepts_args(&self) -> bool {
+        match self.selected {
+            Some(Choice::Custom) => true,
+            Some(Choice::Saved(i)) => self
+                .templates
+                .get(i)
+                .is_some_and(Template::requires_one_time_args),
+            _ => false,
+        }
+    }
+    fn raw(&self, cx: &App) -> Raw {
+        Raw {
+            choice: self.selected,
+            executable: if self.selected == Some(Choice::Custom) {
+                self.executable.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
+            cwd: if matches!(self.selected, Some(Choice::Custom | Choice::Detected(_))) {
+                self.cwd.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
+            argv: self
+                .arguments
+                .iter()
+                .map(|arg| arg.input.read(cx).value().to_string())
+                .collect(),
+        }
+    }
+    fn composing(&self, cx: &App) -> bool {
+        self.executable.read(cx).is_composing()
+            || self.cwd.read(cx).is_composing()
+            || self
+                .arguments
+                .iter()
+                .any(|arg| arg.input.read(cx).is_composing())
+    }
+    fn chosen(&self) -> Option<Work> {
+        match self.selected? {
+            Choice::Detected(i) => self.detected.get(i).cloned().map(Work::Detected),
+            Choice::Saved(i) => self.templates.get(i).cloned().map(Work::Saved),
+            Choice::Custom => Some(Work::Custom),
+        }
+    }
+}
+
+impl Workspace {
+    fn local_profiles_owner(&self, window: &Window, cx: &App) -> Owner {
+        Owner {
+            tab: self.active_tab,
+            pane: self
+                .active_pane()
+                .map(|p| (p.entity_id(), p.read(cx).quick_search_generation())),
+            context: self.files_context,
+            close_epoch: self.close_epoch,
+            window: window.window_handle().window_id(),
+        }
+    }
+    fn local_profiles_surface_clear(&self, cx: &App) -> bool {
+        self.launcher_surface_clear(cx)
+            && self.telnet_setup.is_none()
+            && self.external_desktop.is_none()
+            && !self.x11_setup_open()
+            && !self.pane_modal.active()
+            && self
+                .active_pane()
+                .is_none_or(|p| p.read(cx).local_profile_launch_clear())
+    }
+    pub(super) fn can_open_local_profiles(&self, w: &mut Window, cx: &mut App) -> bool {
+        !self.launcher_panel_open()
+            && self.local_profiles_surface_clear(cx)
+            && w.is_window_active()
+            && !w.has_active_dialog(cx)
+            && !cx.has_active_drag()
+    }
+    pub(super) fn open_local_profiles_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_local_profiles(w, cx) {
+            return;
+        }
+        self.cancel_pending_jump_reviews(cx);
+        self.cancel_pending_telnet_reviews(cx);
+        self.profiles.invalidate_organizer_drag();
+        // Explicitly opening the selector never creates a process or pane.
+        let owner = self.local_profiles_owner(w, cx);
+        let ticket = Rc::new(());
+        let scope = cx.focus_handle();
+        let executable = cx.new(|cx| InputState::new(w, cx).placeholder("自选程序的绝对路径"));
+        let home = std::env::home_dir()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_default();
+        let cwd = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("本地工作目录的绝对路径")
+                .default_value(home)
+        });
+        let mut subscriptions = Vec::new();
+        for field in [&executable, &cwd] {
+            let token = ticket.clone();
+            subscriptions.push(cx.subscribe(field, move |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.local_profiles_matches(&token) {
+                    this.invalidate_local_profiles_review(cx);
+                }
+            }));
+        }
+        let token = ticket.clone();
+        subscriptions.push(cx.on_focus_out(&scope, w, move |this, _, _, cx| {
+            if this.local_profiles_matches(&token) {
+                this.invalidate_local_profiles_review(cx);
+            }
+        }));
+        let scan = background_job(|| {
+            let detected = discover();
+            let templates = TemplateStore::open()
+                .map(|store| store.templates().to_vec())
+                .map_err(|_| "无法读取本机保存模板；仍可选择已检测或自选程序。".to_owned());
+            (detected, templates)
+        });
+        let notice = scan
+            .is_none()
+            .then(|| "之前的本地路径核对尚未结束；可关闭后重试，未启动程序。".to_owned());
+        self.local_profiles_setup = Some(LocalProfilesSetup {
+            owner,
+            ticket: ticket.clone(),
+            scope: scope.clone(),
+            executable,
+            cwd,
+            arguments: Vec::new(),
+            next_arg: 0,
+            selected: None,
+            detected: Vec::new(),
+            templates: Vec::new(),
+            scan,
+            preparing: None,
+            review: None,
+            notice,
+            template_notice: None,
+            _subscriptions: subscriptions,
+        });
+        let weak = cx.weak_entity();
+        w.defer(cx, move |w, cx| {
+            if w.is_window_active()
+                && weak
+                    .upgrade()
+                    .is_some_and(|v| v.read(cx).local_profiles_matches(&ticket))
+            {
+                scope.focus(w, cx);
+            }
+        });
+        cx.notify();
+    }
+    fn local_profiles_matches(&self, ticket: &Rc<()>) -> bool {
+        self.local_profiles_setup
+            .as_ref()
+            .is_some_and(|panel| Rc::ptr_eq(&panel.ticket, ticket))
+    }
+    fn local_profiles_live(&self, ticket: &Rc<()>, w: &mut Window, cx: &mut App) -> bool {
+        self.local_profiles_setup.as_ref().is_some_and(|p| {
+            Rc::ptr_eq(&p.ticket, ticket)
+                && p.owner == self.local_profiles_owner(w, cx)
+                && p.scope.contains_focused(w, cx)
+                && !p.composing(cx)
+                && self.local_profiles_surface_clear(cx)
+                && w.is_window_active()
+                && !w.has_active_dialog(cx)
+                && !cx.has_active_drag()
+        })
+    }
+    fn invalidate_local_profiles_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.local_profiles_setup.as_mut() {
+            let prepared = p.review.take().is_some();
+            let preparing = p.preparing.take().is_some();
+            if prepared || preparing {
+                p.notice = Some("审核已撤销；尚未启动任何程序。".into());
+                cx.notify();
+            }
+        }
+    }
+    pub(super) fn poll_local_profiles_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.local_profiles_setup.as_ref() else {
+            return;
+        };
+        if p.owner != self.local_profiles_owner(w, cx)
+            || !self.local_profiles_surface_clear(cx)
+            || !w.is_window_active()
+            || w.has_active_dialog(cx)
+            || cx.has_active_drag()
+        {
+            self.local_profiles_setup = None;
+            cx.notify();
+            return;
+        }
+        if p.composing(cx) || !p.scope.contains_focused(w, cx) {
+            self.invalidate_local_profiles_review(cx);
+        }
+        let Some(p) = self.local_profiles_setup.as_mut() else {
+            return;
+        };
+        if let Some(scan) = &p.scan {
+            match scan.try_recv() {
+                Ok((detected, templates)) => {
+                    p.scan = None;
+                    p.detected = detected;
+                    match templates {
+                        Ok(rows) => p.templates = rows,
+                        Err(error) => p.template_notice = Some(error),
+                    }
+                    cx.notify();
+                }
+                Err(TryRecvError::Disconnected) => {
+                    p.scan = None;
+                    p.notice = Some("路径探测未完成；未启动程序。".into());
+                    cx.notify();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let Some(preparing) = p.preparing.as_ref() else {
+            return;
+        };
+        let result = match preparing.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("无法完成本地路径核对；未启动程序。".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        let raw = p.preparing.take().expect("active preparation").raw;
+        if raw != p.raw(cx) || p.composing(cx) || !p.scope.contains_focused(w, cx) {
+            p.notice = Some("原审核已失效；未启动程序。".into());
+        } else {
+            match result {
+                Ok(plan) => {
+                    p.review = Some(Review {
+                        ticket: Rc::new(()),
+                        raw,
+                        plan,
+                    });
+                    p.notice = None;
+                }
+                Err(error) => p.notice = Some(error),
+            }
+        }
+        cx.notify();
+    }
+
+    fn choose_local_profile(
+        &mut self,
+        panel: &Rc<()>,
+        choice: Choice,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_profiles_live(panel, w, cx) {
+            return;
+        }
+        let p = self.local_profiles_setup.as_mut().unwrap();
+        let valid = match choice {
+            Choice::Detected(i) => i < p.detected.len(),
+            Choice::Saved(i) => i < p.templates.len(),
+            Choice::Custom => true,
+        };
+        if !valid || p.selected == Some(choice) {
+            return;
+        }
+        p.selected = Some(choice);
+        p.arguments.clear(); // no arguments silently carried between programs/templates
+        self.invalidate_local_profiles_review(cx);
+        cx.notify();
+    }
+    fn add_local_arg(&mut self, ticket: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.local_profiles_live(ticket, w, cx) {
+            return;
+        }
+        let p = self.local_profiles_setup.as_mut().unwrap();
+        if !p.accepts_args() || p.arguments.len() >= MAX_ARGS {
+            return;
+        }
+        let Some(next) = p.next_arg.checked_add(1) else {
+            return;
+        };
+        let id = p.next_arg;
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder("单独参数，可明确留空"));
+        let token = ticket.clone();
+        let sub = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && this.local_profiles_setup.as_ref().is_some_and(|p| {
+                    Rc::ptr_eq(&p.ticket, &token) && p.arguments.iter().any(|arg| arg.id == id)
+                })
+            {
+                this.invalidate_local_profiles_review(cx);
+            }
+        });
+        let p = self.local_profiles_setup.as_mut().unwrap();
+        p.next_arg = next;
+        p.arguments.push(ArgField {
+            id,
+            input,
+            _subscription: sub,
+        });
+        self.invalidate_local_profiles_review(cx);
+        cx.notify();
+    }
+    fn remove_local_arg(
+        &mut self,
+        panel: &Rc<()>,
+        id: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_profiles_live(panel, w, cx) {
+            return;
+        }
+        let p = self.local_profiles_setup.as_mut().unwrap();
+        if let Some(index) = p.arguments.iter().position(|arg| arg.id == id) {
+            p.arguments.remove(index);
+            self.invalidate_local_profiles_review(cx);
+            cx.notify();
+        }
+    }
+    fn prepare_local_profile(&mut self, panel: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.local_profiles_live(panel, w, cx) {
+            return;
+        }
+        let p = self.local_profiles_setup.as_mut().unwrap();
+        if p.review.is_some() || p.preparing.is_some() {
+            return;
+        }
+        let Some(work) = p.chosen() else { return };
+        let raw = p.raw(cx);
+        if !raw.bounded() || (!p.accepts_args() && !raw.argv.is_empty()) {
+            p.notice = Some("路径或独立参数超限/无效；未启动程序。".into());
+            cx.notify();
+            return;
+        }
+        let snapshot = raw.clone();
+        match background_job(move || work.prepare(snapshot)) {
+            Some(result) => {
+                p.preparing = Some(Preparing { raw, result });
+                p.notice = None;
+            }
+            None => p.notice = Some("本地路径核对正在进行，请稍后重试；未启动程序。".into()),
+        }
+        cx.notify();
+    }
+    fn park_local_profile(
+        &mut self,
+        panel: &Rc<()>,
+        review: &Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_profiles_matches(panel) {
+            return;
+        }
+        if !self
+            .local_profiles_setup
+            .as_ref()
+            .and_then(|p| p.review.as_ref())
+            .is_some_and(|r| Rc::ptr_eq(&r.ticket, review))
+        {
+            return;
+        }
+        if !self.local_profiles_live(panel, w, cx)
+            || self.local_profiles_setup.as_ref().is_none_or(|p| {
+                p.review.as_ref().is_none_or(|r| {
+                    !review_matches(review, &r.ticket, &r.raw, &p.raw(cx), p.composing(cx))
+                })
+            })
+        {
+            self.invalidate_local_profiles_review(cx);
+            return;
+        }
+        let Some(mut panel) = self.local_profiles_setup.take() else {
+            return;
+        };
+        let Some(review) = panel.review.take() else {
+            return;
+        };
+        let base = format!("本地 · {}", review.plan.review().kind().label());
+        let ordinal = self.ordinals.entry(base.clone()).or_default();
+        *ordinal += 1;
+        let title = format!("{base} {ordinal}");
+        // Panel/draft fields and unselected results drop here; no argv saved.
+        let workspace = cx.weak_entity();
+        let pane = cx.new(|cx| SshView::new_parked_reviewed_local(review.plan, workspace, w, cx));
+        self.add(title, TerminalTab::One(pane.clone()), None, w, cx);
+        let scope = self.jump_scope(pane.entity_id());
+        pane.update(cx, |pane, cx| pane.bind_reviewed_local_scope(scope, cx));
+    }
+
+    pub(super) fn render_local_profiles_setup(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = self.local_profiles_setup.as_ref()?;
+        let ticket = p.ticket.clone();
+        let close = ticket.clone();
+        let mut body = div()
+            .id("local-profile-selector")
+            .min_h(px(0.))
+            .flex_1()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .track_focus(&p.scope)
+            .child(div().text_sm().child("选择本地 Shell / 程序"))
+            .child(
+                div()
+                    .text_xs()
+                    .child("仅查找程序路径，未执行任何程序。每次必须核对并在实际窗格点击确认。"),
+            )
+            .children(
+                p.scan
+                    .as_ref()
+                    .map(|_| div().text_xs().child("正在查找本机安装及保存模板…")),
+            )
+            .children(
+                p.template_notice
+                    .as_ref()
+                    .map(|n| div().text_xs().child(n.clone())),
+            )
+            .children(p.notice.as_ref().map(|n| div().text_xs().child(n.clone())));
+        if let Some(review) = &p.review {
+            let exact = review.ticket.clone();
+            let panel = ticket.clone();
+            let cancel_review = exact.clone();
+            let cancel_panel = ticket.clone();
+            body = body
+                .child(local_review_preview(&review.plan))
+                .child(
+                    Button::new("park-local-reviewed")
+                        .primary()
+                        .small()
+                        .label("创建待确认窗格（尚不启动）")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.park_local_profile(&panel, &exact, w, cx)
+                        })),
+                )
+                .child(
+                    Button::new("cancel-local-review")
+                        .small()
+                        .label("返回修改")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.local_profiles_matches(&cancel_panel)
+                                && this
+                                    .local_profiles_setup
+                                    .as_ref()
+                                    .and_then(|p| p.review.as_ref())
+                                    .is_some_and(|r| Rc::ptr_eq(&r.ticket, &cancel_review))
+                            {
+                                this.invalidate_local_profiles_review(cx);
+                            }
+                        })),
+                );
+        } else {
+            body = body
+                .child(div().text_xs().child("已检测到的程序"))
+                .children(p.detected.iter().enumerate().map(|(i, row)| {
+                    let token = ticket.clone();
+                    Button::new(("local-detected", i))
+                        .small()
+                        .selected(p.selected == Some(Choice::Detected(i)))
+                        .label(format!(
+                            "{} · {}",
+                            row.kind().label(),
+                            row.source().display()
+                        ))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.choose_local_profile(&token, Choice::Detected(i), w, cx)
+                        }))
+                }))
+                .child(div().text_xs().child("本机保存模板"))
+                .children(p.templates.iter().enumerate().map(|(i, row)| {
+                    let token = ticket.clone();
+                    Button::new(("local-template", i))
+                        .small()
+                        .selected(p.selected == Some(Choice::Saved(i)))
+                        .label(format!("{} · {}", row.label(), row.kind().label()))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.choose_local_profile(&token, Choice::Saved(i), w, cx)
+                        }))
+                }))
+                .child(
+                    Button::new("local-custom")
+                        .small()
+                        .selected(p.selected == Some(Choice::Custom))
+                        .label("自选绝对路径程序")
+                        .on_click({
+                            let token = ticket.clone();
+                            cx.listener(move |this, _, w, cx| {
+                                this.choose_local_profile(&token, Choice::Custom, w, cx)
+                            })
+                        }),
+                );
+            match p.selected {
+                Some(Choice::Custom) => {
+                    body = body
+                        .child(Input::new(&p.executable))
+                        .child(Input::new(&p.cwd));
+                }
+                Some(Choice::Detected(i)) => {
+                    if let Some(row) = p.detected.get(i) {
+                        body = body
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child(format!("实际程序：{}", row.executable().display())),
+                            )
+                            .child(Input::new(&p.cwd));
+                    }
+                }
+                Some(Choice::Saved(i)) => {
+                    if let Some(row) = p.templates.get(i) {
+                        body = body.child(div().text_xs().child(format!(
+                            "保存程序：{}；目录：{}",
+                            row.executable_expected().display(),
+                            row.cwd_expected().display()
+                        )));
+                    }
+                }
+                None => {}
+            }
+            if p.accepts_args() {
+                body=body.child(div().text_xs().child("每行一个独立参数；明确添加空行即一个空参数。不要填写密码或令牌，不会保存。"))
+                    .children(p.arguments.iter().map(|arg| {
+                        let token=ticket.clone();
+                        let id=arg.id;
+                        div().flex().items_center().gap_1()
+                            .child(div().min_w(px(0.)).flex_1().child(Input::new(&arg.input)))
+                            .child(Button::new(("local-arg-remove",id)).small().label("删除")
+                                .on_click(cx.listener(move |this,_,w,cx|this.remove_local_arg(&token,id,w,cx))))
+                    }))
+                    .child(Button::new("local-arg-add").small().label("添加一项参数").disabled(p.arguments.len()>=MAX_ARGS)
+                        .on_click({let token=ticket.clone();cx.listener(move |this,_,w,cx|this.add_local_arg(&token,w,cx))}));
+            }
+            if p.selected.is_some() {
+                let token = ticket.clone();
+                body = body.child(
+                    Button::new("local-profile-prepare")
+                        .primary()
+                        .small()
+                        .label(if p.preparing.is_some() {
+                            "正在核对路径…"
+                        } else {
+                            "审核程序与参数"
+                        })
+                        .disabled(p.preparing.is_some())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.prepare_local_profile(&token, w, cx)
+                        })),
+                );
+            }
+        }
+        Some(
+            body.child(
+                Button::new("local-profiles-close")
+                    .small()
+                    .label("关闭（未启动）")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.local_profiles_matches(&close) {
+                            this.local_profiles_setup = None;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn raw() -> Raw {
+        Raw {
+            choice: Some(Choice::Custom),
+            executable: "synthetic".into(),
+            cwd: "cwd".into(),
+            argv: vec!["one word".into(), "".into()],
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn review_rejects_changed_argv_program_directory_selection_and_stale_nonce() {
+        let ticket = Rc::new(());
+        let original = raw();
+        assert!(review_matches(
+            &ticket, &ticket, &original, &original, false
+        ));
+        assert!(!review_matches(
+            &ticket,
+            &Rc::new(()),
+            &original,
+            &original,
+            false
+        ));
+        assert!(!review_matches(
+            &ticket, &ticket, &original, &original, true
+        ));
+        let mut changed = original.clone();
+        changed.argv.pop();
+        assert!(!review_matches(
+            &ticket, &ticket, &original, &changed, false
+        ));
+        let mut changed = original.clone();
+        changed.executable.push('x');
+        assert!(!review_matches(
+            &ticket, &ticket, &original, &changed, false
+        ));
+        let mut changed = original.clone();
+        changed.cwd.push('x');
+        assert!(!review_matches(
+            &ticket, &ticket, &original, &changed, false
+        ));
+        let mut changed = original.clone();
+        changed.choice = Some(Choice::Detected(0));
+        assert!(!review_matches(
+            &ticket, &ticket, &original, &changed, false
+        ));
+    }
+    #[::core::prelude::v1::test]
+    fn argv_bound_refuses_controls_and_oversize_preserving_empty_items() {
+        let mut value = raw();
+        assert!(value.bounded());
+        value.argv.push("no\n".into());
+        assert!(!value.bounded());
+        value.argv = vec![String::new(); MAX_ARGS + 1];
+        assert!(!value.bounded());
+        value.argv = vec!["x".repeat(MAX_ARG_BYTES + 1)];
+        assert!(!value.bounded());
+        value.argv = vec!["x".repeat(MAX_ARG_BYTES); 5];
+        assert!(!value.bounded());
+    }
+}
