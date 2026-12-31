@@ -1,0 +1,678 @@
+//! Dedicated runtime owner for a single explicitly reviewed metadata-only
+//! MCP service. No automatic startup, persistent settings, GUI or ordinary
+//! token storage. The caller receives only a move-only BearerSecret after
+//! requesting one exact reviewed disclosure; it must still check live UI
+//! origin before making a deliberate disclosure.
+use super::{
+    BearerSecret, ManagedReview, PolicyError,
+    bound::{BoundPresentation, BoundService, StartError, StoppedReceipt},
+};
+use crate::profiles::mcp_export::{LiveReviewError, ManagedCatalogReview};
+use std::{
+    net::SocketAddrV4,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+use tokio::sync::mpsc as async_mpsc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskId(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestId(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    Busy,
+    Declined,
+    WrongTask,
+    WrongGeneration,
+    Unavailable,
+    Exhausted,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ready {
+    pub endpoint: SocketAddrV4,
+    pub generation: u64,
+    pub deadline: Instant,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Denied {
+    StaleGeneration,
+    AlreadyDisclosed,
+    Policy(PolicyError),
+}
+/// Move-only: a secret receipt may not be formatted, cloned, persisted or
+/// disclosed unless the exact current user action/UI owner still authorizes it.
+pub enum Event {
+    Ready(Ready),
+    Token {
+        request: RequestId,
+        ready: Ready,
+        secret: BearerSecret,
+    },
+    Rotated {
+        request: RequestId,
+        ready: Ready,
+    },
+    Denied {
+        request: RequestId,
+        reason: Denied,
+    },
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    Requested,
+    Retired,
+    CatalogChanged,
+    UiUnavailable,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Final {
+    ReviewFailed(LiveReviewError),
+    StartFailed(StartError),
+    CancelledBeforeReady,
+    RuntimeUnavailable,
+    Stopped {
+        reason: StopReason,
+        receipt: StoppedReceipt,
+    },
+    StopUnverified(StopReason),
+    WorkerLost,
+}
+enum CommandKind {
+    Copy,
+    Rotate,
+}
+struct Command {
+    request: RequestId,
+    generation: u64,
+    kind: CommandKind,
+}
+struct Active {
+    id: TaskId,
+    cancel: CancellationToken,
+    commands: async_mpsc::Sender<Command>,
+    events: Receiver<Event>,
+    thread: JoinHandle<Final>,
+    ready: Option<Ready>,
+    pending: Option<RequestId>,
+}
+
+#[derive(Default)]
+pub struct Worker {
+    active: Option<Active>,
+    next_task: u64,
+    next_request: u64,
+}
+type Verifier = Arc<dyn Fn() -> Result<(), LiveReviewError> + Send + Sync>;
+type Prepared = (ManagedReview, Verifier);
+type Checker = tokio::task::JoinHandle<Result<(), LiveReviewError>>;
+
+impl Worker {
+    pub fn task(&self) -> Option<TaskId> {
+        self.active.as_ref().map(|a| a.id)
+    }
+
+    pub fn start(
+        &mut self,
+        review: ManagedCatalogReview,
+        confirmed: bool,
+    ) -> Result<TaskId, Admission> {
+        self.start_with(confirmed, move || {
+            let (review, witness) = review.prepare(true)?;
+            Ok((review, Arc::new(move || witness.verify())))
+        })
+    }
+
+    fn start_with(
+        &mut self,
+        confirmed: bool,
+        prepare: impl FnOnce() -> Result<Prepared, LiveReviewError> + Send + 'static,
+    ) -> Result<TaskId, Admission> {
+        if !confirmed {
+            return Err(Admission::Declined);
+        }
+        if self.active.is_some() {
+            return Err(Admission::Busy);
+        }
+        let next = self.next_task.checked_add(1).ok_or(Admission::Exhausted)?;
+        let id = TaskId(next);
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let (commands, receive) = async_mpsc::channel(1);
+        let (send, events) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("nexaterm-mcp-review".into())
+            .spawn(move || {
+                if worker_cancel.is_cancelled() {
+                    return Final::CancelledBeforeReady;
+                }
+                // Synchronous catalog CAS is before bind, on this dedicated
+                // thread, not on the UI or a driven listener runtime.
+                let prepared = match prepare() {
+                    Ok(p) => p,
+                    Err(error) => return Final::ReviewFailed(error),
+                };
+                if worker_cancel.is_cancelled() {
+                    return Final::CancelledBeforeReady;
+                }
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return Final::RuntimeUnavailable;
+                };
+                let final_receipt = runtime.block_on(run(prepared, worker_cancel, receive, send));
+                // The worker is not finished until its actual runtime has
+                // retired, including a canceled pre-ready startup actor.
+                drop(runtime);
+                final_receipt
+            })
+            .map_err(|_| Admission::Unavailable)?;
+        self.next_task = next;
+        self.active = Some(Active {
+            id,
+            cancel,
+            commands,
+            events,
+            thread,
+            ready: None,
+            pending: None,
+        });
+        Ok(id)
+    }
+
+    pub fn copy(&mut self, id: TaskId, generation: u64) -> Result<RequestId, Admission> {
+        self.command(id, generation, CommandKind::Copy)
+    }
+    pub fn rotate(&mut self, id: TaskId, generation: u64) -> Result<RequestId, Admission> {
+        self.command(id, generation, CommandKind::Rotate)
+    }
+    fn command(
+        &mut self,
+        id: TaskId,
+        generation: u64,
+        kind: CommandKind,
+    ) -> Result<RequestId, Admission> {
+        let Some(active) = self.active.as_mut().filter(|a| a.id == id) else {
+            return Err(Admission::WrongTask);
+        };
+        if active.cancel.is_cancelled() || active.thread.is_finished() {
+            return Err(Admission::Unavailable);
+        }
+        if active.pending.is_some() {
+            return Err(Admission::Busy);
+        }
+        if !active.ready.is_some_and(|r| r.generation == generation) {
+            return Err(Admission::WrongGeneration);
+        }
+        let next = self
+            .next_request
+            .checked_add(1)
+            .ok_or(Admission::Exhausted)?;
+        let request = RequestId(next);
+        active
+            .commands
+            .try_send(Command {
+                request,
+                generation,
+                kind,
+            })
+            .map_err(|_| Admission::Unavailable)?;
+        self.next_request = next;
+        active.pending = Some(request);
+        Ok(request)
+    }
+
+    pub fn cancel(&self, id: TaskId) -> bool {
+        if let Some(active) = self.active.as_ref().filter(|a| a.id == id) {
+            active.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_event(&mut self, id: TaskId) -> Option<Event> {
+        let active = self.active.as_mut().filter(|a| a.id == id)?;
+        // Terminal receipt takes precedence: never resurrect a dead or
+        // locally canceled worker with its already-queued ready/token.
+        if active.cancel.is_cancelled() || active.thread.is_finished() {
+            return None;
+        }
+        let event = active.events.try_recv().ok()?;
+        match &event {
+            Event::Ready(ready) if active.ready.is_none() => active.ready = Some(*ready),
+            Event::Token { request, ready, .. } | Event::Rotated { request, ready }
+                if active.pending == Some(*request) =>
+            {
+                active.pending = None;
+                active.ready = Some(*ready);
+            }
+            Event::Denied { request, .. } if active.pending == Some(*request) => {
+                active.pending = None
+            }
+            _ => {
+                active.cancel.cancel();
+                return None;
+            }
+        }
+        Some(event)
+    }
+
+    /// Nonblocking: actual thread join only after is_finished. Taking the
+    /// terminal receipt drops any unconsumed private token event.
+    pub fn take_finished(&mut self, id: TaskId) -> Option<Final> {
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.id == id && a.thread.is_finished())
+        {
+            return None;
+        }
+        let active = self.active.take()?;
+        Some(active.thread.join().unwrap_or(Final::WorkerLost))
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active {
+            active.cancel.cancel();
+        }
+    }
+}
+
+fn ready(service: &BoundService) -> Result<Ready, PolicyError> {
+    let status = service.status()?;
+    if !status.authorized || !status.transport_bound {
+        return Err(PolicyError::Retired);
+    }
+    Ok(Ready {
+        endpoint: service.endpoint(),
+        generation: status.generation,
+        deadline: service.deadline(),
+    })
+}
+
+struct CheckFailure {
+    reason: StopReason,
+    pending: Option<Checker>,
+}
+
+/// Never block the driven listener runtime on catalog IO. On canceled/stale
+/// check stop the listener first, then join the checker before final worker
+/// receipt. OS file IO itself has no promised cancellation deadline.
+async fn check_current(
+    service: &BoundService,
+    verifier: &Verifier,
+    cancel: &CancellationToken,
+) -> Result<(), CheckFailure> {
+    let verify = verifier.clone();
+    let mut check = tokio::task::spawn_blocking(move || verify());
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(CheckFailure{reason:StopReason::Requested,pending:Some(check)}),
+        _ = service.wait_retired() => Err(CheckFailure{reason:StopReason::Retired,pending:Some(check)}),
+        result = &mut check => match result {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(CheckFailure{reason:StopReason::CatalogChanged,pending:None}),
+        }
+    }
+}
+
+async fn finish(service: BoundService, reason: StopReason, pending: Option<Checker>) -> Final {
+    let stopped = service.stop().await;
+    if let Some(check) = pending {
+        let _ = check.await;
+    }
+    match stopped {
+        Ok(receipt) => Final::Stopped { reason, receipt },
+        Err(_) => Final::StopUnverified(reason),
+    }
+}
+
+async fn run(
+    (review, verifier): Prepared,
+    cancel: CancellationToken,
+    mut commands: async_mpsc::Receiver<Command>,
+    events: SyncSender<Event>,
+) -> Final {
+    let started = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Final::CancelledBeforeReady,
+        result = BoundService::start(review,true) => result,
+    };
+    let (service, presentation) = match started {
+        Ok(s) => s,
+        Err(error) => return Final::StartFailed(error),
+    };
+    let mut presentation: Option<BoundPresentation> = Some(presentation);
+    if let Err(failure) = check_current(&service, &verifier, &cancel).await {
+        return finish(service, failure.reason, failure.pending).await;
+    }
+    let Ok(initial) = ready(&service) else {
+        return finish(service, StopReason::Retired, None).await;
+    };
+    if cancel.is_cancelled() || events.try_send(Event::Ready(initial)).is_err() {
+        return finish(service, StopReason::UiUnavailable, None).await;
+    }
+    let reason = loop {
+        let cmd = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break StopReason::Requested,
+            _ = service.wait_retired() => break StopReason::Retired,
+            command = commands.recv() => match command { Some(c)=>c, None=>break StopReason::UiUnavailable },
+        };
+        let Ok(before) = ready(&service) else {
+            break StopReason::Retired;
+        };
+        if cmd.generation != before.generation {
+            if events
+                .try_send(Event::Denied {
+                    request: cmd.request,
+                    reason: Denied::StaleGeneration,
+                })
+                .is_err()
+            {
+                break StopReason::UiUnavailable;
+            }
+            continue;
+        }
+        if let Err(failure) = check_current(&service, &verifier, &cancel).await {
+            return finish(service, failure.reason, failure.pending).await;
+        }
+        if cancel.is_cancelled() {
+            break StopReason::Requested;
+        }
+        let Ok(current) = ready(&service) else {
+            break StopReason::Retired;
+        };
+        if current.generation != cmd.generation {
+            break StopReason::Retired;
+        }
+        let event = match cmd.kind {
+            CommandKind::Copy => match presentation.take() {
+                None => Event::Denied {
+                    request: cmd.request,
+                    reason: Denied::AlreadyDisclosed,
+                },
+                Some(p) => match p.reveal(&service) {
+                    Ok(secret) => Event::Token {
+                        request: cmd.request,
+                        ready: current,
+                        secret,
+                    },
+                    Err(error) => Event::Denied {
+                        request: cmd.request,
+                        reason: Denied::Policy(error),
+                    },
+                },
+            },
+            CommandKind::Rotate => match service.rotate(cmd.generation, true) {
+                Ok(p) => {
+                    presentation = Some(p);
+                    let Ok(rotated) = ready(&service) else {
+                        break StopReason::Retired;
+                    };
+                    Event::Rotated {
+                        request: cmd.request,
+                        ready: rotated,
+                    }
+                }
+                Err(error) => Event::Denied {
+                    request: cmd.request,
+                    reason: Denied::Policy(error),
+                },
+            },
+        };
+        // A queued token remains in private move-only receipt state. No
+        // raw bearer disclosed by this worker; full/disconnected queue
+        // cancels instead of blocking the currently driven runtime.
+        if cancel.is_cancelled() || events.try_send(event).is_err() {
+            break StopReason::UiUnavailable;
+        }
+    };
+    finish(service, reason, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_protocol::{ConnectionProjection, SnapshotReview};
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        num::NonZeroU16,
+        sync::{
+            Condvar, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    const WAIT: Duration = Duration::from_secs(8);
+    fn synthetic(port: NonZeroU16) -> ManagedReview {
+        let row = ConnectionProjection::new(
+            "fixture-a".into(),
+            "Synthetic A".into(),
+            "fixture.invalid".into(),
+            22,
+            "fixture".into(),
+        )
+        .unwrap();
+        ManagedReview::new(
+            port,
+            "synthetic client".into(),
+            SnapshotReview::new(vec![row]).unwrap(),
+        )
+        .unwrap()
+    }
+    fn port() -> NonZeroU16 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap()
+    }
+    fn wait_event(w: &mut Worker, id: TaskId) -> Event {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(e) = w.take_event(id) {
+                return e;
+            }
+            assert!(
+                w.take_finished(id).is_none(),
+                "worker retired before expected event"
+            );
+            assert!(Instant::now() < end, "event timeout");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn wait_final(w: &mut Worker, id: TaskId) -> Final {
+        let end = Instant::now() + WAIT;
+        loop {
+            if let Some(f) = w.take_finished(id) {
+                return f;
+            }
+            assert!(Instant::now() < end, "join timeout");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn fixture(verifier: Verifier) -> (Worker, TaskId, Ready) {
+        for _ in 0..4 {
+            let mut w = Worker::default();
+            let p = port();
+            let v = verifier.clone();
+            let id = w.start_with(true, move || Ok((synthetic(p), v))).unwrap();
+            let end = Instant::now() + WAIT;
+            loop {
+                if let Some(e) = w.take_event(id) {
+                    let Event::Ready(r) = e else {
+                        panic!("unexpected starting event")
+                    };
+                    return (w, id, r);
+                }
+                if let Some(f) = w.take_finished(id) {
+                    assert!(matches!(f, Final::StartFailed(StartError::BindFailed)));
+                    break;
+                }
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("fixture bind race exhausted")
+    }
+    fn health(r: Ready, token: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect(r.endpoint).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let head = zeroize::Zeroizing::new(format!(
+            "GET /health HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+            r.endpoint, token
+        ));
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        out
+    }
+    #[test]
+    fn worker_exact_ready_copy_rotation_generation_and_join() {
+        let (mut worker, id, first) = fixture(Arc::new(|| Ok(())));
+        assert_eq!(
+            worker.copy(TaskId(id.0 + 1), first.generation),
+            Err(Admission::WrongTask)
+        );
+        assert_eq!(
+            worker.copy(id, first.generation + 1),
+            Err(Admission::WrongGeneration)
+        );
+        let copy = worker.copy(id, first.generation).unwrap();
+        assert_eq!(worker.rotate(id, first.generation), Err(Admission::Busy));
+        let Event::Token {
+            request,
+            ready,
+            secret,
+        } = wait_event(&mut worker, id)
+        else {
+            panic!("token event")
+        };
+        assert_eq!(request, copy);
+        assert_eq!(ready, first);
+        let rotate = worker.rotate(id, first.generation).unwrap();
+        let Event::Rotated {
+            request,
+            ready: second,
+        } = wait_event(&mut worker, id)
+        else {
+            panic!("rotate event")
+        };
+        assert_eq!(request, rotate);
+        assert_eq!(second.endpoint, first.endpoint);
+        assert_eq!(second.deadline, first.deadline);
+        assert_eq!(second.generation, first.generation + 1);
+        assert!(matches!(
+            secret.disclose(|_| panic!("stale secret disclosed")),
+            Err(PolicyError::Retired)
+        ));
+        let copy = worker.copy(id, second.generation).unwrap();
+        let Event::Token {
+            request,
+            ready,
+            secret,
+        } = wait_event(&mut worker, id)
+        else {
+            panic!("token event")
+        };
+        assert_eq!(request, copy);
+        assert_eq!(ready, second);
+        secret
+            .disclose(|token| {
+                let bytes = health(second, token);
+                assert!(
+                    String::from_utf8(bytes)
+                        .unwrap()
+                        .contains("\"transport_bound\":true")
+                );
+            })
+            .unwrap();
+        let duplicate = worker.copy(id, second.generation).unwrap();
+        assert!(
+            matches!(wait_event(&mut worker,id),Event::Denied{request,reason:Denied::AlreadyDisclosed} if request==duplicate)
+        );
+        assert!(worker.cancel(id));
+        let Final::Stopped { receipt, .. } = wait_final(&mut worker, id) else {
+            panic!("joined stop receipt")
+        };
+        assert_eq!(receipt.endpoint(), second.endpoint);
+        assert!(TcpStream::connect(second.endpoint).is_err());
+    }
+    #[test]
+    fn stale_catalog_before_copy_retires_and_returns_no_token() {
+        let fresh = Arc::new(AtomicBool::new(true));
+        let flag = fresh.clone();
+        let (mut worker, id, ready) = fixture(Arc::new(move || {
+            if flag.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(LiveReviewError::Stale)
+            }
+        }));
+        fresh.store(false, Ordering::Release);
+        worker.copy(id, ready.generation).unwrap();
+        assert!(matches!(
+            wait_final(&mut worker, id),
+            Final::Stopped {
+                reason: StopReason::CatalogChanged,
+                ..
+            }
+        ));
+        assert!(worker.take_event(id).is_none());
+        assert!(TcpStream::connect(ready.endpoint).is_err());
+    }
+    #[test]
+    fn cancel_stops_listener_while_catalog_check_still_blocked() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let n = calls.clone();
+        let g = gate.clone();
+        let (mut worker, id, ready) = fixture(Arc::new(move || {
+            if n.fetch_add(1, Ordering::AcqRel) > 0 {
+                let (lock, wake) = &*g;
+                let guard = lock.lock().unwrap();
+                let _ = wake
+                    .wait_timeout_while(guard, WAIT, |released| !*released)
+                    .unwrap();
+            }
+            Ok(())
+        }));
+        worker.copy(id, ready.generation).unwrap();
+        let end = Instant::now() + WAIT;
+        while calls.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.cancel(id);
+        let end = Instant::now() + Duration::from_secs(3);
+        while TcpStream::connect(ready.endpoint).is_ok() {
+            assert!(
+                Instant::now() < end,
+                "listener stalled behind catalog check"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            worker.take_finished(id).is_none(),
+            "blocking verifier unexpectedly joined"
+        );
+        let (lock, wake) = &*gate;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+        assert!(matches!(
+            wait_final(&mut worker, id),
+            Final::Stopped {
+                reason: StopReason::Requested,
+                ..
+            }
+        ));
+        assert!(worker.take_event(id).is_none());
+    }
+}

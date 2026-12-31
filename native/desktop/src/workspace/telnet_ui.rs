@@ -12,7 +12,6 @@ use session_core::{
 };
 use std::rc::Rc;
 mod catalog;
-pub(super) use catalog::ProtocolCommit;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Owner {
@@ -179,7 +178,7 @@ impl Workspace {
         subscriptions.push(cx.on_focus_out(&scope, w, move |this, _, _, cx| {
             if this.telnet_setup_matches(&focus_token) {
                 this.invalidate_telnet_setup_review(cx);
-                this.invalidate_catalog_review(cx);
+                this.invalidate_saved_picker(cx);
             }
         }));
         self.telnet_setup = Some(TelnetSetup {
@@ -251,7 +250,7 @@ impl Workspace {
         }
         if p.composing(cx) || !p.scope.contains_focused(w, cx) {
             self.invalidate_telnet_setup_review(cx);
-            self.invalidate_catalog_review(cx);
+            self.invalidate_saved_picker(cx);
         }
         self.poll_catalog(cx);
     }

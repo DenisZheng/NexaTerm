@@ -39,6 +39,7 @@ mod multi_exec;
 mod network_diagnostic_ui;
 mod pane_modal;
 pub(crate) use pane_modal::PaneModalToken;
+mod protocol_catalog_ui;
 mod scheduled_inventory_ui;
 mod serial_terminal;
 mod settings_hub;
@@ -73,7 +74,8 @@ pub(crate) struct Workspace {
     telnet_setup: Option<telnet_ui::TelnetSetup>,
     local_profiles_setup: Option<local_profiles_ui::LocalProfilesSetup>,
     local_template_commit: Option<local_profiles_ui::TemplateCommit>,
-    protocol_template_commit: Option<telnet_ui::ProtocolCommit>,
+    protocol_template_commit: Option<protocol_catalog_ui::ProtocolCommit>,
+    protocol_catalog: Option<protocol_catalog_ui::ProtocolCatalogPanel>,
     #[cfg(target_os = "linux")]
     x11_setup: Option<x11_ui::X11Setup>,
     external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
@@ -539,6 +541,7 @@ impl Workspace {
             local_profiles_setup: None,
             local_template_commit: None,
             protocol_template_commit: None,
+            protocol_catalog: None,
             #[cfg(target_os = "linux")]
             x11_setup: None,
             external_desktop: None,
@@ -602,6 +605,7 @@ impl Workspace {
                 this.cancel_pending_x11_reviews(cx);
                 this.retire_x11_on_deactivate(cx);
                 this.telnet_setup = None;
+                this.protocol_catalog = None;
                 this.retire_local_profiles_on_deactivate(window, cx);
                 this.retire_external_setup(cx);
                 this.invalidate_multi_exec(cx);
@@ -647,6 +651,7 @@ impl Workspace {
                         this.poll_macro(window, cx);
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
+                        this.poll_protocol_catalog(window, cx);
                         this.poll_local_template_commit(window, cx);
                         this.poll_protocol_commit(window, cx);
                         this.poll_local_profiles_setup(window, cx);
@@ -689,6 +694,7 @@ impl Workspace {
                     this.cancel_pending_x11_reviews(cx);
                     this.retire_x11_setup(cx);
                     this.telnet_setup = None;
+                    this.protocol_catalog = None;
                     this.retire_local_profiles_setup(window, cx);
                     if !this.guard_macro_close(window, cx) {
                         return false;
@@ -876,6 +882,7 @@ impl Workspace {
         self.cancel_pending_x11_reviews(cx);
         self.retire_x11_setup(cx);
         self.telnet_setup = None;
+        self.protocol_catalog = None;
         self.retire_local_profiles_setup(window, cx);
         self.retire_external_setup(cx);
         let panes = match &view {
@@ -1057,6 +1064,7 @@ impl Workspace {
             self.cancel_pending_x11_reviews(cx);
             self.retire_x11_setup(cx);
             self.telnet_setup = None;
+            self.protocol_catalog = None;
             self.retire_local_profiles_setup(window, cx);
             self.retire_external_setup(cx);
             self.retire_vault_pane(cx);
@@ -1521,6 +1529,7 @@ impl Workspace {
         self.cancel_pending_x11_reviews(cx);
         self.retire_x11_setup(cx);
         self.telnet_setup = None;
+        self.protocol_catalog = None;
         self.local_profiles_setup = None;
         self.retire_external_setup(cx);
         self.grow = None;
@@ -1841,6 +1850,8 @@ impl Render for Workspace {
         let local_profiles_available = self.can_open_local_profiles(window, cx);
         let telnet_available = self.can_open_telnet(window, cx);
         let telnet_open = self.telnet_setup.is_some();
+        let protocol_catalog_available = self.can_open_protocol_catalog(window, cx);
+        let protocol_catalog_open = self.protocol_catalog.is_some();
         let external_desktop_available = self.can_open_external_desktop(window, cx);
         let external_desktop_open = self.external_desktop.is_some();
         let launcher_open = self.launcher_panel_open();
@@ -2240,6 +2251,20 @@ impl Render for Workspace {
                     )
                     .children(self.snapshot_recording_button(cx))
                     .child(
+                        Button::new("workspace-protocol-catalog")
+                            .small()
+                            .ghost()
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::ProtocolTemplates,
+                            ))
+                            .selected(protocol_catalog_open)
+                            .disabled(!protocol_catalog_available)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_protocol_catalog(w, cx)),
+                            ),
+                    )
+                    .child(
                         Button::new("workspace-telnet")
                             .small()
                             .ghost()
@@ -2277,6 +2302,8 @@ impl Render for Workspace {
             .children(self.render_protocol_commit(cx))
             .children(self.render_group_connect_run(cx))
             .child(if let Some(panel) = self.render_macro(cx) {
+                panel
+            } else if let Some(panel) = self.render_protocol_catalog(cx) {
                 panel
             } else if let Some(panel) = self.render_external_desktop(cx) {
                 panel

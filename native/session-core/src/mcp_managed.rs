@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 pub mod bound;
+pub mod worker;
 
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_HEADERS: usize = 32;

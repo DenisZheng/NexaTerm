@@ -176,3 +176,49 @@ explicit endpoint/recipient/metadata scope, masked one-shot disclosure after
 ready, current handle status, rotation/stop acknowledgement and app teardown.
 The 2024-11-05 metadata subset only remains; do not advertise the eight
 unimplemented remote-operation tools, full Streamable HTTP or legacy SSE.
+
+## Manual profile-panel UI and owned runtime worker
+
+The manual local MCP entry is separate from the offline snapshot/export
+button. It accepts an explicit local client label, numeric nonzero port
+(fixed 127.0.0.1), and 1–64 user-selected saved SSH rows. The full redacted
+projection is displayed before a separate Start confirmation. No startup
+setting, saved bearer, remote endpoint, default catalog exposure or new
+MCP tool capability is installed. The catalog projection is identical to
+the offline metadata field scope. The existing ordinary catalog lock and
+exact V5/V6 content/revision comparison are reused before bind, after bind
+before ready receipt, and before disclosure or rotation. These are fresh
+checks of the reviewed frozen snapshot, not a continuously synchronized
+catalog or atomic claim about later external edits.
+
+The worker owns one dedicated driven current-thread Tokio runtime and
+BoundService, with a cap-one command/event channel. Start is explicit
+only. Later catalog checks execute outside the driven runtime; even a
+blocked local file check cannot prevent the listener from observing
+cancellation and actual stop. Final worker receipt waits for the local
+checker/runtime thread to retire (local OS file IO has no strict
+cancellation deadline). The core UI-facing Worker joins only finished
+threads; stop is an independent cancellation path even if a command is
+pending. Full/disconnected receipt channel closes, never blocks the
+listener actor. Ready receipt contains exact endpoint/generation/deadline
+and never a bearer. The worker holds move-only BoundPresentation until
+deliberate Copy; it returns a move-only BearerSecret, not raw text.
+The profile panel must still check exact task/request generation,
+window/pane/context/ticket, active focus and unexpired ready state before
+its sole explicit clipboard disclosure. Core BearerSecret checks live
+transport/generation again. No automatic clipboard write, raw token field,
+stdout/history/log/argv/environment/persistent token. OS clipboard may
+retain or expose a copied bearer; copying is one-shot per generation,
+rotation explicitly revokes old token/session without extending lease,
+and copied metadata cannot be recalled.
+
+Before review/start readiness and during Copy/Rotate, actual window
+deactivation invalidates the action, including deactivate/reactivate
+before a polling tick. Ready with no pending sensitive action may survive
+ordinary app focus loss so the user can paste into their intended local
+client. Hidden profile panel/changed tab/pane/files context/close epoch
+retires the original service. Pending or stale receipts never restore a
+retired UI. Window close requests revoke and wait for the owned worker
+receipt; explicit stop reports actual endpoint/join outcome, not
+optimistic cancellation. No real MCP client, actual credentials, remote
+tool or production account were accessed for synthetic validation.

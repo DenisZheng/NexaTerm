@@ -480,6 +480,7 @@ fn receipt_label(receipt: Receipt) -> String {
 impl Workspace {
     pub(super) fn launcher_panel_open(&self) -> bool {
         self.telnet_setup.is_some()
+            || self.protocol_catalog.is_some()
             || self.external_desktop.is_some()
             || self.x11_setup_open()
             || self.ui_settings_dialog.is_some()

@@ -57,28 +57,7 @@ impl ProfileStore {
         if self.doc != catalog {
             return Err(ExportError::Stale);
         }
-        let rows = selected
-            .iter()
-            .map(|row| {
-                if !catalog.profiles.contains(row) {
-                    return Err(ExportError::Stale);
-                }
-                let (host, port) = row
-                    .profile
-                    .address
-                    .rsplit_once(':')
-                    .ok_or(ExportError::InvalidSelection)?;
-                ConnectionProjection::new(
-                    row.id.as_str().into(),
-                    row.profile.label.clone(),
-                    host.into(),
-                    port.parse().map_err(|_| ExportError::InvalidSelection)?,
-                    row.profile.user.clone(),
-                )
-                .map_err(|_| ExportError::InvalidSelection)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let snapshot = SnapshotReview::new(rows).map_err(|_| ExportError::InvalidSelection)?;
+        let snapshot = selected_projection(&catalog, selected)?;
         let disclosure = OfflineSnapshotReview::new(snapshot, recipient, seconds)
             .map_err(ExportError::Snapshot)?;
         Ok(ExportReview {
@@ -88,6 +67,125 @@ impl ProfileStore {
         })
     }
 }
+fn selected_projection(
+    catalog: &Catalog,
+    selected: &[SavedProfile],
+) -> Result<SnapshotReview, ExportError> {
+    if selected.is_empty() || selected.len() > MAX_ROWS {
+        return Err(ExportError::InvalidSelection);
+    }
+    let rows = selected
+        .iter()
+        .map(|row| {
+            if !catalog.profiles.contains(row) {
+                return Err(ExportError::Stale);
+            }
+            let (host, port) = row
+                .profile
+                .address
+                .rsplit_once(':')
+                .ok_or(ExportError::InvalidSelection)?;
+            ConnectionProjection::new(
+                row.id.as_str().into(),
+                row.profile.label.clone(),
+                host.into(),
+                port.parse().map_err(|_| ExportError::InvalidSelection)?,
+                row.profile.user.clone(),
+            )
+            .map_err(|_| ExportError::InvalidSelection)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    SnapshotReview::new(rows).map_err(|_| ExportError::InvalidSelection)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveReviewError {
+    NeedSavedCatalog,
+    Stale,
+    InvalidSelection,
+    Declined,
+    Policy(crate::mcp_managed::PolicyError),
+}
+
+/// Explicit frozen metadata preview only. Creating it does no disk IO or
+/// network; worker rechecks the exact saved catalog before any bind and
+/// again before ready/disclosure/rotation. No settings/profile/token writes.
+pub struct ManagedCatalogReview {
+    witness: CatalogWitness,
+    review: crate::mcp_managed::ManagedReview,
+}
+
+pub(crate) struct CatalogWitness {
+    path: PathBuf,
+    catalog: Catalog,
+}
+
+impl CatalogWitness {
+    pub(crate) fn verify(&self) -> Result<(), LiveReviewError> {
+        let _guard = writer_lock(&self.path).map_err(|_| LiveReviewError::Stale)?;
+        let DiskDocument::Current(current) =
+            read_profiles(&self.path).map_err(|_| LiveReviewError::Stale)?
+        else {
+            return Err(LiveReviewError::Stale);
+        };
+        if self.catalog != current {
+            return Err(LiveReviewError::Stale);
+        }
+        Ok(())
+    }
+}
+
+impl ProfileStore {
+    pub fn draft_mcp_live(
+        &self,
+        selected: &[SavedProfile],
+        recipient: String,
+        port: std::num::NonZeroU16,
+    ) -> Result<ManagedCatalogReview, LiveReviewError> {
+        if !self.persisted || !matches!(self.doc.version, ID_VERSION | VAULT_ID_VERSION) {
+            return Err(LiveReviewError::NeedSavedCatalog);
+        }
+        let snapshot = selected_projection(&self.doc, selected).map_err(|error| match error {
+            ExportError::Stale => LiveReviewError::Stale,
+            _ => LiveReviewError::InvalidSelection,
+        })?;
+        let review = crate::mcp_managed::ManagedReview::new(port, recipient, snapshot)
+            .map_err(LiveReviewError::Policy)?;
+        Ok(ManagedCatalogReview {
+            witness: CatalogWitness {
+                path: self.path.clone(),
+                catalog: self.doc.clone(),
+            },
+            review,
+        })
+    }
+}
+
+impl ManagedCatalogReview {
+    pub fn preview(&self) -> &str {
+        self.review.snapshot_preview()
+    }
+    pub fn recipient(&self) -> &str {
+        self.review.intended_client()
+    }
+    pub fn endpoint(&self) -> std::net::SocketAddrV4 {
+        self.review.endpoint()
+    }
+    pub fn revision(&self) -> Option<u64> {
+        self.witness.catalog.catalog_revision
+    }
+    pub(crate) fn prepare(
+        self,
+        confirmed: bool,
+    ) -> Result<(crate::mcp_managed::ManagedReview, CatalogWitness), LiveReviewError> {
+        if !confirmed {
+            return Err(LiveReviewError::Declined);
+        }
+        self.witness.verify()?;
+        Ok((self.review, self.witness))
+    }
+}
+
 impl ExportReview {
     pub fn preview(&self) -> &str {
         self.disclosure.snapshot_preview()
@@ -271,5 +369,33 @@ mod tests {
             Destination::review(&path),
             Err(ExportError::File(BackupFileError::Occupied))
         ));
+    }
+    #[test]
+    fn live_preview_uses_identical_redaction_and_fresh_exact_catalog_witness() {
+        let (_tmp, root, store, row) = fixture();
+        let before = std::fs::read(root.join("profiles.json")).unwrap();
+        let draft = store
+            .draft_mcp_live(
+                std::slice::from_ref(&row),
+                "fixture-client".into(),
+                std::num::NonZeroU16::new(18765).unwrap(),
+            )
+            .unwrap();
+        assert!(draft.preview().contains("SELECTED"));
+        assert!(!draft.preview().contains("UNEXPORTED"));
+        assert!(!draft.preview().contains("UNSELECTED"));
+        assert!(!draft.preview().contains("SHA256:"));
+        assert_eq!(draft.endpoint().to_string(), "127.0.0.1:18765");
+        assert_eq!(std::fs::read(root.join("profiles.json")).unwrap(), before);
+        let (_managed, witness) = draft.prepare(true).unwrap();
+        assert!(witness.verify().is_ok());
+        let mut other = ProfileStore::at(root.join("profiles.json")).unwrap();
+        let original = other.get_record("UNSELECTED").unwrap().clone();
+        let mut changed = original.profile.clone();
+        changed.label = "OTHER".into();
+        other.save(&original, changed).unwrap();
+        let changed = other.get_record("OTHER").unwrap().clone();
+        other.save(&changed, original.profile).unwrap();
+        assert_eq!(witness.verify(), Err(LiveReviewError::Stale));
     }
 }

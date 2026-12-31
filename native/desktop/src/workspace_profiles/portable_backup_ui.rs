@@ -15,6 +15,7 @@ use session_core::profiles::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod mcp_live_ui;
 mod mcp_snapshot_ui;
 mod webdav_ui;
 const PAGE: usize = 20;
@@ -106,6 +107,7 @@ pub(super) enum BackupUi {
     ApplyReady(Ticket, Box<ImportPlan>, usize, bool, String),
     Remote(Box<webdav_ui::RemoteUi>),
     Mcp(Box<mcp_snapshot_ui::McpUi>),
+    McpLive(Box<mcp_live_ui::LiveUi>),
 }
 impl BackupUi {
     pub(super) fn idle(&self) -> bool {
@@ -120,6 +122,7 @@ impl BackupUi {
             Self::ImportReview(d) => Some(&d.ticket),
             Self::Remote(d) => Some(&d.ticket),
             Self::Mcp(d) => Some(&d.ticket),
+            Self::McpLive(d) => Some(&d.ticket),
             Self::MetadataUpgrade(t, _)
             | Self::ChoosingImport(t)
             | Self::Working(t, _)
@@ -290,6 +293,10 @@ impl Workspace {
             self.poll_mcp_snapshot(window, cx);
             return;
         }
+        if matches!(self.profiles.portable_backup, BackupUi::McpLive(_)) {
+            self.poll_mcp_live(window, cx);
+            return;
+        }
         let ui = &self.profiles.portable_backup;
         if ui.idle() || matches!(ui, BackupUi::Writing(_)) {
             return;
@@ -312,6 +319,9 @@ impl Workspace {
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             return self.guard_remote_backup_close(window, cx);
         }
+        if matches!(self.profiles.portable_backup, BackupUi::McpLive(_)) {
+            return self.guard_mcp_live_close(window, cx);
+        }
         if matches!(&self.profiles.portable_backup, BackupUi::Mcp(d) if d.writing()) {
             self.profiles.message = Some(UiMessage::PortableMcpWriteWait.text(locale).into());
             cx.notify();
@@ -330,6 +340,10 @@ impl Workspace {
         let locale = active(cx).effective;
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             self.cancel_remote_backup(ticket, window, cx);
+            return;
+        }
+        if matches!(self.profiles.portable_backup, BackupUi::McpLive(_)) {
+            self.cancel_mcp_live(ticket, window, cx);
             return;
         }
         if matches!(&self.profiles.portable_backup, BackupUi::Mcp(d) if d.writing()) {
@@ -1234,6 +1248,14 @@ impl Workspace {
                     ),
             )
             .child(
+                Button::new("mcp-live-manual")
+                    .small()
+                    .ghost()
+                    .label(UiMessage::McpLiveEntry.text(locale))
+                    .disabled(disabled)
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_mcp_live(window, cx))),
+            )
+            .child(
                 Button::new("portable-backup-export")
                     .small()
                     .ghost()
@@ -1302,6 +1324,9 @@ impl Workspace {
         if let BackupUi::Mcp(d) = ui {
             return Some(self.render_mcp_snapshot(d, cx));
         }
+        if let BackupUi::McpLive(d) = ui {
+            return Some(self.render_mcp_live(d, cx));
+        }
         let cancel = ticket.clone();
         let base = div()
             .flex()
@@ -1344,7 +1369,7 @@ impl Workspace {
                     .map(|m| div().text_xs().child(m.clone())),
             );
         Some(match ui {
-            BackupUi::Idle | BackupUi::Mcp(_) => return None,
+            BackupUi::Idle | BackupUi::Mcp(_) | BackupUi::McpLive(_) => return None,
             BackupUi::Remote(d) => self.render_remote_backup(base, d, cx),
             BackupUi::MetadataUpgrade(t, review) => {
                 let t = t.clone();

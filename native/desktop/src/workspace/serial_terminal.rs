@@ -549,7 +549,7 @@ impl Workspace {
             .flex_col()
             .gap_2()
             .p_2()
-            .child("本机串口模板：不会自动打开设备；管理模板请使用本机协议模板目录。")
+            .child("本机串口模板：不会自动打开设备；管理模板请使用会话模板。")
             .child({
                 let (panel, alive) = (panel.clone(), alive.clone());
                 Button::new("serial-saved-detach")

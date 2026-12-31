@@ -234,6 +234,14 @@ impl BoundService {
     pub fn status(&self) -> Result<PolicyStatus, PolicyError> {
         self.gateway.status()
     }
+    /// Exact fixed lease, not extended by token rotation.
+    pub fn deadline(&self) -> std::time::Instant {
+        self.gateway.deadline()
+    }
+    /// Observe retirement without exposing a cancellation capability.
+    pub async fn wait_retired(&self) {
+        self.life.stop.cancelled().await;
+    }
 
     pub fn rotate(
         &self,

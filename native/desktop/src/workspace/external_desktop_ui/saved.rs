@@ -221,7 +221,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .child("本机外部远程桌面模板（管理：本机协议模板目录）")
+            .child("本机外部远程桌面模板（管理：会话模板）")
             .child(
                 Button::new("external-template-detach")
                     .small()

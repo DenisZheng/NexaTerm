@@ -520,24 +520,44 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(history.as_str().contains("READY"));
-            let stamp = c.frames.borrow().as_ref().unwrap().grid_stamp().unwrap();
-            let mut search = c
-                .request_search(
-                    1,
-                    stamp,
-                    terminal_runtime::search::SearchQuery::new("READY", true).unwrap(),
-                )
-                .unwrap();
+            // The peer is now idle. Wait until the final frame stamp is
+            // stable, then demand a complete plan on that same exact grid.
+            // Under parallel test load the cooperative time budget can
+            // expire even on this fixed grid; retry only that typed outcome,
+            // within the original two-second search deadline.
+            use terminal_runtime::search::{Completeness, PartialReason, SearchQuery};
             let plan = timeout(Duration::from_secs(2), async {
+                let mut stamp = c.frames.borrow().as_ref().unwrap().grid_stamp().unwrap();
                 loop {
-                    if let Some(result) = search.poll() {
-                        break result.unwrap();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let current = c.frames.borrow().as_ref().unwrap().grid_stamp().unwrap();
+                    if current == stamp {
+                        break;
                     }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    stamp = current;
+                }
+                let query = SearchQuery::new("READY", true).unwrap();
+                loop {
+                    assert_eq!(
+                        c.frames.borrow().as_ref().unwrap().grid_stamp(),
+                        Some(stamp)
+                    );
+                    let mut search = c.request_search(1, stamp, query.clone()).unwrap();
+                    let result = loop {
+                        if let Some(result) = search.poll() {
+                            break result.unwrap();
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    };
+                    match result.completeness() {
+                        Completeness::Complete => break result,
+                        Completeness::Partial(PartialReason::Time) => {}
+                        other => panic!("fixed Telnet search unexpectedly incomplete: {other:?}"),
+                    }
                 }
             })
             .await
-            .unwrap();
+            .expect("complete same-grid Telnet search timed out");
             assert_eq!(
                 plan.count(),
                 1,
