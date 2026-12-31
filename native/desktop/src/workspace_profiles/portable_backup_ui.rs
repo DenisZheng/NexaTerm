@@ -189,6 +189,7 @@ fn portable_error(error: PortableError, locale: Locale) -> &'static str {
     match error {
         PortableError::NeedV6 => UiMessage::PortableNeedV6.text(locale),
         PortableError::StaleCatalog => UiMessage::PortableStaleCatalog.text(locale),
+        PortableError::AdvancedProfile(_) => UiMessage::PortableAdvancedUnsupported.text(locale),
         PortableError::UnsafeProfile(_) | PortableError::UnsafeGroup(_) => {
             UiMessage::PortableUnsafeMetadata.text(locale)
         }

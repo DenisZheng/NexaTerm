@@ -9,6 +9,8 @@ use crate::{
 use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 #[path = "ai_catalog_ui.rs"]
 mod catalog_ui;
+#[path = "ai_suggestion_ui.rs"]
+mod suggestion_ui;
 use catalog_ui::{SaveOrigin, Selection, same_recipient};
 use gpui_kit::component::{
     WindowExt,
@@ -21,6 +23,7 @@ use session_core::{
     profiles::ai_catalog::{AiCatalog, AuthMode, Conversation, ProviderInput, ProviderRow},
 };
 use std::rc::Rc;
+use suggestion_ui::{Batch as SuggestionBatch, CopyReview as SuggestionReview};
 
 const PAGE_BYTES: usize = 8192;
 
@@ -290,9 +293,12 @@ struct LocalSaveReview {
 struct Run {
     panel: Rc<()>,
     task: TaskId,
+    owner: Owner,
     endpoint: String,
     model: String,
     result: Option<Snapshot>,
+    suggestions: Option<SuggestionBatch>,
+    suggestion_review: Option<SuggestionReview>,
     cancelling: bool,
     // None follows newest bytes; user can explicitly browse older pages.
     page: Option<usize>,
@@ -608,6 +614,7 @@ impl Workspace {
         }
         if let Some(run) = self.ai_ui.run.as_mut() {
             changed |= run.save_review.take().is_some();
+            changed |= run.suggestion_review.take().is_some();
         }
         if changed {
             cx.notify();
@@ -854,9 +861,12 @@ impl Workspace {
                 self.ai_ui.run = Some(Run {
                     panel: p.ticket.clone(),
                     task,
+                    owner: r.owner,
                     endpoint,
                     model,
                     result: None,
+                    suggestions: None,
+                    suggestion_review: None,
                     cancelling: false,
                     page: None,
                     save_origin,
@@ -871,6 +881,7 @@ impl Workspace {
     }
     pub(super) fn poll_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.poll_ai_retained(window, cx);
+        self.poll_ai_suggestion_review(window, cx);
         if self.ai_ui.panel.as_ref().is_some_and(|p| {
             p.attachments.owner.is_some()
                 && (!p.attachments.matches_owner(self.ai_owner(cx))
@@ -912,6 +923,10 @@ impl Workspace {
                 .worker
                 .poll(run.task, run.result.as_ref().map(|s| s.revision))
         {
+            // Only the exact terminal completed snapshot creates local
+            // suggestions; no parsing/actions from a streaming prefix.
+            run.suggestions = SuggestionBatch::from_snapshot(&s, run.task);
+            run.suggestion_review = None;
             run.result = Some(s);
             cx.notify();
         }
@@ -1454,7 +1469,11 @@ impl Workspace {
             return;
         }
         let Some(run) = self.ai_ui.run.as_mut().filter(|r| {
-            r.task == task && Rc::ptr_eq(&r.panel, t) && !r.saved && r.save_review.is_none()
+            r.task == task
+                && Rc::ptr_eq(&r.panel, t)
+                && !r.saved
+                && r.save_review.is_none()
+                && r.suggestion_review.is_none()
         }) else {
             return;
         };
@@ -1570,6 +1589,9 @@ impl Workspace {
                 .text_xs()
                 .child("未完成的回复或未选择本地服务版本不保存。")
                 .into_any_element();
+        }
+        if run.suggestion_review.is_some() {
+            return div().into_any_element();
         }
         if let Some(r) = &run.save_review {
             let token = r.ticket.clone();
@@ -1958,12 +1980,17 @@ impl Workspace {
                     ),
                 );
         if done {
-            row = row.child(self.render_ai_save(r, cx)).child(
-                Button::new("ai-clear-result")
-                    .small()
-                    .label("明确清除本次结果")
-                    .on_click(cx.listener(move |this, _, _, cx| this.ai_clear(&clear, task, cx))),
-            );
+            row = row
+                .child(self.render_ai_suggestions(r, cx))
+                .child(self.render_ai_save(r, cx))
+                .child(
+                    Button::new("ai-clear-result")
+                        .small()
+                        .label("明确清除本次结果")
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.ai_clear(&clear, task, cx)),
+                        ),
+                );
         } else {
             row = row.child(
                 Button::new("ai-cancel-task")

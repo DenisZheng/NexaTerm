@@ -19,7 +19,7 @@ pub const TOTAL_DELAY: Duration = Duration::from_secs(300);
 /// a conservative heuristic, not a proof that arbitrary text contains no
 /// secrets. The caller must explain that limitation and only record explicitly
 /// confirmed ordinary commands, never interactive terminal input.
-fn sensitive(command: &str) -> bool {
+pub(crate) fn sensitive(command: &str) -> bool {
     static PATTERNS: OnceLock<RegexSet> = OnceLock::new();
     PATTERNS.get_or_init(||RegexSet::new([
         r"(?i)\b(?:passwd|sshpass)\b",

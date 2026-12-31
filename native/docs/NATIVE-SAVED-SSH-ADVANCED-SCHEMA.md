@@ -1,0 +1,50 @@
+# Saved advanced direct SSH options (schema and fail-closed entry points)
+
+This change persists an explicit validated nonsecret policy, without migrating
+existing saved connections or enabling a new GUI connection path. An absent
+`advanced` field continues to use the original native policy (UTF-8, existing
+combined startup deadline and keepalive). It does not silently adopt Tauri
+defaults.
+
+V5/V6 saved SSH row optional field, for example:
+
+```json
+"advanced": {
+  "connect_timeout_ms": 30000,
+  "auth_timeout_ms": 45000,
+  "keepalive_interval_ms": 20000,
+  "terminal_encoding": "gbk"
+}
+```
+
+The DTO has exactly four required fields; canonical encoding labels only:
+utf-8, gbk, gb18030, big5, euc-jp, shift-jis, euc-kr. ISO-2022-JP remains
+unsupported. All values go through the existing AdvancedOptions constructor;
+connect/auth 1000..300000 ms, keepalive 5000..600000 ms. Explicit null,
+unknown fields, noncanonical labels and out-of-range values fail closed.
+Legacy versions 1–4 reject any advanced field, even null. Older native builds
+reject a nonempty new optional field via their strict row schema.
+
+The reviewed single direct saved route freezes the exact row, rechecks it
+under the catalog lock at admission, and supplies the validated target and
+options together. It does not yet start a PaneSession. Ordinary target()
+rejects any explicit advanced policy, including UTF-8 advanced; no default
+fallback. Proxy/jump (including a parent), vault, pin-only diagnostics, group
+and split admission, forwarding, X11, temporary launch and existing workspace
+snapshot routes cannot use it. Old snapshot bindings reject a changed
+advanced row; new capture excludes the whole unsupported tab. Ordinary
+editor and duplication preserve options; ordinary save/duplicate reject
+accidental stripping. The explicit save_with_advanced_options API provides
+CAS-bound future change/reset.
+
+Portable metadata v1 cannot represent these four values: the entire
+selected-advanced export is refused before encryption or local/WebDAV write.
+Advanced existing same-user/endpoint rows are protected conflicts, not
+ExistingExact against legacy portable documents. Legacy local migration remains
+strict; unsupported Tauri advanced rows remain skipped by the existing
+migration exporter. Neither portable v2 nor migration v2 is implemented here.
+
+Remaining: dedicated reviewed visible PaneSession launch/reconnect and
+profile advanced settings editor, typed key/IME route integration, actual
+raw receive-only log fixture, portable v2 with explicit preview. No actual
+remote service, user profile, secret or hardware is used by the schema tests.

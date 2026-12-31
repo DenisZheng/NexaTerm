@@ -110,13 +110,16 @@ impl Layout {
 /// Current snapshot schema represents only ordinary saved SSH targets,
 /// including reviewed proxy metadata, not vault or jump routes.
 pub fn supports_snapshot_target(row: &SavedProfile) -> bool {
-    row.profile.jump_profile_id.is_none() && row.profile.vault_password_ref.is_none()
+    row.profile.advanced.is_none()
+        && row.profile.jump_profile_id.is_none()
+        && row.profile.vault_password_ref.is_none()
 }
 
 /// Binding detects target changes while permitting a label-only rename.
 /// Profile.validate guarantees no password, passphrase or key bytes exist
 /// in these fields. Digest is not authentication/encryption of local data.
 pub(super) fn binding(row: &SavedProfile) -> io::Result<String> {
+    row.profile.require_no_advanced()?;
     row.profile.require_no_jump()?;
     row.profile.require_no_vault_password()?;
     row.profile.validate()?;
@@ -606,6 +609,7 @@ mod tests {
             proxy: None,
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: None,
         }
     }

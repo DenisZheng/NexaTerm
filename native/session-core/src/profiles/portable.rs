@@ -36,6 +36,7 @@ pub enum PortableError {
     StaleCatalog,
     InvalidSelection,
     UnsafeProfile(ProfileId),
+    AdvancedProfile(ProfileId),
     UnsafeGroup(GroupId),
     InvalidDocument,
     UnsupportedVersion,
@@ -354,6 +355,11 @@ impl ProfileStore {
         if profiles.len() != profile_ids.len() {
             return Err(PortableError::InvalidSelection);
         }
+        // Portable v1 cannot represent the exact advanced policy. Refuse
+        // the entire explicit selection before encoding/sealing/upload.
+        if let Some(row) = profiles.iter().find(|row| row.profile.advanced.is_some()) {
+            return Err(PortableError::AdvancedProfile(row.id.clone()));
+        }
         let mut group_ids: BTreeSet<GroupId> = BTreeSet::new();
         for id in explicit_groups.into_iter().cloned().chain(
             profiles
@@ -636,14 +642,16 @@ fn review_rows(wire: &Wire, catalog: &Catalog) -> Vec<RowReview> {
             if let Some(targets) = existing_targets.get(&(row.address.clone(), row.user.clone())) {
                 conflicts.push(Conflict::SameTarget);
                 if targets.iter().any(|saved| {
-                    saved.profile.vault_password_ref.is_some()
+                    saved.profile.advanced.is_some()
+                        || saved.profile.vault_password_ref.is_some()
                         || saved.profile.proxy.is_some()
                         || saved.profile.jump_profile_id.is_some()
                 }) {
                     conflicts.push(Conflict::ProtectedTarget);
                 }
                 if targets.iter().any(|saved| {
-                    saved.profile.label == row.label
+                    saved.profile.advanced.is_none()
+                        && saved.profile.label == row.label
                         && canonical_pin(&saved.profile.host_key).as_deref()
                             == Some(row.host_key.as_str())
                 }) {
@@ -802,6 +810,7 @@ impl ImportReview {
                 proxy: None,
                 jump_profile_id: None,
                 vault_password_ref: None,
+                advanced: None,
                 initial_dir: row.remote_initial_dir.clone(),
             };
             if profile.validate().is_err() {
@@ -1022,6 +1031,7 @@ mod tests {
             proxy: None,
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: None,
         }
     }
@@ -1069,6 +1079,30 @@ mod tests {
             include_theme: true,
             include_recent_limit: true,
         }
+    }
+    #[test]
+    fn portable_v1_refuses_selected_advanced_and_protects_existing_target() {
+        use crate::{ssh_advanced::AdvancedOptions, terminal_encoding::TerminalEncoding};
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = store(&dir, "source.json");
+        source
+            .insert(prompt("same", "example.invalid:22", "ops"))
+            .unwrap();
+        source.enable_vault_bindings().unwrap();
+        let document = exported(&source);
+        let mut target = store(&dir, "target.json");
+        let mut profile = prompt("same", "example.invalid:22", "ops");
+        profile.advanced = Some(Box::new(
+            AdvancedOptions::new(30000, 45000, 20000, TerminalEncoding::Gbk).unwrap(),
+        ));
+        let id = target.insert_with_id(profile).unwrap();
+        target.enable_vault_bindings().unwrap();
+        assert!(
+            matches!(target.review_portable_export(all(&target)), Err(PortableError::AdvancedProfile(found)) if found == id)
+        );
+        let rows = review_rows(&document.0, &target.doc);
+        assert!(rows[0].conflicts.contains(&Conflict::ProtectedTarget));
+        assert!(!rows[0].conflicts.contains(&Conflict::ExistingExact));
     }
     fn exported(store: &ProfileStore) -> PortableDocument {
         store

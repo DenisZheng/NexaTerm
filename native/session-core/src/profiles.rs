@@ -1,5 +1,5 @@
 //! 原生预览的 SSH 配置。只保存认证方式或私钥路径，不保存认证材料。
-use crate::{Fingerprint, Target, TargetAuth};
+use crate::{Fingerprint, Target, TargetAuth, ssh_advanced::AdvancedOptions};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File},
@@ -47,8 +47,22 @@ pub struct Profile {
     /// Exact native vault password reference; never a plaintext credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_password_ref: Option<Box<crate::vault::SecretRef>>,
+    /// Explicit advanced direct SSH policy; absent preserves original runtime defaults.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_advanced"
+    )]
+    pub advanced: Option<Box<AdvancedOptions>>,
     /// 仅用于 SFTP 首次定位；None 由服务器解析 "."，不向交互终端发送命令。
     pub initial_dir: Option<String>,
+}
+
+fn present_advanced<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Box<AdvancedOptions>>, D::Error> {
+    // A present null is not a valid explicit advanced policy.
+    AdvancedOptions::deserialize(d).map(|value| Some(Box::new(value)))
 }
 
 fn invalid(message: &'static str) -> Error {
@@ -117,6 +131,15 @@ impl Profile {
             .is_some_and(|route| route.validate().is_err())
         {
             return Err(invalid("请输入有效的代理主机:端口或 [IPv6]:端口。"));
+        }
+        if self.advanced.is_some()
+            && (self.proxy.is_some()
+                || self.jump_profile_id.is_some()
+                || self.vault_password_ref.is_some())
+        {
+            return Err(invalid(
+                "SSH 高级设置目前只支持独立保存的直连 SSH，不能与代理、跳板或凭据库密码组合。",
+            ));
         }
         if let Some(jump) = &self.jump_profile_id
             && (!workspace_snapshot::valid_id(jump)
@@ -196,7 +219,22 @@ impl Profile {
             Ok(())
         }
     }
+    pub fn advanced_options(&self) -> Option<AdvancedOptions> {
+        self.advanced.as_deref().copied()
+    }
+
+    pub fn require_no_advanced(&self) -> io::Result<()> {
+        if self.advanced.is_some() {
+            Err(invalid(
+                "当前入口不支持保存的 SSH 高级设置；已拒绝按旧设置连接。",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn target(&self) -> io::Result<Target> {
+        self.require_no_advanced()?;
         self.require_no_jump()?;
         self.require_no_vault_password()?;
         self.checked_target()
@@ -204,6 +242,7 @@ impl Profile {
 
     /// Only the explicit reviewed vault resolver calls this private path.
     fn vault_password_target(&self, reference: crate::vault::SecretRef) -> io::Result<Target> {
+        self.require_no_advanced()?;
         self.require_no_jump()?;
         if self.auth != ProfileAuth::Password
             || self.proxy.is_some()
@@ -498,6 +537,8 @@ fn validate_jump_pair(parent: &SavedProfile, target: &SavedProfile) -> io::Resul
             .profile
             .address
             .eq_ignore_ascii_case(&target.profile.address)
+        || parent.profile.advanced.is_some()
+        || target.profile.advanced.is_some()
         || parent.profile.jump_profile_id.is_some()
         || parent.profile.proxy.is_some()
         || target.profile.proxy.is_some()
@@ -515,6 +556,21 @@ fn validate_jump_pair(parent: &SavedProfile, target: &SavedProfile) -> io::Resul
 /// Non-secret, move-only review ticket. No public constructor or mutable route.
 /// The full validated catalog is frozen, and both endpoint rows are available
 /// for explicit caller review; runtime Targets never escape to direct owners.
+pub struct ReviewedSavedAdvanced {
+    path: PathBuf,
+    target: SavedProfile,
+    options: AdvancedOptions,
+}
+impl ReviewedSavedAdvanced {
+    pub fn target(&self) -> &SavedProfile {
+        &self.target
+    }
+    pub fn options(&self) -> AdvancedOptions {
+        self.options
+    }
+}
+
+/// Non-secret, move-only exact saved single-hop ticket.
 pub struct ReviewedKeyJump {
     path: PathBuf,
     catalog: Catalog,
@@ -747,7 +803,9 @@ fn read_profiles(path: &Path) -> io::Result<DiskDocument> {
                     } else {
                         row
                     };
-                    row.get("jump_profile_id").is_some() || row.get("vault_password_ref").is_some()
+                    row.get("jump_profile_id").is_some()
+                        || row.get("vault_password_ref").is_some()
+                        || row.get("advanced").is_some()
                 })
             })
         {
@@ -1221,6 +1279,48 @@ impl ProfileStore {
         })
     }
 
+    pub fn review_saved_advanced(
+        &self,
+        expected: &SavedProfile,
+    ) -> io::Result<ReviewedSavedAdvanced> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新打开。"));
+        };
+        verify_exact_profile(&current, expected)?;
+        expected.profile.validate()?;
+        let options = expected
+            .profile
+            .advanced_options()
+            .ok_or_else(|| invalid("此保存连接未配置 SSH 高级设置。"))?;
+        Ok(ReviewedSavedAdvanced {
+            path: self.path.clone(),
+            target: expected.clone(),
+            options,
+        })
+    }
+
+    /// Consume the exact reviewed row under the writer guard. No socket is
+    /// opened here; the future dedicated PaneSession launch must use both
+    /// target and options together. Other routes cannot use checked_target.
+    #[allow(dead_code)] // wired only when the dedicated PaneSession route is accepted
+    pub(crate) fn with_verified_saved_advanced<T>(
+        &self,
+        review: ReviewedSavedAdvanced,
+        launch: impl FnOnce(Target, AdvancedOptions) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.path != review.path {
+            return Err(invalid("连接配置已变化，请重新审核。"));
+        }
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新审核。"));
+        };
+        verify_exact_profile(&current, &review.target)?;
+        let target = review.target.profile.checked_target()?;
+        launch(target, review.options)
+    }
+
     pub fn review_saved_key_jump(&self, expected: &SavedProfile) -> io::Result<ReviewedKeyJump> {
         let _lock = writer_lock(&self.path)?;
         let DiskDocument::Current(catalog) = read_profiles(&self.path)? else {
@@ -1323,6 +1423,20 @@ impl ProfileStore {
 
     // Edit/rename must be bound to exact captured row, never label-only.
     pub fn save(&mut self, expected: &SavedProfile, profile: Profile) -> io::Result<()> {
+        if expected.profile.advanced != profile.advanced {
+            return Err(invalid(
+                "普通编辑必须保留 SSH 高级设置；请通过明确高级设置编辑。",
+            ));
+        }
+        self.save_with_advanced_options(expected, profile)
+    }
+
+    /// Explicit advanced policy change/reset, still bound to the exact old row.
+    pub fn save_with_advanced_options(
+        &mut self,
+        expected: &SavedProfile,
+        profile: Profile,
+    ) -> io::Result<()> {
         profile.validate()?;
         if expected.profile.vault_password_ref != profile.vault_password_ref
             || (expected.profile.vault_password_ref.is_some()
@@ -1467,6 +1581,9 @@ impl ProfileStore {
         profile: Profile,
     ) -> io::Result<ProfileId> {
         expected.profile.require_no_vault_password()?;
+        if expected.profile.advanced != profile.advanced {
+            return Err(invalid("复制连接必须保留 SSH 高级设置。"));
+        }
         let mut next = self.doc.clone();
         verify_exact_profile(&next, expected)?;
         let group = expected_parent.and_then(|p| p.last()).map(|g| &g.id);
@@ -1643,8 +1760,115 @@ mod tests {
             proxy: None,
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: None,
         }
+    }
+
+    #[test]
+    fn advanced_saved_policy_roundtrip_legacy_cas_and_no_fallback() {
+        use crate::terminal_encoding::TerminalEncoding;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let old = profile("old");
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(old_json.get("advanced").is_none());
+        assert!(old.target().is_ok());
+        let id = store.insert_with_id(old.clone()).unwrap();
+        let before = store.get_by_id(&id).unwrap().clone();
+        let options = AdvancedOptions::new(30000, 45000, 20000, TerminalEncoding::Gbk).unwrap();
+        let mut advanced = old;
+        advanced.advanced = Some(Box::new(options));
+        assert!(advanced.validate().is_ok());
+        assert!(advanced.target().is_err());
+        assert!(store.save(&before, advanced.clone()).is_err());
+        store
+            .save_with_advanced_options(&before, advanced.clone())
+            .unwrap();
+        let row = store.get_by_id(&id).unwrap().clone();
+        let reopened = ProfileStore::at(path.clone()).unwrap();
+        assert!(reopened.get_by_id(&id) == Some(&row));
+        assert_eq!(row.profile.advanced_options(), Some(options));
+        assert!(!workspace_snapshot::supports_snapshot_target(&row));
+        let review = reopened.review_saved_advanced(&row).unwrap();
+        assert_eq!(review.options(), options);
+        reopened
+            .with_verified_saved_advanced(review, |target, actual| {
+                assert_eq!(target.address, advanced.address);
+                assert_eq!(actual, options);
+                Ok(())
+            })
+            .unwrap();
+        let review = reopened.review_saved_advanced(&row).unwrap();
+        let mut changed = advanced.clone();
+        changed.label = "renamed".into();
+        store.save(&row, changed.clone()).unwrap();
+        let mut launched = false;
+        assert!(
+            reopened
+                .with_verified_saved_advanced(review, |_, _| {
+                    launched = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!launched);
+        let row = store.get_by_id(&id).unwrap().clone();
+        let mut stripped = changed;
+        stripped.advanced = None;
+        assert!(store.save(&row, stripped.clone()).is_err());
+        stripped.label = "duplicate".into();
+        assert!(
+            store
+                .duplicate_in_group(&row, None, stripped.clone())
+                .is_err()
+        );
+        stripped.advanced = Some(Box::new(options));
+        let copy = store.duplicate_in_group(&row, None, stripped).unwrap();
+        assert_eq!(
+            store.get_by_id(&copy).unwrap().profile.advanced_options(),
+            Some(options)
+        );
+        let encoded = serde_json::to_value(&advanced).unwrap();
+        assert_eq!(
+            encoded["advanced"],
+            serde_json::json!({
+                "connect_timeout_ms": 30000, "auth_timeout_ms": 45000,
+                "keepalive_interval_ms": 20000, "terminal_encoding": "gbk"
+            })
+        );
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"connect_timeout_ms": 999,"auth_timeout_ms":45000,"keepalive_interval_ms":20000,"terminal_encoding":"gbk"}),
+            serde_json::json!({"connect_timeout_ms":30000,"auth_timeout_ms":45000,"keepalive_interval_ms":20000,"terminal_encoding":"GBK"}),
+            serde_json::json!({"connect_timeout_ms":30000,"auth_timeout_ms":45000,"keepalive_interval_ms":20000,"terminal_encoding":"iso-2022-jp"}),
+            serde_json::json!({"connect_timeout_ms":30000,"auth_timeout_ms":45000,"keepalive_interval_ms":20000,"terminal_encoding":"GBK","unexpected":true}),
+        ] {
+            let mut value = encoded.clone();
+            value["advanced"] = bad;
+            assert!(serde_json::from_value::<Profile>(value).is_err());
+        }
+        let mut legacy = old_json;
+        legacy["advanced"] = serde_json::Value::Null;
+        let legacy_path = dir.path().join("legacy.json");
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"version":1,"profiles":[legacy]})).unwrap();
+        fs::write(&legacy_path, &bytes).unwrap();
+        assert!(ProfileStore::at(legacy_path.clone()).is_err());
+        assert_eq!(fs::read(legacy_path).unwrap(), bytes);
+
+        let mut jump = advanced.clone();
+        jump.jump_profile_id = Some(Box::new(row.id.clone()));
+        assert!(jump.validate().is_err());
+        let mut proxied = advanced;
+        proxied.proxy = Some(Box::new(crate::proxy::ProxyRoute {
+            kind: crate::proxy::ProxyKind::Socks5,
+            address: "proxy.example.invalid:1080".into(),
+            auth_mode: crate::proxy::ProxyAuthMode::default(),
+        }));
+        assert!(proxied.validate().is_err());
     }
 
     #[test]
@@ -2713,6 +2937,7 @@ mod split_tests {
             proxy: None,
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: Some(dir.into()),
         };
         let mut catalog = Catalog::empty();
@@ -2802,6 +3027,7 @@ mod saved_jump_tests {
             proxy: None,
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: None,
         }
     }

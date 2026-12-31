@@ -192,6 +192,11 @@ impl Form {
             && !self.temporary
             && self.auth == ProfileAuth::PrivateKey
             && self.proxy_kind.is_none()
+            && self
+                .expected
+                .as_ref()
+                .or(self.duplicate.as_ref())
+                .is_none_or(|row| row.profile.advanced.is_none())
     }
 
     fn profile(&self, cx: &App) -> Profile {
@@ -226,6 +231,11 @@ impl Form {
                 .expected
                 .as_ref()
                 .and_then(|row| row.profile.vault_password_ref.clone()),
+            advanced: self
+                .expected
+                .as_ref()
+                .or(self.duplicate.as_ref())
+                .and_then(|row| row.profile.advanced.clone()),
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         }
     }
@@ -252,6 +262,7 @@ fn eligible_jump_parent(
         && target_id != Some(&parent.id)
         && parent.profile.auth == ProfileAuth::PrivateKey
         && parent.profile.proxy.is_none()
+        && parent.profile.advanced.is_none()
         && parent.profile.jump_profile_id.is_none()
         && parent.profile.validate().is_ok()
         && !parent.profile.address.eq_ignore_ascii_case(&target.address)
@@ -294,6 +305,13 @@ fn profile_route_suffix_for(
     locale: session_core::profiles::ui_preferences::Locale,
 ) -> String {
     use session_core::profiles::ui_preferences::Locale;
+    if let Some(options) = profile.advanced_options() {
+        return format!(
+            " · {} ({})",
+            M::AdvancedSshSavedPolicy.text(locale),
+            options.encoding().label()
+        );
+    }
     if profile.jump_profile_id.is_some() {
         return format!(" · {}", M::SingleJumpReview.text(locale));
     }
@@ -2105,6 +2123,7 @@ mod split_draft_tests {
                 proxy: None,
                 jump_profile_id: None,
                 vault_password_ref: None,
+                advanced: None,
                 initial_dir: None,
             };
             let id = store.insert_with_id(profile).unwrap();
@@ -2138,6 +2157,7 @@ mod split_draft_tests {
                 proxy: None,
                 jump_profile_id: None,
                 vault_password_ref: None,
+                advanced: None,
                 initial_dir: None,
             })
             .unwrap();
@@ -2169,6 +2189,7 @@ mod split_draft_tests {
                 proxy: None,
                 jump_profile_id: None,
                 vault_password_ref: None,
+                advanced: None,
                 initial_dir: None,
             })
             .unwrap();

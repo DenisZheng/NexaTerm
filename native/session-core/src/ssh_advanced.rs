@@ -1,6 +1,7 @@
 //! Explicit advanced direct SSH settings. Legacy callers keep their original
 //! grouped startup deadline and keepalive; no implicit migration/default.
 use crate::terminal_encoding::TerminalEncoding;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13,12 +14,47 @@ pub enum Error {
 
 /// Explicit, validated non-secret options. No Default: the old policy
 /// differs from Tauri defaults and remains the existing separate route.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AdvancedWire", into = "AdvancedWire")]
 pub struct AdvancedOptions {
     connect_ms: u32,
     auth_ms: u32,
     keepalive_ms: u32,
     encoding: TerminalEncoding,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdvancedWire {
+    connect_timeout_ms: u32,
+    auth_timeout_ms: u32,
+    keepalive_interval_ms: u32,
+    terminal_encoding: String,
+}
+impl From<AdvancedOptions> for AdvancedWire {
+    fn from(options: AdvancedOptions) -> Self {
+        Self {
+            connect_timeout_ms: options.connect_ms,
+            auth_timeout_ms: options.auth_ms,
+            keepalive_interval_ms: options.keepalive_ms,
+            terminal_encoding: options.encoding.label().into(),
+        }
+    }
+}
+impl TryFrom<AdvancedWire> for AdvancedOptions {
+    type Error = &'static str;
+    fn try_from(wire: AdvancedWire) -> Result<Self, Self::Error> {
+        let encoding = TerminalEncoding::ALL
+            .into_iter()
+            .find(|encoding| encoding.label() == wire.terminal_encoding)
+            .ok_or("Noncanonical terminal encoding")?;
+        Self::new(
+            wire.connect_timeout_ms,
+            wire.auth_timeout_ms,
+            wire.keepalive_interval_ms,
+            encoding,
+        )
+        .map_err(|_| "Invalid or unsupported advanced SSH settings")
+    }
 }
 impl AdvancedOptions {
     pub fn new(

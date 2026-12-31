@@ -42,6 +42,7 @@ impl Reviewed {
     fn preflight(&self) -> io::Result<()> {
         // Discovery/verify otherwise bypass Profile::target(): refuse
         // persisted jump routes before creating a direct worker.
+        self.profile.require_no_advanced()?;
         self.profile.require_no_jump()?;
         self.profile.require_no_vault_password()?;
         let invalid = || {
@@ -723,6 +724,7 @@ mod tests {
             }),
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: None,
         }
     }

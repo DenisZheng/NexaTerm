@@ -760,6 +760,7 @@ mod tests {
             proxy: None,
             jump_profile_id: None,
             vault_password_ref: None,
+            advanced: None,
             initial_dir: None,
         };
         let text = "[Bookmarks]\nA=#109#0%HOST.example%22%u\nA=#109#0%host.example%22%u\nB=#109#0%elsewhere%22%u\nB=#109#0%more%22%u\nC=#109#0%fd00:0:0:0:0:0:0:12%22%ops\nExisting=#109#0%fd00::12%22%ops\nD=#109#0%host.example%22%u\n";

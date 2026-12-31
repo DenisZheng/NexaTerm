@@ -80,6 +80,20 @@ pub struct Run {
     pub cursor: bool,
 }
 
+/// Borrowed whole cell cluster positioned by the authoritative Alacritty
+/// projection, not by a renderer's Unicode-width guess or glyph advance.
+/// A visible wide glyph owns its actual paired spacer (two columns); a
+/// combining sequence stays in its base cell; concealed cells stay blank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderCluster<'a> {
+    pub column: usize,
+    pub columns: usize,
+    pub text: &'a str,
+    pub foreground: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
+    pub cursor: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub rows: Vec<Vec<Run>>,
@@ -102,6 +116,63 @@ pub struct Frame {
 impl Frame {
     pub fn grid_stamp(&self) -> Option<search::GridStamp> {
         self.grid_stamp
+    }
+
+    /// Project the row's original or same-frame semantic styled runs to
+    /// exact complete cells. Validate text/column ownership before returning
+    /// any clusters, so a stale or mismatched row cannot disclose/cross a
+    /// concealed or wide cell. Text is borrowed from the same copy projection
+    /// used by search/copy/keyword styling; no extra Unicode-width algorithm.
+    pub fn render_clusters(&self, row: usize, runs: &[Run]) -> Option<Vec<RenderCluster<'_>>> {
+        let copy = self.copy_rows.get(row)?;
+        let mut clusters = Vec::with_capacity(copy.starts.len());
+        let mut col = 0usize;
+        for run in runs {
+            if run.columns == 0 {
+                return None;
+            }
+            let end = col.checked_add(run.columns)?;
+            if end > copy.starts.len() {
+                return None;
+            }
+            let start_byte = *copy.starts.get(col)? as usize;
+            let end_byte = copy
+                .starts
+                .get(end)
+                .map_or(copy.text.len(), |&n| n as usize);
+            // Neither the start nor end of a styled run may split a single
+            // projected wide/combining cell. Original run text must match.
+            if col > 0 && copy.starts[col] == copy.starts[col - 1]
+                || end < copy.starts.len() && copy.starts[end] == copy.starts[end - 1]
+                || copy.text.get(start_byte..end_byte)? != run.text
+            {
+                return None;
+            }
+            while col < end {
+                let start = *copy.starts.get(col)? as usize;
+                let next =
+                    (col + 1..=end).find(|&i| i == end || copy.starts[i] as usize != start)?;
+                let finish = copy
+                    .starts
+                    .get(next)
+                    .map_or(copy.text.len(), |&n| n as usize);
+                let text = copy.text.get(start..finish)?;
+                let columns = next - col;
+                if text.is_empty() || !(1..=2).contains(&columns) {
+                    return None;
+                }
+                clusters.push(RenderCluster {
+                    column: col,
+                    columns,
+                    text,
+                    foreground: run.foreground,
+                    background: run.background,
+                    cursor: run.cursor,
+                });
+                col = next;
+            }
+        }
+        (col == copy.starts.len()).then_some(clusters)
     }
 }
 
@@ -438,6 +509,109 @@ fn frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_carries_measured_geometry_and_integer_protocol_reports_without_nominal_drift() {
+        use display::{CellGeometry, CursorMode, DisplayConfig, Scheme, VisualSettings};
+        let geometry = CellGeometry::new(7.5, 18.25).unwrap();
+        let config = DisplayConfig::new(12, CursorMode::Block, Scheme::Native)
+            .unwrap()
+            .with_measured_geometry(geometry);
+        let mut terminal = Terminal::with_display(Viewport::new(20, 5), config);
+        let before = terminal.frame();
+        assert_eq!(before.display.geometry(), geometry);
+        assert_eq!(terminal.feed(b"\x1b[14t"), vec!["\x1b[4;90;160t"]);
+        let before = terminal.frame();
+        assert_eq!(
+            terminal.set_visual(
+                0,
+                VisualSettings {
+                    cursor: CursorMode::Bar,
+                    cursor_blink: true,
+                    scheme: Scheme::NexaTerm
+                }
+            ),
+            Some(1)
+        );
+        let after = terminal.frame();
+        assert_eq!(after.display.geometry(), geometry);
+        assert_eq!(after.display.measured_geometry(), Some(geometry));
+        assert_eq!(after.grid_dimensions(), before.grid_dimensions());
+        assert_eq!(after.grid_stamp(), before.grid_stamp());
+        terminal.resize(Viewport::new(40, 7));
+        assert_eq!(terminal.feed(b"\x1b[14t"), vec!["\x1b[4;126;320t"]);
+        assert_eq!(terminal.frame().display.geometry(), geometry);
+    }
+
+    #[test]
+    fn render_clusters_preserve_exact_wide_combining_ansi_cursor_and_hidden_cells() {
+        let mut terminal = Terminal::new(Viewport::new(24, 3));
+        terminal.feed("A甲e\u{301}\x1b[31mR\x1b[8mSECRET甲\x1b[0mZ".as_bytes());
+        let frame = terminal.frame();
+        let clusters = frame.render_clusters(0, &frame.rows[0]).unwrap();
+        let actual: Vec<_> = clusters
+            .iter()
+            .map(|c| (c.column, c.columns, c.text))
+            .collect();
+        assert_eq!(actual[0], (0, 1, "A"));
+        assert_eq!(actual[1], (1, 2, "甲"));
+        assert_eq!(actual[2], (3, 1, "e\u{301}"));
+        assert_eq!(actual[3], (4, 1, "R"));
+        assert_eq!(clusters[3].foreground, Some([0xf8, 0x71, 0x71]));
+        assert_eq!(actual[4], (5, 1, " "));
+        assert!(!clusters.iter().any(|c| c.text.contains("SECRET")));
+        assert_eq!(
+            clusters.iter().map(|c| c.columns).sum::<usize>(),
+            frame.grid_dimensions().0
+        );
+        assert!(clusters.iter().any(|c| c.cursor));
+        let same = frame.render_clusters(0, &frame.rows[0]).unwrap();
+        assert_eq!(same, clusters);
+        // Corrupt/stale view runs never turn cell boundaries into guessed
+        // Unicode widths or expose text different from actual projection.
+        let broken = [Run {
+            text: "A甲".into(),
+            columns: 2,
+            foreground: None,
+            background: None,
+            cursor: false,
+        }];
+        assert!(frame.render_clusters(0, &broken).is_none());
+        assert!(frame.render_clusters(99, &[]).is_none());
+    }
+
+    #[test]
+    fn styled_render_clusters_keep_semantic_boundaries_and_no_partial_wide() {
+        let mut terminal = Terminal::new(Viewport::new(30, 3));
+        terminal.feed("甲 192.0.2.1 e\u{301} 123".as_bytes());
+        let frame = terminal.frame();
+        let styled = frame.semantic_row(0, None).unwrap();
+        let clusters = frame.render_clusters(0, &styled).unwrap();
+        assert_eq!(clusters[0].text, "甲");
+        assert_eq!(clusters[0].columns, 2);
+        assert!(
+            clusters
+                .iter()
+                .any(|c| c.text == "e\u{301}" && c.columns == 1)
+        );
+        let normal = frame.render_clusters(0, &frame.rows[0]).unwrap();
+        assert_eq!(
+            normal
+                .iter()
+                .map(|c| (c.column, c.columns, c.text))
+                .collect::<Vec<_>>(),
+            clusters
+                .iter()
+                .map(|c| (c.column, c.columns, c.text))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            normal
+                .iter()
+                .zip(clusters.iter())
+                .any(|(a, b)| a.foreground != b.foreground)
+        );
+    }
 
     #[test]
     fn process_display_profile_drives_palette_reports_geometry_and_actual_cursor_shape() {

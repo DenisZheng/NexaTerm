@@ -332,6 +332,7 @@ mod tests {
                     proxy: None,
                     jump_profile_id: None,
                     vault_password_ref: None,
+                    advanced: None,
                     initial_dir: None,
                 },
                 Some(&path),

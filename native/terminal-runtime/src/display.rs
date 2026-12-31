@@ -39,9 +39,61 @@ pub struct Metrics {
     pub width: u16,
     pub height: u16,
 }
+
+/// Exact finite logical-pixel cell advance and row pitch. Float bit storage
+/// preserves Eq for immutable frames and avoids rounding the visual grid to
+/// integer pixels. This is geometry only, not a claim of font identity:
+/// the platform renderer must measure and validate its actual selected font.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellGeometry {
+    width_bits: u32,
+    height_bits: u32,
+}
+impl CellGeometry {
+    /// Conservative bounded physical layout; invalid, NaN, zero and
+    /// pathological dimensions cannot be admitted by a GUI.
+    pub fn new(width: f32, height: f32) -> Option<Self> {
+        ((2.0..=64.0).contains(&width) && (2.0..=128.0).contains(&height)).then(|| Self {
+            width_bits: width.to_bits(),
+            height_bits: height.to_bits(),
+        })
+    }
+    pub fn width(self) -> f32 {
+        f32::from_bits(self.width_bits)
+    }
+    pub fn height(self) -> f32 {
+        f32::from_bits(self.height_bits)
+    }
+    /// Integer cell dimensions required by terminal protocols. Rendering,
+    /// hit testing and viewport computation must use the exact logical values.
+    pub fn protocol_metrics(self) -> Metrics {
+        Metrics {
+            width: self.width().round() as u16,
+            height: self.height().round() as u16,
+        }
+    }
+    /// Actual grid content size only (not the outer window). Reject a
+    /// nonfinite/undersized canvas, compute complete cells, then cap to the
+    /// existing runtime viewport bounds.
+    pub fn viewport_for(self, width: f32, height: f32) -> Option<crate::Viewport> {
+        if !width.is_finite() || !height.is_finite() {
+            return None;
+        }
+        let columns = width / self.width();
+        let rows = height / self.height();
+        if columns < 2.0 || rows < 2.0 {
+            return None;
+        }
+        Some(crate::Viewport::new(
+            columns.floor().min(300.0) as u16,
+            rows.floor().min(150.0) as u16,
+        ))
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplayConfig {
     font_size: u8,
+    measured_geometry: Option<CellGeometry>,
     pub cursor: CursorMode,
     pub cursor_blink: bool,
     pub scheme: Scheme,
@@ -50,6 +102,7 @@ impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
             font_size: 16,
+            measured_geometry: None,
             cursor: CursorMode::Block,
             cursor_blink: false,
             scheme: Scheme::Native,
@@ -60,6 +113,7 @@ impl DisplayConfig {
     pub fn new(font_size: u8, cursor: CursorMode, scheme: Scheme) -> Option<Self> {
         (12..=16).contains(&font_size).then_some(Self {
             font_size,
+            measured_geometry: None,
             cursor,
             cursor_blink: false,
             scheme,
@@ -87,16 +141,42 @@ impl DisplayConfig {
     pub fn font_size(self) -> u8 {
         self.font_size
     }
-    pub fn metrics(self) -> Metrics {
-        // Existing 16px font uses 9×24px cells. Round both scaled dimensions
-        // once to integral pixels for local rendering/selection/caret and
-        // terminal protocol replies. This is fixed-grid scaling, not measured
-        // font shaping, ligature support or a custom-font compatibility claim.
+    /// Install a geometry measured by the platform text system for this
+    /// exact font size. This pure value neither measures fonts nor admits a
+    /// live resize. Persisted/shell-only settings remain the nominal default.
+    pub fn with_measured_geometry(mut self, geometry: CellGeometry) -> Self {
+        self.measured_geometry = Some(geometry);
+        self
+    }
+
+    pub fn measured_geometry(self) -> Option<CellGeometry> {
+        self.measured_geometry
+    }
+
+    /// Legacy nominal 16px grid was 9×24; preserve that deterministic
+    /// fallback when platform measurement is unavailable (including tests/
+    /// headless startup). It is not considered measured font geometry.
+    pub fn nominal_metrics(self) -> Metrics {
         let size = u16::from(self.font_size);
         Metrics {
             width: (size * 9 + 8) / 16,
             height: (size * 24 + 8) / 16,
         }
+    }
+    pub fn geometry(self) -> CellGeometry {
+        self.measured_geometry.unwrap_or_else(|| {
+            let nominal = self.nominal_metrics();
+            // Font size construction is bounded to 12..=16.
+            CellGeometry {
+                width_bits: f32::from(nominal.width).to_bits(),
+                height_bits: f32::from(nominal.height).to_bits(),
+            }
+        })
+    }
+    /// Compatibility integer metrics for terminal protocol responses.
+    /// Visual consumers should instead use geometry() exactly.
+    pub fn metrics(self) -> Metrics {
+        self.geometry().protocol_metrics()
     }
     pub fn foreground(self) -> u32 {
         match self.scheme {
@@ -249,5 +329,61 @@ mod tests {
         }
         assert!(DisplayConfig::new(11, CursorMode::Bar, Scheme::Native).is_none());
         assert!(DisplayConfig::new(17, CursorMode::Block, Scheme::Native).is_none());
+    }
+    #[test]
+    fn measured_fractional_geometry_is_exact_and_viewport_is_bounded() {
+        for (width, height) in [
+            (f32::NAN, 24.0),
+            (9.0, f32::INFINITY),
+            (0.0, 24.0),
+            (-2.0, 24.0),
+            (65.0, 24.0),
+            (9.0, 129.0),
+        ] {
+            assert!(CellGeometry::new(width, height).is_none());
+        }
+        let geometry = CellGeometry::new(7.5, 18.25).unwrap();
+        assert_eq!(geometry.width().to_bits(), 7.5f32.to_bits());
+        assert_eq!(geometry.height().to_bits(), 18.25f32.to_bits());
+        assert_eq!(
+            geometry.viewport_for(15.0, 36.5),
+            Some(crate::Viewport::new(2, 2))
+        );
+        assert_eq!(geometry.viewport_for(14.999, 36.5), None);
+        assert_eq!(geometry.viewport_for(15.0, 36.499), None);
+        assert_eq!(geometry.viewport_for(f32::NAN, 36.5), None);
+        assert_eq!(geometry.viewport_for(15.0, f32::INFINITY), None);
+        assert_eq!(
+            geometry.viewport_for(f32::MAX, f32::MAX),
+            Some(crate::Viewport::new(300, 150))
+        );
+        let initial = DisplayConfig::new(12, CursorMode::Block, Scheme::Native).unwrap();
+        assert_eq!(initial.measured_geometry(), None);
+        assert_eq!(initial.geometry(), CellGeometry::new(7.0, 18.0).unwrap());
+        let measured = initial.with_measured_geometry(geometry);
+        assert_eq!(measured.measured_geometry(), Some(geometry));
+        assert_eq!(measured.geometry(), geometry);
+        assert_eq!(
+            measured.metrics(),
+            Metrics {
+                width: 8,
+                height: 18
+            }
+        );
+        assert_eq!(
+            measured.nominal_metrics(),
+            Metrics {
+                width: 7,
+                height: 18
+            }
+        );
+        let visual = measured.with_visual(VisualSettings {
+            cursor: CursorMode::Bar,
+            cursor_blink: true,
+            scheme: Scheme::NexaTerm,
+        });
+        assert_eq!(visual.geometry(), geometry);
+        assert_eq!(visual.font_size(), 12);
+        assert_eq!(visual.measured_geometry(), Some(geometry));
     }
 }
