@@ -3,6 +3,11 @@
 use gpui_kit::*;
 use terminal_runtime::{FIXTURE, Frame, Run, replay};
 
+mod editor_format;
+mod editor_format_css;
+mod editor_format_html;
+mod editor_format_js_ts;
+pub mod editor_format_worker;
 #[cfg(any(windows, test))]
 mod external_text_copy;
 mod file_compare;
@@ -158,6 +163,9 @@ enum Root {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = editor_format_worker::maybe_worker() {
+        return code;
+    }
     let launch = ssh_view::parse(std::env::args_os().skip(1));
     if matches!(launch, Launch::SelfTest) {
         let frame = replay(FIXTURE.as_bytes().chunks(7));

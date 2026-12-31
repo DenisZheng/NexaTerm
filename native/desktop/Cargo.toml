@@ -11,6 +11,15 @@ gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pr
 session-core = { path = "../session-core" }
 similar = "=2.7.0"
 sys-locale = "=0.3.2"
+dprint-plugin-json = "=0.21.1"
+dprint-plugin-typescript = "=0.100.0"
+markup_fmt = "=0.28.0"
+quick-xml = "=0.41.0"
+html5ever = "=0.27.0"
+markup5ever_rcdom = "=0.3.0"
+malva = "=0.16.1"
+raffia = { version = "=0.13.0", features = ["span_ignored_eq"] }
+jsonc-parser = "=0.28.0"
 tempfile = "=3.27.0"
 
 [target.'cfg(unix)'.dependencies]
