@@ -9,9 +9,10 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::fs::File;
 use std::{
     collections::BTreeSet,
-    fs::File,
     io::{self, Error, ErrorKind, Write},
     path::PathBuf,
 };
