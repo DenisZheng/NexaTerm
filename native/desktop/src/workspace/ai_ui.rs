@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     shortcut_runtime,
-    ssh_view::{AiContextKind, AiContextOffer},
+    ssh_view::{AiContextKind, AiContextOffer, RetainedOffer, ai_retained_block},
 };
 use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 #[path = "ai_catalog_ui.rs"]
@@ -62,12 +62,19 @@ struct Owner {
     files_context: u64,
     close_epoch: u64,
 }
-const ATTACHMENT_KINDS: [AiContextKind; 2] = [AiContextKind::Selection, AiContextKind::Visible];
+const ATTACHMENT_KINDS: [AiContextKind; 4] = [
+    AiContextKind::Selection,
+    AiContextKind::Visible,
+    AiContextKind::Retained,
+    AiContextKind::Connection,
+];
 
 fn attachment_index(kind: AiContextKind) -> usize {
     match kind {
         AiContextKind::Selection => 0,
         AiContextKind::Visible => 1,
+        AiContextKind::Retained => 2,
+        AiContextKind::Connection => 3,
     }
 }
 
@@ -75,14 +82,40 @@ struct AttachmentOffer {
     owner: Owner,
     revision: u64,
     kind: AiContextKind,
-    frame: AiContextOffer,
+    source: AttachmentSource,
+}
+enum AttachmentSource {
+    Frame(AiContextOffer),
+    Retained(RetainedOffer),
+    Metadata(u64),
+}
+#[derive(Clone)]
+struct RetainedBinding {
+    nonce: Rc<()>,
+    owner: Owner,
+    revision: u64,
+    offered: RetainedOffer,
+}
+impl RetainedBinding {
+    fn matches(&self, other: &Self, generation: u64) -> bool {
+        Rc::ptr_eq(&self.nonce, &other.nonce)
+            && self.owner == other.owner
+            && self.revision == other.revision
+            && self.offered == other.offered
+            && self.offered.generation == generation
+    }
+}
+struct PendingRetained {
+    binding: RetainedBinding,
+    task: session_core::terminal_local::SelectAllTask,
+    deadline: std::time::Instant,
 }
 
 #[derive(Clone, Default, Eq, PartialEq)]
 struct Attachments {
     revision: u64,
     owner: Option<Owner>,
-    blocks: [Option<ContextBlock>; 2],
+    blocks: [Option<ContextBlock>; 4],
 }
 impl Attachments {
     fn matches_owner(&self, owner: Owner) -> bool {
@@ -92,13 +125,14 @@ impl Attachments {
         self.blocks[attachment_index(kind)].as_ref()
     }
     fn attach(&mut self, owner: Owner, kind: AiContextKind, text: String) -> bool {
+        ContextBlock::new(kind.label().into(), text)
+            .is_ok_and(|block| self.attach_block(owner, kind, block))
+    }
+    fn attach_block(&mut self, owner: Owner, kind: AiContextKind, block: ContextBlock) -> bool {
         if owner.pane.is_none() || !self.matches_owner(owner) || self.get(kind).is_some() {
             return false;
         }
-        let (Some(next), Ok(block)) = (
-            self.revision.checked_add(1),
-            ContextBlock::new(kind.label().into(), text),
-        ) else {
+        let Some(next) = self.revision.checked_add(1) else {
             return false;
         };
         self.revision = next;
@@ -120,7 +154,7 @@ impl Attachments {
         let present = self.owner.is_some();
         if present {
             self.owner = None;
-            self.blocks = [None, None];
+            self.blocks = [None, None, None, None];
             self.revision = self.revision.saturating_add(1);
         }
         present
@@ -184,6 +218,7 @@ struct Panel {
     question: Entity<TextareaState>,
     context: Entity<TextareaState>,
     attachments: Attachments,
+    pending_retained: Option<PendingRetained>,
     provider_name: Entity<InputState>,
     provider_auth: AuthMode,
     catalog: Option<AiCatalog>,
@@ -230,11 +265,13 @@ impl Panel {
     }
     fn clear_context(&mut self, w: &mut Window, cx: &mut App) {
         self.attachments.clear();
+        self.pending_retained = None;
         self.question.update(cx, |i, cx| i.set_value("", w, cx));
         self.context.update(cx, |i, cx| i.set_value("", w, cx));
     }
     fn retire_selection(&mut self, w: &mut Window, cx: &mut App) {
         self.attachments.clear();
+        self.pending_retained = None;
         if self.selection.provider.is_some() || self.selection.conversation.is_some() {
             self.clear_context(w, cx);
         }
@@ -499,6 +536,7 @@ impl Workspace {
             question,
             context,
             attachments: Attachments::default(),
+            pending_retained: None,
             provider_name,
             provider_auth: AuthMode::PromptEachRequest,
             catalog: None,
@@ -549,7 +587,8 @@ impl Workspace {
             let dropped_attachment =
                 (!surface || !source_live || !p.attachments.matches_owner(owner))
                     && p.attachments.clear();
-            changed |= dropped_attachment;
+            let cancelled_retained = p.pending_retained.take().is_some();
+            changed |= dropped_attachment || cancelled_retained;
             changed |= p.selection.included.take().is_some();
             p.include_owner = None;
             changed |= p.delete.take().is_some();
@@ -561,6 +600,8 @@ impl Workspace {
             }
             if dropped_attachment {
                 p.notice = Some("会话或界面范围变化，已清除终端附件；手工草稿保留，须重新审核。");
+            } else if cancelled_retained {
+                p.notice = Some("保留输出请求已撤销；未添加或发送。");
             } else if changed {
                 p.notice = Some("审核失效；一次性密钥/历史发送许可已清空，需重新审核。");
             }
@@ -584,6 +625,7 @@ impl Workspace {
         if !p.question.read(cx).focus_handle(cx).is_focused(window)
             || p.composing(cx)
             || p.review.is_some()
+            || p.pending_retained.is_some()
             || p.editing.is_some()
             || p.delete.is_some()
             || p.history_preview.is_some()
@@ -629,7 +671,11 @@ impl Workspace {
     fn ai_review(&mut self, ticket: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ai_live(ticket, window, cx)
             || self.ai_ui.worker.task().is_some()
-            || self.ai_ui.panel.as_ref().is_none_or(|p| p.review.is_some())
+            || self
+                .ai_ui
+                .panel
+                .as_ref()
+                .is_none_or(|p| p.review.is_some() || p.pending_retained.is_some())
         {
             return;
         }
@@ -824,6 +870,7 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn poll_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_ai_retained(window, cx);
         if self.ai_ui.panel.as_ref().is_some_and(|p| {
             p.attachments.owner.is_some()
                 && (!p.attachments.matches_owner(self.ai_owner(cx))
@@ -924,7 +971,7 @@ impl Workspace {
                 .ai_ui
                 .panel
                 .as_ref()
-                .is_some_and(|p| p.review.is_none())
+                .is_some_and(|p| p.review.is_none() && p.pending_retained.is_none())
     }
     fn ai_attachment_source_live(&self, cx: &App) -> bool {
         self.active_pane()
@@ -953,7 +1000,7 @@ impl Workspace {
             owner,
             revision,
             kind,
-            frame,
+            source,
         } = offered;
         let (owner, revision, kind) = (*owner, *revision, *kind);
         if !self.ai_panel_matches(t) {
@@ -972,9 +1019,18 @@ impl Workspace {
         {
             return;
         }
-        let text = self
-            .active_pane()
-            .and_then(|pane| pane.read(cx).capture_ai_context(kind, frame));
+        let text = match source {
+            AttachmentSource::Frame(frame) => self
+                .active_pane()
+                .and_then(|pane| pane.read(cx).capture_ai_context(kind, frame)),
+            AttachmentSource::Metadata(generation) => self
+                .active_pane()
+                .and_then(|pane| pane.read(cx).capture_ai_metadata(*generation)),
+            AttachmentSource::Retained(offered) => {
+                self.start_ai_retained(t, owner, revision, *offered, w, cx);
+                return;
+            }
+        };
         // Re-check draft/owner after extracting only the local exact frame.
         if !self.ai_attachment_idle(t, w, cx) || self.ai_owner(cx) != owner {
             return;
@@ -991,6 +1047,144 @@ impl Workspace {
                 "已添加本地终端快照，尚未发送。输出可能含敏感信息；请审核完整正文。"
             } else {
                 "选区/画面变化、为空或超过 8000 字符/32 KiB，或含不合法字符；未添加。"
+            },
+        );
+        cx.notify();
+    }
+
+    fn start_ai_retained(
+        &mut self,
+        t: &Rc<()>,
+        owner: Owner,
+        revision: u64,
+        offered: RetainedOffer,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_attachment_idle(t, w, cx) || self.ai_owner(cx) != owner {
+            return;
+        }
+        // Explicit click requests one bounded local read of an exact grid.
+        let task = self
+            .active_pane()
+            .and_then(|pane| pane.read(cx).start_ai_retained(offered));
+        self.invalidate_ai_review(w, cx);
+        let Some(p) = self.ai_ui.panel.as_mut() else {
+            return;
+        };
+        if p.attachments.revision != revision
+            || p.attachments.get(AiContextKind::Retained).is_some()
+        {
+            return;
+        }
+        if let Some(task) = task {
+            p.pending_retained = Some(PendingRetained {
+                binding: RetainedBinding {
+                    nonce: Rc::new(()),
+                    owner,
+                    revision,
+                    offered,
+                },
+                task,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            });
+            p.notice = Some("正在读取明确选择的保留输出；不发送请求，不读取剪贴板。");
+        } else {
+            p.notice = Some("当前保留网格变化或查询繁忙；未添加，请重新选择。");
+        }
+        cx.notify();
+    }
+
+    fn retained_current(
+        &self,
+        ticket: &Rc<()>,
+        binding: &RetainedBinding,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let RetainedBinding {
+            owner,
+            revision,
+            offered,
+            ..
+        } = *binding;
+        self.ai_live(ticket, w, cx)
+            && self.ai_ui.run.is_none()
+            && self.ai_ui.worker.task().is_none()
+            && !self.pane_modal.active()
+            && self.ai_owner(cx) == owner
+            && self
+                .active_pane()
+                .and_then(|pane| pane.read(cx).ai_retained_offer())
+                == Some(offered)
+            && self.ai_ui.panel.as_ref().is_some_and(|p| {
+                p.review.is_none()
+                    && p.delete.is_none()
+                    && p.attachments.revision == revision
+                    && p.attachments.matches_owner(owner)
+                    && p.attachments.get(AiContextKind::Retained).is_none()
+                    && p.pending_retained.as_ref().is_some_and(|pending| {
+                        pending.binding.matches(binding, pending.task.generation())
+                            && std::time::Instant::now() < pending.deadline
+                    })
+            })
+    }
+
+    fn cancel_ai_retained(&mut self, ticket: &Rc<()>, nonce: &Rc<()>, cx: &mut Context<Self>) {
+        if let Some(p) = self.ai_ui.panel.as_mut()
+            && Rc::ptr_eq(ticket, &p.ticket)
+            && p.pending_retained
+                .as_ref()
+                .is_some_and(|r| Rc::ptr_eq(&r.binding.nonce, nonce))
+        {
+            p.pending_retained = None;
+            p.notice = Some("保留输出请求已取消、过期或画面已变化；未添加。");
+            cx.notify();
+        }
+    }
+
+    fn poll_ai_retained(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((ticket, binding)) = self.ai_ui.panel.as_ref().and_then(|p| {
+            p.pending_retained
+                .as_ref()
+                .map(|r| (p.ticket.clone(), r.binding.clone()))
+        }) else {
+            return;
+        };
+        if !self.retained_current(&ticket, &binding, w, cx) {
+            self.cancel_ai_retained(&ticket, &binding.nonce, cx);
+            return;
+        }
+        let Some(result) = self
+            .ai_ui
+            .panel
+            .as_mut()
+            .and_then(|p| p.pending_retained.as_mut())
+            .and_then(|r| r.task.poll())
+        else {
+            return;
+        };
+        if !self.retained_current(&ticket, &binding, w, cx) {
+            self.cancel_ai_retained(&ticket, &binding.nonce, cx);
+            return;
+        }
+        let block = result
+            .ok()
+            .and_then(|selection| ai_retained_block(binding.offered, &selection));
+        // Consume exact pending nonce before editing attachments. A stale or
+        // partial result can never become a new attachment.
+        let Some(p) = self.ai_ui.panel.as_mut() else {
+            return;
+        };
+        p.pending_retained = None;
+        p.notice = Some(
+            if block.is_some_and(|block| {
+                p.attachments
+                    .attach_block(binding.owner, AiContextKind::Retained, block)
+            }) {
+                "已添加完整保留缓冲区的尾部快照；尚未发送，请审核完整正文。"
+            } else {
+                "保留输出不完整、为空或无法验证；拒绝添加，不会把部分前缀当作尾部。"
             },
         );
         cx.notify();
@@ -1784,11 +1978,21 @@ impl Workspace {
     fn render_ai_attachments(&self, p: &Panel, cx: &Context<Self>) -> AnyElement {
         let owner = self.ai_owner(cx);
         let revision = p.attachments.revision;
-        let mut body = div().flex().flex_col().gap_1().child(
-            div()
-                .text_xs()
-                .child("终端附件 · 仅当前选区/可见画面，不读取隐藏文字、滚动历史或剪贴板。"),
-        );
+        let mut body = div().flex().flex_col().gap_1().child(div().text_xs().child(
+            "终端附件 · 明确添加选区、可见画面、保留输出尾部或 SSH 信息；不读隐藏文字或剪贴板。",
+        ));
+        if let Some(pending) = p.pending_retained.as_ref() {
+            let ticket = p.ticket.clone();
+            let nonce = pending.binding.nonce.clone();
+            body = body.child(
+                Button::new("ai-cancel-retained-context")
+                    .small()
+                    .label("取消保留输出读取")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.cancel_ai_retained(&ticket, &nonce, cx)
+                    })),
+            );
+        }
         for kind in ATTACHMENT_KINDS {
             let ticket = p.ticket.clone();
             let index = attachment_index(kind);
@@ -1807,6 +2011,7 @@ impl Workspace {
                             Button::new(("ai-remove-attachment", index))
                                 .small()
                                 .label("移除")
+                                .disabled(p.pending_retained.is_some())
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.ai_remove_context(&ticket, revision, kind, w, cx)
                                 })),
@@ -1815,18 +2020,35 @@ impl Workspace {
             } else {
                 let offer = self
                     .active_pane()
-                    .and_then(|pane| pane.read(cx).ai_context_offer(kind))
-                    .map(|frame| AttachmentOffer {
+                    .and_then(|pane| {
+                        let view = pane.read(cx);
+                        match kind {
+                            AiContextKind::Selection | AiContextKind::Visible => {
+                                view.ai_context_offer(kind).map(AttachmentSource::Frame)
+                            }
+                            AiContextKind::Retained => {
+                                view.ai_retained_offer().map(AttachmentSource::Retained)
+                            }
+                            AiContextKind::Connection => {
+                                view.ai_metadata_offer().map(AttachmentSource::Metadata)
+                            }
+                        }
+                    })
+                    .map(|source| AttachmentOffer {
                         owner,
                         revision,
                         kind,
-                        frame,
+                        source,
                     });
                 body = body.child(
                     Button::new(("ai-add-attachment", index))
                         .small()
                         .label(format!("添加{}", kind.label()))
-                        .disabled(offer.is_none() || !p.attachments.matches_owner(owner))
+                        .disabled(
+                            offer.is_none()
+                                || !p.attachments.matches_owner(owner)
+                                || p.pending_retained.is_some(),
+                        )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if let Some(offer) = &offer {
                                 this.ai_attach_context(&ticket, offer, w, cx);
@@ -1982,6 +2204,7 @@ impl Workspace {
                         .small()
                         .primary()
                         .label("审核将外发的完整正文")
+                        .disabled(p.pending_retained.is_some())
                         .on_click(
                             cx.listener(move |this, _, w, cx| this.ai_review(&review, w, cx)),
                         ),
@@ -2097,6 +2320,84 @@ mod tests {
                     .unwrap()
                     .contains("manual fixture")
             );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn retained_nonce_stamp_and_owner_cannot_be_reused_and_all_blocks_reviewed() {
+        let owner = Owner {
+            tab: Some(TabId(12)),
+            pane: Some((EntityId::from(20_u64), 4)),
+            files_context: 3,
+            close_epoch: 2,
+        };
+        let mut terminal = terminal_runtime::Terminal::new(terminal_runtime::Viewport::new(20, 3));
+        terminal.feed(b"primary harmless");
+        let stamp = terminal.frame().grid_stamp().unwrap();
+        let binding = RetainedBinding {
+            nonce: Rc::new(()),
+            owner,
+            revision: 9,
+            offered: RetainedOffer {
+                generation: 4,
+                stamp,
+            },
+        };
+        assert!(binding.matches(&binding.clone(), 4));
+        assert!(!binding.matches(&binding.clone(), 5));
+        let mut stale = binding.clone();
+        stale.nonce = Rc::new(());
+        assert!(!binding.matches(&stale, 4));
+        let mut stale = binding.clone();
+        stale.owner.pane = Some((EntityId::from(21_u64), 4));
+        assert!(!binding.matches(&stale, 4));
+        let mut stale = binding.clone();
+        stale.revision += 1;
+        assert!(!binding.matches(&stale, 4));
+        terminal.feed(b" updated");
+        let mut stale = binding.clone();
+        stale.offered.stamp = terminal.frame().grid_stamp().unwrap();
+        assert!(!binding.matches(&stale, 4));
+        let mut attachments = Attachments::default();
+        for (kind, text) in [
+            (AiContextKind::Selection, "selected"),
+            (AiContextKind::Visible, "visible"),
+            (
+                AiContextKind::Connection,
+                "label fixture; user@host.invalid:22",
+            ),
+        ] {
+            assert!(attachments.attach(owner, kind, text.into()));
+        }
+        let retained = ContextBlock::new(
+            "主屏当前保留输出（截取尾部）".into(),
+            "retained-tail".into(),
+        )
+        .unwrap();
+        assert!(attachments.attach_block(owner, AiContextKind::Retained, retained));
+        assert!(!attachments.attach(owner, AiContextKind::Retained, "duplicate".into()));
+        for format in [ApiFormat::OpenaiCompatible, ApiFormat::Anthropic] {
+            let raw = Raw {
+                format,
+                endpoint: "https://fixture.invalid/v1".into(),
+                model: "fixture".into(),
+                question: "question".into(),
+                context: "manual fixture".into(),
+                attachments: attachments.clone(),
+            };
+            let prepared = raw.prepare().unwrap();
+            let current = prepared.current_user_content().unwrap();
+            let blocks = current
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect::<Vec<_>>();
+            assert_eq!(blocks.len(), 5);
+            assert_eq!(blocks[0]["content"], "manual fixture");
+            assert_eq!(blocks[1]["content"], "selected");
+            assert_eq!(blocks[2]["content"], "visible");
+            assert_eq!(blocks[3]["title"], "主屏当前保留输出（截取尾部）");
+            assert_eq!(blocks[3]["content"], "retained-tail");
+            assert_eq!(blocks[4]["content"], "label fixture; user@host.invalid:22");
         }
     }
 

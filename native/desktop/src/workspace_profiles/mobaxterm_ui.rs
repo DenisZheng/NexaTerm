@@ -1,11 +1,13 @@
 //! MobaXterm 只读预览 → 单项原生新建表单。导入过程没有连接或保存入口。
 use super::*;
+use crate::localization::{MobaText, UiMessage, active};
 use crate::workspace::ProfileTestContext;
 use gpui_kit::component::ActiveTheme;
 use session_core::mobaxterm_import::{
     Duplicate, Encoding, Notice, Preview, PreviewError, Requirement, Row, SessionKind,
     SourceDigest, Status, preview_selected_file,
 };
+use session_core::profiles::ui_preferences::Locale;
 
 const PAGE_SIZE: usize = 20;
 
@@ -120,34 +122,70 @@ impl ImportDraft {
     pub(super) fn auth_selected(&self) -> bool {
         self.auth_selected
     }
-    pub(super) fn validate_save(&self, profile: &Profile, connect: bool) -> io::Result<()> {
+    pub(super) fn validate_save(
+        &self,
+        profile: &Profile,
+        connect: bool,
+        locale: Locale,
+    ) -> io::Result<()> {
         let reject = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         if connect
             || profile.proxy.is_some()
             || profile.jump_profile_id.is_some()
             || profile.vault_password_ref.is_some()
         {
-            return Err(reject(
-                "导入草稿只允许仅保存直连配置；不会连接或设置其他路由。",
-            ));
+            return Err(reject(UiMessage::MobaDirectSaveOnly.text(locale)));
         }
         if !self.auth_selected {
-            return Err(reject("请明确选择 SSH 认证方式。"));
+            return Err(reject(UiMessage::MobaAuthRequired.text(locale)));
         }
         if self.must_rename && (profile.label.is_empty() || profile.label == self.source_name) {
-            return Err(reject(
-                "检测到同名或相同元数据，请明确填写不同的新连接名称。",
-            ));
+            return Err(reject(UiMessage::MobaRenameRequired.text(locale)));
         }
         profile.validate()
     }
-    pub(super) fn explanation(&self) -> Div {
-        div().flex().flex_col().gap_1().child(div().text_sm().child("MobaXterm 单项新建草稿（未保存）"))
-            .child(div().text_xs().child(format!("来源第 {} 行：{}。仅保存可见的连接配置；不会导入认证材料、执行命令、进行连接测试或自动连接。", self.line, self.source_name)))
-            .when(self.must_rename, |panel| panel.child(div().text_xs().child("来源或现有配置存在同名/相同元数据，请明确填写不同的新名称。")))
-            .when(self.duplicate_target, |panel| panel.child(div().text_xs().child("已发现相同目标；仅在确实需要独立新配置时保存。")))
-            .when(self.had_key_reference, |panel| panel.child(div().text_xs().child("原记录包含私钥引用；不会使用原路径。如果选择私钥认证，请重新填写本地私钥路径。")))
-            .child(div().text_xs().child("必须明确选择认证方式并从可信独立渠道获得 SHA256 主机指纹。"))
+    pub(super) fn explanation(&self, locale: Locale) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_sm()
+                    .child(UiMessage::MobaDraftTitle.text(locale)),
+            )
+            .child(
+                div().text_xs().child(
+                    MobaText::DraftSource([self.line.to_string(), self.source_name.to_string()])
+                        .text(locale),
+                ),
+            )
+            .when(self.must_rename, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::MobaDraftRename.text(locale)),
+                )
+            })
+            .when(self.duplicate_target, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::MobaDraftDuplicateTarget.text(locale)),
+                )
+            })
+            .when(self.had_key_reference, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::MobaDraftKeyReference.text(locale)),
+                )
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .child(UiMessage::MobaDraftTrust.text(locale)),
+            )
     }
 }
 
@@ -169,79 +207,80 @@ fn current_row(preview: &Preview, digest: SourceDigest, expected: &Row) -> bool 
         && preview.rows.get(expected.source_index) == Some(expected)
         && eligible(expected)
 }
-fn error_text(error: PreviewError) -> &'static str {
+fn error_text(error: PreviewError, locale: Locale) -> &'static str {
     match error {
-        PreviewError::InvalidPath => "请选择绝对普通 .mxtsessions 或 .ini 文件。",
-        PreviewError::UnsafeFile => "不支持链接、重解析点或特殊文件，请选择普通文件。",
-        PreviewError::Unavailable => "无法安全读取所选文件。",
-        PreviewError::FileChanged => "所选文件在读取时发生变化，请重新预览。",
-        PreviewError::Limit => "文件超出预览资源限制，请选择较小的会话导出文件。",
-        PreviewError::InvalidEncoding => "文件编码无效或不受支持。",
-        PreviewError::NoSessions => "没有找到 MobaXterm Bookmark 会话。",
+        PreviewError::InvalidPath => UiMessage::MobaInvalidPath.text(locale),
+        PreviewError::UnsafeFile => UiMessage::MobaUnsafeFile.text(locale),
+        PreviewError::Unavailable => UiMessage::MobaFileUnavailable.text(locale),
+        PreviewError::FileChanged => UiMessage::MobaFileChanged.text(locale),
+        PreviewError::Limit => UiMessage::MobaFileLimit.text(locale),
+        PreviewError::InvalidEncoding => UiMessage::MobaInvalidEncoding.text(locale),
+        PreviewError::NoSessions => UiMessage::MobaNoSessions.text(locale),
     }
 }
-fn kind_text(kind: SessionKind) -> &'static str {
+fn kind_text(kind: SessionKind, locale: Locale) -> &'static str {
     match kind {
         SessionKind::Ssh => "SSH",
         SessionKind::Telnet => "Telnet",
         SessionKind::Rdp => "RDP",
         SessionKind::Vnc => "VNC",
         SessionKind::Sftp => "SFTP",
-        SessionKind::Serial => "串口",
+        SessionKind::Serial => UiMessage::MobaSerial.text(locale),
         SessionKind::Wsl => "WSL",
-        SessionKind::Other => "未知/其他协议",
+        SessionKind::Other => UiMessage::MobaUnknownProtocol.text(locale),
     }
 }
-fn encoding_text(encoding: Encoding) -> &'static str {
+fn encoding_text(encoding: Encoding, locale: Locale) -> &'static str {
     match encoding {
         Encoding::Utf8 => "UTF-8",
         Encoding::Utf16Le => "UTF-16 LE",
         Encoding::Utf16Be => "UTF-16 BE",
-        Encoding::Windows1252 => "Windows-1252 兼容解码",
+        Encoding::Windows1252 => UiMessage::MobaWindows1252.text(locale),
     }
 }
-fn duplicate_text(duplicate: Duplicate) -> Option<&'static str> {
+fn duplicate_text(duplicate: Duplicate, locale: Locale) -> Option<&'static str> {
     match duplicate {
         Duplicate::None => None,
-        Duplicate::SameTarget => Some("目标可能重复，需核对"),
-        Duplicate::SameName => Some("同名，必须改名"),
-        Duplicate::ExactMetadata => Some("相同连接元数据，必须改名"),
+        Duplicate::SameTarget => Some(UiMessage::MobaPossibleDuplicate.text(locale)),
+        Duplicate::SameName => Some(UiMessage::MobaDuplicateName.text(locale)),
+        Duplicate::ExactMetadata => Some(UiMessage::MobaDuplicateMetadata.text(locale)),
     }
 }
-fn notice_text(notice: Notice) -> &'static str {
+fn notice_text(notice: Notice, locale: Locale) -> &'static str {
     match notice {
-        Notice::InvalidRecord => "记录格式无效",
-        Notice::InvalidName => "名称无效",
-        Notice::InvalidFolder => "来源目录标签无效",
-        Notice::InvalidHost => "地址无效",
-        Notice::InvalidPort => "端口无效",
-        Notice::InvalidUsername => "用户名无效",
-        Notice::FieldLimit => "字段超出限制",
-        Notice::UnsupportedProtocol => "本导入入口暂不支持此协议",
-        Notice::PrivateKeyReferenceNotImported => "原私钥路径未导入",
-        Notice::CurrentDrivePlaceholder => "原路径含盘符占位符，未展开",
-        Notice::StartupCommandNotImported => "原启动命令不导入或执行",
-        Notice::GatewayNotImported => "原 SSH 跳板/网关不支持导入，已阻止直连",
-        Notice::ProxyNotImported => "原代理不支持导入，已阻止直连",
-        Notice::X11NotImported => "原 X11 转发不导入",
+        Notice::InvalidRecord => UiMessage::MobaInvalidRecord.text(locale),
+        Notice::InvalidName => UiMessage::MobaInvalidName.text(locale),
+        Notice::InvalidFolder => UiMessage::MobaInvalidFolder.text(locale),
+        Notice::InvalidHost => UiMessage::MobaInvalidHost.text(locale),
+        Notice::InvalidPort => UiMessage::MobaInvalidPort.text(locale),
+        Notice::InvalidUsername => UiMessage::MobaInvalidUsername.text(locale),
+        Notice::FieldLimit => UiMessage::MobaFieldLimit.text(locale),
+        Notice::UnsupportedProtocol => UiMessage::MobaUnsupportedProtocol.text(locale),
+        Notice::PrivateKeyReferenceNotImported => UiMessage::MobaKeyNotImported.text(locale),
+        Notice::CurrentDrivePlaceholder => UiMessage::MobaDrivePlaceholder.text(locale),
+        Notice::StartupCommandNotImported => UiMessage::MobaCommandNotImported.text(locale),
+        Notice::GatewayNotImported => UiMessage::MobaGatewayBlocked.text(locale),
+        Notice::ProxyNotImported => UiMessage::MobaProxyBlocked.text(locale),
+        Notice::X11NotImported => UiMessage::MobaX11NotImported.text(locale),
     }
 }
-fn requirement_text(requirement: Requirement) -> &'static str {
+fn requirement_text(requirement: Requirement, locale: Locale) -> &'static str {
     match requirement {
-        Requirement::Username => "需填写 SSH 用户名",
-        Requirement::TrustedHostFingerprint => "需可信主机指纹",
-        Requirement::AuthenticationChoice => "需明确选择认证方式",
-        Requirement::SelectPrivateKey => "选择私钥时须重新指定本地路径",
-        Requirement::NetworkSettingsReview => "此路由需从普通新建入口手动审核",
+        Requirement::Username => UiMessage::MobaUsernameRequired.text(locale),
+        Requirement::TrustedHostFingerprint => UiMessage::MobaPinRequired.text(locale),
+        Requirement::AuthenticationChoice => UiMessage::MobaSelectAuth.text(locale),
+        Requirement::SelectPrivateKey => UiMessage::MobaSelectLocalKey.text(locale),
+        Requirement::NetworkSettingsReview => UiMessage::MobaNetworkReview.text(locale),
     }
 }
 
 impl Workspace {
     pub(crate) fn poll_mobaxterm_import(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let context = self.profile_import_context(window);
         if !self.profiles.mobaxterm.idle() && !self.profiles.mobaxterm.matches_context(context) {
             self.profiles.mobaxterm = ImportUi::Idle;
-            self.profiles.message = Some("导入预览已取消；请重新选择文件。".into());
+            self.profiles.message = Some(UiMessage::MobaPreviewCancelled.text(locale).into());
             cx.notify();
         }
         if self
@@ -252,7 +291,7 @@ impl Workspace {
             .is_some_and(|draft| !draft.matches_context(context))
         {
             self.profiles.form = None;
-            self.profiles.message = Some("导入草稿已取消；请重新选择文件。".into());
+            self.profiles.message = Some(UiMessage::MobaDraftCancelled.text(locale).into());
             cx.notify();
         }
     }
@@ -274,6 +313,7 @@ impl Workspace {
         }
     }
     fn choose_mobaxterm_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.profiles.selection_idle() || self.profiles.store.is_none() {
             return;
         }
@@ -290,7 +330,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 MobaXterm 会话导出文件（.mxtsessions/.ini）".into()),
+            prompt: Some(UiMessage::MobaChooseFile.text(locale).into()),
         });
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -301,7 +341,7 @@ impl Workspace {
                     let _ = this.update_in(cx, |this, _, cx| {
                         if this.profiles.mobaxterm.owns(&ticket) {
                             this.profiles.mobaxterm = ImportUi::Idle;
-                            this.profiles.message = (!cancelled).then(|| "无法选择单个会话导出文件。".into());
+                            this.profiles.message = (!cancelled).then(|| UiMessage::MobaChooseFailed.text(locale).into());
                             cx.notify();
                         }
                     });
@@ -336,7 +376,7 @@ impl Workspace {
                             this.profiles.mobaxterm = ImportUi::Reviewing(Box::new(Review { ticket, path, preview, page: 0 }));
                         }
                     }
-                    Err(error) => this.profiles.message = Some(error_text(error).into()),
+                    Err(error) => this.profiles.message = Some(error_text(error, locale).into()),
                 }
                 cx.notify();
             });
@@ -379,6 +419,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if self.profile_test_context(window) != Some(ticket.context) || !eligible(expected) {
             return;
         }
@@ -402,11 +443,11 @@ impl Workspace {
                 if this.profile_test_context(window) != Some(check.context) || !this.profiles.selection_idle() { cx.notify(); return; }
                 let Some(store) = this.profiles.store.as_ref() else { cx.notify(); return; };
                 let Ok(mut preview) = result else {
-                    this.profiles.message = Some("无法再次核对来源文件，请重新预览。".into()); cx.notify(); return;
+                    this.profiles.message = Some(UiMessage::MobaRecheckFailed.text(locale).into()); cx.notify(); return;
                 };
                 preview.reconcile_existing(&store.search(""));
                 if !current_row(&preview, digest, &review_row) {
-                    this.profiles.message = Some("来源文件或连接冲突已变化，请重新预览。".into()); cx.notify(); return;
+                    this.profiles.message = Some(UiMessage::MobaSourceChanged.text(locale).into()); cx.notify(); return;
                 }
                 if let Some((draft, fields)) = ImportDraft::from_row(&review_row, check.context) {
                     let mut form = Form::new(fields, None, ProfileAuth::PrivateKey, false, window, cx);
@@ -421,6 +462,7 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn render_mobaxterm_import(&self, cx: &Context<Self>) -> Option<Div> {
+        let locale = active(cx).effective;
         let state = &self.profiles.mobaxterm;
         let ticket = state.ticket()?.clone();
         let panel =
@@ -429,12 +471,16 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .p_1()
-                .child(div().text_sm().child("MobaXterm 导入预览"))
+                .child(
+                    div()
+                        .text_sm()
+                        .child(UiMessage::MobaPreviewTitle.text(locale)),
+                )
                 .child(
                     Button::new("moba-import-cancel")
                         .small()
                         .ghost()
-                        .label("取消")
+                        .label(UiMessage::MobaCancel.text(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.cancel_mobaxterm_import(&ticket, cx)
                         })),
@@ -442,9 +488,9 @@ impl Workspace {
         let ImportUi::Reviewing(review) = state else {
             return Some(panel.child(div().text_xs().child(
                 if matches!(state, ImportUi::Choosing(_)) {
-                    "选择并读取会话文件…"
+                    UiMessage::MobaChoosing.text(locale)
                 } else {
-                    "正在重新核对选中行与文件摘要…"
+                    UiMessage::MobaRechecking.text(locale)
                 },
             )));
         };
@@ -460,35 +506,163 @@ impl Workspace {
         let previous = review.ticket.clone();
         let next = review.ticket.clone();
         let digest = review.preview.digest;
-        Some(panel.child(div().text_xs().child(format!("共 {} 项；SSH 待补充 {}（可生成草稿 {eligible_count}）；不支持 {}；损坏 {}。来源内冲突 {}，现有冲突 {}。编码：{}。", summary.total, summary.needs_input, summary.unsupported, summary.malformed, summary.source_conflicts, summary.existing_conflicts, encoding_text(review.preview.encoding))))
-            .child(div().text_xs().child("每次只生成一项新建草稿。不会保存、连接或导入原认证材料；原目录仅为标签。已配置跳板或代理的条目不可直接导入。"))
-            .child(div().flex().items_center().gap_1()
-                .child(Button::new("moba-import-prev").small().ghost().label("上一页").disabled(page == 0)
-                    .on_click(cx.listener(move |this, _, window, cx| this.page_mobaxterm_import(&previous, page, page.saturating_sub(1), window, cx))))
-                .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
-                .child(Button::new("moba-import-next").small().ghost().label("下一页").disabled(page + 1 >= pages)
-                    .on_click(cx.listener(move |this, _, window, cx| this.page_mobaxterm_import(&next, page, page + 1, window, cx)))))
-            .children(review.preview.rows.iter().skip(page * PAGE_SIZE).take(PAGE_SIZE).map(|row| {
-                let ticket = review.ticket.clone();
-                let expected = row.clone();
-                let kind = kind_text(row.kind);
-                let code = row.source_type_code.map_or(String::new(), |v| format!("（{v}）"));
-                div().flex().flex_col().gap_1().p_1().border_b_1().border_color(cx.theme().border).text_xs()
-                    .child(div().child(format!("第 {} 行 · {} · {kind}{code}", row.line_number, row.name.as_deref().unwrap_or("无有效名称"))))
-                    .children(row.folder.iter().map(|folder| div().child(format!("来源目录：{folder}"))))
-                    .children(row.ssh.iter().map(|ssh| div().child(format!("{}@{}", ssh.username.as_deref().unwrap_or("待填写用户"), ssh.address))))
-                    .child(div().child(match row.status { Status::NeedsInput if eligible(row) => "需补充信息", Status::NeedsInput => "需人工检查路由，不可生成草稿", Status::Unsupported => "不支持", Status::Malformed => "记录无效" }))
-                    .children(duplicate_text(row.source_duplicate).map(|text| div().child(format!("来源内：{text}"))))
-                    .children(duplicate_text(row.existing_duplicate).map(|text| div().child(format!("现有连接：{text}"))))
-                    .children(row.notices.iter().map(|&notice| div().child(notice_text(notice))))
-                    .children(row.requirements.iter().map(|&requirement| div().child(requirement_text(requirement))))
-                    .when(eligible(row), |item| item.child(Button::new(("moba-import-row", row.source_index)).small().label("生成新建草稿")
-                        .on_click(cx.listener(move |this, _, window, cx| this.choose_mobaxterm_row(&ticket, digest, &expected, window, cx)))))
-            })))
+        Some(
+            panel
+                .child(
+                    div().text_xs().child(
+                        MobaText::Summary([
+                            summary.total.to_string(),
+                            summary.needs_input.to_string(),
+                            eligible_count.to_string(),
+                            summary.unsupported.to_string(),
+                            summary.malformed.to_string(),
+                            summary.source_conflicts.to_string(),
+                            summary.existing_conflicts.to_string(),
+                            encoding_text(review.preview.encoding, locale).to_string(),
+                        ])
+                        .text(locale),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::MobaReviewGuard.text(locale)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new("moba-import-prev")
+                                .small()
+                                .ghost()
+                                .label(UiMessage::MobaPreviousPage.text(locale))
+                                .disabled(page == 0)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.page_mobaxterm_import(
+                                        &previous,
+                                        page,
+                                        page.saturating_sub(1),
+                                        window,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(div().text_xs().child(format!("{} / {pages}", page + 1)))
+                        .child(
+                            Button::new("moba-import-next")
+                                .small()
+                                .ghost()
+                                .label(UiMessage::MobaNextPage.text(locale))
+                                .disabled(page + 1 >= pages)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.page_mobaxterm_import(&next, page, page + 1, window, cx)
+                                })),
+                        ),
+                )
+                .children(
+                    review
+                        .preview
+                        .rows
+                        .iter()
+                        .skip(page * PAGE_SIZE)
+                        .take(PAGE_SIZE)
+                        .map(|row| {
+                            let ticket = review.ticket.clone();
+                            let expected = row.clone();
+                            let kind = kind_text(row.kind, locale);
+                            let code = row
+                                .source_type_code
+                                .map_or(String::new(), |v| format!("（{v}）"));
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_1()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .child(
+                                    div().child(
+                                        MobaText::Row([
+                                            row.line_number.to_string(),
+                                            row.name
+                                                .as_deref()
+                                                .unwrap_or(UiMessage::MobaNoName.text(locale))
+                                                .to_string(),
+                                            kind.to_string(),
+                                            code,
+                                        ])
+                                        .text(locale),
+                                    ),
+                                )
+                                .children(row.folder.iter().map(|folder| {
+                                    div().child(
+                                        MobaText::SourceFolder([folder.to_string()]).text(locale),
+                                    )
+                                }))
+                                .children(row.ssh.iter().map(|ssh| {
+                                    div().child(format!(
+                                        "{}@{}",
+                                        ssh.username
+                                            .as_deref()
+                                            .unwrap_or(UiMessage::MobaMissingUser.text(locale)),
+                                        ssh.address
+                                    ))
+                                }))
+                                .child(div().child(match row.status {
+                                    Status::NeedsInput if eligible(row) => {
+                                        UiMessage::MobaNeedsInput.text(locale)
+                                    }
+                                    Status::NeedsInput => UiMessage::MobaRouteReview.text(locale),
+                                    Status::Unsupported => UiMessage::MobaUnsupported.text(locale),
+                                    Status::Malformed => UiMessage::MobaMalformed.text(locale),
+                                }))
+                                .children(duplicate_text(row.source_duplicate, locale).map(
+                                    |text| {
+                                        div().child(
+                                            MobaText::SourceDuplicate([text.to_string()])
+                                                .text(locale),
+                                        )
+                                    },
+                                ))
+                                .children(duplicate_text(row.existing_duplicate, locale).map(
+                                    |text| {
+                                        div().child(
+                                            MobaText::ExistingDuplicate([text.to_string()])
+                                                .text(locale),
+                                        )
+                                    },
+                                ))
+                                .children(
+                                    row.notices
+                                        .iter()
+                                        .map(|&notice| div().child(notice_text(notice, locale))),
+                                )
+                                .children(row.requirements.iter().map(|&requirement| {
+                                    div().child(requirement_text(requirement, locale))
+                                }))
+                                .when(eligible(row), |item| {
+                                    item.child(
+                                        Button::new(("moba-import-row", row.source_index))
+                                            .small()
+                                            .label(UiMessage::MobaCreateDraft.text(locale))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.choose_mobaxterm_row(
+                                                    &ticket, digest, &expected, window, cx,
+                                                )
+                                            })),
+                                    )
+                                })
+                        }),
+                ),
+        )
     }
     pub(super) fn mobaxterm_import_button(&self, cx: &Context<Self>) -> Button {
+        let locale = active(cx).effective;
         Button::new("profile-import-mobaxterm")
-            .label("MobaXterm 导入…")
+            .label(UiMessage::MobaImportButton.text(locale))
             .small()
             .disabled(self.profiles.store.is_none() || !self.profiles.selection_idle())
             .on_click(cx.listener(|this, _, window, cx| this.choose_mobaxterm_import(window, cx)))
@@ -523,6 +697,42 @@ mod tests {
             jump_profile_id: None,
             vault_password_ref: None,
             initial_dir: None,
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn localized_mobaxterm_route_and_source_warnings_preserve_review_evidence() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            assert_ne!(
+                notice_text(Notice::GatewayNotImported, locale),
+                notice_text(Notice::PrivateKeyReferenceNotImported, locale)
+            );
+            assert_ne!(
+                error_text(PreviewError::FileChanged, locale),
+                error_text(PreviewError::InvalidEncoding, locale)
+            );
+            let marker = "source:[label] 雪";
+            let rendered = MobaText::DraftSource(["12".into(), marker.into()]).text(locale);
+            assert!(rendered.contains("12") && rendered.contains(marker));
+            let draft = ImportDraft {
+                context: test_profile_import_context(1, 1),
+                source_name: "source".into(),
+                line: 12,
+                must_rename: false,
+                duplicate_target: false,
+                had_key_reference: false,
+                auth_selected: false,
+            };
+            let profile = profile("new", "host:22");
+            let reject = draft.validate_save(&profile, true, locale).unwrap_err();
+            assert_eq!(
+                reject.to_string(),
+                UiMessage::MobaDirectSaveOnly.text(locale)
+            );
+            let auth_reject = draft.validate_save(&profile, false, locale).unwrap_err();
+            assert_eq!(
+                auth_reject.to_string(),
+                UiMessage::MobaAuthRequired.text(locale)
+            );
         }
     }
     #[::core::prelude::v1::test]
@@ -630,26 +840,54 @@ mod tests {
             ["", "host:22", "ops", "", "", "", ""].map(str::to_owned)
         );
         let mut p = profile("New name", "host:22");
-        assert!(draft.validate_save(&p, false).is_err());
+        assert!(
+            draft
+                .validate_save(&p, false, Locale::SimplifiedChinese)
+                .is_err()
+        );
         draft.choose_auth();
         p.host_key.clear();
-        assert!(draft.validate_save(&p, false).is_err());
+        assert!(
+            draft
+                .validate_save(&p, false, Locale::SimplifiedChinese)
+                .is_err()
+        );
         p.host_key = PIN.into();
         p.label = "Existing".into();
-        assert!(draft.validate_save(&p, false).is_err());
+        assert!(
+            draft
+                .validate_save(&p, false, Locale::SimplifiedChinese)
+                .is_err()
+        );
         p.label = "New name".into();
-        assert!(draft.validate_save(&p, false).is_ok());
-        assert!(draft.validate_save(&p, true).is_err());
+        assert!(
+            draft
+                .validate_save(&p, false, Locale::SimplifiedChinese)
+                .is_ok()
+        );
+        assert!(
+            draft
+                .validate_save(&p, true, Locale::SimplifiedChinese)
+                .is_err()
+        );
         p.proxy = Some(Box::new(ProxyRoute {
             kind: ProxyKind::Socks5,
             address: "proxy:1080".into(),
             auth_mode: ProxyAuthMode::NoAuth,
         }));
-        assert!(draft.validate_save(&p, false).is_err());
+        assert!(
+            draft
+                .validate_save(&p, false, Locale::SimplifiedChinese)
+                .is_err()
+        );
         p.proxy = None;
         p.auth = ProfileAuth::PrivateKey;
         p.identity = None;
-        assert!(draft.validate_save(&p, false).is_err());
+        assert!(
+            draft
+                .validate_save(&p, false, Locale::SimplifiedChinese)
+                .is_err()
+        );
         preview.reconcile_existing(&[]);
         assert_eq!(preview.rows[0], original_row);
         assert_eq!(preview.summary.existing_conflicts, 0);
@@ -678,7 +916,11 @@ mod tests {
         let (mut draft, fields) = ImportDraft::from_row(&row, review.ticket.context).unwrap();
         draft.choose_auth();
         let imported = profile(&fields[0], &fields[1]);
-        assert!(draft.validate_save(&imported, false).is_ok());
+        assert!(
+            draft
+                .validate_save(&imported, false, Locale::SimplifiedChinese)
+                .is_ok()
+        );
         let db = dir.path().join("profiles.json");
         let mut competing = ProfileStore::at(db.clone()).unwrap();
         let mut stale = ProfileStore::at(db.clone()).unwrap();

@@ -1,7 +1,9 @@
 //! Explicit local encrypted metadata export/import UI. All file/KDF work
 //! is isolated from the Workspace. Only one reviewed catalog CAS writes profiles.
 use super::*;
+use crate::localization::{PortableText, UiMessage, active};
 use crate::workspace::ProfileTestContext;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::profiles::{
     GroupId, ReviewedPortableUpgrade,
     portable::{
@@ -168,73 +170,71 @@ impl BackupUi {
         }
     }
 }
-fn file_error(error: BackupFileError) -> &'static str {
+fn file_error(error: BackupFileError, locale: Locale) -> &'static str {
     match error {
-        BackupFileError::InvalidPath => "请选择绝对普通 .nxpbackup 文件路径。",
-        BackupFileError::UnsafeFile => "拒绝链接、重解析点或特殊文件。",
-        BackupFileError::Unavailable => "不能安全访问选择的位置。",
-        BackupFileError::Changed => "所选文件或目录已变化，请重新选择。",
-        BackupFileError::Limit => "加密文件超过 4 MiB 限制。",
-        BackupFileError::InvalidEnvelope => "文件不符合原生加密备份格式。",
-        BackupFileError::Occupied => "目标已经存在；不会覆盖。",
-        BackupFileError::WriteUnknown => {
-            "写入未获完整确认，可能有部分或完整密文残留；请手动核对，不自动删除或重试。"
-        }
+        BackupFileError::InvalidPath => UiMessage::PortableInvalidPath.text(locale),
+        BackupFileError::UnsafeFile => UiMessage::PortableUnsafeFile.text(locale),
+        BackupFileError::Unavailable => UiMessage::PortableUnavailableFile.text(locale),
+        BackupFileError::Changed => UiMessage::PortableChangedFile.text(locale),
+        BackupFileError::Limit => UiMessage::PortableFileLimit.text(locale),
+        BackupFileError::InvalidEnvelope => UiMessage::PortableInvalidEnvelope.text(locale),
+        BackupFileError::Occupied => UiMessage::PortableOccupied.text(locale),
+        BackupFileError::WriteUnknown => UiMessage::PortableWriteUnknown.text(locale),
     }
 }
-fn portable_error(error: PortableError) -> &'static str {
+fn portable_error(error: PortableError, locale: Locale) -> &'static str {
     match error {
-        PortableError::NeedV6 => {
-            "现有连接库须先单独确认“升级 V6 以便导入/导出资料”；不会自动升级。"
-        }
-        PortableError::StaleCatalog => "连接库已变化；请重新审阅。",
+        PortableError::NeedV6 => UiMessage::PortableNeedV6.text(locale),
+        PortableError::StaleCatalog => UiMessage::PortableStaleCatalog.text(locale),
         PortableError::UnsafeProfile(_) | PortableError::UnsafeGroup(_) => {
-            "选中元数据含不支持的字段或字符，请调整选择。"
+            UiMessage::PortableUnsafeMetadata.text(locale)
         }
-        PortableError::Conflict(_) => "名称、目标或指纹存在冲突，请重新审阅。",
-        PortableError::TrustRequired(_) => "需要独立确认准确的可信主机指纹。",
-        PortableError::AuthRequired(_) => "需要明确认证方式及本机私钥选择。",
-        PortableError::GroupConflict => "当前分组方案不可应用。",
-        PortableError::PreferenceConflict => "当前外观或最近记录设置不可覆盖。",
-        PortableError::ExplicitNewCatalogRequired => "缺失连接库必须明确确认创建。",
-        PortableError::NothingSelected => "没有选中可应用的内容。",
-        PortableError::Limit => "超出便携配置限制。",
-        _ => "便携配置未处理；原连接库保持不变。",
+        PortableError::Conflict(_) => UiMessage::PortableConflict.text(locale),
+        PortableError::TrustRequired(_) => UiMessage::PortableTrustRequired.text(locale),
+        PortableError::AuthRequired(_) => UiMessage::PortableAuthRequired.text(locale),
+        PortableError::GroupConflict => UiMessage::PortableGroupConflict.text(locale),
+        PortableError::PreferenceConflict => UiMessage::PortablePreferenceConflict.text(locale),
+        PortableError::ExplicitNewCatalogRequired => {
+            UiMessage::PortableExplicitNewCatalog.text(locale)
+        }
+        PortableError::NothingSelected => UiMessage::PortableNothingSelected.text(locale),
+        PortableError::Limit => UiMessage::PortablePortableLimit.text(locale),
+        _ => UiMessage::PortableUnprocessed.text(locale),
     }
 }
-fn conflict_text(c: Conflict) -> &'static str {
+fn conflict_text(c: Conflict, locale: Locale) -> &'static str {
     match c {
-        Conflict::RouteBlocked => "代理/跳板无法自动导入",
-        Conflict::VaultBound => "凭据库绑定需本机独立配置",
-        Conflict::ExistingExact => "已有完全相同配置",
-        Conflict::SameName => "同名，须明确新名称",
-        Conflict::SameTarget => "同目标，须独立确认",
-        Conflict::ProtectedTarget => "目标存在受保护绑定/路由",
-        Conflict::HostPinConflict => "目标指纹冲突",
-        Conflict::SourceTargetDuplicate => "来源目标重复",
-        Conflict::SourcePinConflict => "来源指纹冲突",
+        Conflict::RouteBlocked => UiMessage::PortableRouteBlocked.text(locale),
+        Conflict::VaultBound => UiMessage::PortableVaultBound.text(locale),
+        Conflict::ExistingExact => UiMessage::PortableExistingExact.text(locale),
+        Conflict::SameName => UiMessage::PortableSameName.text(locale),
+        Conflict::SameTarget => UiMessage::PortableSameTarget.text(locale),
+        Conflict::ProtectedTarget => UiMessage::PortableProtectedTarget.text(locale),
+        Conflict::HostPinConflict => UiMessage::PortableHostPinConflict.text(locale),
+        Conflict::SourceTargetDuplicate => UiMessage::PortableSourceTargetDuplicate.text(locale),
+        Conflict::SourcePinConflict => UiMessage::PortableSourcePinConflict.text(locale),
     }
 }
-fn auth_text(auth: AuthHint) -> &'static str {
+fn auth_text(auth: AuthHint, locale: Locale) -> &'static str {
     match auth {
-        AuthHint::PromptPassword => "每次输入密码",
-        AuthHint::PrivateKeyNeedsLocalSelection => "须本机重选私钥",
-        AuthHint::VaultBoundNeedsManualRebind => "凭据库绑定，不自动导入",
+        AuthHint::PromptPassword => UiMessage::PortablePromptPassword.text(locale),
+        AuthHint::PrivateKeyNeedsLocalSelection => UiMessage::PortableChoosePrivateKey.text(locale),
+        AuthHint::VaultBoundNeedsManualRebind => UiMessage::PortableVaultManualRebind.text(locale),
     }
 }
-fn route_text(route: RouteHint) -> &'static str {
+fn route_text(route: RouteHint, locale: Locale) -> &'static str {
     match route {
-        RouteHint::Direct => "直连",
-        RouteHint::ProxyBlocked => "代理，不导入",
-        RouteHint::JumpBlocked => "跳板，不导入",
+        RouteHint::Direct => UiMessage::PortableDirect.text(locale),
+        RouteHint::ProxyBlocked => UiMessage::PortableProxyBlocked.text(locale),
+        RouteHint::JumpBlocked => UiMessage::PortableJumpBlocked.text(locale),
     }
 }
-fn theme_text(theme: Option<PreviewTheme>) -> &'static str {
+fn theme_text(theme: Option<PreviewTheme>, locale: Locale) -> &'static str {
     match theme {
-        Some(PreviewTheme::Light) => "浅色",
-        Some(PreviewTheme::Dark) => "深色",
-        Some(PreviewTheme::System) => "跟随系统",
-        None => "无",
+        Some(PreviewTheme::Light) => UiMessage::PortableLight.text(locale),
+        Some(PreviewTheme::Dark) => UiMessage::PortableDark.text(locale),
+        Some(PreviewTheme::System) => UiMessage::PortableSystem.text(locale),
+        None => UiMessage::PortableNone.text(locale),
     }
 }
 fn pages(count: usize) -> usize {
@@ -281,6 +281,7 @@ impl Workspace {
         cx.notify();
     }
     pub(crate) fn poll_portable_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             self.poll_remote_backup(window, cx);
             return;
@@ -299,7 +300,7 @@ impl Workspace {
             || ((ui.credentials_entered(cx) || matches!(ui, BackupUi::Working(..)))
                 && !window.is_window_active());
         if invalid {
-            self.backup_fail("加密备份审阅已撤销；未应用配置。", window, cx);
+            self.backup_fail(UiMessage::PortableReviewRevoked.text(locale), window, cx);
         }
     }
     pub(crate) fn guard_portable_backup_close(
@@ -307,16 +308,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let locale = active(cx).effective;
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             return self.guard_remote_backup_close(window, cx);
         }
         if matches!(&self.profiles.portable_backup, BackupUi::Mcp(d) if d.writing()) {
-            self.profiles.message = Some("MCP 明文文件正在写入，请等待收据。".into());
+            self.profiles.message = Some(UiMessage::PortableMcpWriteWait.text(locale).into());
             cx.notify();
             return false;
         }
         if matches!(self.profiles.portable_backup, BackupUi::Writing(_)) {
-            self.profiles.message = Some("加密文件正在写入，请等待明确收据。".into());
+            self.profiles.message = Some(UiMessage::PortableWriteWait.text(locale).into());
             cx.notify();
             return false;
         }
@@ -325,6 +327,7 @@ impl Workspace {
         true
     }
     fn cancel_backup(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if matches!(self.profiles.portable_backup, BackupUi::Remote(_)) {
             self.cancel_remote_backup(ticket, window, cx);
             return;
@@ -335,10 +338,11 @@ impl Workspace {
         if self.profiles.portable_backup.owns(ticket)
             && !matches!(self.profiles.portable_backup, BackupUi::Writing(_))
         {
-            self.backup_fail("已取消；未应用配置。", window, cx);
+            self.backup_fail(UiMessage::PortableCancelled.text(locale), window, cx);
         }
     }
     fn begin_metadata_upgrade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.profiles.selection_idle() {
             return;
         }
@@ -351,7 +355,14 @@ impl Workspace {
         let review = match store.review_portable_upgrade() {
             Ok(review) => review,
             Err(err) => {
-                self.backup_fail(err.to_string(), window, cx);
+                self.backup_fail(
+                    format!(
+                        "{} {err}",
+                        UiMessage::PortableUpgradeReviewFailed.text(locale)
+                    ),
+                    window,
+                    cx,
+                );
                 return;
             }
         };
@@ -370,6 +381,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -380,19 +392,23 @@ impl Workspace {
             .profiles
             .store
             .as_mut()
-            .ok_or_else(|| std::io::Error::other("连接库已关闭。"))
+            .ok_or_else(|| {
+                std::io::Error::other(UiMessage::PortableUpgradeCatalogClosed.text(locale))
+            })
             .and_then(|store| store.enable_reviewed_portable_metadata(*review));
         self.profiles.message = Some(match result {
-            Ok(_) => {
-                "连接库已明确升级为 V6。尚未导入、导出或写入备份文件，请重新选择所需操作。".into()
-            }
-            Err(err) => err.to_string(),
+            Ok(_) => UiMessage::PortableUpgradeSuccess.text(locale).into(),
+            Err(err) => format!(
+                "{} {err}",
+                UiMessage::PortableUpgradeNotConfirmed.text(locale)
+            ),
         });
         self.profiles.invalidate_organizer_drag();
         cx.notify();
     }
 
     fn begin_backup_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.profiles.selection_idle() {
             return;
         }
@@ -403,7 +419,7 @@ impl Workspace {
             return;
         };
         if store.vault_catalog_revision().is_none() {
-            self.backup_fail(portable_error(PortableError::NeedV6), window, cx);
+            self.backup_fail(portable_error(PortableError::NeedV6, locale), window, cx);
             return;
         }
         let profiles = store
@@ -447,6 +463,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -478,7 +495,7 @@ impl Workspace {
                 }));
                 cx.notify();
             }
-            Err(e) => self.backup_fail(portable_error(e), window, cx),
+            Err(e) => self.backup_fail(portable_error(e, locale), window, cx),
         }
     }
     fn choose_backup_destination(
@@ -487,6 +504,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -507,7 +525,7 @@ impl Workspace {
         cx.spawn_in(window,async move|this,cx|{
             let selected=selected.await;
             let path=match selected{Ok(Ok(Some(path)))=>path,_=>{
-                let _=this.update_in(cx,|this,window,cx|{if this.backup_current(&ticket,window,false)&&matches!(&this.profiles.portable_backup,BackupUi::ExportReview(d) if d.choosing){this.backup_fail("未选择保存位置。",window,cx);}});return;
+                let _=this.update_in(cx,|this,window,cx|{if this.backup_current(&ticket,window,false)&&matches!(&this.profiles.portable_backup,BackupUi::ExportReview(d) if d.choosing){this.backup_fail(UiMessage::PortableNoDestination.text(locale),window,cx);}});return;
             }};
             // Only inspect a path while the original chooser still owns this stage.
             let current=this.update_in(cx,|this,window,_|this.backup_current(&ticket,window,false)&&matches!(&this.profiles.portable_backup,BackupUi::ExportReview(d) if d.choosing)).unwrap_or(false);
@@ -518,14 +536,15 @@ impl Workspace {
                 let BackupUi::ExportReview(d)=&mut this.profiles.portable_backup else{return;};
                 if !d.choosing{return;}d.choosing=false;
                 match result{
-                    Ok(dest)=>{d.destination=Some(dest);d.passwords=Some([secret_field("独立备份口令（至少12字符）",window,cx),secret_field("再次输入备份口令",window,cx)]);d.ticket=Ticket::new(ticket.context);cx.notify();}
-                    Err(e)=>this.backup_fail(file_error(e),window,cx),
+                    Ok(dest)=>{d.destination=Some(dest);d.passwords=Some([secret_field(UiMessage::PortableBackupPassword.text(locale),window,cx),secret_field(UiMessage::PortableRepeatPassword.text(locale),window,cx)]);d.ticket=Ticket::new(ticket.context);cx.notify();}
+                    Err(e)=>this.backup_fail(file_error(e, locale),window,cx),
                 }
             });
         }).detach();
         cx.notify();
     }
     fn seal_backup_export(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -544,8 +563,7 @@ impl Workspace {
                 .chars()
                 .eq(fields[1].read(cx).text().chars())
         {
-            self.profiles.message =
-                Some("备份口令须一致且至少12字符；结束输入法组合后确认。".into());
+            self.profiles.message = Some(UiMessage::PortablePasswordInvalid.text(locale).into());
             cx.notify();
             return;
         }
@@ -570,13 +588,13 @@ impl Workspace {
         let document = match result {
             Ok(doc) => doc,
             Err(e) => {
-                self.backup_fail(portable_error(e), window, cx);
+                self.backup_fail(portable_error(e, locale), window, cx);
                 return;
             }
         };
         let ticket = Ticket::new(ticket.context);
         self.profiles.portable_backup =
-            BackupUi::Working(ticket.clone(), "正在加密已审阅元数据；不会写文件。");
+            BackupUi::Working(ticket.clone(), UiMessage::PortableEncrypting.text(locale));
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = executor
@@ -594,7 +612,9 @@ impl Workspace {
                             BackupUi::SealedReady(Ticket::new(ticket.context), destination, sealed);
                         cx.notify();
                     }
-                    Err(_) => this.backup_fail("加密未完成，未写入任何文件。", window, cx),
+                    Err(_) => {
+                        this.backup_fail(UiMessage::PortableEncryptFailed.text(locale), window, cx)
+                    }
                 }
             });
         })
@@ -607,6 +627,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -624,14 +645,15 @@ impl Workspace {
                 if !matches!(&this.profiles.portable_backup,BackupUi::Writing(current) if current.same(&ticket)){return;}
                 this.profiles.portable_backup=BackupUi::Idle;
                 this.profiles.message=Some(match result{
-                    Ok(receipt)=>format!("加密备份已写入新文件：{}（{} B，SHA256 {}）。",receipt.path.display(),receipt.bytes,receipt.sha256),
-                    Err(e)=>file_error(e).into()
+                    Ok(receipt)=>PortableText::Written([receipt.path.display().to_string(), receipt.bytes.to_string(), receipt.sha256]).text(locale),
+                    Err(e)=>file_error(e, locale).into()
                 });cx.notify();
             });
         }).detach();
         cx.notify();
     }
     fn begin_backup_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.profiles.selection_idle() || self.profiles.store.is_none() {
             return;
         }
@@ -648,7 +670,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择一个原生加密 .nxpbackup 文件".into()),
+            prompt: Some(UiMessage::PortableChooseBackupFile.text(locale).into()),
         });
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -657,7 +679,11 @@ impl Workspace {
                 _ => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.backup_current(&ticket, window, false) {
-                            this.backup_fail("未选择加密文件。", window, cx);
+                            this.backup_fail(
+                                UiMessage::PortableNoBackupFile.text(locale),
+                                window,
+                                cx,
+                            );
                         }
                     });
                     return;
@@ -683,7 +709,11 @@ impl Workspace {
                 }
                 match result {
                     Ok(source) => {
-                        let password = secret_field("输入此文件的独立备份口令", window, cx);
+                        let password = secret_field(
+                            UiMessage::PortableEnterBackupPassword.text(locale),
+                            window,
+                            cx,
+                        );
                         this.profiles.portable_backup =
                             BackupUi::ImportPassword(Box::new(ImportPassword {
                                 ticket: Ticket::new(ticket.context),
@@ -692,7 +722,7 @@ impl Workspace {
                             }));
                         cx.notify();
                     }
-                    Err(e) => this.backup_fail(file_error(e), window, cx),
+                    Err(e) => this.backup_fail(file_error(e, locale), window, cx),
                 }
             });
         })
@@ -705,6 +735,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -730,7 +761,7 @@ impl Workspace {
         let envelope = d.source.into_envelope();
         let ticket = Ticket::new(ticket.context);
         self.profiles.portable_backup =
-            BackupUi::Working(ticket.clone(), "正在认证解密；不会导入或连接。");
+            BackupUi::Working(ticket.clone(), UiMessage::PortableDecrypting.text(locale));
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = executor
@@ -745,11 +776,7 @@ impl Workspace {
                 let document = match result {
                     Ok(doc) => doc,
                     Err(_) => {
-                        this.backup_fail(
-                            "密码错误、密文损坏或版本不支持；未改动配置，请明确重新选择文件。",
-                            window,
-                            cx,
-                        );
+                        this.backup_fail(UiMessage::PortableDecryptFailed.text(locale), window, cx);
                         return;
                     }
                 };
@@ -768,8 +795,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         let Some(store) = self.profiles.store.as_ref() else {
-            self.backup_fail("连接库不可用。", window, cx);
+            self.backup_fail(
+                UiMessage::PortableCatalogUnavailable.text(locale),
+                window,
+                cx,
+            );
             return;
         };
         let theme_available = store.theme().is_none() && document.preferences().theme.is_some();
@@ -795,7 +827,7 @@ impl Workspace {
                 }));
                 cx.notify();
             }
-            Err(e) => self.backup_fail(portable_error(e), window, cx),
+            Err(e) => self.backup_fail(portable_error(e, locale), window, cx),
         }
     }
     fn edit_backup_row(
@@ -852,6 +884,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -879,7 +912,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择本机 SSH 私钥路径（不会读取）".into()),
+            prompt: Some(UiMessage::PortableChooseKeyPath.text(locale).into()),
         });
         let ticket = ticket.clone();
         let editor = editor.clone();
@@ -917,6 +950,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -950,8 +984,7 @@ impl Workspace {
             || e.label.read(cx).is_composing()
             || e.pin.read(cx).is_composing()
         {
-            self.profiles.message =
-                Some("请补齐新名称、独立核验的精确指纹、认证和重复目标确认。".into());
+            self.profiles.message = Some(UiMessage::PortableRowIncomplete.text(locale).into());
             cx.notify();
             return;
         }
@@ -977,6 +1010,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -1002,33 +1036,38 @@ impl Workspace {
         };
         let count = d.decisions.len();
         let theme = d.theme;
-        let summary = format!(
-            "分组：{}；外观：{}；最近记录数量：{}；{}。",
-            match &placement {
-                GroupPlacement::Ungrouped => "不分组".into(),
-                GroupPlacement::NewRoot { name, .. } => format!("新独立根组 {name}"),
-                GroupPlacement::RestoreTreeIntoEmpty => "空库恢复源组树".into(),
-            },
-            if d.theme {
-                theme_text(d.review.document().preferences().theme)
+        let summary = PortableText::ImportSummary([
+            (match &placement {
+                GroupPlacement::Ungrouped => UiMessage::PortableUngrouped.text(locale).to_owned(),
+                GroupPlacement::NewRoot { name, .. } => {
+                    PortableText::IndependentGroup([name.to_string()]).text(locale)
+                }
+                GroupPlacement::RestoreTreeIntoEmpty => {
+                    UiMessage::PortableRestoreEmptyTree.text(locale).to_owned()
+                }
+            }),
+            (if d.theme {
+                theme_text(d.review.document().preferences().theme, locale)
             } else {
-                "保留本地"
-            },
-            if d.limit {
-                d.review
-                    .document()
-                    .preferences()
-                    .recent_limit
-                    .map_or_else(|| "无".into(), |v| v.to_string())
+                UiMessage::PortableKeepLocal.text(locale)
+            })
+            .to_string(),
+            (if d.limit {
+                d.review.document().preferences().recent_limit.map_or_else(
+                    || UiMessage::PortableNone.text(locale).to_owned(),
+                    |v| v.to_string(),
+                )
             } else {
-                "保留本地".into()
-            },
-            if d.initialize {
-                "明确创建新库"
+                UiMessage::PortableKeepLocal.text(locale).to_owned()
+            }),
+            (if d.initialize {
+                UiMessage::PortableCreateCatalog.text(locale)
             } else {
-                "已存在 V6 库 CAS"
-            }
-        );
+                UiMessage::PortableExistingV6Cas.text(locale)
+            })
+            .to_string(),
+        ])
+        .text(locale);
 
         let selection = ImportSelection {
             rows: d.decisions.into_values().collect(),
@@ -1039,8 +1078,10 @@ impl Workspace {
         };
         let review = d.review;
         let ticket = Ticket::new(ticket.context);
-        self.profiles.portable_backup =
-            BackupUi::Working(ticket.clone(), "正在构建本地导入计划；未写入连接库。");
+        self.profiles.portable_backup = BackupUi::Working(
+            ticket.clone(),
+            UiMessage::PortablePreparingImport.text(locale),
+        );
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = executor
@@ -1063,7 +1104,7 @@ impl Workspace {
                         );
                         cx.notify();
                     }
-                    Err(e) => this.backup_fail(portable_error(e), window, cx),
+                    Err(e) => this.backup_fail(portable_error(e, locale), window, cx),
                 }
             });
         })
@@ -1076,6 +1117,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -1091,17 +1133,18 @@ impl Workspace {
             .ok_or(PortableError::StaleCatalog)
             .and_then(|s| s.apply_portable_import(*plan));
         self.profiles.message = Some(match result {
-            Ok(receipt) => format!(
-                "已一次提交 {} 项新连接、{} 个源组映射。既有配置未覆盖，不会连接。{}",
-                receipt.profiles.len(),
-                receipt.groups.len(),
-                if theme {
-                    "重启后应用外观。"
+            Ok(receipt) => PortableText::Imported([
+                receipt.profiles.len().to_string(),
+                receipt.groups.len().to_string(),
+                (if theme {
+                    UiMessage::PortableApplyThemeRestart.text(locale)
                 } else {
                     ""
-                }
-            ),
-            Err(e) => portable_error(e).into(),
+                })
+                .to_string(),
+            ])
+            .text(locale),
+            Err(e) => portable_error(e, locale).into(),
         });
         self.profiles.invalidate_organizer_drag();
         cx.notify();
@@ -1157,6 +1200,7 @@ impl Workspace {
         }
     }
     pub(super) fn portable_backup_buttons(&self, cx: &Context<Self>) -> Div {
+        let locale = active(cx).effective;
         let disabled = self.profiles.store.is_none() || !self.profiles.selection_idle();
         let upgrade_available = self
             .profiles
@@ -1172,7 +1216,7 @@ impl Workspace {
                     Button::new("portable-metadata-upgrade")
                         .small()
                         .ghost()
-                        .label("升级 V6 以便导入/导出资料")
+                        .label(UiMessage::PortableUpgradeAction.text(locale))
                         .disabled(disabled)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.begin_metadata_upgrade(window, cx)
@@ -1183,7 +1227,7 @@ impl Workspace {
                 Button::new("mcp-snapshot-export")
                     .small()
                     .ghost()
-                    .label("MCP 离线快照")
+                    .label(UiMessage::PortableMcpOffline.text(locale))
                     .disabled(disabled)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.begin_mcp_snapshot(window, cx)),
@@ -1193,7 +1237,7 @@ impl Workspace {
                 Button::new("portable-backup-export")
                     .small()
                     .ghost()
-                    .label("导出加密连接资料（不含凭据）")
+                    .label(UiMessage::PortableEncryptedBackup.text(locale))
                     .disabled(disabled)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.begin_backup_export(window, cx)),
@@ -1203,7 +1247,7 @@ impl Workspace {
                 Button::new("portable-backup-import")
                     .small()
                     .ghost()
-                    .label("导入加密连接资料（不含凭据）")
+                    .label(UiMessage::PortableRestoreEncrypted.text(locale))
                     .disabled(disabled)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.begin_backup_import(window, cx)),
@@ -1213,7 +1257,7 @@ impl Workspace {
                 Button::new("portable-backup-webdav-import")
                     .small()
                     .ghost()
-                    .label("WebDAV 加密恢复")
+                    .label(UiMessage::PortableWebDavRestore.text(locale))
                     .disabled(disabled)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.begin_remote_backup_import(window, cx)
@@ -1221,6 +1265,7 @@ impl Workspace {
             )
     }
     fn backup_navigation(ticket: &Ticket, page: usize, total: usize, cx: &Context<Self>) -> Div {
+        let locale = active(cx).effective;
         let prev = ticket.clone();
         let next = ticket.clone();
         let max = pages(total);
@@ -1232,7 +1277,7 @@ impl Workspace {
                 Button::new("backup-prev")
                     .small()
                     .ghost()
-                    .label("上一页")
+                    .label(UiMessage::PortablePreviousPage.text(locale))
                     .disabled(page == 0)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.backup_page(&prev, page, page.saturating_sub(1), window, cx)
@@ -1243,7 +1288,7 @@ impl Workspace {
                 Button::new("backup-next")
                     .small()
                     .ghost()
-                    .label("下一页")
+                    .label(UiMessage::PortableNextPage.text(locale))
                     .disabled(page + 1 >= max)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.backup_page(&next, page, page + 1, window, cx)
@@ -1251,54 +1296,122 @@ impl Workspace {
             )
     }
     pub(super) fn render_portable_backup(&self, cx: &Context<Self>) -> Option<Div> {
+        let locale = active(cx).effective;
         let ui = &self.profiles.portable_backup;
         let ticket = ui.ticket()?.clone();
         if let BackupUi::Mcp(d) = ui {
             return Some(self.render_mcp_snapshot(d, cx));
         }
         let cancel = ticket.clone();
-        let base=div().flex().flex_col().gap_2().p_1()
-            .child(div().flex().items_center().gap_2().child(div().flex_1().text_sm().child("加密连接元数据备份"))
-                .child(Button::new("backup-cancel").small().ghost().label(match ui{BackupUi::Remote(d)=>d.cancel_label(),_=>"取消"}).disabled(matches!(ui,BackupUi::Writing(_))||matches!(ui,BackupUi::Remote(d) if !d.can_cancel())).on_click(cx.listener(move|this,_,window,cx|this.cancel_backup(&cancel,window,cx)))))
-            .child(div().text_xs().child("仅便携连接元数据；不包含 SSH/API 密码、私钥文件/路径、Vault 引用或自动连接。原生加密格式不兼容旧版 Tauri。"))
-            .children(self.profiles.message.iter().map(|m|div().text_xs().child(m.clone())));
+        let base = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(UiMessage::PortableTitle.text(locale)),
+                    )
+                    .child(
+                        Button::new("backup-cancel")
+                            .small()
+                            .ghost()
+                            .label(match ui {
+                                BackupUi::Remote(d) => d.cancel_label(locale),
+                                _ => UiMessage::PortableCancel.text(locale),
+                            })
+                            .disabled(
+                                matches!(ui, BackupUi::Writing(_))
+                                    || matches!(ui,BackupUi::Remote(d) if !d.can_cancel()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cancel_backup(&cancel, window, cx)
+                            })),
+                    ),
+            )
+            .child(div().text_xs().child(UiMessage::PortableIntro.text(locale)))
+            .children(
+                self.profiles
+                    .message
+                    .iter()
+                    .map(|m| div().text_xs().child(m.clone())),
+            );
         Some(match ui {
             BackupUi::Idle | BackupUi::Mcp(_) => return None,
             BackupUi::Remote(d) => self.render_remote_backup(base, d, cx),
             BackupUi::MetadataUpgrade(t, review) => {
                 let t = t.clone();
-                base.child(format!("独立升级：当前 {} 项连接资料。", review.profile_count()))
-                    .child("此操作仅将本机连接库格式从 V5 升级至 V6（版本不兼容）。旧 V5 读取器不再能打开升级后的库；升级前可退出应用并另存当前 V5 文件，旧快照不包含之后的改动。")
-                    .child("不会创建凭据关联或读取凭据，不读取密钥、选择文件、执行导入/导出或联网。取消不改连接库；确认后须重新选择并审阅所需操作。")
-                    .child(Button::new("portable-metadata-upgrade-confirm").small()
-                        .label("确认独立升级为 V6")
-                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_metadata_upgrade(&t, window, cx))))
+                base.child(
+                    PortableText::MetadataUpgradeReview([review.profile_count().to_string()])
+                        .text(locale),
+                )
+                .child(UiMessage::PortableUpgradeSnapshotWarning.text(locale))
+                .child(UiMessage::PortableUpgradeNoSideEffects.text(locale))
+                .child(UiMessage::PortableUpgradeReselect.text(locale))
+                .child(
+                    Button::new("portable-metadata-upgrade-confirm")
+                        .small()
+                        .label(UiMessage::PortableUpgradeConfirm.text(locale))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm_metadata_upgrade(&t, window, cx)
+                        })),
+                )
             }
-            BackupUi::ChoosingImport(_) => base.child("正在选择并读取有界普通密文文件…"),
+            BackupUi::ChoosingImport(_) => base.child(UiMessage::PortableChoosingFile.text(locale)),
             BackupUi::Working(_, text) => base.child(*text),
-            BackupUi::Writing(_) => base.child("正在独占创建并校验新密文文件；请等待收据。"),
+            BackupUi::Writing(_) => base.child(UiMessage::PortableWritingFile.text(locale)),
             BackupUi::SealedReady(t, dest, sealed) => {
                 let t = t.clone();
-                base.child(div().text_xs().child(format!("已加密 {} B，目标：{}",sealed.as_bytes().len(),dest.path().display())))
-                    .child(div().text_xs().child("尚未创建文件。仅创建新文件，目标存在即拒绝；失败可能留下部分密文，不自动删除或重试。"))
-                    .child(Button::new("backup-write").small().label("确认写入新密文文件").on_click(cx.listener(move|this,_,window,cx|this.write_backup_export(&t,window,cx))))
+                base.child(
+                    div().text_xs().child(
+                        PortableText::SealedTarget([
+                            sealed.as_bytes().len().to_string(),
+                            dest.path().display().to_string(),
+                        ])
+                        .text(locale),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::PortableWriteReview.text(locale)),
+                )
+                .child(
+                    Button::new("backup-write")
+                        .small()
+                        .label(UiMessage::PortableConfirmWrite.text(locale))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.write_backup_export(&t, window, cx)
+                        })),
+                )
             }
             BackupUi::ApplyReady(t, _, count, theme, summary) => {
                 let t = t.clone();
-                base.child(format!(
-                    "已准备一次原子导入：{count} 项新连接。{}",
-                    if *theme {
-                        "含已明确选择的外观。"
-                    } else {
-                        ""
-                    }
-                ))
+                base.child(
+                    PortableText::ImportPrepared([
+                        count.to_string(),
+                        (if *theme {
+                            UiMessage::PortableIncludesAppearance.text(locale)
+                        } else {
+                            ""
+                        })
+                        .to_string(),
+                    ])
+                    .text(locale),
+                )
                 .child(summary.clone())
-                .child("现有配置不覆盖，不读取私钥、不执行命令、不登录。目标连接库变化即拒绝。")
+                .child(UiMessage::PortableImportGuard.text(locale))
                 .child(
                     Button::new("backup-apply")
                         .small()
-                        .label("确认一次提交本地配置")
+                        .label(UiMessage::PortableConfirmApply.text(locale))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.apply_backup_import(&t, window, cx)
                         })),
@@ -1308,18 +1421,22 @@ impl Workspace {
             BackupUi::ExportReview(d) => self.render_backup_export_review(base, d, cx),
             BackupUi::ImportPassword(d) => {
                 let t = d.ticket.clone();
-                base.child(div().text_xs().child(format!(
-                    "已读取明确文件：{} · {} B · SHA256 {}",
-                    d.source.path().display(),
-                    d.source.bytes(),
-                    d.source.sha256()
-                )))
-                .child("仅将这一份已读取密文快照认证解密，不重新读取路径或自动导入。")
+                base.child(
+                    div().text_xs().child(
+                        PortableText::ReadFile([
+                            d.source.path().display().to_string(),
+                            d.source.bytes().to_string(),
+                            d.source.sha256().to_string(),
+                        ])
+                        .text(locale),
+                    ),
+                )
+                .child(UiMessage::PortableDecryptReview.text(locale))
                 .child(Input::new(&d.password).small())
                 .child(
                     Button::new("backup-unlock")
                         .small()
-                        .label("认证解密并审阅")
+                        .label(UiMessage::PortableAuthDecrypt.text(locale))
                         .disabled(!password_valid(&d.password, cx, 1))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.unlock_backup_import(&t, window, cx)
@@ -1335,22 +1452,27 @@ impl Workspace {
         d: &ExportChoices,
         cx: &Context<Self>,
     ) -> Div {
+        let locale = active(cx).effective;
         let select_all = d.ticket.clone();
         let choose_review = d.ticket.clone();
         let dirs = d.ticket.clone();
         let theme = d.ticket.clone();
         let limit = d.ticket.clone();
         let total = d.profiles.len() + d.groups.len();
-        base.child(div().text_xs().child(format!(
-            "选中 {} 个连接、{} 个分组（源连接库须为 V6）。",
-            d.selected_profiles.len(),
-            d.selected_groups.len()
-        )))
+        base.child(
+            div().text_xs().child(
+                PortableText::SelectedCounts([
+                    d.selected_profiles.len().to_string(),
+                    d.selected_groups.len().to_string(),
+                ])
+                .text(locale),
+            ),
+        )
         .child(
             Button::new("backup-select-all")
                 .small()
                 .ghost()
-                .label("明确选中全部连接和分组")
+                .label(UiMessage::PortableSelectAll.text(locale))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !this.backup_current(&select_all, window, true) {
                         return;
@@ -1372,7 +1494,13 @@ impl Workspace {
                 Button::new(("backup-source-profile", i))
                     .small()
                     .ghost()
-                    .label(format!("{} 连接：{name}", if selected { "✓" } else { "□" }))
+                    .label(
+                        PortableText::ConnectionChoice([
+                            (if selected { "✓" } else { "□" }).to_string(),
+                            name.to_string(),
+                        ])
+                        .text(locale),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.backup_current(&t, window, true) {
                             return;
@@ -1395,7 +1523,13 @@ impl Workspace {
                 Button::new(("backup-source-group", i))
                     .small()
                     .ghost()
-                    .label(format!("{} 分组：{name}", if selected { "✓" } else { "□" }))
+                    .label(
+                        PortableText::GroupChoice([
+                            (if selected { "✓" } else { "□" }).to_string(),
+                            name.to_string(),
+                        ])
+                        .text(locale),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.backup_current(&t, window, true) {
                             return;
@@ -1418,9 +1552,9 @@ impl Workspace {
                 .small()
                 .ghost()
                 .label(if d.dirs {
-                    "✓ 包含远程初始目录"
+                    UiMessage::PortableIncludeDirOn.text(locale)
                 } else {
-                    "□ 包含远程初始目录"
+                    UiMessage::PortableIncludeDirOff.text(locale)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !this.backup_current(&dirs, window, true) {
@@ -1438,9 +1572,9 @@ impl Workspace {
                 .small()
                 .ghost()
                 .label(if d.theme {
-                    "✓ 包含目录库外观"
+                    UiMessage::PortableIncludeThemeOn.text(locale)
                 } else {
-                    "□ 包含目录库外观"
+                    UiMessage::PortableIncludeThemeOff.text(locale)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !this.backup_current(&theme, window, true) {
@@ -1458,9 +1592,9 @@ impl Workspace {
                 .small()
                 .ghost()
                 .label(if d.limit {
-                    "✓ 最近记录显示数量"
+                    UiMessage::PortableIncludeRecentOn.text(locale)
                 } else {
-                    "□ 最近记录显示数量"
+                    UiMessage::PortableIncludeRecentOff.text(locale)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !this.backup_current(&limit, window, true) {
@@ -1476,7 +1610,7 @@ impl Workspace {
         .child(
             Button::new("backup-review-export")
                 .small()
-                .label("审阅明确选择")
+                .label(UiMessage::PortableReviewSelection.text(locale))
                 .disabled(
                     d.selected_groups.is_empty()
                         && d.selected_profiles.is_empty()
@@ -1489,60 +1623,81 @@ impl Workspace {
         )
     }
     fn render_backup_export_review(&self, base: Div, d: &ExportDetails, cx: &Context<Self>) -> Div {
+        let locale = active(cx).effective;
         let doc = d.review.document();
         let total = doc.rows().len() + doc.groups().len();
         let choose = d.ticket.clone();
         let remote = d.ticket.clone();
         let seal = d.ticket.clone();
         let base = base
-            .child(div().text_xs().child(format!(
-                "来源 revision {}：{} 连接、{} 分组（含祖先）。外观：{}；最近记录数量：{}。",
-                doc.source_revision(),
-                doc.rows().len(),
-                doc.groups().len(),
-                theme_text(doc.preferences().theme),
-                doc.preferences().recent_limit.map_or_else(||"无".into(),|v|v.to_string())
-            )))
+            .child(
+                div().text_xs().child(
+                    PortableText::SourceReview([
+                        doc.source_revision().to_string(),
+                        doc.rows().len().to_string(),
+                        doc.groups().len().to_string(),
+                        theme_text(doc.preferences().theme, locale).to_string(),
+                        doc.preferences()
+                            .recent_limit
+                            .map_or_else(
+                                || UiMessage::PortableNone.text(locale).to_owned(),
+                                |v| v.to_string(),
+                            )
+                            .to_string(),
+                    ])
+                    .text(locale),
+                ),
+            )
             .child(
                 div()
                     .text_xs()
-                    .child("以下元数据会加密。绑定及路由仅为不可自动恢复提示，绝不包含其凭据。"),
+                    .child(UiMessage::PortableEncryptionReview.text(locale)),
             );
         if d.destination.is_none() {
             base.child(Self::backup_navigation(&d.ticket, d.page, total, cx))
                 .children((d.page * PAGE..(d.page * PAGE + PAGE).min(total)).map(|i| {
                     if let Some(row) = doc.rows().get(i) {
-                        let group = row.group.map_or("无".into(), |g| g.to_string());
+                        let group = row
+                            .group
+                            .map_or(UiMessage::PortableNone.text(locale).to_owned(), |g| {
+                                g.to_string()
+                            });
                         div()
                             .text_xs()
-                            .child(format!(
-                                "{} · {}@{} · {} · {} · 组 {group}",
-                                row.label,
-                                row.user,
-                                row.address,
-                                auth_text(row.auth),
-                                route_text(row.route)
-                            ))
-                            .child(row.host_key.clone())
-                            .children(
-                                row.remote_initial_dir
-                                    .iter()
-                                    .map(|p| div().child(format!("远程目录 {p}"))),
+                            .child(
+                                PortableText::ExportRow([
+                                    row.label.to_string(),
+                                    row.user.to_string(),
+                                    row.address.to_string(),
+                                    auth_text(row.auth, locale).to_string(),
+                                    route_text(row.route, locale).to_string(),
+                                    group.to_string(),
+                                ])
+                                .text(locale),
                             )
+                            .child(row.host_key.clone())
+                            .children(row.remote_initial_dir.iter().map(|p| {
+                                div().child(PortableText::RemoteDir([p.to_string()]).text(locale))
+                            }))
                     } else {
                         let g = &doc.groups()[i - doc.rows().len()];
-                        div()
-                            .text_xs()
-                            .child(format!("组 {} · {} · 父组 {:?}", g.group, g.name, g.parent))
+                        div().text_xs().child(
+                            PortableText::ExportGroup([
+                                g.group.to_string(),
+                                g.name.to_string(),
+                                format!("{:?}", g.parent),
+                            ])
+                            .text(locale),
+                        )
                     }
                 }))
                 .child(
                     Button::new("backup-choose-destination")
                         .small()
                         .label(if d.choosing {
-                            "等待系统选择…"
+                            UiMessage::PortableAwaitPicker.text(locale)
                         } else {
-                            "已审阅；选择新的保存文件"
+                            UiMessage::PortableReviewChooseSave.text(locale)
                         })
                         .disabled(d.choosing)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1552,29 +1707,27 @@ impl Workspace {
                 .child(
                     Button::new("backup-choose-webdav")
                         .small()
-                        .label("已审阅；设置 WebDAV 加密备份目标")
+                        .label(UiMessage::PortableReviewWebDav.text(locale))
                         .disabled(d.choosing)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_remote_backup_export(&remote, window, cx)
                         })),
                 )
         } else if let (Some(dest), Some(fields)) = (&d.destination, &d.passwords) {
-            base.child(
-                div()
-                    .text_xs()
-                    .child(format!("明确目标：{}", dest.path().display())),
-            )
+            base.child(div().text_xs().child(
+                PortableText::ExplicitTarget([dest.path().display().to_string()]).text(locale),
+            ))
             .child(
                 div()
                     .text_xs()
-                    .child("使用独立强口令。无找回功能，不与 SSH/Vault/WebDAV 口令共用。"),
+                    .child(UiMessage::PortableStrongPassword.text(locale)),
             )
             .child(Input::new(&fields[0]).small())
             .child(Input::new(&fields[1]).small())
             .child(
                 Button::new("backup-seal")
                     .small()
-                    .label("确认口令并后台加密")
+                    .label(UiMessage::PortableConfirmEncrypt.text(locale))
                     .disabled(
                         !password_valid(&fields[0], cx, 12)
                             || !password_valid(&fields[1], cx, 12)
@@ -1589,16 +1742,47 @@ impl Workspace {
                     })),
             )
         } else {
-            base.child("保存目标或口令输入状态已变化，请重新选择。")
+            base.child(UiMessage::PortableDestinationChanged.text(locale))
         }
     }
     fn render_backup_import_review(&self, base: Div, d: &ImportDetails, cx: &Context<Self>) -> Div {
+        let locale = active(cx).effective;
         let doc = d.review.document();
         let total = doc.rows().len() + doc.groups().len();
-        let base=base.child(div().text_xs().child(d.source.clone()))
-            .child(div().text_xs().child(format!("源设置：外观 {}；最近记录数量 {}。仅明确选择且目标允许时应用。",theme_text(doc.preferences().theme),doc.preferences().recent_limit.map_or_else(||"无".into(),|v|v.to_string()))))
-            .child(div().text_xs().child(format!("源 revision {} · 目标 revision {:?}；{} 行，{} 组，已审阅选择 {} 行。",doc.source_revision(),d.review.target_revision(),doc.rows().len(),doc.groups().len(),d.decisions.len())))
-            .child(div().text_xs().child("仅创建新连接；阻止冲突不会自动覆盖。必须逐行独立确认可信主机指纹、认证和需要的本机私钥路径。"));
+        let base = base
+            .child(div().text_xs().child(d.source.clone()))
+            .child(
+                div().text_xs().child(
+                    PortableText::SourceSettings([
+                        theme_text(doc.preferences().theme, locale).to_string(),
+                        doc.preferences()
+                            .recent_limit
+                            .map_or_else(
+                                || UiMessage::PortableNone.text(locale).to_owned(),
+                                |v| v.to_string(),
+                            )
+                            .to_string(),
+                    ])
+                    .text(locale),
+                ),
+            )
+            .child(
+                div().text_xs().child(
+                    PortableText::ImportRevision([
+                        doc.source_revision().to_string(),
+                        format!("{:?}", d.review.target_revision()),
+                        doc.rows().len().to_string(),
+                        doc.groups().len().to_string(),
+                        d.decisions.len().to_string(),
+                    ])
+                    .text(locale),
+                ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .child(UiMessage::PortableImportReview.text(locale)),
+            );
         if let Some(editor) = &d.editor {
             return self.render_backup_row_editor(base, d, editor, cx);
         }
@@ -1616,40 +1800,44 @@ impl Workspace {
                         .flex_col()
                         .gap_1()
                         .text_xs()
-                        .child(format!(
-                            "{} · {}@{} · {} · {} · 组 {:?}",
-                            row.label,
-                            row.user,
-                            row.address,
-                            auth_text(row.auth),
-                            route_text(row.route),
-                            row.group
-                        ))
+                        .child(
+                            PortableText::ImportRow([
+                                row.label.to_string(),
+                                row.user.to_string(),
+                                row.address.to_string(),
+                                auth_text(row.auth, locale).to_string(),
+                                route_text(row.route, locale).to_string(),
+                                format!("{:?}", row.group),
+                            ])
+                            .text(locale),
+                        )
                         .child(row.host_key.clone())
                         .child(format!(
                             "{} {}",
-                            if chosen { "已选" } else { "未选" },
+                            if chosen {
+                                UiMessage::PortableSelected.text(locale)
+                            } else {
+                                UiMessage::PortableUnselected.text(locale)
+                            },
                             review
                                 .conflicts
                                 .iter()
                                 .copied()
-                                .map(conflict_text)
+                                .map(|conflict| conflict_text(conflict, locale))
                                 .collect::<Vec<_>>()
                                 .join("；")
                         ))
-                        .children(
-                            row.remote_initial_dir
-                                .iter()
-                                .map(|p| div().child(format!("远程目录 {p}"))),
-                        )
+                        .children(row.remote_initial_dir.iter().map(|p| {
+                            div().child(PortableText::RemoteDir([p.to_string()]).text(locale))
+                        }))
                         .child(
                             Button::new(("backup-row-edit", i))
                                 .small()
                                 .ghost()
                                 .label(if review.blocked() {
-                                    "不可导入"
+                                    UiMessage::PortableNotImportable.text(locale)
                                 } else {
-                                    "审阅此连接"
+                                    UiMessage::PortableReviewRow.text(locale)
                                 })
                                 .disabled(review.blocked())
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1661,7 +1849,7 @@ impl Workspace {
                                 Button::new(("backup-row-remove", i))
                                     .small()
                                     .ghost()
-                                    .label("取消选择")
+                                    .label(UiMessage::PortableCancelSelection.text(locale))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if !this.backup_current(&remove, window, true) {
                                             return;
@@ -1678,18 +1866,30 @@ impl Workspace {
                         })
                 } else {
                     let group = &doc.groups()[i - doc.rows().len()];
-                    div().text_xs().child(format!(
-                        "组 {}：{}，父组 {:?}",
-                        group.group, group.name, group.parent
-                    ))
+                    div().text_xs().child(
+                        PortableText::ImportGroup([
+                            group.group.to_string(),
+                            group.name.to_string(),
+                            format!("{:?}", group.parent),
+                        ])
+                        .text(locale),
+                    )
                 }
             }));
         for (placement, label, disabled) in [
-            (Placement::Ungrouped, "新记录不分组", false),
-            (Placement::NewRoot, "新建独立根组及源分组树", false),
+            (
+                Placement::Ungrouped,
+                UiMessage::PortableNoGroup.text(locale),
+                false,
+            ),
+            (
+                Placement::NewRoot,
+                UiMessage::PortableNewRoot.text(locale),
+                false,
+            ),
             (
                 Placement::EmptyTree,
-                "仅在空连接库复原分组树",
+                UiMessage::PortableRestoreEmpty.text(locale),
                 !d.review.target_empty(),
             ),
         ] {
@@ -1728,7 +1928,7 @@ impl Workspace {
             panel = panel.child(Input::new(&d.root).small()).child(
                 div()
                     .text_xs()
-                    .child("填写新的独立根组名称，不合并已有组。"),
+                    .child(UiMessage::PortableRootPlaceholder.text(locale)),
             );
         }
         let theme = d.ticket.clone();
@@ -1740,9 +1940,9 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label(if d.theme {
-                        "✓ 应用外观设置"
+                        UiMessage::PortableApplyThemeOn.text(locale)
                     } else {
-                        "□ 应用外观设置"
+                        UiMessage::PortableApplyThemeOff.text(locale)
                     })
                     .disabled(!d.theme_available)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1763,9 +1963,9 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label(if d.limit {
-                        "✓ 应用最近记录数量"
+                        UiMessage::PortableApplyRecentOn.text(locale)
                     } else {
-                        "□ 应用最近记录数量"
+                        UiMessage::PortableApplyRecentOff.text(locale)
                     })
                     .disabled(!d.limit_available)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1787,9 +1987,9 @@ impl Workspace {
                         .small()
                         .ghost()
                         .label(if d.initialize {
-                            "✓ 明确创建缺失连接库（V5）"
+                            UiMessage::PortableCreateV5On.text(locale)
                         } else {
-                            "□ 明确创建缺失连接库（V5）"
+                            UiMessage::PortableCreateV5Off.text(locale)
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if !this.backup_current(&initialize, window, true) {
@@ -1806,7 +2006,7 @@ impl Workspace {
             .child(
                 Button::new("backup-prepare-import")
                     .small()
-                    .label("准备一次本地提交")
+                    .label(UiMessage::PortablePrepareCommit.text(locale))
                     .disabled(
                         d.placement.is_none()
                             || (d.review.target_missing() && !d.initialize)
@@ -1826,6 +2026,7 @@ impl Workspace {
         e: &RowEditor,
         cx: &Context<Self>,
     ) -> Div {
+        let locale = active(cx).effective;
         let Some(row) = d
             .review
             .document()
@@ -1847,19 +2048,27 @@ impl Workspace {
         let fav_e = e.ticket.clone();
         let cancel_t = d.ticket.clone();
         let cancel_e = e.ticket.clone();
-        base.child(div().text_xs().child(format!(
-            "新建：{}@{} · {}。来源指纹 {}；从可信独立渠道核对后手动填写。",
-            row.user,
-            row.address,
-            auth_text(row.auth),
-            row.host_key
-        )))
-        .child(div().text_xs().child("新连接名称"))
+        base.child(
+            div().text_xs().child(
+                PortableText::NewRow([
+                    row.user.to_string(),
+                    row.address.to_string(),
+                    auth_text(row.auth, locale).to_string(),
+                    row.host_key.to_string(),
+                ])
+                .text(locale),
+            ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .child(UiMessage::PortableNewName.text(locale)),
+        )
         .child(Input::new(&e.label).small())
         .child(
             div()
                 .text_xs()
-                .child("独立核验的 SHA256 主机指纹（不自动填入）"),
+                .child(UiMessage::PortableIndependentPin.text(locale)),
         )
         .child(Input::new(&e.pin).small())
         .child(
@@ -1867,9 +2076,9 @@ impl Workspace {
                 .small()
                 .ghost()
                 .label(if e.auth_ack {
-                    "✓ 明确确认此认证方式"
+                    UiMessage::PortableAuthAckOn.text(locale)
                 } else {
-                    "□ 明确确认此认证方式"
+                    UiMessage::PortableAuthAckOff.text(locale)
                 })
                 .disabled(e.choosing_key)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1889,7 +2098,7 @@ impl Workspace {
             p.child(
                 Button::new("backup-row-key")
                     .small()
-                    .label("重新选择本机 SSH 私钥路径")
+                    .label(UiMessage::PortableSelectLocalKey.text(locale))
                     .disabled(e.choosing_key)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.choose_backup_key(&key_t, &key_e, window, cx)
@@ -1898,7 +2107,7 @@ impl Workspace {
             .children(e.identity.iter().map(|p| {
                 div()
                     .text_xs()
-                    .child(format!("选择路径（未读取）：{}", p.display()))
+                    .child(PortableText::SelectedKeyPath([p.display().to_string()]).text(locale))
             }))
         })
         .when(info.duplicate_target(), |p| {
@@ -1907,9 +2116,9 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label(if e.duplicate_ack {
-                        "✓ 确需同目标独立新配置"
+                        UiMessage::PortableDuplicateAckOn.text(locale)
                     } else {
-                        "□ 确需同目标独立新配置"
+                        UiMessage::PortableDuplicateAckOff.text(locale)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.backup_current(&dup_t, window, true) {
@@ -1931,9 +2140,9 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label(if e.favorite {
-                        "✓ 恢复收藏标记"
+                        UiMessage::PortableFavoriteOn.text(locale)
                     } else {
-                        "□ 恢复收藏标记"
+                        UiMessage::PortableFavoriteOff.text(locale)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.backup_current(&fav_t, window, true) {
@@ -1952,7 +2161,7 @@ impl Workspace {
         .child(
             Button::new("backup-row-confirm")
                 .small()
-                .label("加入已审阅导入选择")
+                .label(UiMessage::PortableAddReviewed.text(locale))
                 .disabled(
                     e.choosing_key
                         || !e.auth_ack
@@ -1967,7 +2176,7 @@ impl Workspace {
             Button::new("backup-row-cancel")
                 .small()
                 .ghost()
-                .label("放弃此行")
+                .label(UiMessage::PortableDiscardRow.text(locale))
                 .disabled(e.choosing_key)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !this.backup_current(&cancel_t, window, true) {
@@ -2021,6 +2230,32 @@ mod tests {
         assert_eq!(store.vault_catalog_revision(), Some(1));
     }
 
+    #[::core::prelude::v1::test]
+    fn backup_receipts_keep_unknown_and_review_failure_distinct_in_both_languages() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let unknown = file_error(BackupFileError::WriteUnknown, locale);
+            let occupied = file_error(BackupFileError::Occupied, locale);
+            let stale = portable_error(PortableError::StaleCatalog, locale);
+            assert_ne!(unknown, occupied);
+            assert_ne!(unknown, stale);
+            let marker = "local:[file] 雪.nxpbackup";
+            let receipt =
+                PortableText::Written([marker.into(), "7".into(), "digest-marker".into()])
+                    .text(locale);
+            assert!(
+                receipt.contains(marker)
+                    && receipt.contains("7")
+                    && receipt.contains("digest-marker")
+            );
+        }
+        assert!(
+            file_error(BackupFileError::WriteUnknown, Locale::English)
+                .contains("not fully confirmed")
+        );
+        assert!(
+            portable_error(PortableError::StaleCatalog, Locale::English).contains("review again")
+        );
+    }
     #[::core::prelude::v1::test]
     fn portable_backup_ui_ticket_is_exact_context_and_single_operation() {
         let context = test_profile_import_context(7, 1);

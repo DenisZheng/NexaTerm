@@ -95,6 +95,17 @@ impl Organizer {
         namespace: &str,
         profiles: &[SavedProfile],
     ) -> io::Result<()> {
+        let ids = profiles.iter().map(|p| &p.id).collect();
+        self.validate_ids(namespace, ids)
+    }
+
+    // Metadata-only validation shared by independent catalog namespaces.
+    // Callers supply their exact local IDs; never construct SSH targets.
+    pub(super) fn validate_ids(
+        &mut self,
+        namespace: &str,
+        ids: BTreeSet<&ProfileId>,
+    ) -> io::Result<()> {
         if self.groups.len() > MAX_GROUPS
             || self.next_group == 0
             || self.next_recent == 0
@@ -145,7 +156,6 @@ impl Organizer {
                 parent = by_id.get(id).ok_or_else(invalid_doc)?.parent.as_ref();
             }
         }
-        let ids: BTreeSet<_> = profiles.iter().map(|p| &p.id).collect();
         let mut assigned = BTreeSet::new();
         let mut recent = BTreeSet::new();
         for row in &self.metadata {
@@ -371,7 +381,7 @@ impl Organizer {
         self.metadata.retain(|row| &row.id != id);
     }
 
-    fn subtree_ids(&self, root: &GroupId) -> io::Result<BTreeSet<GroupId>> {
+    pub(super) fn subtree_ids(&self, root: &GroupId) -> io::Result<BTreeSet<GroupId>> {
         if self.group(root).is_none() {
             return Err(stale());
         }
@@ -428,12 +438,24 @@ impl Organizer {
         if self.delete_plan(&plan.root, profiles)? != *plan {
             return Err(stale());
         }
-        let ids = self.subtree_ids(&plan.root)?;
+        self.detach_subtree(&plan.root)
+    }
+
+    // Caller has already verified the exact typed subtree/membership plan.
+    // Detach all metadata assigned to the subtree; other fields stay intact.
+    pub(super) fn detach_subtree(&mut self, root: &GroupId) -> io::Result<()> {
+        let ids = self.subtree_ids(root)?;
         self.groups.retain(|g| !ids.contains(&g.id));
-        for (profile, _) in &plan.members {
-            let mut metadata = self.organization(&profile.id);
+        let assigned: Vec<_> = self
+            .metadata
+            .iter()
+            .filter(|row| row.value.group.as_ref().is_some_and(|g| ids.contains(g)))
+            .map(|row| row.id.clone())
+            .collect();
+        for id in assigned {
+            let mut metadata = self.organization(&id);
             metadata.group = None;
-            self.set_metadata(&profile.id, metadata);
+            self.set_metadata(&id, metadata);
         }
         // No profile removal; favorite and recent remain unchanged.
         Ok(())

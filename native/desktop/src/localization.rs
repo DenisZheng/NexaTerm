@@ -96,6 +96,286 @@ macro_rules! messages {
     };
 }
 messages! {
+    MobaIndependentOnly => ("MobaXterm import drafts may only create independent direct connections.", "MobaXterm 导入草稿仅允许创建独立直连配置。"),
+    MobaDirectSaveOnly => ("Import draft permits saving only a direct connection; no connection or other route configuration.", "导入草稿只允许仅保存直连配置；不会连接或设置其他路由。"),
+    MobaAuthRequired => ("Explicitly select SSH authentication method.", "请明确选择 SSH 认证方式。"),
+    MobaRenameRequired => ("Duplicate name or identical metadata detected; explicitly enter a different new connection name.", "检测到同名或相同元数据，请明确填写不同的新连接名称。"),
+    MobaDraftTitle => ("MobaXterm single new draft (not saved)", "MobaXterm 单项新建草稿（未保存）"),
+    MobaDraftRename => ("Source or existing configuration contains duplicate names or identical metadata; explicitly enter a different name.", "来源或现有配置存在同名/相同元数据，请明确填写不同的新名称。"),
+    MobaDraftDuplicateTarget => ("Same target found; save only if a separate configuration is needed.", "已发现相同目标；仅在确实需要独立新配置时保存。"),
+    MobaDraftKeyReference => ("Original record contains a private-key reference; original path will not be used. If choosing private-key authentication, enter the local key path again.", "原记录包含私钥引用；不会使用原路径。如果选择私钥认证，请重新填写本地私钥路径。"),
+    MobaDraftTrust => ("Explicitly select authentication and obtain the SHA256 host fingerprint through a trusted independent channel.", "必须明确选择认证方式并从可信独立渠道获得 SHA256 主机指纹。"),
+    MobaInvalidPath => ("Select an absolute, ordinary .mxtsessions or .ini file.", "请选择绝对普通 .mxtsessions 或 .ini 文件。"),
+    MobaUnsafeFile => ("Symlinks, reparse points and special files are unsupported; select an ordinary file.", "不支持链接、重解析点或特殊文件，请选择普通文件。"),
+    MobaFileUnavailable => ("Cannot safely read selected file.", "无法安全读取所选文件。"),
+    MobaFileChanged => ("Selected file changed while reading; preview again.", "所选文件在读取时发生变化，请重新预览。"),
+    MobaFileLimit => ("File exceeds preview resource limits; choose a smaller session export file.", "文件超出预览资源限制，请选择较小的会话导出文件。"),
+    MobaInvalidEncoding => ("Invalid or unsupported file encoding.", "文件编码无效或不受支持。"),
+    MobaNoSessions => ("No MobaXterm Bookmark sessions found.", "没有找到 MobaXterm Bookmark 会话。"),
+    MobaSerial => ("Serial", "串口"),
+    MobaUnknownProtocol => ("Unknown/other protocol", "未知/其他协议"),
+    MobaWindows1252 => ("Windows-1252 compatibility decode", "Windows-1252 兼容解码"),
+    MobaPossibleDuplicate => ("Possible duplicate target; review", "目标可能重复，需核对"),
+    MobaDuplicateName => ("Duplicate name; rename required", "同名，必须改名"),
+    MobaDuplicateMetadata => ("Identical connection metadata; rename required", "相同连接元数据，必须改名"),
+    MobaInvalidRecord => ("Invalid record format", "记录格式无效"),
+    MobaInvalidName => ("Invalid name", "名称无效"),
+    MobaInvalidFolder => ("Invalid source folder label", "来源目录标签无效"),
+    MobaInvalidHost => ("Invalid address", "地址无效"),
+    MobaInvalidPort => ("Invalid port", "端口无效"),
+    MobaInvalidUsername => ("Invalid username", "用户名无效"),
+    MobaFieldLimit => ("Field exceeds limit", "字段超出限制"),
+    MobaUnsupportedProtocol => ("This protocol is not supported by this import entry", "本导入入口暂不支持此协议"),
+    MobaKeyNotImported => ("Original private-key path not imported", "原私钥路径未导入"),
+    MobaDrivePlaceholder => ("Original path contains drive placeholder; not expanded", "原路径含盘符占位符，未展开"),
+    MobaCommandNotImported => ("Original startup command not imported or executed", "原启动命令不导入或执行"),
+    MobaGatewayBlocked => ("Original SSH jump/gateway not supported for import; direct connection blocked", "原 SSH 跳板/网关不支持导入，已阻止直连"),
+    MobaProxyBlocked => ("Original proxy not supported for import; direct connection blocked", "原代理不支持导入，已阻止直连"),
+    MobaX11NotImported => ("Original X11 forwarding not imported", "原 X11 转发不导入"),
+    MobaUsernameRequired => ("SSH username required", "需填写 SSH 用户名"),
+    MobaPinRequired => ("Trusted host fingerprint required", "需可信主机指纹"),
+    MobaSelectAuth => ("Explicit authentication choice required", "需明确选择认证方式"),
+    MobaSelectLocalKey => ("Select local key path again if using private-key authentication", "选择私钥时须重新指定本地路径"),
+    MobaNetworkReview => ("This route requires manual review through the ordinary new-connection entry", "此路由需从普通新建入口手动审核"),
+    MobaPreviewCancelled => ("Import preview cancelled; select file again.", "导入预览已取消；请重新选择文件。"),
+    MobaDraftCancelled => ("Import draft cancelled; select file again.", "导入草稿已取消；请重新选择文件。"),
+    MobaChooseFile => ("Select MobaXterm session export file (.mxtsessions/.ini)", "选择 MobaXterm 会话导出文件（.mxtsessions/.ini）"),
+    MobaChooseFailed => ("Cannot choose a single session export file.", "无法选择单个会话导出文件。"),
+    MobaRecheckFailed => ("Cannot recheck source file; preview again.", "无法再次核对来源文件，请重新预览。"),
+    MobaSourceChanged => ("Source file or connection conflicts changed; preview again.", "来源文件或连接冲突已变化，请重新预览。"),
+    MobaPreviewTitle => ("MobaXterm import preview", "MobaXterm 导入预览"),
+    MobaCancel => ("Cancel", "取消"),
+    MobaChoosing => ("Selecting and reading session file…", "选择并读取会话文件…"),
+    MobaRechecking => ("Rechecking selected row and file digest…", "正在重新核对选中行与文件摘要…"),
+    MobaReviewGuard => ("Generate one new draft at a time. No saving, connection or import of original authentication material; original folder is only a label. Entries with jump hosts or proxies cannot be directly imported.", "每次只生成一项新建草稿。不会保存、连接或导入原认证材料；原目录仅为标签。已配置跳板或代理的条目不可直接导入。"),
+    MobaPreviousPage => ("Previous page", "上一页"),
+    MobaNextPage => ("Next page", "下一页"),
+    MobaNoName => ("No valid name", "无有效名称"),
+    MobaMissingUser => ("Username required", "待填写用户"),
+    MobaNeedsInput => ("More input needed", "需补充信息"),
+    MobaRouteReview => ("Manual route review needed; cannot create draft", "需人工检查路由，不可生成草稿"),
+    MobaUnsupported => ("Unsupported", "不支持"),
+    MobaMalformed => ("Invalid record", "记录无效"),
+    MobaCreateDraft => ("Create new draft", "生成新建草稿"),
+    MobaImportButton => ("Import MobaXterm…", "MobaXterm 导入…"),
+
+    PortableInvalidPath => ("Select an absolute, ordinary .nxpbackup file path.", "请选择绝对普通 .nxpbackup 文件路径。"),
+    PortableUnsafeFile => ("Symlinks, reparse points and special files are rejected.", "拒绝链接、重解析点或特殊文件。"),
+    PortableUnavailableFile => ("Cannot safely access the selected location.", "不能安全访问选择的位置。"),
+    PortableChangedFile => ("Selected file or directory changed; select again.", "所选文件或目录已变化，请重新选择。"),
+    PortableFileLimit => ("Encrypted file exceeds 4 MiB.", "加密文件超过 4 MiB 限制。"),
+    PortableInvalidEnvelope => ("File is not a native encrypted backup.", "文件不符合原生加密备份格式。"),
+    PortableOccupied => ("Destination exists; it will not be overwritten.", "目标已经存在；不会覆盖。"),
+    PortableWriteUnknown => ("Write not fully confirmed; partial or complete ciphertext may remain. Inspect manually; no automatic deletion or retry.", "写入未获完整确认，可能有部分或完整密文残留；请手动核对，不自动删除或重试。"),
+    PortableNeedV6 => ("Existing connection catalog requires separate explicit “Upgrade to V6 for metadata import/export” confirmation; no automatic upgrade.", "现有连接库须先单独确认“升级 V6 以便导入/导出资料”；不会自动升级。"),
+    PortableStaleCatalog => ("Connection catalog changed; review again.", "连接库已变化；请重新审阅。"),
+    PortableUnsafeMetadata => ("Selected metadata includes unsupported fields or characters; adjust selection.", "选中元数据含不支持的字段或字符，请调整选择。"),
+    PortableConflict => ("Name, target or fingerprint conflicts; review again.", "名称、目标或指纹存在冲突，请重新审阅。"),
+    PortableTrustRequired => ("Independently confirm the exact trusted host fingerprint.", "需要独立确认准确的可信主机指纹。"),
+    PortableAuthRequired => ("Explicit authentication choice and local private-key selection required.", "需要明确认证方式及本机私钥选择。"),
+    PortableGroupConflict => ("Current group plan cannot be applied.", "当前分组方案不可应用。"),
+    PortablePreferenceConflict => ("Existing appearance or recent-history settings cannot be overwritten.", "当前外观或最近记录设置不可覆盖。"),
+    PortableExplicitNewCatalog => ("Explicit confirmation required to create a missing connection catalog.", "缺失连接库必须明确确认创建。"),
+    PortableNothingSelected => ("No applicable content selected.", "没有选中可应用的内容。"),
+    PortablePortableLimit => ("Portable configuration limits exceeded.", "超出便携配置限制。"),
+    PortableUnprocessed => ("Portable configuration not processed; original connection catalog unchanged.", "便携配置未处理；原连接库保持不变。"),
+    PortableRouteBlocked => ("Proxy/jump cannot be automatically imported", "代理/跳板无法自动导入"),
+    PortableVaultBound => ("Vault binding requires independent local configuration", "凭据库绑定需本机独立配置"),
+    PortableExistingExact => ("Identical configuration already exists", "已有完全相同配置"),
+    PortableSameName => ("Duplicate name; choose an explicit new name", "同名，须明确新名称"),
+    PortableSameTarget => ("Same target; independent confirmation required", "同目标，须独立确认"),
+    PortableProtectedTarget => ("Target has a protected binding/route", "目标存在受保护绑定/路由"),
+    PortableHostPinConflict => ("Target fingerprint conflict", "目标指纹冲突"),
+    PortableSourceTargetDuplicate => ("Duplicate source target", "来源目标重复"),
+    PortableSourcePinConflict => ("Source fingerprint conflict", "来源指纹冲突"),
+    PortablePromptPassword => ("Enter password each time", "每次输入密码"),
+    PortableChoosePrivateKey => ("Re-select local private key", "须本机重选私钥"),
+    PortableVaultManualRebind => ("Vault binding, no automatic import", "凭据库绑定，不自动导入"),
+    PortableDirect => ("Direct", "直连"),
+    PortableProxyBlocked => ("Proxy, not imported", "代理，不导入"),
+    PortableJumpBlocked => ("Jump host, not imported", "跳板，不导入"),
+    PortableLight => ("Light", "浅色"),
+    PortableDark => ("Dark", "深色"),
+    PortableSystem => ("Follow system", "跟随系统"),
+    PortableNone => ("None", "无"),
+    PortableReviewRevoked => ("Encrypted backup review revoked; configuration not applied.", "加密备份审阅已撤销；未应用配置。"),
+    PortableMcpWriteWait => ("MCP plaintext file is being written; wait for receipt.", "MCP 明文文件正在写入，请等待收据。"),
+    PortableWriteWait => ("Encrypted file is being written; wait for explicit receipt.", "加密文件正在写入，请等待明确收据。"),
+    PortableCancelled => ("Cancelled; configuration not applied.", "已取消；未应用配置。"),
+    PortableNoDestination => ("No save location selected.", "未选择保存位置。"),
+    PortableBackupPassword => ("Independent backup passphrase (at least 12 characters)", "独立备份口令（至少12字符）"),
+    PortableRepeatPassword => ("Re-enter backup passphrase", "再次输入备份口令"),
+    PortablePasswordInvalid => ("Backup passphrases must match and contain at least 12 characters; finish IME composition before confirming.", "备份口令须一致且至少12字符；结束输入法组合后确认。"),
+    PortableEncrypting => ("Encrypting reviewed metadata; no file will be written.", "正在加密已审阅元数据；不会写文件。"),
+    PortableEncryptFailed => ("Encryption incomplete; no file written.", "加密未完成，未写入任何文件。"),
+    PortableChooseBackupFile => ("Select a native encrypted .nxpbackup file", "选择一个原生加密 .nxpbackup 文件"),
+    PortableNoBackupFile => ("No encrypted file selected.", "未选择加密文件。"),
+    PortableEnterBackupPassword => ("Enter the independent passphrase for this file", "输入此文件的独立备份口令"),
+    PortableDecrypting => ("Authenticating and decrypting; no import or connection.", "正在认证解密；不会导入或连接。"),
+    PortableDecryptFailed => ("Incorrect password, damaged ciphertext or unsupported version; configuration unchanged. Explicitly select a file again.", "密码错误、密文损坏或版本不支持；未改动配置，请明确重新选择文件。"),
+    PortableCatalogUnavailable => ("Connection catalog unavailable.", "连接库不可用。"),
+    PortableChooseKeyPath => ("Select local SSH private-key path (will not read it)", "选择本机 SSH 私钥路径（不会读取）"),
+    PortableRowIncomplete => ("Supply a new name, independently verified exact fingerprint, authentication and duplicate-target confirmation.", "请补齐新名称、独立核验的精确指纹、认证和重复目标确认。"),
+    PortableUngrouped => ("Ungrouped", "不分组"),
+    PortableRestoreEmptyTree => ("Restore source group tree into empty catalog", "空库恢复源组树"),
+    PortableKeepLocal => ("Keep local", "保留本地"),
+    PortableCreateCatalog => ("Explicitly create a new catalog", "明确创建新库"),
+    PortableExistingV6Cas => ("Existing V6 catalog CAS", "已存在 V6 库 CAS"),
+    PortablePreparingImport => ("Building the local import plan; connection catalog not written.", "正在构建本地导入计划；未写入连接库。"),
+    PortableApplyThemeRestart => ("Appearance applies after restart.", "重启后应用外观。"),
+    VaultPairRecoveryWarning => ("Recovery of V6 saved credential bindings requires profiles.json and nexaterm-native-vault-v1.enc from the same quiescent state, and the ability to unlock. Save these files separately after exiting the application with no other writes; configuration or ordinary export alone cannot recover credentials. This operation creates no backup.", "以后若要恢复 V6 已绑定凭据，需要同一静止状态的 profiles.json、加密凭据库 nexaterm-native-vault-v1.enc 及解锁能力。请在退出应用、无其他写入时另存对应文件；仅配置或普通导出不能恢复凭据，本操作不创建备份。"),
+    PortableUpgradeAction => ("Upgrade to V6 for metadata import/export", "升级 V6 以便导入/导出资料"),
+    PortableUpgradeConfirm => ("Confirm independent upgrade to V6", "确认独立升级为 V6"),
+    PortableUpgradeCatalogClosed => ("Connection catalog closed.", "连接库已关闭。"),
+    PortableUpgradeReviewFailed => ("Cannot review upgrade.", "无法审阅升级。"),
+    PortableUpgradeNotConfirmed => ("Upgrade not confirmed; review the current catalog again.", "升级未确认；请重新核对当前连接库。"),
+    PortableUpgradeSuccess => ("Connection catalog explicitly upgraded to V6. No import, export or backup file write has occurred; select the desired operation again.", "连接库已明确升级为 V6。尚未导入、导出或写入备份文件，请重新选择所需操作。"),
+    PortableUpgradeSnapshotWarning => ("Only the local catalog format changes from V5 to V6 (incompatible versions). Older V5 readers cannot open the upgraded catalog. Exit the application and separately save the current V5 file while no writes occur; an old snapshot excludes later changes.", "此操作仅将本机连接库格式从 V5 升级至 V6（版本不兼容）。旧 V5 读取器不能打开升级后的库；升级前可退出应用并在无写入时另存当前 V5 文件，旧快照不包含之后的改动。"),
+    PortableUpgradeNoSideEffects => ("No credential binding or credential read, key read, file selection, import/export or network operation.", "不会创建凭据关联或读取凭据，不读取密钥、选择文件、执行导入/导出或联网。"),
+    PortableUpgradeReselect => ("Cancellation leaves the catalog unchanged; after confirmation, explicitly select and review the desired operation again.", "取消不改连接库；确认后须重新选择并审阅所需操作。"),
+    PortableMcpOffline => ("MCP offline snapshot", "MCP 离线快照"),
+    PortableEncryptedBackup => ("Export encrypted connection metadata (no credentials)", "导出加密连接资料（不含凭据）"),
+    PortableRestoreEncrypted => ("Import encrypted connection metadata (no credentials)", "导入加密连接资料（不含凭据）"),
+    PortableWebDavRestore => ("WebDAV encrypted restore", "WebDAV 加密恢复"),
+    PortablePreviousPage => ("Previous page", "上一页"),
+    PortableNextPage => ("Next page", "下一页"),
+    PortableTitle => ("Encrypted connection metadata backup", "加密连接元数据备份"),
+    PortableCancel => ("Cancel", "取消"),
+    PortableIntro => ("Portable connection metadata only; no SSH/API passwords, private-key files/paths, vault references or automatic connections. Native encrypted format is incompatible with older Tauri versions.", "仅便携连接元数据；不包含 SSH/API 密码、私钥文件/路径、Vault 引用或自动连接。原生加密格式不兼容旧版 Tauri。"),
+    PortableChoosingFile => ("Selecting and reading a bounded ordinary ciphertext file…", "正在选择并读取有界普通密文文件…"),
+    PortableWritingFile => ("Exclusively creating and verifying a new ciphertext file; wait for receipt.", "正在独占创建并校验新密文文件；请等待收据。"),
+    PortableWriteReview => ("File not yet created. Create a new file only; reject existing destination. Failure may leave partial ciphertext; no automatic deletion or retry.", "尚未创建文件。仅创建新文件，目标存在即拒绝；失败可能留下部分密文，不自动删除或重试。"),
+    PortableConfirmWrite => ("Confirm writing a new encrypted file", "确认写入新密文文件"),
+    PortableIncludesAppearance => ("Includes explicitly selected appearance.", "含已明确选择的外观。"),
+    PortableImportGuard => ("Existing configuration will not be overwritten; no private-key reads, commands or login. Reject if target catalog changes.", "现有配置不覆盖，不读取私钥、不执行命令、不登录。目标连接库变化即拒绝。"),
+    PortableConfirmApply => ("Confirm one local configuration commit", "确认一次提交本地配置"),
+    PortableDecryptReview => ("Authenticate and decrypt only this exact ciphertext snapshot; do not re-read the path or import automatically.", "仅将这一份已读取密文快照认证解密，不重新读取路径或自动导入。"),
+    PortableAuthDecrypt => ("Authenticate, decrypt and review", "认证解密并审阅"),
+    PortableSelectAll => ("Explicitly select all connections and groups", "明确选中全部连接和分组"),
+    PortableIncludeDirOn => ("✓ Include remote initial directory", "✓ 包含远程初始目录"),
+    PortableIncludeDirOff => ("□ Include remote initial directory", "□ 包含远程初始目录"),
+    PortableIncludeThemeOn => ("✓ Include catalog appearance", "✓ 包含目录库外观"),
+    PortableIncludeThemeOff => ("□ Include catalog appearance", "□ 包含目录库外观"),
+    PortableIncludeRecentOn => ("✓ Include recent-history display count", "✓ 最近记录显示数量"),
+    PortableIncludeRecentOff => ("□ Include recent-history display count", "□ 最近记录显示数量"),
+    PortableReviewSelection => ("Review explicit selection", "审阅明确选择"),
+    PortableEncryptionReview => ("The following metadata will be encrypted. Bindings and routes are non-restorable hints only; their credentials are never included.", "以下元数据会加密。绑定及路由仅为不可自动恢复提示，绝不包含其凭据。"),
+    PortableAwaitPicker => ("Waiting for system selection…", "等待系统选择…"),
+    PortableReviewChooseSave => ("Reviewed; choose a new save file", "已审阅；选择新的保存文件"),
+    PortableReviewWebDav => ("Reviewed; set WebDAV encrypted-backup destination", "已审阅；设置 WebDAV 加密备份目标"),
+    PortableStrongPassword => ("Use a strong independent passphrase. No recovery; do not reuse SSH, Vault or WebDAV passwords.", "使用独立强口令。无找回功能，不与 SSH/Vault/WebDAV 口令共用。"),
+    PortableConfirmEncrypt => ("Confirm passphrase and encrypt in background", "确认口令并后台加密"),
+    PortableDestinationChanged => ("Destination or passphrase input state changed; select again.", "保存目标或口令输入状态已变化，请重新选择。"),
+    PortableImportReview => ("Only create new connections; block conflicts without automatic overwrite. Independently confirm trusted fingerprint, authentication and any required local key path for every row.", "仅创建新连接；阻止冲突不会自动覆盖。必须逐行独立确认可信主机指纹、认证和需要的本机私钥路径。"),
+    PortableSelected => ("Selected", "已选"),
+    PortableUnselected => ("Not selected", "未选"),
+    PortableNotImportable => ("Cannot import", "不可导入"),
+    PortableReviewRow => ("Review this connection", "审阅此连接"),
+    PortableCancelSelection => ("Cancel selection", "取消选择"),
+    PortableNoGroup => ("New records ungrouped", "新记录不分组"),
+    PortableNewRoot => ("Create independent root group and source group tree", "新建独立根组及源分组树"),
+    PortableRestoreEmpty => ("Restore source group tree only into an empty catalog", "仅在空连接库复原分组树"),
+    PortableRootPlaceholder => ("Enter a new independent root group name; do not merge with existing groups.", "填写新的独立根组名称，不合并已有组。"),
+    PortableApplyThemeOn => ("✓ Apply appearance settings", "✓ 应用外观设置"),
+    PortableApplyThemeOff => ("□ Apply appearance settings", "□ 应用外观设置"),
+    PortableApplyRecentOn => ("✓ Apply recent-history count", "✓ 应用最近记录数量"),
+    PortableApplyRecentOff => ("□ Apply recent-history count", "□ 应用最近记录数量"),
+    PortableCreateV5On => ("✓ Explicitly create missing catalog (V5)", "✓ 明确创建缺失连接库（V5）"),
+    PortableCreateV5Off => ("□ Explicitly create missing catalog (V5)", "□ 明确创建缺失连接库（V5）"),
+    PortablePrepareCommit => ("Prepare one local commit", "准备一次本地提交"),
+    PortableNewName => ("New connection name", "新连接名称"),
+    PortableIndependentPin => ("Independently verified SHA256 host fingerprint (not auto-filled)", "独立核验的 SHA256 主机指纹（不自动填入）"),
+    PortableAuthAckOn => ("✓ Explicitly confirm this authentication method", "✓ 明确确认此认证方式"),
+    PortableAuthAckOff => ("□ Explicitly confirm this authentication method", "□ 明确确认此认证方式"),
+    PortableSelectLocalKey => ("Re-select local SSH private-key path", "重新选择本机 SSH 私钥路径"),
+    PortableDuplicateAckOn => ("✓ A separate configuration for this target is needed", "✓ 确需同目标独立新配置"),
+    PortableDuplicateAckOff => ("□ A separate configuration for this target is needed", "□ 确需同目标独立新配置"),
+    PortableFavoriteOn => ("✓ Restore favorite", "✓ 恢复收藏标记"),
+    PortableFavoriteOff => ("□ Restore favorite", "□ 恢复收藏标记"),
+    PortableAddReviewed => ("Add to reviewed import selection", "加入已审阅导入选择"),
+    PortableDiscardRow => ("Discard this row", "放弃此行"),
+    DavAnonymous => ("Explicit anonymous access", "明确匿名"),
+    DavCancelWait => ("Cancel request, wait for receipt", "取消请求，等待收据"),
+    DavCancel => ("Cancel", "取消"),
+    DavManifestPassword => ("Independent service password for this manifest GET", "本次 manifest GET 的独立服务密码"),
+    DavNotAdmitted => ("Network task not admitted; no automatic retry.", "网络任务未获准启动；没有自动重试。"),
+    DavConflict => ("Remote condition conflict (412); explicitly observe again; no retry.", "远端条件冲突（412），请明确重新观察；不重试。"),
+    DavCredentialOwner => ("Wrong account or review scope; request not admitted.", "认证账号或本次审核范围错误；未通过请求准入。"),
+    DavCancelledBeforeDispatch => ("Cancelled before request dispatch.", "请求发送前取消。"),
+    DavCancelledPotentiallySent => ("Cancellation requested; network action may have been sent.", "已请求取消，网络动作可能已发出。"),
+    DavTimedOut => ("Request timed out; remote state may have changed.", "请求超时，远端状态可能已改变。"),
+    DavTransportFailure => ("Connection/response failure; remote state may have changed.", "连接/响应失败，远端状态可能已改变。"),
+    DavHashMismatch => ("Ciphertext hash or length mismatch; stop.", "密文哈希或长度不一致，停止。"),
+    DavInvalidEnvelope => ("Invalid remote ciphertext envelope; stop.", "远端密文封装无效，停止。"),
+    DavStrongEtag => ("Remote manifest lacks exact strong ETag; rejected.", "远端 manifest 没有精确强 ETag，拒绝。"),
+    DavInvalidManifest => ("Remote manifest protocol or format mismatch; rejected.", "远端 manifest 协议或格式不匹配，拒绝。"),
+    DavInvalidTargetRequest => ("Remote target or request failed strict validation; stop.", "远端目标或请求未通过严格校验；停止。"),
+    DavMissing => ("Missing", "缺失"),
+    DavObservedMissing => ("Observed: manifest 404; first publish allows create-only.", "已观察：manifest 404；首次发布仅允许 create-only。"),
+    DavAdmission => ("Admission", "准入"),
+    DavCreateObject => ("Create object", "创建对象"),
+    DavVerifyObject => ("Read-back verification", "读回校验"),
+    DavCommitManifest => ("Commit manifest", "提交 manifest"),
+    DavNotAttempted => ("Not attempted", "未尝试"),
+    DavConditionRejected => ("Condition rejected", "条件拒绝"),
+    DavMayHaveChanged => ("May have changed", "可能已改变"),
+    DavCreatedReported => ("Server reported creation", "服务报告已创建"),
+    DavVerified => ("Complete read-back verified", "完整读回已验证"),
+    DavManifestMayHaveChanged => ("May have changed (explicitly observe again)", "可能已改变（明确重新观察）"),
+    DavObserveNoReceipt => ("Observation worker gave no complete receipt; request may have been sent.", "观察工作线程未给出完整收据；请求可能已发出。"),
+    DavDownloadNoReceipt => ("Download worker gave no complete receipt; no data imported.", "下载工作线程未给出完整收据；不导入任何数据。"),
+    DavPublishNoReceipt => ("Publish worker gave no complete receipt; object/manifest state unknown. Explicitly observe again; no retry.", "发布工作线程未给出完整收据；对象/manifest 状态未知，需明确重新观察，不重试。"),
+    DavCancellationRequested => ("Cancellation requested; wait for exact network receipt; do not retry.", "已请求取消；等待准确网络收据，不能重试。"),
+    DavCancelled => ("Cancelled; local connection configuration not applied.", "已取消；未应用本地连接配置。"),
+    DavCloseWait => ("Wait for or explicitly acknowledge WebDAV operation receipt before closing.", "请等待或明确确认 WebDAV 操作收据后关闭。"),
+    DavObjectPutPassword => ("Independent input: create object PUT", "独立输入：创建对象 PUT"),
+    DavVerifyGetPassword => ("Independent input: read-back object GET", "独立输入：读回对象 GET"),
+    DavManifestPutPassword => ("Independent input: conditional manifest PUT", "独立输入：条件 manifest PUT"),
+    DavNoRemoteBackup => ("Remote manifest missing; no encrypted backup to download.", "远端 manifest 缺失；没有可下载的加密备份。"),
+    DavObjectGetPassword => ("Independent service password for this immutable object GET", "本次 immutable object GET 的独立服务密码"),
+    DavObjectTargetInvalid => ("Observed manifest cannot produce an exact object target; not downloaded.", "已观察 manifest 不能生成精确对象目标；未下载。"),
+    DavBackupPassword => ("Enter the independent encryption passphrase for this backup", "输入此备份的独立加密口令"),
+    DavRuntimeUnavailable => ("Network runtime did not start; no request sent.", "网络运行时未启动；未发出请求。"),
+    DavReadRevoked => ("Read result revoked; do not continue download, publish or import.", "读取结果已撤销；不继续下载、发布或导入。"),
+    DavPublishStageMismatch => ("Publish receipt stage mismatch; no retry. Explicitly observe remote state.", "发布收据阶段不匹配；不重试，请明确观察远端状态。"),
+    DavReviewRevoked => ("WebDAV review revoked; local connection configuration not applied.", "WebDAV 审阅已撤销；未应用本地连接配置。"),
+    DavInvalidUrl => ("Invalid destination URL; HTTPS or explicit numeric-loopback HTTP only, without credentials, query or fragment.", "目标 URL 无效；仅 HTTPS 或明确数字回环 HTTP，不含凭据/查询/片段。"),
+    DavEncryptPassword => ("Independent backup passphrase (at least 12 characters)", "独立备份口令（至少12字符）"),
+    DavEncryptPasswordRepeat => ("Re-enter backup passphrase", "再次输入备份口令"),
+    DavEncryptionFailed => ("Encryption not completed; no WebDAV request sent.", "加密未完成；未发送任何 WebDAV 请求。"),
+    DavDecryptFailed => ("Incorrect password, damaged ciphertext or unsupported version; local catalog unchanged; no automatic redownload.", "密码错误、密文损坏或版本不支持；本地连接库未变，不自动重新下载。"),
+    DavIntro => ("Independent WebDAV encrypted namespace. No automatic synchronization, directory creation, retry or credential storage. Server directory must already exist. Service password and backup passphrase are independent.", "WebDAV 独立加密命名空间。无自动同步、目录创建、重试或凭据保存；服务器目录须事先建立。服务密码与备份加密口令独立。"),
+    DavReviewDestination => ("Explicit remote encrypted backup destination (no request sent)", "明确远端加密备份目标（未发送请求）"),
+    DavReviewSource => ("Explicit remote restore source (no request sent)", "明确远端恢复来源（未发送请求）"),
+    DavRootUrl => ("WebDAV root URL (HTTPS only; numeric-loopback HTTP for tests only)", "WebDAV 根 URL（仅 HTTPS；数字回环 HTTP 仅测试）"),
+    DavCollection => ("Collection identifier: 1–64 bytes, lowercase letters, digits, - and _; not an arbitrary path", "collection 标识：1–64 字节，小写字母、数字、-、_；不是任意路径"),
+    DavAnonymousOn => ("✓ Explicit anonymous access", "✓ 明确匿名"),
+    DavAnonymousOff => ("□ Explicit anonymous access", "□ 明确匿名"),
+    DavBasicUserPrompt => ("Explicit service username; each network operation requires separate password entry, never stored.", "明确服务用户名；密码将在各网络操作前分别输入，不保存。"),
+    DavValidateReview => ("Validate target and review exact paths", "校验目标并审阅精确路径"),
+    DavConfirmEncrypt => ("Confirm independent backup passphrase and encrypt in background", "确认独立备份口令并后台加密"),
+    DavEncrypting => ("Encrypting reviewed metadata in background; no request sent.", "正在后台加密已审阅元数据；尚未发出请求。"),
+    DavObserveImport => ("This step only reads remote manifest; no download or import.", "此步骤只读取远端 manifest，不下载或导入。"),
+    DavConfirmManifestGet => ("Explicitly send one manifest GET", "明确发送一次 manifest GET"),
+    DavDownloadReview => ("Download only the immutable ciphertext object from this exact observation; length and SHA256 must match exactly. No automatic import.", "只下载这次精确观察的不可变密文对象；长度和SHA256必须完全匹配。不是自动导入。"),
+    DavAnonymousRequest => ("This request is explicitly anonymous.", "本次请求为明确匿名。"),
+    DavConfirmDownload => ("Explicitly download this observed ciphertext", "明确下载此已观察密文"),
+    DavPublishReview => ("Fixed order: exclusively create object, verify with complete GET, then conditionally commit manifest. Keep old objects; no resend or deletion on conflict or unknown outcome.", "顺序固定：独占创建对象、完整 GET 验证、最后条件提交 manifest。旧对象保留；冲突或结果未知不重发、不删除。"),
+    DavConfirmPublish => ("Explicitly publish this encrypted backup (one conditional transaction)", "明确发布该加密备份（一次条件事务）"),
+    DavDownloading => ("Download immutable ciphertext GET", "下载不可变密文 GET"),
+    DavPublishing => ("Conditional publish transaction", "条件发布事务"),
+    DavCancelledWait => ("Cancelled; wait for real receipt; no retry.", "已取消；等待真实收据，不会重试。"),
+    DavRunningReviewed => ("Independent network worker executing explicitly reviewed operation; no automatic retry on failure.", "独立网络工作线程正在执行已明确审阅操作；失败不会自动重试。"),
+    DavPublishRetention => ("Publish may have created an object or updated a pointer; retain the receipt even if window/pane changes.", "发布可能已创建对象或更新指针；即使窗口/窗格变化也保留收据。"),
+    DavDecryptReview => ("Remote ciphertext transfer hash verified; content is not authenticated yet. Enter independent encryption passphrase; no service password required.", "远端密文传输哈希已验证，但内容仍未认证。请输入独立加密口令；不需要服务密码。"),
+    DavConfirmDecrypt => ("Authenticate, decrypt and enter local difference review", "认证解密并进入本地差异审阅"),
+    DavDecrypting => ("Authenticating and decrypting; no network requests or local configuration changes.", "正在认证解密；不会发出网络请求或应用连接配置。"),
+    DavReceipt => ("WebDAV operation receipt", "WebDAV 操作收据"),
+    DavAcknowledge => ("Explicitly acknowledge receipt", "明确确认已读收据"),
+    DavInvalidTarget => ("Invalid target (will not send)", "目标无效（不会发送）"),
+    DavAnonymousOperation => ("This operation is explicitly anonymous.", "本次操作明确匿名。"),
+    DavServicePasswords => ("Enter separate one-time Basic service passwords for this operation. No copying, reuse, caching or fallback.", "分别输入本次一次性 Basic 服务密码；不会复制、复用、缓存或回退。"),
+
     Preferences => ("Preferences", "设置"),
     PreferencesPolicy => ("Choose a settings category. Opening a category does not start connections, access credentials or apply changes.", "请选择设置分类。打开分类不会启动连接、访问凭据或应用修改。"),
     PreferencesLanguage => ("Application language, with explicit save.", "界面语言，明确保存后生效。"),
@@ -103,6 +383,114 @@ messages! {
     PreferencesDisplay => ("Global terminal display defaults for next launch. Per-pane live appearance remains in the terminal context menu.", "下次启动使用的全局终端显示默认值。窗格实时外观仍在终端右键菜单。"),
     PreferencesClose => ("Close Preferences", "关闭设置"),
     PreferencesExpired => ("Settings selection expired or the category is unavailable. Reopen Preferences.", "设置选择已失效或分类不可用，请重新打开设置。"),
+    VaultReceiptMismatch => ("Operation receipt does not match; it may have committed. Lock requested; do not retry directly.", "操作回执不匹配，可能已提交；已请求锁定，请勿直接重试。"),
+    VaultReceiptUnknown => ("Worker receipt type or credential revision does not match; outcome unknown. Do not retry directly.", "后台回执类型或凭据修订不匹配，结果未知，请勿直接重试。"),
+    VaultRetiredCommitted => ("Operation committed but the original review was retired; this is not a current success. Acknowledge, then unlock again to inspect.", "本次操作已提交但原审核已退役，结果不会当作当前成功；请知悉后重新解锁检查。"),
+    VaultRetiredResult => ("Result was retired; old metadata will not be displayed.", "本次结果已退役，不显示旧元数据。"),
+    VaultMetadataRefreshed => ("Metadata refreshed.", "元数据已刷新。"),
+    VaultUnexpectedBinding => ("Unexpected credential binding receipt; reload configuration explicitly. No automatic retry.", "未预期的凭据关联回执；请重新读取配置，不自动重试。"),
+    VaultRekeyed => ("Master password changed and vault locked. Unlock again using the new password.", "主密码已更换，凭据库已锁定。请用新密码重新解锁。"),
+    VaultCreated => ("Native vault created and unlocked.", "原生凭据库已创建并解锁。"),
+    VaultUnlocked => ("Native vault unlocked.", "原生凭据库已解锁。"),
+    VaultInserted => ("Credential added.", "凭据已录入。"),
+    VaultReplaced => ("Credential replaced (new revision).", "凭据已替换（新修订）。"),
+    VaultRemoved => ("Credential deleted.", "凭据已删除。"),
+    VaultCompleted => ("Operation completed.", "操作已完成。"),
+    VaultCancelledBeforeExecution => ("Operation was cancelled before execution. Waiting for lock receipt.", "操作在执行前已取消。等待锁定回执。"),
+    VaultLockCommitted => ("Operation committed before cancellation/lock and cannot be undone; acknowledge, then unlock again to inspect.", "取消/锁定前操作已提交，不能撤回；请知悉后重新解锁检查。"),
+    VaultRetiredUnconfirmed => ("Operation was retired without a successful commit receipt. No automatic retry.", "操作已退役，未收到提交成功回执；未自动重试。"),
+    VaultWorkerUnknown => ("Worker stopped without a receipt; outcome unknown. Acknowledge and reopen the vault to inspect; do not retry directly.", "后台任务结束且没有回执；操作结果未知。请知悉后重新打开凭据库检查，勿直接重试。"),
+    VaultSelectionChanged => ("Saved connection or credential changed; review again. Connection was not started.", "保存连接或凭据已变化，请重新审核；未启动连接。"),
+    VaultReviewPane => ("Review the host, fingerprint and credential in the pane, then explicitly connect. This connection does not create or change a saved binding.", "核对窗格中的主机、指纹及凭据，再明确连接。本次连接不会创建或更改保存关联。"),
+    VaultPaneRemoved => ("Vault pane was removed; authentication may have been sent. Acknowledge; do not retry directly.", "凭据库窗格已移除，认证可能已发出；请知悉，勿直接重试。"),
+    VaultShellConfirmed => ("Credential login and remote shell were confirmed. Locking the vault now will not disconnect the authenticated terminal.", "本次凭据登录和远端 shell 已确认。现在锁定凭据库不会断开已认证终端。"),
+    VaultShellUnconfirmed => ("Credential connection did not enter a shell; authentication may have been sent. Inspect the pane result and acknowledge; do not retry directly.", "本次凭据连接未进入 shell；认证可能已发出。请查看窗格结果并知悉，勿直接重试。"),
+    VaultAuthCancelled => ("Credential review was cancelled; authentication was not started.", "凭据审核已取消，未启动认证。"),
+    VaultWindowInactive => ("Window deactivated; inputs cleared and lock requested. Waiting for worker receipt.", "窗口已失活，已清空输入并请求锁定；等待后台回执。"),
+    VaultLockRequested => ("Inputs cleared and lock requested; committed operations cannot be undone. Waiting for receipt.", "已清空输入并请求锁定；已提交操作不能撤回，等待回执。"),
+    VaultBindingReloadRequired => ("Binding outcome requires reloading the actual connection configuration; old configuration cannot be used. You may also restart the application.", "关联结果需重新读取实际连接配置；不能回到旧配置。也可退出应用重新打开。"),
+    VaultCloseWait => ("Wait for operation and lock receipts, then explicitly close. No automatic retry.", "请等待操作回执和锁定完成，再明确关闭；未自动重试。"),
+    VaultWindowCloseWait => ("Vault is operating or locking. Wait for receipts before closing the window again.", "凭据库仍在操作或锁定中；请等待回执后再次关闭窗口。"),
+    VaultAckBinding => ("Acknowledged. Explicitly reload the actual connection configuration. No automatic retry.", "已知悉。请明确重新读取实际连接配置；不会自动重试。"),
+    VaultAckVault => ("Acknowledged. Explicitly unlock or refresh to inspect the actual state. No automatic retry.", "已知悉。请明确重新解锁/刷新检查实际状态；不会自动重试。"),
+    VaultNewMaster => ("New master password", "新主密码"),
+    VaultRepeatMaster => ("Re-enter master password", "再次输入主密码"),
+    VaultMaster => ("Master password", "主密码"),
+    VaultNewSecret => ("New credential value", "新凭据值"),
+    VaultOldMaster => ("Old master password", "旧主密码"),
+    VaultRepeatNewMaster => ("Re-enter new master password", "再次输入新主密码"),
+    VaultNonsecretLabel => ("Label (not secret; do not enter a password)", "标签（非秘密，请勿填密码）"),
+    VaultFocusLost => ("Review lost focus; inputs cleared. Choose again.", "审核失焦，输入已清空；请重新选择。"),
+    VaultReviewCancelled => ("Review cancelled; inputs cleared.", "已取消审核，输入已清空。"),
+    VaultReviewChanged => ("Review or focus changed; inputs cleared. Operation was not started.", "审核或焦点已变化，已清空输入；未启动操作。"),
+    VaultInvalidInput => ("Invalid input, cleared. Secret: 1–4096 bytes; label: 1–128 bytes without control characters; new master password must be at least 12 characters and entries must match.", "输入无效，已清空。秘密值 1–4096 字节、标签 1–128 字节无控制字符，新主密码至少12字符且两次一致。"),
+    VaultInitializing => ("Initializing native vault…", "初始化原生凭据库…"),
+    VaultLocked => ("Locked", "已锁定"),
+    VaultMetadataOnly => ("Unlocked (metadata only)", "已解锁（仅元数据）"),
+    VaultLocking => ("Locking; waiting for worker receipt…", "锁定中，等待后台回执…"),
+    VaultWorkerClosed => ("Worker not running", "后台未运行"),
+    VaultTitle => ("Native vault", "原生凭据库"),
+    VaultIntro => ("Independent local master-password vault. Does not read legacy/system keys or show secrets; only used for this direct SSH connection after explicit selection. New or changed master passwords must be at least 12 characters. Use a strong password; forgotten passwords cannot be recovered.", "独立本机主密码库；不读取旧版/系统密钥，不显示秘密，只在明确选择后用于本次直连 SSH。新建/更换主密码至少12字符，请使用强主密码，忘记无法找回。"),
+    VaultBusy => ("Worker operation in progress. Cancellation/lock still requires an explicit receipt.", "后台操作中，取消/锁定后仍须等待明确回执。"),
+    VaultLockCancel => ("Lock / cancel operation", "锁定／取消操作"),
+    VaultClose => ("Close vault", "关闭凭据库"),
+    VaultAcknowledge => ("Acknowledge (no automatic retry)", "已知悉（不自动重试）"),
+    VaultFirstUse => ("Select Create for first use; select Unlock if a vault exists. Creating never overwrites an existing file.", "首次使用请选择创建；已有凭据库请选择解锁。创建不会覆盖现有文件。"),
+    VaultCreate => ("Create", "创建"),
+    VaultUnlock => ("Unlock", "解锁"),
+    VaultRefreshMetadata => ("Refresh metadata", "刷新元数据"),
+    VaultChangeMaster => ("Change master password", "更换主密码"),
+    VaultEnterCredential => ("Add a credential (store by type; no host connection)", "录入新凭据（按类型保存，不连接任何主机）"),
+    VaultCancelSelection => ("Cancel selection", "取消选择"),
+    VaultReplace => ("Replace", "替换"),
+    VaultOneShotSsh => ("One-shot SSH…", "本次SSH…"),
+    VaultSaveBinding => ("Save binding…", "保存关联…"),
+    VaultDelete => ("Delete…", "删除…"),
+    VaultRekeyWarning => ("Automatically locks after successful change; explicitly unlock with the new master password.", "更换成功后自动锁定；须显式用新主密码解锁。"),
+    VaultReplaceDeleteWarning => ("Explicitly replace or delete the selected revision. Old values are not shown; no automatic retry.", "明确替换或删除所选修订；不会显示旧值，不自动重试。"),
+    VaultConfirm => ("Explicit confirmation", "明确确认"),
+    VaultCancelClear => ("Cancel and clear", "取消并清空"),
+    VaultSshPassword => ("SSH password", "SSH 密码"),
+    VaultKeyPassphrase => ("Private key passphrase", "私钥口令"),
+    VaultProxyUsername => ("Proxy username", "代理用户名"),
+    VaultProxyPassword => ("Proxy password", "代理密码"),
+    VaultReviewCreate => ("Create native master-password vault (no overwrite)", "创建原生主密码库（不覆盖）"),
+    VaultReviewUnlock => ("Unlock once", "本次解锁"),
+    VaultReviewInsert => ("Confirm adding a new credential", "确认录入新凭据"),
+    VaultReviewReplace => ("Confirm replacing this credential revision", "确认替换此凭据修订"),
+    VaultReviewDelete => ("Confirm deleting this credential revision (irreversible)", "确认删除此凭据修订（不可撤回）"),
+    VaultReviewRekey => ("Confirm changing master password", "确认更换主密码"),
+    VaultBindingReviewChanged => ("Connection configuration or credential review changed; nothing written. Select again.", "连接配置或凭据审核已变化，未写入；请重新选择。"),
+    VaultBindingReviewCancelled => ("Review cancelled; connection configuration was not written.", "审核已取消，未写入连接配置。"),
+    VaultBindingSelectionRetired => ("Credential selection was retired; nothing written. Unlock again and review.", "凭据选择已退役，未写入；请重新解锁审核。"),
+    VaultRevisionExhausted => ("Configuration revision exhausted; nothing written.", "配置修订号已耗尽，未写入。"),
+    VaultBindingBusy => ("Saving binding in background; lock/close must wait for an explicit receipt.", "后台保存关联中；锁定/关闭需等待明确回执。"),
+    VaultBindingReloaded => ("Current connection configuration reloaded. This does not establish prior operation success; no automatic retry.", "已重新读取当前连接配置；不据此声称先前操作成功，不会自动重试。"),
+    VaultBindingCancelled => ("Binding review cancelled; no committed receipt received.", "关联审核已取消，未收到已提交回执。"),
+    VaultBindingRetired => ("Binding committed but review was retired. Acknowledge and explicitly reload actual configuration; no automatic retry.", "关联已提交但审核已退役；请知悉并明确重新读取实际配置，不自动重试。"),
+    VaultBindingUnknown => ("Binding receipt unknown or mismatched. Acknowledge and explicitly reload actual configuration; do not retry directly.", "关联回执未知或不匹配；请知悉并明确重新读取实际配置，勿直接重试。"),
+    VaultBindingsTitle => ("Saved SSH credential bindings", "保存的 SSH 凭据关联"),
+    VaultBindingsIntro => ("Only exact credential ID/revision is stored; every login still requires unlock and explicit review. Never silently switch to a new credential or ordinary password.", "仅保存精确凭据 ID/修订；每次登录仍需解锁并明确审核，不会静默改用新凭据或普通密码。"),
+    VaultBindingReloadWarning => ("Actual connection configuration must be reloaded; old configuration cannot be used. You may also restart the application.", "需要重新读取实际连接配置；不能继续使用旧配置。可退出并重新打开应用。"),
+    VaultReloadActual => ("Reload actual connection configuration", "重新读取实际连接配置"),
+    VaultReloadConfig => ("Reload connection configuration", "重新读取连接配置"),
+    VaultV5Warning => ("Still V5. Saved bindings require explicit upgrade; older applications cannot read V6. Save a separate pre-upgrade V5 snapshot while there are no writes; rollback excludes subsequent changes.", "当前仍为 V5。只有明确升级才启用保存关联；旧版本应用不能读取 V6。如需回退，请在无写入时另存升级前的 V5 配置；回退不包含升级后的更改。"),
+    VaultReviewV6 => ("Review enabling V6…", "审核启用 V6…"),
+    VaultV6Eligibility => ("First save at least one direct SSH password connection; empty configuration, private-key or proxy connections will not be migrated.", "先保存至少一个直连 SSH 密码连接；不会迁移空配置或私钥/代理连接。"),
+    VaultReferenceUnverified => ("Unverified (locked or metadata not refreshed)", "未核验（未解锁或元数据未刷新）"),
+    VaultReferencePresent => ("Current metadata contains this exact reference (reverified at login)", "当前元数据列表含此精确引用（登录时仍重新核验）"),
+    VaultReferenceMissing => ("Current metadata lacks this reference (possibly replaced/deleted or a different vault); explicitly rebind or unbind", "当前元数据列表无此引用（可能已替换/删除或不同凭据库）；必须明确换绑或解绑"),
+    VaultReviewBoundLogin => ("Review this bound connection…", "审核本次已绑定连接…"),
+    VaultUnbind => ("Remove binding…", "解除关联…"),
+    VaultPreviousPage => ("Previous page", "上一页"),
+    VaultNextPage => ("Next page", "下一页"),
+    VaultNoEligible => ("No eligible saved direct password connection.", "无可关联的保存直连密码连接。"),
+    VaultBindingReview => ("Explicit review (nothing written yet)", "明确审核（尚未写入）"),
+    VaultNoOldReference => ("Previous binding: none", "原关联：无"),
+    VaultSaveReferenceWarning => ("Store only the exact reference; no authentication or connection. Future use requires unlock and explicit review of this host. Recovery requires matching configuration and encrypted vault from the same quiescent state, and the ability to unlock; configuration or ordinary export alone is insufficient.", "只保存精确引用，不认证、不连接；以后必须解锁并明确核对此主机。恢复关联需同一静止状态的配置和加密凭据库及解锁能力；仅配置或普通导出不足。"),
+    VaultConfirmBindingWrite => ("Confirm this write", "确认此项写入"),
+    VaultCancelBindingReview => ("Cancel review", "取消审核"),
+
     ForwardActive => ("Active", "在途"),
     ForwardCompleted => ("Completed", "完成"),
     ForwardTasksReceipts => ("Tasks and receipts", "任务与回执"),
@@ -1337,6 +1725,495 @@ impl TunnelText<'_> {
         }
     }
 }
+pub(crate) enum VaultText {
+    VaultAdmissionRejected([String; 1]),
+    VaultRefreshRejected([String; 1]),
+    VaultOperationFailed([String; 1]),
+    VaultPaneTitle([String; 1]),
+    VaultStartFailed([String; 1]),
+    VaultUnavailable([String; 1]),
+    VaultPickConnection([String; 1]),
+    VaultMetadataCount([String; 1]),
+    VaultReference([String; 2]),
+    VaultReviewReference([String; 4]),
+    VaultUpgradeCompleted([String; 1]),
+    VaultUpgradeUnconfirmed([String; 1]),
+    VaultUnbound([String; 2]),
+    VaultUnbindUnconfirmed([String; 1]),
+    VaultBindingAdmissionRejected([String; 1]),
+    VaultBindingReloadFailed([String; 1]),
+    VaultBindingSaved([String; 2]),
+    VaultBindingCommitChanged([String; 1]),
+    VaultBindingFailed([String; 1]),
+    VaultV6Revision([String; 1]),
+    VaultBindingCount([String; 1]),
+    VaultPickBinding([String; 1]),
+    VaultUpgradeReview([String; 1]),
+    VaultPinRevision([String; 2]),
+    VaultOldReference([String; 1]),
+    VaultNewReference([String; 2]),
+    VaultUnbindReview([String; 1]),
+}
+impl VaultText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::VaultAdmissionRejected([a]), Locale::English) => {
+                format!("Operation was not admitted ({a}); review again.")
+            }
+            (Self::VaultAdmissionRejected([a]), Locale::SimplifiedChinese) => {
+                format!("本次操作未获准（{a}），请重新审核。")
+            }
+            (Self::VaultRefreshRejected([a]), Locale::English) => {
+                format!("{a} Metadata refresh was not admitted; refresh manually.")
+            }
+            (Self::VaultRefreshRejected([a]), Locale::SimplifiedChinese) => {
+                format!("{a} 元数据刷新未获准，请手动刷新。")
+            }
+            (Self::VaultOperationFailed([a]), Locale::English) => format!(
+                "Operation failed: {a}. No success receipt was received; check the current state."
+            ),
+            (Self::VaultOperationFailed([a]), Locale::SimplifiedChinese) => {
+                format!("操作失败：{a}。未收到成功回执，请检查当前状态。")
+            }
+            (Self::VaultPaneTitle([a]), Locale::English) => format!("{a} · Vault"),
+            (Self::VaultPaneTitle([a]), Locale::SimplifiedChinese) => format!("{a} · 凭据库"),
+            (Self::VaultStartFailed([a]), Locale::English) => {
+                format!("Cannot start the native vault: {a}")
+            }
+            (Self::VaultStartFailed([a]), Locale::SimplifiedChinese) => {
+                format!("无法启动原生凭据库：{a}")
+            }
+            (Self::VaultUnavailable([a]), Locale::English) => format!("Unavailable: {a}"),
+            (Self::VaultUnavailable([a]), Locale::SimplifiedChinese) => format!("无法使用：{a}"),
+            (Self::VaultPickConnection([a]), Locale::English) => {
+                format!("Choose a saved direct connection for credential {a} (up to 100)")
+            }
+            (Self::VaultPickConnection([a]), Locale::SimplifiedChinese) => {
+                format!("为凭据 {a} 选择本次直连保存连接（最多100条）")
+            }
+            (Self::VaultMetadataCount([a]), Locale::English) => {
+                format!("Credential metadata ({a})")
+            }
+            (Self::VaultMetadataCount([a]), Locale::SimplifiedChinese) => {
+                format!("凭据元数据（{a}）")
+            }
+            (Self::VaultReference([a, b]), Locale::English) => format!("ID {a} · revision {b}"),
+            (Self::VaultReference([a, b]), Locale::SimplifiedChinese) => {
+                format!("ID {a} · 修订 {b}")
+            }
+            (Self::VaultReviewReference([a, b, c, d]), Locale::English) => {
+                format!("{a} · {b} · ID {c} revision {d}")
+            }
+            (Self::VaultReviewReference([a, b, c, d]), Locale::SimplifiedChinese) => {
+                format!("{a} · {b} · ID {c} 修订 {d}")
+            }
+            (Self::VaultUpgradeCompleted([a]), Locale::English) => format!(
+                "V6 explicitly enabled (revision {a}); no credentials were bound. Older versions cannot read V6."
+            ),
+            (Self::VaultUpgradeCompleted([a]), Locale::SimplifiedChinese) => {
+                format!("已明确启用 V6（修订 {a}）；没有绑定任何凭据。旧版本不能读取 V6。")
+            }
+            (Self::VaultUpgradeUnconfirmed([a]), Locale::English) => {
+                format!("Upgrade unconfirmed: {a}. Explicitly reload connection configuration.")
+            }
+            (Self::VaultUpgradeUnconfirmed([a]), Locale::SimplifiedChinese) => {
+                format!("升级未获确认：{a}。请明确重新读取连接配置。")
+            }
+            (Self::VaultUnbound([a, b]), Locale::English) => format!(
+                "Removed binding for {a} (revision {b}). Credential was not deleted. Future login requires manual password; no automatic connection."
+            ),
+            (Self::VaultUnbound([a, b]), Locale::SimplifiedChinese) => format!(
+                "已解除 {a} 的关联（修订 {b}）。未删除凭据，之后仅手动密码登录，不会自动连接。"
+            ),
+            (Self::VaultUnbindUnconfirmed([a]), Locale::English) => {
+                format!("Unbind unconfirmed: {a}. Explicitly reload connection configuration.")
+            }
+            (Self::VaultUnbindUnconfirmed([a]), Locale::SimplifiedChinese) => {
+                format!("解除未获确认：{a}。请明确重新读取连接配置。")
+            }
+            (Self::VaultBindingAdmissionRejected([a]), Locale::English) => {
+                format!("Binding was not admitted ({a}); nothing written. Review again.")
+            }
+            (Self::VaultBindingAdmissionRejected([a]), Locale::SimplifiedChinese) => {
+                format!("关联未获准（{a}），未写入；请重新审核。")
+            }
+            (Self::VaultBindingReloadFailed([a]), Locale::English) => format!(
+                "Cannot reload connection configuration: {a}. Quit and reopen the application; old configuration will not be used."
+            ),
+            (Self::VaultBindingReloadFailed([a]), Locale::SimplifiedChinese) => {
+                format!("无法重新读取连接配置：{a}。请退出并重新打开应用；不继续使用旧配置。")
+            }
+            (Self::VaultBindingSaved([a, b]), Locale::English) => format!(
+                "Saved exact credential binding for {a} (configuration revision {b}). No host was connected."
+            ),
+            (Self::VaultBindingSaved([a, b]), Locale::SimplifiedChinese) => {
+                format!("已保存 {a} 的精确凭据关联（配置修订 {b}）；未连接任何主机。")
+            }
+            (Self::VaultBindingCommitChanged([a]), Locale::English) => format!(
+                "Binding commit receipt received, but current configuration then changed or could not be verified: {a}. Acknowledge and explicitly reload."
+            ),
+            (Self::VaultBindingCommitChanged([a]), Locale::SimplifiedChinese) => format!(
+                "关联已收到提交回执，但当前配置随后变化/无法核验：{a}。请知悉并明确重新读取。"
+            ),
+            (Self::VaultBindingFailed([a]), Locale::English) => format!(
+                "Binding not completed: {a}. No success receipt received; no automatic retry."
+            ),
+            (Self::VaultBindingFailed([a]), Locale::SimplifiedChinese) => {
+                format!("关联未完成：{a}。未收到成功回执，不自动重试。")
+            }
+            (Self::VaultV6Revision([a]), Locale::English) => {
+                format!("V6 · configuration revision {a}")
+            }
+            (Self::VaultV6Revision([a]), Locale::SimplifiedChinese) => format!("V6 · 配置修订 {a}"),
+            (Self::VaultBindingCount([a]), Locale::English) => format!("{a} saved bindings"),
+            (Self::VaultBindingCount([a]), Locale::SimplifiedChinese) => {
+                format!("已保存关联 {a} 条")
+            }
+            (Self::VaultPickBinding([a]), Locale::English) => format!(
+                "Choose which connection to bind to {a}; review first, nothing written yet."
+            ),
+            (Self::VaultPickBinding([a]), Locale::SimplifiedChinese) => {
+                format!("为 {a} 选择要保存关联的连接；先审核，尚未写入。")
+            }
+            (Self::VaultUpgradeReview([a]), Locale::English) => format!(
+                "Upgrade catalog of {a} saved connections to V6, retaining IDs, configuration, groups and theme without storing any credential bindings. Older V5 applications cannot read the new catalog; removing the last binding does not downgrade. Save a separate pre-upgrade V5 snapshot while no writes occur; older applications can recover only that snapshot, excluding subsequent changes."
+            ),
+            (Self::VaultUpgradeReview([a]), Locale::SimplifiedChinese) => format!(
+                "将 {a} 条保存连接的目录升级为 V6，保留 ID、配置、分组和主题，不保存任何凭据关联。旧版 V5 应用不能读取新目录；解绑最后一个关联也不会降级。请在无写入时另存升级前的 V5 配置；旧版仅能恢复该快照，不包含后续更改。"
+            ),
+            (Self::VaultPinRevision([a, b]), Locale::English) => {
+                format!("Trusted fingerprint {a} · configuration revision {b}")
+            }
+            (Self::VaultPinRevision([a, b]), Locale::SimplifiedChinese) => {
+                format!("可信指纹 {a} · 配置修订 {b}")
+            }
+            (Self::VaultOldReference([a]), Locale::English) => format!(
+                "Previous binding: {a} (only replace the reference; do not delete the old credential)"
+            ),
+            (Self::VaultOldReference([a]), Locale::SimplifiedChinese) => {
+                format!("原关联：{a}（只替换引用，不删除旧凭据）")
+            }
+            (Self::VaultNewReference([a, b]), Locale::English) => format!("New binding: {a} · {b}"),
+            (Self::VaultNewReference([a, b]), Locale::SimplifiedChinese) => {
+                format!("新关联：{a} · {b}")
+            }
+            (Self::VaultUnbindReview([a]), Locale::English) => format!(
+                "Remove previous binding: {a}; does not delete vault record, permits future manual password entry, no automatic connection."
+            ),
+            (Self::VaultUnbindReview([a]), Locale::SimplifiedChinese) => {
+                format!("解除原关联：{a}；不会删除凭据库记录，允许以后手动输入密码；不会自动连接。")
+            }
+        }
+    }
+}
+
+pub(crate) enum PortableText {
+    MetadataUpgradeReview([String; 1]),
+    Written([String; 3]),
+    ImportSummary([String; 4]),
+    IndependentGroup([String; 1]),
+    Imported([String; 3]),
+    SealedTarget([String; 2]),
+    ImportPrepared([String; 2]),
+    ReadFile([String; 3]),
+    SelectedCounts([String; 2]),
+    ConnectionChoice([String; 2]),
+    GroupChoice([String; 2]),
+    SourceReview([String; 5]),
+    ExportRow([String; 6]),
+    RemoteDir([String; 1]),
+    ExportGroup([String; 3]),
+    ExplicitTarget([String; 1]),
+    SourceSettings([String; 2]),
+    ImportRevision([String; 5]),
+    ImportRow([String; 6]),
+    ImportGroup([String; 3]),
+    NewRow([String; 4]),
+    SelectedKeyPath([String; 1]),
+}
+impl PortableText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::MetadataUpgradeReview([a]), Locale::English) => {
+                format!("Independent upgrade: {a} current connection metadata entries.")
+            }
+            (Self::MetadataUpgradeReview([a]), Locale::SimplifiedChinese) => {
+                format!("独立升级：当前 {a} 项连接资料。")
+            }
+            (Self::Written([a, b, c]), Locale::English) => {
+                format!("Encrypted backup written to a new file: {a} ({b} B, SHA256 {c}).")
+            }
+            (Self::Written([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("加密备份已写入新文件：{a}（{b} B，SHA256 {c}）。")
+            }
+            (Self::ImportSummary([a, b, c, d]), Locale::English) => {
+                format!("Groups: {a}; appearance: {b}; recent-history count: {c}; {d}.")
+            }
+            (Self::ImportSummary([a, b, c, d]), Locale::SimplifiedChinese) => {
+                format!("分组：{a}；外观：{b}；最近记录数量：{c}；{d}。")
+            }
+            (Self::IndependentGroup([a]), Locale::English) => {
+                format!("New independent root group {a}")
+            }
+            (Self::IndependentGroup([a]), Locale::SimplifiedChinese) => {
+                format!("新独立根组 {a}")
+            }
+            (Self::Imported([a, b, c]), Locale::English) => format!(
+                "Committed {a} new connections and {b} source group mappings in one transaction. Existing configuration not overwritten; no connection. {c}"
+            ),
+            (Self::Imported([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("已一次提交 {a} 项新连接、{b} 个源组映射。既有配置未覆盖，不会连接。{c}")
+            }
+            (Self::SealedTarget([a, b]), Locale::English) => {
+                format!("Encrypted {a} B, destination: {b}")
+            }
+            (Self::SealedTarget([a, b]), Locale::SimplifiedChinese) => {
+                format!("已加密 {a} B，目标：{b}")
+            }
+            (Self::ImportPrepared([a, b]), Locale::English) => {
+                format!("Prepared one atomic import: {a} new connections. {b}")
+            }
+            (Self::ImportPrepared([a, b]), Locale::SimplifiedChinese) => {
+                format!("已准备一次原子导入：{a} 项新连接。{b}")
+            }
+            (Self::ReadFile([a, b, c]), Locale::English) => {
+                format!("Read explicit file: {a} · {b} B · SHA256 {c}")
+            }
+            (Self::ReadFile([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("已读取明确文件：{a} · {b} B · SHA256 {c}")
+            }
+            (Self::SelectedCounts([a, b]), Locale::English) => {
+                format!("Selected {a} connections and {b} groups (source catalog must be V6).")
+            }
+            (Self::SelectedCounts([a, b]), Locale::SimplifiedChinese) => {
+                format!("选中 {a} 个连接、{b} 个分组（源连接库须为 V6）。")
+            }
+            (Self::ConnectionChoice([a, b]), Locale::English) => {
+                format!("{a} Connection: {b}")
+            }
+            (Self::ConnectionChoice([a, b]), Locale::SimplifiedChinese) => {
+                format!("{a} 连接：{b}")
+            }
+            (Self::GroupChoice([a, b]), Locale::English) => format!("{a} Group: {b}"),
+            (Self::GroupChoice([a, b]), Locale::SimplifiedChinese) => {
+                format!("{a} 分组：{b}")
+            }
+            (Self::SourceReview([a, b, c, d, e]), Locale::English) => format!(
+                "Source revision {a}: {b} connections, {c} groups (including ancestors). Appearance: {d}; recent-history count: {e}."
+            ),
+            (Self::SourceReview([a, b, c, d, e]), Locale::SimplifiedChinese) => format!(
+                "来源 revision {a}：{b} 连接、{c} 分组（含祖先）。外观：{d}；最近记录数量：{e}。"
+            ),
+            (Self::ExportRow([a, b, c, d, e, f]), Locale::English) => {
+                format!("{a} · {b}@{c} · {d} · {e} · Group {f}")
+            }
+            (Self::ExportRow([a, b, c, d, e, f]), Locale::SimplifiedChinese) => {
+                format!("{a} · {b}@{c} · {d} · {e} · 组 {f}")
+            }
+            (Self::RemoteDir([a]), Locale::English) => format!("Remote directory {a}"),
+            (Self::RemoteDir([a]), Locale::SimplifiedChinese) => format!("远程目录 {a}"),
+            (Self::ExportGroup([a, b, c]), Locale::English) => {
+                format!("Group {a} · {b} · Parent {c}")
+            }
+            (Self::ExportGroup([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("组 {a} · {b} · 父组 {c}")
+            }
+            (Self::ExplicitTarget([a]), Locale::English) => {
+                format!("Explicit destination: {a}")
+            }
+            (Self::ExplicitTarget([a]), Locale::SimplifiedChinese) => {
+                format!("明确目标：{a}")
+            }
+            (Self::SourceSettings([a, b]), Locale::English) => format!(
+                "Source settings: appearance {a}; recent-history count {b}. Apply only if explicitly selected and allowed by target."
+            ),
+            (Self::SourceSettings([a, b]), Locale::SimplifiedChinese) => {
+                format!("源设置：外观 {a}；最近记录数量 {b}。仅明确选择且目标允许时应用。")
+            }
+            (Self::ImportRevision([a, b, c, d, e]), Locale::English) => format!(
+                "Source revision {a} · target revision {b}; {c} rows, {d} groups, {e} reviewed rows."
+            ),
+            (Self::ImportRevision([a, b, c, d, e]), Locale::SimplifiedChinese) => {
+                format!("源 revision {a} · 目标 revision {b}；{c} 行，{d} 组，已审阅选择 {e} 行。")
+            }
+            (Self::ImportRow([a, b, c, d, e, f]), Locale::English) => {
+                format!("{a} · {b}@{c} · {d} · {e} · Group {f}")
+            }
+            (Self::ImportRow([a, b, c, d, e, f]), Locale::SimplifiedChinese) => {
+                format!("{a} · {b}@{c} · {d} · {e} · 组 {f}")
+            }
+            (Self::ImportGroup([a, b, c]), Locale::English) => {
+                format!("Group {a}: {b}, parent {c}")
+            }
+            (Self::ImportGroup([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("组 {a}：{b}，父组 {c}")
+            }
+            (Self::NewRow([a, b, c, d]), Locale::English) => format!(
+                "New: {a}@{b} · {c}. Source fingerprint {d}; verify independently through a trusted channel and enter manually."
+            ),
+            (Self::NewRow([a, b, c, d]), Locale::SimplifiedChinese) => {
+                format!("新建：{a}@{b} · {c}。来源指纹 {d}；从可信独立渠道核对后手动填写。")
+            }
+            (Self::SelectedKeyPath([a]), Locale::English) => {
+                format!("Selected path (not read): {a}")
+            }
+            (Self::SelectedKeyPath([a]), Locale::SimplifiedChinese) => {
+                format!("选择路径（未读取）：{a}")
+            }
+        }
+    }
+}
+
+pub(crate) enum DavText {
+    BasicUser([String; 1]),
+    HttpStatus([String; 1]),
+    ObservedManifest([String; 4]),
+    ServerAccepted([String; 5]),
+    PublishStopped([String; 6]),
+    PublishRuntimeUnavailable([String; 1]),
+    PublishReceiptMismatch([String; 1]),
+    PublishSummary([String; 3]),
+    SourceReview([String; 3]),
+    ObserveExport([String; 1]),
+    NewObject([String; 3]),
+    CreateObjectReview([String; 1]),
+    ManifestReview([String; 2]),
+    Running([String; 1]),
+    NormalizedTarget([String; 1]),
+    ManifestUrl([String; 1]),
+}
+impl DavText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::BasicUser([a]), Locale::English) => format!("Basic user {a}"),
+            (Self::BasicUser([a]), Locale::SimplifiedChinese) => format!("Basic 用户 {a}"),
+            (Self::HttpStatus([a]), Locale::English) => {
+                format!("HTTP {a} response did not satisfy the strict protocol; stop.")
+            }
+            (Self::HttpStatus([a]), Locale::SimplifiedChinese) => {
+                format!("HTTP {a} 响应未满足本次严格协议；停止。")
+            }
+            (Self::ObservedManifest([a, b, c, d]), Locale::English) => {
+                format!("Observed: snapshot {a} · {b} B · SHA256 {c} · strong ETag {d}")
+            }
+            (Self::ObservedManifest([a, b, c, d]), Locale::SimplifiedChinese) => {
+                format!("已观察：snapshot {a} · {b} B · SHA256 {c} · 强 ETag {d}")
+            }
+            (Self::ServerAccepted([a, b, c, d, e]), Locale::English) => format!(
+                "{a}\nServer reported acceptance HTTP {b} · snapshot {c} · {d} B · SHA256 {e}. Another writer may advance it afterward; no automatic synchronization."
+            ),
+            (Self::ServerAccepted([a, b, c, d, e]), Locale::SimplifiedChinese) => format!(
+                "{a}\n服务器报告接受 HTTP {b} · snapshot {c} · {d} B · SHA256 {e}。不保证之后未被另一作者推进；不自动同步。"
+            ),
+            (Self::PublishStopped([a, b, c, d, e, f]), Locale::English) => format!(
+                "{a}\nStopped at: {b}; object {c}: {d}; manifest: {e}. {f} No automatic resend or object deletion."
+            ),
+            (Self::PublishStopped([a, b, c, d, e, f]), Locale::SimplifiedChinese) => format!(
+                "{a}\n停止阶段：{b}；对象 {c}：{d}；manifest：{e}。{f} 不自动重发或删除对象。"
+            ),
+            (Self::PublishRuntimeUnavailable([a]), Locale::English) => {
+                format!("{a}\nWorker runtime did not start; no network request sent.")
+            }
+            (Self::PublishRuntimeUnavailable([a]), Locale::SimplifiedChinese) => {
+                format!("{a}\n工作线程运行时未启动；未发出网络请求。")
+            }
+            (Self::PublishReceiptMismatch([a]), Locale::English) => format!(
+                "{a}\nPublish receipt type mismatch; remote state unknown. Explicitly observe again; no retry."
+            ),
+            (Self::PublishReceiptMismatch([a]), Locale::SimplifiedChinese) => {
+                format!("{a}\n发布收据类型不匹配；远端状态未知，请明确重新观察，不重试。")
+            }
+            (Self::PublishSummary([a, b, c]), Locale::English) => {
+                format!("{a}\nObject: {b}\nManifest: {c}")
+            }
+            (Self::PublishSummary([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("{a}\n对象：{b}\nmanifest：{c}")
+            }
+            (Self::SourceReview([a, b, c]), Locale::English) => format!(
+                "Reviewed source revision {a}; {b} connections, {c} groups. Encrypt first; no network request yet."
+            ),
+            (Self::SourceReview([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("已审阅源 revision {a}；{b} 连接、{c} 组。先加密，尚不发送网络请求。")
+            }
+            (Self::ObserveExport([a]), Locale::English) => format!(
+                "{a} B fully encrypted; this step only reads the remote manifest, no write."
+            ),
+            (Self::ObserveExport([a]), Locale::SimplifiedChinese) => {
+                format!("{a} B 已完全加密；此步骤只读取远端 manifest，不写入。")
+            }
+            (Self::NewObject([a, b, c]), Locale::English) => {
+                format!("New immutable object: {a} · {b} B · SHA256 {c}")
+            }
+            (Self::NewObject([a, b, c]), Locale::SimplifiedChinese) => {
+                format!("新不可变对象：{a} · {b} B · SHA256 {c}")
+            }
+            (Self::CreateObjectReview([a]), Locale::English) => {
+                format!("Create object: {a} · If-None-Match: *")
+            }
+            (Self::CreateObjectReview([a]), Locale::SimplifiedChinese) => {
+                format!("创建对象：{a} · If-None-Match: *")
+            }
+            (Self::ManifestReview([a, b]), Locale::English) => {
+                format!("Final manifest: {a} · {b}")
+            }
+            (Self::ManifestReview([a, b]), Locale::SimplifiedChinese) => {
+                format!("最终 manifest：{a} · {b}")
+            }
+            (Self::Running([a]), Locale::English) => format!("Running: {a}"),
+            (Self::Running([a]), Locale::SimplifiedChinese) => format!("正在执行：{a}"),
+            (Self::NormalizedTarget([a]), Locale::English) => format!("Normalized target: {a}"),
+            (Self::NormalizedTarget([a]), Locale::SimplifiedChinese) => {
+                format!("已规范化目标：{a}")
+            }
+            (Self::ManifestUrl([a]), Locale::English) => format!("Exact manifest URL: {a}"),
+            (Self::ManifestUrl([a]), Locale::SimplifiedChinese) => {
+                format!("准确 manifest URL：{a}")
+            }
+        }
+    }
+}
+
+pub(crate) enum MobaText {
+    DraftSource([String; 2]),
+    Summary([String; 8]),
+    Row([String; 4]),
+    SourceFolder([String; 1]),
+    SourceDuplicate([String; 1]),
+    ExistingDuplicate([String; 1]),
+}
+impl MobaText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::DraftSource([a, b]), Locale::English) => format!(
+                "Source line {a}: {b}. Save visible connection configuration only; no authentication material imports, commands, connection tests or automatic connections."
+            ),
+            (Self::DraftSource([a, b]), Locale::SimplifiedChinese) => format!(
+                "来源第 {a} 行：{b}。仅保存可见的连接配置；不会导入认证材料、执行命令、进行连接测试或自动连接。"
+            ),
+            (Self::Summary([a, b, c, d, e, f, g, h]), Locale::English) => format!(
+                "{a} total; SSH needs input {b} ({c} eligible drafts); unsupported {d}; malformed {e}. Source conflicts {f}, existing conflicts {g}. Encoding: {h}."
+            ),
+            (Self::Summary([a, b, c, d, e, f, g, h]), Locale::SimplifiedChinese) => format!(
+                "共 {a} 项；SSH 待补充 {b}（可生成草稿 {c}）；不支持 {d}；损坏 {e}。来源内冲突 {f}，现有冲突 {g}。编码：{h}。"
+            ),
+            (Self::Row([a, b, c, d]), Locale::English) => format!("Line {a} · {b} · {c}{d}"),
+            (Self::Row([a, b, c, d]), Locale::SimplifiedChinese) => {
+                format!("第 {a} 行 · {b} · {c}{d}")
+            }
+            (Self::SourceFolder([a]), Locale::English) => format!("Source folder: {a}"),
+            (Self::SourceFolder([a]), Locale::SimplifiedChinese) => format!("来源目录：{a}"),
+            (Self::SourceDuplicate([a]), Locale::English) => format!("Within source: {a}"),
+            (Self::SourceDuplicate([a]), Locale::SimplifiedChinese) => format!("来源内：{a}"),
+            (Self::ExistingDuplicate([a]), Locale::English) => {
+                format!("Existing connection: {a}")
+            }
+            (Self::ExistingDuplicate([a]), Locale::SimplifiedChinese) => {
+                format!("现有连接：{a}")
+            }
+        }
+    }
+}
+
 pub(crate) fn tr(cx: &App, message: UiMessage) -> &'static str {
     message.text(active(cx).effective)
 }
@@ -1363,6 +2240,85 @@ pub(crate) fn locale_label(cx: &App, locale: Locale) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn vault_receipts_preserve_reference_and_distinguish_unknown_from_committed() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let marker = "fixture:[id] 雪";
+            let bound = VaultText::VaultBindingSaved([marker.into(), "17".into()]).text(locale);
+            let unknown = UiMessage::VaultBindingUnknown.text(locale);
+            let retired = UiMessage::VaultBindingRetired.text(locale);
+            let rejected = VaultText::VaultBindingAdmissionRejected([marker.into()]).text(locale);
+            assert!(bound.contains(marker) && bound.contains("17"));
+            assert!(rejected.contains(marker));
+            assert_ne!(unknown, retired);
+            assert_ne!(unknown, bound);
+            assert_ne!(retired, bound);
+        }
+        assert!(
+            UiMessage::VaultBindingUnknown
+                .text(Locale::English)
+                .contains("unknown")
+        );
+        assert!(
+            UiMessage::VaultBindingRetired
+                .text(Locale::English)
+                .contains("committed")
+        );
+        assert!(
+            UiMessage::VaultV5Warning
+                .text(Locale::English)
+                .contains("cannot read V6")
+        );
+    }
+    #[::core::prelude::v1::test]
+    fn upgrade_warnings_preserve_recovery_and_independent_consent_in_both_languages() {
+        for (locale, prior, future, no_backup, old_reader, reselect) in [
+            (
+                Locale::English,
+                "no writes",
+                "subsequent changes",
+                "creates no backup",
+                "cannot open",
+                "select the desired operation again",
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "无写入",
+                "后续更改",
+                "不创建备份",
+                "不能打开",
+                "重新选择所需操作",
+            ),
+        ] {
+            assert!(UiMessage::VaultV5Warning.text(locale).contains(prior));
+            assert!(
+                VaultText::VaultUpgradeReview(["7".into()])
+                    .text(locale)
+                    .contains(future)
+            );
+            let pair = UiMessage::VaultPairRecoveryWarning.text(locale);
+            assert!(
+                pair.contains("profiles.json")
+                    && pair.contains("nexaterm-native-vault-v1.enc")
+                    && pair.contains(no_backup)
+            );
+            assert!(
+                UiMessage::PortableUpgradeSnapshotWarning
+                    .text(locale)
+                    .contains(old_reader)
+            );
+            assert!(
+                UiMessage::PortableUpgradeSuccess
+                    .text(locale)
+                    .contains(reselect)
+            );
+            assert!(
+                PortableText::MetadataUpgradeReview(["7".into()])
+                    .text(locale)
+                    .contains("7")
+            );
+        }
+    }
     #[::core::prelude::v1::test]
     fn ops_receipt_translation_keeps_unknown_and_raw_evidence() {
         for locale in [Locale::English, Locale::SimplifiedChinese] {

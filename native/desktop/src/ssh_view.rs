@@ -60,7 +60,7 @@ use ssh_reviewed_local::LocalReviewLink;
 pub(crate) use ssh_reviewed_local::{LocalReviewPlan, local_review_preview};
 #[path = "ssh_ai_context.rs"]
 mod ssh_ai_context;
-pub(crate) use ssh_ai_context::{AiContextKind, AiContextOffer};
+pub(crate) use ssh_ai_context::{AiContextKind, AiContextOffer, RetainedOffer, ai_retained_block};
 #[path = "ssh_output_log.rs"]
 mod ssh_output_log;
 #[path = "ssh_pointer.rs"]

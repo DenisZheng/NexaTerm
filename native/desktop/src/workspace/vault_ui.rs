@@ -1,6 +1,7 @@
 //! Native vault management, explicit persistent references and one-shot direct SSH.
 //! No raw secret is returned to the UI.
 use super::{RestoreScope, TerminalTab, Workspace};
+use crate::localization::{UiMessage, VaultText, active};
 use crate::ssh_view::SshView;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -11,6 +12,7 @@ use gpui_kit::{
     },
     *,
 };
+use session_core::profiles::ui_preferences::Locale;
 use session_core::profiles::{ProfileAuth, SavedProfile};
 use session_core::{
     vault::{MasterPassword, SecretKind, SecretMetadata, SecretRef, SecretValue},
@@ -256,7 +258,7 @@ impl VaultUi {
                 Status::Locked | Status::Unavailable(_) | Status::Closed
             )
     }
-    fn submit(&mut self, epoch: u64, action: Action, op: Operation) -> bool {
+    fn submit(&mut self, epoch: u64, action: Action, op: Operation, locale: Locale) -> bool {
         if self.pending.is_some() || self.bindings.busy() {
             return false;
         }
@@ -275,20 +277,21 @@ impl VaultUi {
                 true
             }
             Err(error) => {
-                self.notice = Some(format!("本次操作未获准（{error:?}），请重新审核。"));
+                self.notice =
+                    Some(VaultText::VaultAdmissionRejected([format!("{error:?}")]).text(locale));
                 false
             }
         }
     }
-    fn refresh_rows(&mut self) {
+    fn refresh_rows(&mut self, locale: Locale) {
         let snapshot = self.snapshot();
         self.clear_rows();
         if snapshot.status == Status::Unlocked && !snapshot.busy && self.pending.is_none() {
             let prior = self.notice.clone();
-            if !self.submit(snapshot.epoch, Action::List, Operation::List)
+            if !self.submit(snapshot.epoch, Action::List, Operation::List, locale)
                 && let Some(prior) = prior
             {
-                self.notice = Some(format!("{prior} 元数据刷新未获准，请手动刷新。"));
+                self.notice = Some(VaultText::VaultRefreshRejected([prior]).text(locale));
             }
         }
     }
@@ -310,12 +313,12 @@ impl VaultUi {
             }
         }
     }
-    fn receipt(&mut self, gate: ReceiptGate, receipt: Receipt, visible: bool) {
+    fn receipt(&mut self, gate: ReceiptGate, receipt: Receipt, visible: bool, locale: Locale) {
         let snap = self.snapshot();
         if !gate.exact(&receipt) {
             self.request_lock();
             self.requires_ack = true;
-            self.notice = Some("操作回执不匹配，可能已提交；已请求锁定，请勿直接重试。".into());
+            self.notice = Some(UiMessage::VaultReceiptMismatch.text(locale).into());
             return;
         }
         match receipt.outcome {
@@ -323,8 +326,7 @@ impl VaultUi {
                 if !gate.action.matches_applied(&applied) {
                     self.request_lock();
                     self.requires_ack = true;
-                    self.notice =
-                        Some("后台回执类型或凭据修订不匹配，结果未知，请勿直接重试。".into());
+                    self.notice = Some(UiMessage::VaultReceiptUnknown.text(locale).into());
                     return;
                 }
                 if !visible || !gate.current_completed(&applied, snap) {
@@ -332,9 +334,14 @@ impl VaultUi {
                     // before a subsequent UI lock/focus retirement.
                     self.request_lock();
                     self.requires_ack = gate.action.mutates();
-                    self.notice = Some(if gate.action.mutates() {
-                        "本次操作已提交但原审核已退役，结果不会当作当前成功；请知悉后重新解锁检查。"
-                    } else { "本次结果已退役，不显示旧元数据。" }.into());
+                    self.notice = Some(
+                        if gate.action.mutates() {
+                            UiMessage::VaultRetiredCommitted.text(locale)
+                        } else {
+                            UiMessage::VaultRetiredResult.text(locale)
+                        }
+                        .into(),
+                    );
                     return;
                 }
                 match applied {
@@ -342,7 +349,8 @@ impl VaultUi {
                         self.rows = rows;
                         self.rows_epoch = Some(snap.epoch);
                         if self.notice.is_none() {
-                            self.notice = Some("元数据已刷新。".into());
+                            self.notice =
+                                Some(UiMessage::VaultMetadataRefreshed.text(locale).into());
                         }
                     }
                     Applied::ProfileBound(_) => {
@@ -350,13 +358,11 @@ impl VaultUi {
                         // admit that operation. Never consume an unsolicited receipt.
                         self.request_lock();
                         self.requires_ack = true;
-                        self.notice =
-                            Some("未预期的凭据关联回执；请重新读取配置，不自动重试。".into());
+                        self.notice = Some(UiMessage::VaultUnexpectedBinding.text(locale).into());
                     }
                     Applied::Rekeyed => {
                         self.clear_rows();
-                        self.notice =
-                            Some("主密码已更换，凭据库已锁定。请用新密码重新解锁。".into());
+                        self.notice = Some(UiMessage::VaultRekeyed.text(locale).into());
                     }
                     Applied::Created
                     | Applied::Unlocked
@@ -365,48 +371,46 @@ impl VaultUi {
                     | Applied::Removed => {
                         self.notice = Some(
                             match gate.action {
-                                Action::Create => "原生凭据库已创建并解锁。",
-                                Action::Unlock => "原生凭据库已解锁。",
-                                Action::Insert(_) => "凭据已录入。",
-                                Action::Replace(_) => "凭据已替换（新修订）。",
-                                Action::Remove(_) => "凭据已删除。",
-                                _ => "操作已完成。",
+                                Action::Create => UiMessage::VaultCreated.text(locale),
+                                Action::Unlock => UiMessage::VaultUnlocked.text(locale),
+                                Action::Insert(_) => UiMessage::VaultInserted.text(locale),
+                                Action::Replace(_) => UiMessage::VaultReplaced.text(locale),
+                                Action::Remove(_) => UiMessage::VaultRemoved.text(locale),
+                                _ => UiMessage::VaultCompleted.text(locale),
                             }
                             .into(),
                         );
-                        self.refresh_rows();
+                        self.refresh_rows(locale);
                     }
                 }
             }
             Outcome::Failed(error) => {
-                self.notice = Some(format!(
-                    "操作失败：{error}。未收到成功回执，请检查当前状态。"
-                ));
+                self.notice =
+                    Some(VaultText::VaultOperationFailed([error.to_string()]).text(locale));
                 if snap.status != Status::Unlocked || snap.epoch != gate.epoch {
                     self.clear_rows();
                 } else if gate.action.mutates() {
                     // Conservative: re-list before admitting another editing operation.
-                    self.refresh_rows();
+                    self.refresh_rows(locale);
                 }
             }
             Outcome::CancelledBeforeExecution => {
                 self.clear_rows();
-                self.notice = Some("操作在执行前已取消。等待锁定回执。".into());
+                self.notice = Some(UiMessage::VaultCancelledBeforeExecution.text(locale).into());
             }
             Outcome::Retired { committed } => {
                 self.clear_rows();
                 if committed {
                     self.requires_ack = true;
-                    self.notice =
-                        Some("取消/锁定前操作已提交，不能撤回；请知悉后重新解锁检查。".into());
+                    self.notice = Some(UiMessage::VaultLockCommitted.text(locale).into());
                 } else {
-                    self.notice = Some("操作已退役，未收到提交成功回执；未自动重试。".into());
+                    self.notice = Some(UiMessage::VaultRetiredUnconfirmed.text(locale).into());
                 }
             }
             Outcome::WorkerStopped => {
                 self.request_lock();
                 self.requires_ack = true;
-                self.notice = Some("后台任务结束且没有回执；操作结果未知。请知悉后重新打开凭据库检查，勿直接重试。".into());
+                self.notice = Some(UiMessage::VaultWorkerUnknown.text(locale).into());
             }
         }
     }
@@ -490,6 +494,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.vault_current(panel, window, cx)
             || self.vault_ui.busy()
             || self.vault_ui.bindings.blocks_new()
@@ -527,11 +532,11 @@ impl Workspace {
                 .ok()
         })();
         let Some(attempt) = attempt else {
-            self.vault_ui.notice = Some("保存连接或凭据已变化，请重新审核；未启动连接。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultSelectionChanged.text(locale).into());
             cx.notify();
             return;
         };
-        let title = format!("{} · 凭据库", saved.profile.label);
+        let title = VaultText::VaultPaneTitle([saved.profile.label.to_string()]).text(locale);
         let initial = saved.profile.initial_dir.clone();
         let workspace = cx.weak_entity();
         let panel = panel.clone();
@@ -563,9 +568,7 @@ impl Workspace {
             .expect("just-created vault launch")
             .scope = scope;
         pane.update(cx, |pane, cx| pane.bind_vault_scope(scope, cx));
-        self.vault_ui.notice = Some(
-            "核对窗格中的主机、指纹及凭据，再明确连接。本次连接不会创建或更改保存关联。".into(),
-        );
+        self.vault_ui.notice = Some(UiMessage::VaultReviewPane.text(locale).into());
         cx.notify();
     }
     pub(super) fn retire_vault_pane(&mut self, cx: &mut Context<Self>) {
@@ -585,6 +588,7 @@ impl Workspace {
         }
     }
     fn poll_vault_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let Some(launch) = self.vault_ui.launch.as_ref() else {
             return;
         };
@@ -596,16 +600,14 @@ impl Workspace {
             self.vault_ui.request_lock();
             if started {
                 self.vault_ui.requires_ack = true;
-                self.vault_ui.notice =
-                    Some("凭据库窗格已移除，认证可能已发出；请知悉，勿直接重试。".into());
+                self.vault_ui.notice = Some(UiMessage::VaultPaneRemoved.text(locale).into());
             }
             cx.notify();
             return;
         };
         if pane.read(cx).vault_shell_admitted() {
             self.vault_ui.launch = None;
-            self.vault_ui.notice =
-                Some("本次凭据登录和远端 shell 已确认。现在锁定凭据库不会断开已认证终端。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultShellConfirmed.text(locale).into());
             cx.notify();
             return;
         }
@@ -613,12 +615,9 @@ impl Workspace {
             self.vault_ui.launch = None;
             if started {
                 self.vault_ui.requires_ack = true;
-                self.vault_ui.notice = Some(
-                    "本次凭据连接未进入 shell；认证可能已发出。请查看窗格结果并知悉，勿直接重试。"
-                        .into(),
-                );
+                self.vault_ui.notice = Some(UiMessage::VaultShellUnconfirmed.text(locale).into());
             } else {
-                self.vault_ui.notice = Some("凭据审核已取消，未启动认证。".into());
+                self.vault_ui.notice = Some(UiMessage::VaultAuthCancelled.text(locale).into());
             }
             cx.notify();
             return;
@@ -655,6 +654,7 @@ impl Workspace {
             && !cx.has_active_drag()
     }
     pub(super) fn open_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.can_open_vault(window, cx) {
             return;
         }
@@ -671,7 +671,8 @@ impl Workspace {
                 }
                 Err(error) => {
                     self.vault_ui.worker = None;
-                    self.vault_ui.notice = Some(format!("无法启动原生凭据库：{error}"));
+                    self.vault_ui.notice =
+                        Some(VaultText::VaultStartFailed([error.to_string()]).text(locale));
                 }
             }
         }
@@ -740,6 +741,7 @@ impl Workspace {
         }
     }
     pub(super) fn retire_vault_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let status = self.vault_ui.snapshot().status;
         let should_retire = self.vault_ui.draft.is_some()
             || self.vault_ui.bindings.has_current_review()
@@ -756,11 +758,12 @@ impl Workspace {
         self.retire_vault_pane(cx);
         self.vault_ui.request_lock();
         if !self.vault_ui.requires_ack {
-            self.vault_ui.notice = Some("窗口已失活，已清空输入并请求锁定；等待后台回执。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultWindowInactive.text(locale).into());
         }
         cx.notify();
     }
     fn lock_vault(&mut self, token: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.vault_panel_current(token, window, cx) {
             return;
         }
@@ -768,12 +771,12 @@ impl Workspace {
         self.retire_vault_pane(cx);
         self.vault_ui.request_lock();
         if !self.vault_ui.requires_ack {
-            self.vault_ui.notice =
-                Some("已清空输入并请求锁定；已提交操作不能撤回，等待回执。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultLockRequested.text(locale).into());
         }
         cx.notify();
     }
     fn close_vault(&mut self, token: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.vault_panel_current(token, window, cx) {
             return;
         }
@@ -782,9 +785,8 @@ impl Workspace {
         if self.vault_ui.bindings.refresh_required {
             self.vault_ui.request_lock();
             if !self.vault_ui.requires_ack {
-                self.vault_ui.notice = Some(
-                    "关联结果需重新读取实际连接配置；不能回到旧配置。也可退出应用重新打开。".into(),
-                );
+                self.vault_ui.notice =
+                    Some(UiMessage::VaultBindingReloadRequired.text(locale).into());
             }
             cx.notify();
             return;
@@ -795,8 +797,7 @@ impl Workspace {
         } else {
             self.vault_ui.request_lock();
             if !self.vault_ui.requires_ack {
-                self.vault_ui.notice =
-                    Some("请等待操作回执和锁定完成，再明确关闭；未自动重试。".into());
+                self.vault_ui.notice = Some(UiMessage::VaultCloseWait.text(locale).into());
             }
         }
         cx.notify();
@@ -806,6 +807,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let locale = active(cx).effective;
         if self.vault_ui.worker.is_none()
             && !self.vault_ui.requires_ack
             && self.vault_ui.pending.is_none()
@@ -825,13 +827,13 @@ impl Workspace {
             self.vault_ui.panel = Some(Rc::new(()));
         }
         if !self.vault_ui.requires_ack {
-            self.vault_ui.notice =
-                Some("凭据库仍在操作或锁定中；请等待回执后再次关闭窗口。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultWindowCloseWait.text(locale).into());
         }
         cx.notify();
         false
     }
     fn acknowledge_vault(&mut self, token: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.vault_panel_current(token, window, cx)
             || !self.vault_ui.requires_ack
             || self.vault_ui.busy()
@@ -841,15 +843,16 @@ impl Workspace {
         self.vault_ui.requires_ack = false;
         self.vault_ui.notice = Some(
             if self.vault_ui.bindings.refresh_required {
-                "已知悉。请明确重新读取实际连接配置；不会自动重试。"
+                UiMessage::VaultAckBinding.text(locale)
             } else {
-                "已知悉。请明确重新解锁/刷新检查实际状态；不会自动重试。"
+                UiMessage::VaultAckVault.text(locale)
             }
             .into(),
         );
         cx.notify();
     }
     pub(super) fn poll_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         self.poll_bindings(window, cx);
         self.poll_vault_pane(window, cx);
         if self.vault_ui.worker.is_none() {
@@ -882,7 +885,8 @@ impl Workspace {
             let visible = self.vault_ui.panel_open()
                 && window.is_window_active()
                 && self.vault_surface_clear();
-            self.vault_ui.receipt(pending.gate, receipt, visible);
+            self.vault_ui
+                .receipt(pending.gate, receipt, visible, locale);
             cx.notify();
         }
         let snapshot = self.vault_ui.snapshot();
@@ -901,6 +905,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.vault_current(panel, window, cx)
             || self.vault_ui.busy()
             || self.vault_ui.bindings.blocks_new()
@@ -924,7 +929,7 @@ impl Workspace {
         self.vault_ui.connect_pick = None;
         if action == Action::List {
             self.vault_ui.notice = None;
-            self.vault_ui.refresh_rows();
+            self.vault_ui.refresh_rows(locale);
             cx.notify();
             return;
         }
@@ -939,15 +944,17 @@ impl Workspace {
         };
         let secrets = match action {
             Action::Create => vec![
-                field(window, cx, "新主密码"),
-                field(window, cx, "再次输入主密码"),
+                field(window, cx, UiMessage::VaultNewMaster.text(locale)),
+                field(window, cx, UiMessage::VaultRepeatMaster.text(locale)),
             ],
-            Action::Unlock => vec![field(window, cx, "主密码")],
-            Action::Insert(_) | Action::Replace(_) => vec![field(window, cx, "新凭据值")],
+            Action::Unlock => vec![field(window, cx, UiMessage::VaultMaster.text(locale))],
+            Action::Insert(_) | Action::Replace(_) => {
+                vec![field(window, cx, UiMessage::VaultNewSecret.text(locale))]
+            }
             Action::Rekey => vec![
-                field(window, cx, "旧主密码"),
-                field(window, cx, "新主密码"),
-                field(window, cx, "再次输入新主密码"),
+                field(window, cx, UiMessage::VaultOldMaster.text(locale)),
+                field(window, cx, UiMessage::VaultNewMaster.text(locale)),
+                field(window, cx, UiMessage::VaultRepeatNewMaster.text(locale)),
             ],
             Action::Remove(_) | Action::List => Vec::new(),
         };
@@ -957,7 +964,7 @@ impl Workspace {
                 InputState::new(window, cx)
                     .context_menu(false)
                     .default_value(value)
-                    .placeholder("标签（非秘密，请勿填密码）")
+                    .placeholder(UiMessage::VaultNonsecretLabel.text(locale))
             })
         });
         let scope = cx.focus_handle();
@@ -976,7 +983,7 @@ impl Workspace {
                     .is_some_and(|d| Rc::ptr_eq(&d.token, &leave_token))
             {
                 this.clear_vault_draft(window, cx);
-                this.vault_ui.notice = Some("审核失焦，输入已清空；请重新选择。".into());
+                this.vault_ui.notice = Some(UiMessage::VaultFocusLost.text(locale).into());
                 cx.notify();
             }
         });
@@ -1025,6 +1032,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if self
             .vault_ui
             .panel
@@ -1037,7 +1045,7 @@ impl Workspace {
                 .is_some_and(|d| Rc::ptr_eq(&d.token, token))
         {
             self.clear_vault_draft(window, cx);
-            self.vault_ui.notice = Some("已取消审核，输入已清空。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultReviewCancelled.text(locale).into());
             cx.notify();
         }
     }
@@ -1048,6 +1056,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.vault_current(panel, window, cx)
             || self.vault_ui.busy()
             || self.vault_ui.bindings.blocks_new()
@@ -1077,7 +1086,7 @@ impl Workspace {
             };
         if !exact {
             self.clear_vault_draft(window, cx);
-            self.vault_ui.notice = Some("审核或焦点已变化，已清空输入；未启动操作。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultReviewChanged.text(locale).into());
             cx.notify();
             return;
         }
@@ -1090,16 +1099,14 @@ impl Workspace {
         self.clear_vault_draft(window, cx);
         if let Some(op) = op {
             self.vault_ui.notice = None;
-            self.vault_ui.submit(epoch, action, op);
+            self.vault_ui.submit(epoch, action, op, locale);
         } else {
-            self.vault_ui.notice = Some(
-                "输入无效，已清空。秘密值 1–4096 字节、标签 1–128 字节无控制字符，新主密码至少12字符且两次一致。"
-                    .into(),
-            );
+            self.vault_ui.notice = Some(UiMessage::VaultInvalidInput.text(locale).into());
         }
         cx.notify();
     }
     pub(super) fn render_vault_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let locale = active(cx).effective;
         let panel = self.vault_ui.panel.as_ref()?.clone();
         let snapshot = self.vault_ui.snapshot();
         let busy = self.vault_ui.busy();
@@ -1109,30 +1116,80 @@ impl Workspace {
             && self.vault_ui.launch.is_none()
             && !self.vault_ui.bindings.blocks_new();
         let status = match snapshot.status {
-            Status::Initializing => "初始化原生凭据库…".into(),
-            Status::Locked => "已锁定".into(),
-            Status::Unlocked => "已解锁（仅元数据）".into(),
-            Status::Locking => "锁定中，等待后台回执…".into(),
-            Status::Unavailable(error) => format!("无法使用：{error}"),
-            Status::Closed => "后台未运行".into(),
+            Status::Initializing => UiMessage::VaultInitializing.text(locale).into(),
+            Status::Locked => UiMessage::VaultLocked.text(locale).into(),
+            Status::Unlocked => UiMessage::VaultMetadataOnly.text(locale).into(),
+            Status::Locking => UiMessage::VaultLocking.text(locale).into(),
+            Status::Unavailable(error) => {
+                VaultText::VaultUnavailable([error.to_string()]).text(locale)
+            }
+            Status::Closed => UiMessage::VaultWorkerClosed.text(locale).into(),
         };
         let lock = panel.clone();
         let close = panel.clone();
         let ack = panel.clone();
-        let mut root = div().id("native-vault-panel").flex().flex_col().flex_1().min_h(px(0.)).overflow_y_scroll().gap_2().p_2()
-            .child(div().text_sm().child("原生凭据库"))
-            .child(div().text_xs().child("独立本机主密码库；不读取旧版/系统密钥，不显示秘密，只在明确选择后用于本次直连 SSH。新建/更换主密码至少12字符，请使用强主密码，忘记无法找回。"))
+        let mut root = div()
+            .id("native-vault-panel")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap_2()
+            .p_2()
+            .child(div().text_sm().child(UiMessage::VaultTitle.text(locale)))
+            .child(div().text_xs().child(UiMessage::VaultIntro.text(locale)))
             .child(div().text_sm().child(status))
-            .when(busy, |r| r.child(div().text_xs().child("后台操作中，取消/锁定后仍须等待明确回执。")))
-            .child(div().flex().flex_wrap().gap_1()
-                .child(Button::new("vault-lock").xsmall().label("锁定／取消操作")
-                    .disabled(matches!(snapshot.status,Status::Closed|Status::Unavailable(_)|Status::Locking) || (snapshot.status==Status::Locked && !busy))
-                    .on_click(cx.listener(move|this,_,window,cx|this.lock_vault(&lock,window,cx))))
-                .child(Button::new("vault-close").xsmall().ghost().label("关闭凭据库")
-                    .on_click(cx.listener(move|this,_,window,cx|this.close_vault(&close,window,cx)))))
-            .children(self.vault_ui.notice.as_ref().map(|s|div().text_xs().child(s.clone())))
-            .when(self.vault_ui.requires_ack, |r| r.child(Button::new("vault-ack").xsmall().primary().label("已知悉（不自动重试）").disabled(busy)
-                .on_click(cx.listener(move|this,_,window,cx|this.acknowledge_vault(&ack,window,cx)))));
+            .when(busy, |r| {
+                r.child(div().text_xs().child(UiMessage::VaultBusy.text(locale)))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        Button::new("vault-lock")
+                            .xsmall()
+                            .label(UiMessage::VaultLockCancel.text(locale))
+                            .disabled(
+                                matches!(
+                                    snapshot.status,
+                                    Status::Closed | Status::Unavailable(_) | Status::Locking
+                                ) || (snapshot.status == Status::Locked && !busy),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.lock_vault(&lock, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("vault-close")
+                            .xsmall()
+                            .ghost()
+                            .label(UiMessage::VaultClose.text(locale))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_vault(&close, window, cx)
+                            })),
+                    ),
+            )
+            .children(
+                self.vault_ui
+                    .notice
+                    .as_ref()
+                    .map(|s| div().text_xs().child(s.clone())),
+            )
+            .when(self.vault_ui.requires_ack, |r| {
+                r.child(
+                    Button::new("vault-ack")
+                        .xsmall()
+                        .primary()
+                        .label(UiMessage::VaultAcknowledge.text(locale))
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.acknowledge_vault(&ack, window, cx)
+                        })),
+                )
+            });
         root = root.child(self.render_binding_section(&panel, cx));
         let v6_enabled = self
             .profiles
@@ -1145,11 +1202,7 @@ impl Workspace {
             let create = panel.clone();
             let unlock = panel.clone();
             root = root
-                .child(
-                    div()
-                        .text_xs()
-                        .child("首次使用请选择创建；已有凭据库请选择解锁。创建不会覆盖现有文件。"),
-                )
+                .child(div().text_xs().child(UiMessage::VaultFirstUse.text(locale)))
                 .child(
                     div()
                         .flex()
@@ -1157,7 +1210,7 @@ impl Workspace {
                         .child(
                             Button::new("vault-create")
                                 .xsmall()
-                                .label("创建")
+                                .label(UiMessage::VaultCreate.text(locale))
                                 .disabled(!can_act)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_vault_action(
@@ -1174,7 +1227,7 @@ impl Workspace {
                             Button::new("vault-unlock")
                                 .xsmall()
                                 .primary()
-                                .label("解锁")
+                                .label(UiMessage::VaultUnlock.text(locale))
                                 .disabled(!can_act)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_vault_action(
@@ -1200,7 +1253,7 @@ impl Workspace {
                         .child(
                             Button::new("vault-refresh")
                                 .xsmall()
-                                .label("刷新元数据")
+                                .label(UiMessage::VaultRefreshMetadata.text(locale))
                                 .disabled(!can_act)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_vault_action(
@@ -1216,7 +1269,7 @@ impl Workspace {
                         .child(
                             Button::new("vault-rekey")
                                 .xsmall()
-                                .label("更换主密码")
+                                .label(UiMessage::VaultChangeMaster.text(locale))
                                 .disabled(!can_act)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_vault_action(
@@ -1233,7 +1286,7 @@ impl Workspace {
                 .child(
                     div()
                         .text_xs()
-                        .child("录入新凭据（按类型保存，不连接任何主机）"),
+                        .child(UiMessage::VaultEnterCredential.text(locale)),
                 )
                 .child(
                     div().flex().flex_wrap().gap_1().children(
@@ -1249,7 +1302,7 @@ impl Workspace {
                             let token = panel.clone();
                             Button::new(("vault-insert", i))
                                 .xsmall()
-                                .label(kind_label(kind))
+                                .label(kind_label(kind, locale))
                                 .disabled(!can_act)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.begin_vault_action(
@@ -1275,13 +1328,15 @@ impl Workspace {
                     .map(|store| store.search_records(""))
                     .unwrap_or_default();
                 root = root
-                    .child(div().text_xs().child(format!(
-                        "为凭据 {selected} 选择本次直连保存连接（最多100条）"
-                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(VaultText::VaultPickConnection([selected]).text(locale)),
+                    )
                     .child(
                         Button::new("vault-picker-cancel")
                             .xsmall()
-                            .label("取消选择")
+                            .label(UiMessage::VaultCancelSelection.text(locale))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this
                                     .vault_ui
@@ -1336,9 +1391,10 @@ impl Workspace {
             if self.vault_ui.rows_epoch == Some(epoch) {
                 root = root
                     .child(
-                        div()
-                            .text_xs()
-                            .child(format!("凭据元数据（{}）", self.vault_ui.rows.len())),
+                        div().text_xs().child(
+                            VaultText::VaultMetadataCount([self.vault_ui.rows.len().to_string()])
+                                .text(locale),
+                        ),
                     )
                     .children(self.vault_ui.rows.iter().map(|row| {
                         let replace = row.clone();
@@ -1357,14 +1413,18 @@ impl Workspace {
                             .border_b_1()
                             .child(div().text_sm().child(format!(
                                 "{} · {}",
-                                kind_label(row.reference.kind()),
+                                kind_label(row.reference.kind(), locale),
                                 row.label.escape_debug()
                             )))
-                            .child(div().text_xs().child(format!(
-                                "ID {} · 修订 {}",
-                                row.reference.id_hex(),
-                                row.reference.revision()
-                            )))
+                            .child(
+                                div().text_xs().child(
+                                    VaultText::VaultReference([
+                                        row.reference.id_hex().to_string(),
+                                        row.reference.revision().to_string(),
+                                    ])
+                                    .text(locale),
+                                ),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -1375,7 +1435,7 @@ impl Workspace {
                                             row.reference.id_hex()
                                         ))
                                         .xsmall()
-                                        .label("替换")
+                                        .label(UiMessage::VaultReplace.text(locale))
                                         .disabled(!can_act)
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
@@ -1397,7 +1457,7 @@ impl Workspace {
                                                 row.reference.id_hex()
                                             ))
                                             .xsmall()
-                                            .label("本次SSH…")
+                                            .label(UiMessage::VaultOneShotSsh.text(locale))
                                             .disabled(!can_act)
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.pick_vault_connection(
@@ -1420,7 +1480,7 @@ impl Workspace {
                                                     row.reference.id_hex()
                                                 ))
                                                 .xsmall()
-                                                .label("保存关联…")
+                                                .label(UiMessage::VaultSaveBinding.text(locale))
                                                 .disabled(
                                                     !can_act
                                                         || self.vault_ui.connect_pick.is_some(),
@@ -1445,7 +1505,7 @@ impl Workspace {
                                             row.reference.id_hex()
                                         ))
                                         .xsmall()
-                                        .label("删除…")
+                                        .label(UiMessage::VaultDelete.text(locale))
                                         .disabled(!can_act)
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
@@ -1475,21 +1535,23 @@ impl Workspace {
                 .flex_col()
                 .gap_1()
                 .p_1()
-                .child(div().text_sm().child(action_label(draft.action)))
+                .child(div().text_sm().child(action_label(draft.action, locale)))
                 .children(draft.target.as_ref().map(|row| {
-                    div().text_xs().child(format!(
-                        "{} · {} · ID {} 修订 {}",
-                        kind_label(row.reference.kind()),
-                        row.label.escape_debug(),
-                        row.reference.id_hex(),
-                        row.reference.revision()
-                    ))
+                    div().text_xs().child(
+                        VaultText::VaultReviewReference([
+                            kind_label(row.reference.kind(), locale).to_string(),
+                            row.label.escape_debug().to_string(),
+                            row.reference.id_hex().to_string(),
+                            row.reference.revision().to_string(),
+                        ])
+                        .text(locale),
+                    )
                 }))
                 .when(draft.action == Action::Rekey, |p| {
                     p.child(
                         div()
                             .text_xs()
-                            .child("更换成功后自动锁定；须显式用新主密码解锁。"),
+                            .child(UiMessage::VaultRekeyWarning.text(locale)),
                     )
                 })
                 .when(
@@ -1498,7 +1560,7 @@ impl Workspace {
                         p.child(
                             div()
                                 .text_xs()
-                                .child("明确替换或删除所选修订；不会显示旧值，不自动重试。"),
+                                .child(UiMessage::VaultReplaceDeleteWarning.text(locale)),
                         )
                     },
                 )
@@ -1512,7 +1574,7 @@ impl Workspace {
                         Button::new("vault-submit")
                             .small()
                             .primary()
-                            .label("明确确认")
+                            .label(UiMessage::VaultConfirm.text(locale))
                             .disabled(busy || draft.composing(cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_vault_draft(&submit_panel, &token, window, cx)
@@ -1522,7 +1584,7 @@ impl Workspace {
                         Button::new("vault-cancel-draft")
                             .small()
                             .ghost()
-                            .label("取消并清空")
+                            .label(UiMessage::VaultCancelClear.text(locale))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.cancel_vault_draft(&cancel_panel, &cancel_token, window, cx)
                             })),
@@ -1534,23 +1596,23 @@ impl Workspace {
     }
 }
 
-fn kind_label(kind: SecretKind) -> &'static str {
+fn kind_label(kind: SecretKind, locale: Locale) -> &'static str {
     match kind {
-        SecretKind::SshPassword => "SSH 密码",
-        SecretKind::KeyPassphrase => "私钥口令",
-        SecretKind::ProxyUsername => "代理用户名",
-        SecretKind::ProxyPassword => "代理密码",
+        SecretKind::SshPassword => UiMessage::VaultSshPassword.text(locale),
+        SecretKind::KeyPassphrase => UiMessage::VaultKeyPassphrase.text(locale),
+        SecretKind::ProxyUsername => UiMessage::VaultProxyUsername.text(locale),
+        SecretKind::ProxyPassword => UiMessage::VaultProxyPassword.text(locale),
     }
 }
-fn action_label(action: Action) -> &'static str {
+fn action_label(action: Action, locale: Locale) -> &'static str {
     match action {
-        Action::Create => "创建原生主密码库（不覆盖）",
-        Action::Unlock => "本次解锁",
-        Action::List => "刷新元数据",
-        Action::Insert(_) => "确认录入新凭据",
-        Action::Replace(_) => "确认替换此凭据修订",
-        Action::Remove(_) => "确认删除此凭据修订（不可撤回）",
-        Action::Rekey => "确认更换主密码",
+        Action::Create => UiMessage::VaultReviewCreate.text(locale),
+        Action::Unlock => UiMessage::VaultReviewUnlock.text(locale),
+        Action::List => UiMessage::VaultRefreshMetadata.text(locale),
+        Action::Insert(_) => UiMessage::VaultReviewInsert.text(locale),
+        Action::Replace(_) => UiMessage::VaultReviewReplace.text(locale),
+        Action::Remove(_) => UiMessage::VaultReviewDelete.text(locale),
+        Action::Rekey => UiMessage::VaultReviewRekey.text(locale),
     }
 }
 
@@ -1678,47 +1740,62 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn retired_commit_and_unknown_require_explicit_ack_and_no_close() {
-        let mut ui = VaultUi::default();
-        let gate = ReceiptGate {
-            id: 1,
-            epoch: 1,
-            action: Action::Create,
-            retired: true,
-        };
-        ui.receipt(
-            gate,
-            Receipt {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let mut ui = VaultUi::default();
+            let gate = ReceiptGate {
                 id: 1,
                 epoch: 1,
-                outcome: Outcome::Retired { committed: true },
-            },
-            false,
-        );
-        assert!(ui.requires_ack && !ui.ready_to_close());
-        assert!(ui.notice.as_ref().unwrap().contains("已提交"));
-        ui.requires_ack = false;
-        assert!(ui.ready_to_close());
-        ui.receipt(
-            gate,
-            Receipt {
-                id: 1,
-                epoch: 1,
-                outcome: Outcome::WorkerStopped,
-            },
-            false,
-        );
-        assert!(ui.requires_ack && !ui.ready_to_close());
-        assert!(ui.notice.as_ref().unwrap().contains("结果未知"));
-        let mut never_started = VaultUi::default();
-        never_started.receipt(
-            gate,
-            Receipt {
-                id: 1,
-                epoch: 1,
-                outcome: Outcome::CancelledBeforeExecution,
-            },
-            false,
-        );
-        assert!(!never_started.requires_ack && never_started.ready_to_close());
+                action: Action::Create,
+                retired: true,
+            };
+            ui.receipt(
+                gate,
+                Receipt {
+                    id: 1,
+                    epoch: 1,
+                    outcome: Outcome::Retired { committed: true },
+                },
+                false,
+                locale,
+            );
+            assert!(ui.requires_ack && !ui.ready_to_close());
+            assert_eq!(
+                ui.notice.as_deref(),
+                Some(UiMessage::VaultLockCommitted.text(locale))
+            );
+            ui.requires_ack = false;
+            assert!(ui.ready_to_close());
+            ui.receipt(
+                gate,
+                Receipt {
+                    id: 1,
+                    epoch: 1,
+                    outcome: Outcome::WorkerStopped,
+                },
+                false,
+                locale,
+            );
+            assert!(ui.requires_ack && !ui.ready_to_close());
+            assert_eq!(
+                ui.notice.as_deref(),
+                Some(UiMessage::VaultWorkerUnknown.text(locale))
+            );
+            let mut never_started = VaultUi::default();
+            never_started.receipt(
+                gate,
+                Receipt {
+                    id: 1,
+                    epoch: 1,
+                    outcome: Outcome::CancelledBeforeExecution,
+                },
+                false,
+                locale,
+            );
+            assert!(!never_started.requires_ack && never_started.ready_to_close());
+            assert_eq!(
+                never_started.notice.as_deref(),
+                Some(UiMessage::VaultCancelledBeforeExecution.text(locale))
+            );
+        }
     }
 }

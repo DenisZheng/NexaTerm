@@ -1,6 +1,6 @@
-# Native MCP managed HTTP policy (no listener yet)
+# Native MCP managed HTTP policy and explicit bound manager (no UI or auto-start)
 
-Fixed Tauri 98fb921 bundles stdio/HTTP/SSE **server**, loopback-only managed HTTP at 127.0.0.1 and mandatory bearer. See docs/plans/2026-09-29-mcp-loopback-only.md; src-tauri/src/bin/mxterm_mcp.rs:464–617,645–667,695–707,937–984,1043–1191; src-tauri/src/mcp.rs:436–518,1949–2023,2102–2197. Do not copy plaintext persisted token, process-name kill/reconnect, unauthenticated health probe, unbounded SSE queue, generated-but-unbound session ID, or arbitrary remote/local path/command authority. This slice uses existing pinned Hyper Request/Method/URI/HeaderMap/StatusCode, serde JSON, SysRng/SHA256/subtle/zeroize, CancellationToken. It has **no HTTP parser, TCP listener, external process, actual catalog, SSH, command, auto startup, remote service or UI**. transport_bound=false is intentional; no readiness claim.
+Fixed Tauri 98fb921 bundles stdio/HTTP/SSE **server**, loopback-only managed HTTP at 127.0.0.1 and mandatory bearer. See docs/plans/2026-09-29-mcp-loopback-only.md; src-tauri/src/bin/mxterm_mcp.rs:464–617,645–667,695–707,937–984,1043–1191; src-tauri/src/mcp.rs:436–518,1949–2023,2102–2197. Do not copy plaintext persisted token, process-name kill/reconnect, unauthenticated health probe, unbounded SSE queue, generated-but-unbound session ID, or arbitrary remote/local path/command authority. The original policy-only slice uses existing pinned Hyper Request/Method/URI/HeaderMap/StatusCode, serde JSON, SysRng/SHA256/subtle/zeroize, CancellationToken. That policy-only path has **no TCP listener, external process, actual catalog, SSH, command, auto startup, remote service or UI**. transport_bound=false is intentional; no readiness claim. The reviewed bound library below is a separate explicit entry and does not activate a default listener.
 
 ## Explicit lifecycle
 - ManagedReview::new(NonZeroU16, intended_client, SnapshotReview) exact numeric 127.0.0.1 endpoint, intended client label and only complete immutable already-reviewed projection (no port-zero or remote alias). The label is for human review, not proof of which same-user process possesses a bearer. Show endpoint/label/full projection before approve(true) by trusted UI. RPC cannot create/widen grant. No hidden profile, credentials, key path or terminal output.
@@ -16,14 +16,14 @@ Header budget: 32 values/8192 bytes + URI ≤128; future actual Hyper parser mus
 - First POST without session id creates a session only on successful handshake transition; no-session other methods produce protocol error/deny without installing session. Initialize produces fresh 56-char id (epoch+monotonic sequence+16 OS-random bytes); exact single header thereafter. One session per generation; missing/wrong/old id generic unavailable. Same V1 initialized gate, typed unique request ids, input/output cap and only selected metadata. Optional protocol header must match old baseline 2024-11-05 (compatibility subset, not full latest Streamable HTTP). Notifications 202/no body; known protocol response 200/json; DELETE /mcp authenticated exact session no body revokes; new initialize fresh id. GET /mcp SSE and legacy /sse,/messages deferred.
 - PreparedReply retains exact permit after serialization, body unavailable until authorize_write matches owner/generation/grant. AuthorizedReply rechecks current grant/permit on body and session id access, holds permit and connection cancellation until actual writer completion/drop. Static no-store, content-type JSON only when body, no token echo. Wrong/stale old drops can't release new permit. Future Hyper Body/connection task must retain AuthorizedReply through actual write completion, not drop when returning a Full body. Timeout/cancellation/error closes exact connection; no replay.
 
-## Actual listener slice pending: dependency and acceptance
-Pinned hyper 1.13.1 currently client/http1 only. Cached source Cargo.toml server feature requires optional httpdate ^1.0, absent native Cargo.lock and configured offline crate cache/index. Actual isolated cargo metadata --offline enabling exact pinned hyper http1/server failed exit101: "no matching package named httpdate found". No network fetch, lock changes or unsupported fallback. No ad-hoc HTTP framing on httparse. Need approved standard registry acquisition/review exact mature httpdate version/checksum/license and lock feature/dependency diff before actual Hyper server; if unavailable leave listener disabled.
+## Historical Hyper-server dependency blocker and intended acceptance
+Pinned hyper 1.13.1 currently client/http1 only. Cached source Cargo.toml server feature requires optional httpdate ^1.0, absent native Cargo.lock and configured offline crate cache/index. Actual isolated cargo metadata --offline enabling exact pinned hyper http1/server failed exit101: "no matching package named httpdate found". No network fetch, lock changes or unsupported fallback occurred in that attempt. The Hyper-based listener remains blocked absent approved dependency acquisition. The later independently reviewed bounded strict mature-parser adapter below is not that Hyper server feature and does not acquire httpdate.
 
-Future actual transport: hyper::server::conn::http1::Builder (server/conn/http1.rs max_headers/max_header_size/max_buf_size/header_read_timeout/timer/keep_alive) with TokioTimer, 32 headers/8192 wire cap, short header timeout, half_close false, no keep-alive or pipeline, no invalid-header relaxation; numeric TcpListener exact reviewed nonzero port, actual bind/peer verification and readiness nonce, accepted sockets ≤8 try-acquire before spawn, one policy pending writer. Use http-body-util bounded collect only after RequestPermit with exact content length and timeout; reject trailers; whole connection/write deadline and per-generation cancellation, explicit stop/drop/rotate join, no automatic restart. No token/headers logged. Two actual synthetic localhost clients; port conflict, wrong Host/Origin/auth, duplicate framing/oversize/slow headers/body, stop exactly before auth/admission/writer, old accepted socket/new token, session delete/rate/rotation, late response cancellation. Real UI from already-open ProfileStore only exact selected row metadata with fresh CAS and explicit endpoint/client/lease review, no default sidecar repository/vault. Actual SSH/SFTP tools individually reviewed and synthetic-tested in separate slices; no production claim.
+Historical proposed Hyper server approach: hyper::server::conn::http1::Builder (server/conn/http1.rs max_headers/max_header_size/max_buf_size/header_read_timeout/timer/keep_alive) with TokioTimer, 32 headers/8192 wire cap, short header timeout, half_close false, no keep-alive or pipeline, no invalid-header relaxation; numeric TcpListener exact reviewed nonzero port, actual bind/peer verification and readiness nonce, accepted sockets ≤8 try-acquire before spawn, one policy pending writer. Use http-body-util bounded collect only after RequestPermit with exact content length and timeout; reject trailers; whole connection/write deadline and per-generation cancellation, explicit stop/drop/rotate join, no automatic restart. No token/headers logged. Two actual synthetic localhost clients; port conflict, wrong Host/Origin/auth, duplicate framing/oversize/slow headers/body, stop exactly before auth/admission/writer, old accepted socket/new token, session delete/rate/rotation, late response cancellation. Real UI from already-open ProfileStore only exact selected row metadata with fresh CAS and explicit endpoint/client/lease review, no default sidecar repository/vault. Actual SSH/SFTP tools individually reviewed and synthetic-tested in separate slices; no production claim.
 
 ## Independently reviewed request-head parser experiment (no transport)
 
-The production gate above is unchanged: no socket/listener, no ad-hoc full HTTP
+At the time of the pure experiment the production gate remained unchanged: no socket/listener, no ad-hoc full HTTP
 server or alternative live activation. This isolated source experiment adds a
 direct edge to the **already locked/cached** mature parser `httparse 1.10.1`
 (MIT OR Apache-2.0, license texts bundled); no Hyper server feature,
@@ -31,7 +31,7 @@ httpdate, new version, download, or external transport. Unlike the fixed Tauri
 parser (mxterm_mcp.rs:818–891), it preserves multiplicity before conversion to
 the existing Hyper request type, rejects malformed framing, and cannot read
 body or socket itself. It is not a general HTTP/1 implementation or complete
-MCP transport. No production path calls it.
+MCP transport. At that stage no production path called it.
 
 `mcp_head_experiment::HeadCollector` accepts exactly one byte at a time,
 maximum 8192 wire bytes including CRLFCRLF, and never intentionally reads past
@@ -61,8 +61,7 @@ approved, still requires actual bind/ready-before-disclosure, timeout/cancel,
 concurrency, exact body and bounded writer receipts, no keep-alive/pipeline,
 no SSE, and synthetic TCP lifecycle tests. Cannot claim to detect bytes that
 arrive after a completed first request; only never dispatch a second request
-on that connection. Current code creates no listener, reads no data, discloses
-no real token, and leaves live MCP disabled.
+on that connection. That pure slice creates no listener, reads no data and discloses no real token; the separate explicit bound manager below is the only reviewed library listener entry.
 
 ## Test-only actual synthetic loopback transport experiment
 
@@ -101,8 +100,79 @@ same synthetic listener but retires prior-generation sockets. Real TCP
 fixtures exercise auth-before-body, strict headers and one-request closure,
 exact JSON-RPC session/selected metadata, slow header/body deadlines, old
 accepted socket rotation, incomplete and rotating bodies, capacity, idle
-stop/join, and partial writer stop. A future production listener still needs
+stop/join, and partial writer stop. At this test-only stage a future production listener still needed
 independent architecture/authorization, bound readiness and event-driven
 lifetime review, actual platform/GUI acceptance, and no production descriptor
 or disclosure before explicit local approval. This does not implement SSE,
 external clients, remote MCP tools or a production health attestation.
+
+## Explicit bound numeric-loopback manager (library only)
+
+`mcp_managed::bound::BoundService::start(review, approved)` is an explicit
+trusted-caller API in an entered Tokio I/O/time runtime; there is still **no
+GUI, default startup, external process/real-client integration, actual
+ProfileStore access, SSH/SFTP remote operation, SSE or public/LAN bind**.
+No code path starts the service automatically. It reuses the verified strict
+httparse request-head adapter and existing Gateway/JSON-RPC/immutable metadata
+grant. This is independent of the blocked Hyper server feature; no httpdate,
+new package version, network dependency download or general HTTP implementation.
+
+- The reviewed port is nonzero numeric IPv4 127.0.0.1 only. Decline returns
+  before bind. Reuses locked `socket2 0.6.7` (direct edge, all feature for
+  Windows `SO_EXCLUSIVEADDRUSE` before bind and readback). No reuse
+  address/port, alternate port, DNS, retry or remote bind. Socket2 sets
+  close-on-exec/non-inherit on new sockets. The exact actual local_addr is
+  checked before moving the listener to the worker.
+- Start waits at most 3 seconds for an actor-owned readiness one-shot, with a
+  functioning Tokio I/O/time driver. The policy grant/digest is created only
+  after successful bind, but the move-only BoundPresentation is returned only
+  after the actual actor marks its private Arc-identity transport marker ready.
+  Bind/entropy/runtime/readiness/cancel failure returns no bearer; dropping
+  a pending start retires and cancels that worker. A late readiness message
+  cannot disclose a token. The separate pure policy approval remains
+  unchanged and cannot attest a listener. The public bound handle exposes no
+  raw ServiceOwner or Gateway.
+- Bound-only private peer capture takes an actual TcpStream, checks exact
+  local_addr and loopback peer_addr, and attaches the same non-forgeable
+  transport marker to the accepted generation before reading any bytes.
+  Raw policy-only capture is rejected for a bound control. Health and
+  PolicyStatus report transport_bound=true only with that marker actually
+  Ready and the current live bound grant; pure policy remains false. This
+  is bind ownership, not client interoperability, external-client health,
+  remote tool support or delivery acknowledgement.
+- Actual adapter caps accepted tasks at 8 and uses a small backlog. Single
+  request, 2 s head, 3 s permit body, 3 s writer, exact Host/Origin/auth,
+  body only after Gateway admission, no keep-alive/second request/retry.
+  Parse/admission error closes without sensitive response. Writer holds the
+  actual AuthorizedReply through header/body/flush/write-side close. Stop
+  may interrupt partial IO; already written bytes are not recallable and a
+  prefix never proves acknowledgement. This strict subset is not a full
+  HTTP/MCP implementation.
+- Lifetime cancellation separate from token generation; rotation cancels
+  old accepted sockets/promises/session but leaves same exact ready listener
+  and original 10-minute lease. Every token reveal/disclose rechecks live
+  bound phase, owner and generation. Actor holds a real absolute lease timer
+  and a pre-spawn RAII guard (also retires on unexpected loss); no status
+  polling needed. Retire clears readiness before socket release, cancels
+  all tasks. Explicit async stop waits for actual actor and child task joins
+  and returns an exact endpoint/exit receipt, or join failure without a
+  false receipt. Drop immediately revokes/cancels but does not claim a join
+  receipt or block on GUI join; caller must keep its Tokio runtime driven
+  until cleanup. OS TCP TIME_WAIT may delay rebinding after real connections;
+  no reuse bypass is added. Same-port rebind tested on a stopped listener
+  with no accepted sockets, port refusal after active worker stop.
+- Real synthetic localhost fixtures cover decline/port conflict, competing
+  socket reuse, actual authenticated bound health, denied raw peer capture,
+  old accepted/partial body across rotation, wrong owner/old secret,
+  pre-ready abort/timeout and late receipt, actual bound metadata handshake
+  and tool list subset, partial writer cancellation, owner Drop/idle closure, real cap/deadline
+  enforcement, lease timer branch (test-only shortened actor deadline), task abort without
+  false join, and explicit exact-port rebind. The actual workspace tests and
+  native Windows/macOS/Linux acceptance must be checked before shipping GUI.
+  No real catalog/credential/remote service was accessed for these fixtures.
+
+Future caller/GUI must separately implement fresh exact ProfileStore review,
+explicit endpoint/recipient/metadata scope, masked one-shot disclosure after
+ready, current handle status, rotation/stop acknowledgement and app teardown.
+The 2024-11-05 metadata subset only remains; do not advertise the eight
+unimplemented remote-operation tools, full Streamable HTTP or legacy SSE.

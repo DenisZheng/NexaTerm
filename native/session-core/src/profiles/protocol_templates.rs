@@ -2,7 +2,10 @@
 //! a bounded document and pure typed fields. No credential, executable path,
 //! arbitrary runner arguments, device enumeration/open, network or launch.
 //! RDP/VNC remain external launcher modes, not embedded protocol clients.
-use super::{lower_hex, ordinary_path, writer_lock};
+use super::{
+    Group, GroupId, Organization, Organizer, ProfileId, RECENT_LIMIT, lower_hex, ordinary_path,
+    query_contains_password, writer_lock,
+};
 use crate::{
     external_desktop::{Protocol, RunnerKind, template_endpoint},
     local_profiles::path_ok,
@@ -21,6 +24,8 @@ use tempfile::NamedTempFile;
 const SCHEMA: &str = "nexaterm-native-protocol-templates";
 const FILE: &str = "protocol-templates.json";
 const VERSION: u32 = 1;
+const ORGANIZED_VERSION: u32 = 2;
+const SEARCH_LIMIT: usize = 50;
 const MAX_BYTES: u64 = 1024 * 1024;
 pub const MAX_TEMPLATES: usize = 128;
 pub const MAX_LABEL_CHARS: usize = 96;
@@ -389,43 +394,168 @@ impl ProtocolTemplate {
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct LegacyDocument {
     schema: String,
     version: u32,
     platform: Platform,
     revision: String,
     templates: Vec<ProtocolTemplate>,
 }
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrganizedDocument {
+    schema: String,
+    version: u32,
+    platform: Platform,
+    revision: String,
+    catalog_id: String,
+    templates: Vec<ProtocolTemplate>,
+    organizer: Organizer,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Document {
+    V1(LegacyDocument),
+    V2(OrganizedDocument),
+}
+
+// Keys are private input to the reused organizer metadata algorithms only.
+// They do not leave ProtocolStore, become SSH ProfileStore IDs, or identify
+// any launch target.
+fn metadata_key(row: &ProtocolTemplate) -> ProfileId {
+    ProfileId(format!("protocol-template-{}", row.id))
+}
 impl Document {
-    fn new(templates: Vec<ProtocolTemplate>) -> io::Result<Self> {
-        let document = Self {
+    fn empty() -> io::Result<Self> {
+        Ok(Self::V1(LegacyDocument {
             schema: SCHEMA.into(),
             version: VERSION,
             platform: Platform::current()?,
             revision: nonce(),
-            templates,
-        };
-        document.validate().map_err(|_| invalid())?;
-        Ok(document)
+            templates: Vec::new(),
+        }))
     }
-    fn validate(&self) -> io::Result<()> {
-        if self.schema != SCHEMA
-            || self.version != VERSION
-            || Platform::current().ok() != Some(self.platform)
-            || !lower_hex(&self.revision, 32)
-            || self.templates.len() > MAX_TEMPLATES
+    fn templates(&self) -> &[ProtocolTemplate] {
+        match self {
+            Self::V1(d) => &d.templates,
+            Self::V2(d) => &d.templates,
+        }
+    }
+    fn templates_mut(&mut self) -> &mut Vec<ProtocolTemplate> {
+        match self {
+            Self::V1(d) => &mut d.templates,
+            Self::V2(d) => &mut d.templates,
+        }
+    }
+    fn revision(&self) -> &str {
+        match self {
+            Self::V1(d) => &d.revision,
+            Self::V2(d) => &d.revision,
+        }
+    }
+    fn bump_revision(&mut self) {
+        match self {
+            Self::V1(d) => d.revision = nonce(),
+            Self::V2(d) => d.revision = nonce(),
+        }
+    }
+    fn organizer(&self) -> Option<&Organizer> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(d) => Some(&d.organizer),
+        }
+    }
+    fn organized_mut(&mut self) -> &mut OrganizedDocument {
+        // Only invoked during an explicit metadata mutation on an isolated
+        // clone. Reading V1 never allocates an identity, changes IDs, or writes.
+        if let Self::V1(old) = self {
+            *self = Self::V2(OrganizedDocument {
+                schema: old.schema.clone(),
+                version: ORGANIZED_VERSION,
+                platform: old.platform,
+                revision: old.revision.clone(),
+                catalog_id: nonce(),
+                templates: old.templates.clone(),
+                organizer: Organizer::empty(),
+            });
+        }
+        let Self::V2(d) = self else { unreachable!() };
+        d
+    }
+    fn validate(&mut self) -> io::Result<()> {
+        let (schema, version, expected, platform, revision) = match self {
+            Self::V1(d) => (&d.schema, d.version, VERSION, d.platform, &d.revision),
+            Self::V2(d) => (
+                &d.schema,
+                d.version,
+                ORGANIZED_VERSION,
+                d.platform,
+                &d.revision,
+            ),
+        };
+        if schema != SCHEMA
+            || version != expected
+            || Platform::current().ok() != Some(platform)
+            || !lower_hex(revision, 32)
+            || self.templates().len() > MAX_TEMPLATES
         {
             return Err(bad());
         }
         let mut ids = BTreeSet::new();
         let mut labels = BTreeSet::new();
-        for row in &self.templates {
+        for row in self.templates() {
             row.validate().map_err(|_| bad())?;
             if !ids.insert(row.id()) || !labels.insert(row.label()) {
                 return Err(bad());
             }
         }
+        if let Self::V2(doc) = self {
+            if !lower_hex(&doc.catalog_id, 32) {
+                return Err(bad());
+            }
+            let keys: Vec<_> = doc.templates.iter().map(metadata_key).collect();
+            doc.organizer
+                .validate_ids(&doc.catalog_id, keys.iter().collect())
+                .map_err(|_| bad())?;
+        }
         Ok(())
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ProtocolGroupDeletePlan {
+    pub root: GroupId,
+    pub groups: Vec<Group>,
+    pub members: Vec<(ProtocolTemplate, GroupId)>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct ProtocolSearchEntry {
+    pub template: ProtocolTemplate,
+    pub path: Vec<Group>,
+    pub favorite: bool,
+    pub recent: Option<u64>,
+    pub score: u64,
+    catalog_revision: String,
+}
+impl ProtocolSearchEntry {
+    pub fn group_label(&self) -> String {
+        if self.path.is_empty() {
+            "未分组".into()
+        } else {
+            self.path
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        }
+    }
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.template == other.template
+            && self.path == other.path
+            && self.catalog_revision == other.catalog_revision
     }
 }
 
@@ -438,13 +568,19 @@ fn read(path: &Path) -> io::Result<Option<Document>> {
         Err(e) => return Err(e),
     }
     let bytes = crate::sftp::read_local_regular_bounded(path, MAX_BYTES).map_err(|_| bad())?;
-    let doc: Document = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    // A persisted v2 organizer is canonical. Reject manual reorder/tampering
+    // instead of normalizing a different on-disk catalog into a stale match.
+    let original = doc.clone();
     doc.validate()?;
+    if doc != original {
+        return Err(bad());
+    }
     Ok(Some(doc))
 }
 
 /// Separate local file, neither SSH organizer IDs nor portable backup/sync.
-/// No grouping IDs are persisted until an atomic same-catalog scheme exists.
+/// Groups and their assignments share this exact atomic catalog document.
 pub struct ProtocolStore {
     path: PathBuf,
     doc: Option<Document>,
@@ -463,9 +599,7 @@ impl ProtocolStore {
         Ok(Self { path, doc })
     }
     pub fn templates(&self) -> &[ProtocolTemplate] {
-        self.doc
-            .as_ref()
-            .map_or(&[], |doc| doc.templates.as_slice())
+        self.doc.as_ref().map_or(&[], Document::templates)
     }
     pub fn reload(&mut self) -> io::Result<()> {
         *self = Self::at(self.path.clone())?;
@@ -477,59 +611,353 @@ impl ProtocolStore {
         }
         Ok(())
     }
+    fn edit_document(&self) -> io::Result<Document> {
+        self.doc.clone().map_or_else(Document::empty, Ok)
+    }
+    fn exact_row(&self, row: &ProtocolTemplate) -> io::Result<()> {
+        if self.templates().contains(row) {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+    fn organizer(&self) -> Option<&Organizer> {
+        self.doc.as_ref().and_then(Document::organizer)
+    }
     pub fn create(&mut self, input: ProtocolInput) -> io::Result<ProtocolTemplate> {
-        let mut rows = self.templates().to_vec();
-        if rows.len() >= MAX_TEMPLATES {
+        self.create_in_group(input, None)
+    }
+    pub fn create_in_group(
+        &mut self,
+        input: ProtocolInput,
+        parent: Option<&[Group]>,
+    ) -> io::Result<ProtocolTemplate> {
+        let mut next = self.edit_document()?;
+        let row = Self::add_row(&mut next, input)?;
+        if let Some(parent) = parent {
+            let d = next.organized_mut();
+            d.organizer
+                .assign_group(&metadata_key(&row), None, Some(parent))?;
+        }
+        self.commit(next)?;
+        Ok(row)
+    }
+    fn add_row(doc: &mut Document, input: ProtocolInput) -> io::Result<ProtocolTemplate> {
+        if doc.templates().len() >= MAX_TEMPLATES {
             return Err(invalid());
         }
         let row = ProtocolTemplate {
             id: nonce(),
             spec: input.0,
         };
-        rows.push(row.clone());
-        self.commit(rows)?;
+        doc.templates_mut().push(row.clone());
         Ok(row)
+    }
+    pub fn duplicate_in_group(
+        &mut self,
+        expected: &ProtocolTemplate,
+        expected_parent: Option<&[Group]>,
+        input: ProtocolInput,
+    ) -> io::Result<ProtocolTemplate> {
+        self.exact_row(expected)?;
+        let org = self.organization(expected)?;
+        let expected_group = expected_parent.and_then(|p| p.last()).map(|g| &g.id);
+        if org.group.as_ref() != expected_group
+            || expected_parent.is_some_and(|p| p.is_empty())
+            || expected.kind() != input.0.binding.kind()
+        {
+            return Err(stale());
+        }
+        // Exact current path and row; new ID inherits only assignment,
+        // not the source favorite or recency.
+        self.create_in_group(input, expected_parent)
     }
     pub fn replace(
         &mut self,
         expected: &ProtocolTemplate,
         input: ProtocolInput,
     ) -> io::Result<ProtocolTemplate> {
-        let mut rows = self.templates().to_vec();
-        let row = rows
+        let mut next = self.edit_document()?;
+        let row = next
+            .templates_mut()
             .iter_mut()
             .find(|row| *row == expected)
             .ok_or_else(stale)?;
-        // Stable ID also identifies the protocol family. Explicitly create
-        // a new template to switch route type; never relabel a live ID.
         if row.kind() != input.0.binding.kind() {
             return Err(invalid());
         }
         row.spec = input.0;
         let saved = row.clone();
-        self.commit(rows)?;
+        self.commit(next)?;
         Ok(saved)
     }
     pub fn remove(&mut self, expected: &ProtocolTemplate) -> io::Result<()> {
-        let mut rows = self.templates().to_vec();
-        let index = rows
+        let mut next = self.edit_document()?;
+        let index = next
+            .templates()
             .iter()
             .position(|row| row == expected)
             .ok_or_else(stale)?;
-        rows.remove(index);
-        self.commit(rows)
+        next.templates_mut().remove(index);
+        if let Document::V2(doc) = &mut next {
+            doc.organizer.remove_profile(&metadata_key(expected));
+        }
+        self.commit(next)
     }
 
-    fn commit(&mut self, rows: Vec<ProtocolTemplate>) -> io::Result<()> {
-        let next = Document::new(rows)?;
+    pub fn groups(&self) -> &[Group] {
+        self.organizer().map_or(&[], Organizer::groups)
+    }
+    pub fn group_path(&self, id: &GroupId) -> io::Result<Vec<Group>> {
+        self.organizer().ok_or_else(stale)?.group_path(id)
+    }
+    pub fn organization(&self, row: &ProtocolTemplate) -> io::Result<Organization> {
+        self.exact_row(row)?;
+        Ok(self.organizer().map_or_else(Organization::default, |org| {
+            org.organization(&metadata_key(row))
+        }))
+    }
+    pub fn save_group(
+        &mut self,
+        expected: Option<&Group>,
+        parent: Option<&[Group]>,
+        name: &str,
+        color: &str,
+    ) -> io::Result<GroupId> {
+        let mut next = self.edit_document()?;
+        let d = next.organized_mut();
+        let id = d
+            .organizer
+            .save_group(&d.catalog_id, expected, parent, name, color)?;
+        self.commit(next)?;
+        Ok(id)
+    }
+    pub fn assign_group(
+        &mut self,
+        row: &ProtocolTemplate,
+        old: Option<&GroupId>,
+        parent: Option<&[Group]>,
+    ) -> io::Result<()> {
+        let org = self.organization(row)?;
+        if org.group.as_ref() != old {
+            return Err(stale());
+        }
+        if old.is_none() && parent.is_none() {
+            return self.verify();
+        }
+        let mut next = self.edit_document()?;
+        next.organized_mut()
+            .organizer
+            .assign_group(&metadata_key(row), old, parent)?;
+        self.commit(next)
+    }
+    pub fn set_favorite(&mut self, row: &ProtocolTemplate, old: bool, new: bool) -> io::Result<()> {
+        if self.organization(row)?.favorite != old {
+            return Err(stale());
+        }
+        if old == new {
+            return self.verify();
+        }
+        let mut next = self.edit_document()?;
+        next.organized_mut()
+            .organizer
+            .set_favorite(&metadata_key(row), old, new)?;
+        self.commit(next)
+    }
+    pub fn group_delete_plan(&self, root: &GroupId) -> io::Result<ProtocolGroupDeletePlan> {
+        let organizer = self.organizer().ok_or_else(stale)?;
+        let ids = organizer.subtree_ids(root)?;
+        let mut groups: Vec<_> = organizer
+            .groups()
+            .iter()
+            .filter(|g| ids.contains(&g.id))
+            .cloned()
+            .collect();
+        groups.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut members = Vec::new();
+        for row in self.templates() {
+            if let Some(group) = organizer.organization(&metadata_key(row)).group
+                && ids.contains(&group)
+            {
+                members.push((row.clone(), group));
+            }
+        }
+        members.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+        Ok(ProtocolGroupDeletePlan {
+            root: root.clone(),
+            groups,
+            members,
+        })
+    }
+    pub fn delete_group(&mut self, plan: &ProtocolGroupDeletePlan) -> io::Result<()> {
+        if self.group_delete_plan(&plan.root)? != *plan {
+            return Err(stale());
+        }
+        let mut next = self.edit_document()?;
+        next.organized_mut().organizer.detach_subtree(&plan.root)?;
+        self.commit(next)
+    }
+    pub fn recent_limit(&self) -> usize {
+        self.organizer()
+            .map_or(RECENT_LIMIT, Organizer::recent_limit)
+    }
+    // No implicit recent update: actual typed usage receipts will be wired
+    // separately. This view merely projects stored metadata.
+    pub fn projections(&self) -> (Vec<&ProtocolTemplate>, Vec<&ProtocolTemplate>) {
+        let mut rows: Vec<_> = self
+            .templates()
+            .iter()
+            .filter_map(|row| self.organization(row).ok().map(|org| (row, org)))
+            .collect();
+        rows.sort_by(|(a, ao), (b, bo)| {
+            bo.recent
+                .cmp(&ao.recent)
+                .then(a.label().cmp(b.label()))
+                .then(a.id().cmp(b.id()))
+        });
+        let favorites = rows
+            .iter()
+            .filter(|(_, org)| org.favorite)
+            .map(|(row, _)| *row)
+            .collect();
+        let recent = rows
+            .into_iter()
+            .filter(|(_, org)| org.recent.is_some())
+            .map(|(row, _)| row)
+            .take(self.recent_limit())
+            .collect();
+        (favorites, recent)
+    }
+
+    pub fn connection_search(&self, query: &str) -> Vec<ProtocolSearchEntry> {
+        // Protocol metadata never includes URI userinfo or escaped values.
+        // Conservatively refuse the entire search if a potential credential
+        // string was pasted, rather than parse/retain it.
+        if query.len() > 1024
+            || query.chars().any(char::is_control)
+            || query_contains_password(query)
+            || query.contains(['@', '%'])
+        {
+            return vec![];
+        }
+        let Some(doc) = &self.doc else {
+            return vec![];
+        };
+        let lower = query.to_lowercase();
+        let terms: Vec<_> = lower.split_whitespace().collect();
+        let mut out = Vec::new();
+        for row in self.templates() {
+            let Ok(org) = self.organization(row) else {
+                continue;
+            };
+            let path = match org.group.as_ref() {
+                Some(id) => match self.group_path(id) {
+                    Ok(path) => path,
+                    Err(_) => continue,
+                },
+                None => vec![],
+            };
+            let (kind, endpoint) = match row.preview() {
+                Ok(ProtocolDraft::Telnet(c)) => ("telnet", c.authority()),
+                Ok(ProtocolDraft::Serial(c)) => {
+                    ("serial 串口", format!("{} {}", c.port, c.baud_rate))
+                }
+                Ok(ProtocolDraft::External(c)) => (
+                    if c.protocol() == Protocol::Rdp {
+                        "rdp"
+                    } else {
+                        "vnc"
+                    },
+                    format!("{}:{}", c.host(), c.port()),
+                ),
+                Err(_) => continue,
+            };
+            let mut entry = ProtocolSearchEntry {
+                template: row.clone(),
+                path,
+                favorite: org.favorite,
+                recent: org.recent,
+                score: if org.favorite { 6 } else { 0 },
+                catalog_revision: doc.revision().to_owned(),
+            };
+            let name = row.label().to_lowercase();
+            let endpoint = endpoint.to_lowercase();
+            let group = entry.group_label().to_lowercase();
+            let mut matched = true;
+            for term in &terms {
+                entry.score += if name.starts_with(term) {
+                    120
+                } else if name.contains(term) {
+                    90
+                } else if endpoint.contains(term) {
+                    70
+                } else if group.contains(term) {
+                    45
+                } else if kind.contains(term) {
+                    10
+                } else {
+                    matched = false;
+                    break;
+                };
+            }
+            if matched {
+                out.push(entry);
+            }
+        }
+        out.sort_by(|a, b| {
+            (if terms.is_empty() {
+                std::cmp::Ordering::Equal
+            } else {
+                b.score.cmp(&a.score)
+            })
+            .then(b.recent.cmp(&a.recent))
+            .then(a.template.label().cmp(b.template.label()))
+            .then(a.template.id().cmp(b.template.id()))
+        });
+        out.truncate(SEARCH_LIMIT);
+        out
+    }
+    pub fn verify_search_entry(&self, expected: &ProtocolSearchEntry) -> io::Result<()> {
+        self.verify()?;
+        if self
+            .doc
+            .as_ref()
+            .is_none_or(|d| d.revision() != expected.catalog_revision)
+        {
+            return Err(stale());
+        }
+        let org = self.organization(&expected.template)?;
+        let path = match org.group.as_ref() {
+            Some(id) => self.group_path(id)?,
+            None => vec![],
+        };
+        if path == expected.path {
+            Ok(())
+        } else {
+            Err(stale())
+        }
+    }
+    pub fn prepare_search_entry(
+        &self,
+        expected: &ProtocolSearchEntry,
+    ) -> io::Result<PreparedProtocolTemplate> {
+        self.verify_search_entry(expected)?;
+        self.prepare(&expected.template)
+    }
+
+    fn commit(&mut self, mut next: Document) -> io::Result<()> {
+        next.validate().map_err(|_| invalid())?;
+        let _lock = writer_lock(&self.path)?;
+        self.verify()?;
+        // Compare whole catalog (including organizer), while unchanged
+        // revision is still captured from the exact current document.
+        if self.doc.as_ref() == Some(&next) {
+            return Ok(());
+        }
+        next.bump_revision();
         let bytes = serde_json::to_vec_pretty(&next).map_err(|_| invalid())?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err(invalid());
-        }
-        let _lock = writer_lock(&self.path)?;
-        self.verify()?;
-        if self.templates() == next.templates {
-            return Ok(());
         }
         let dir = self.path.parent().ok_or_else(invalid)?;
         let mut temp = NamedTempFile::new_in(dir)?;
@@ -850,7 +1278,7 @@ mod tests {
         assert!(store.create(row.duplicate_input("one").unwrap()).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         let mut doc = store.doc.clone().unwrap();
-        doc.templates = (0..=MAX_TEMPLATES)
+        *doc.templates_mut() = (0..=MAX_TEMPLATES)
             .map(|i| {
                 let mut value = row.clone();
                 value.id = format!("{i:032x}");
@@ -867,5 +1295,227 @@ mod tests {
         fs::write(&path, &oversized).unwrap();
         assert!(ProtocolStore::at(path.clone()).is_err());
         assert_eq!(fs::read(path).unwrap(), oversized);
+    }
+    #[test]
+    fn v1_read_no_write_and_explicit_upgrade_preserves_ids_and_stales_old_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut a = ProtocolStore::at(path.clone()).unwrap();
+        let config = telnet_fixture();
+        let row = a
+            .create(ProtocolInput::telnet("One", &config).unwrap())
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let v1: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(v1["version"], 1);
+        assert!(v1.get("catalog_id").is_none());
+        let mut b = ProtocolStore::at(path.clone()).unwrap();
+        assert!(b.groups().is_empty());
+        assert_eq!(b.organization(&row).unwrap(), Organization::default());
+        assert!(b.projections().1.is_empty());
+        assert!(b.set_favorite(&row, false, false).is_ok());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let old_guard = b.prepare(&row).unwrap();
+        let saved = a
+            .replace(&row, row.duplicate_input("One updated").unwrap())
+            .unwrap();
+        let v1_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v1_after["version"], 1);
+        b.reload().unwrap();
+        let before_upgrade = b.prepare(&saved).unwrap();
+        let group = a.save_group(None, None, "Lab", "#abc123").unwrap();
+        assert!(old_guard.confirm_current().is_err());
+        assert!(before_upgrade.confirm_current().is_err());
+        assert_eq!(
+            b.set_favorite(&saved, false, true).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let v2: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["templates"], v1_after["templates"]);
+        assert_eq!(saved.id(), row.id());
+        b.reload().unwrap();
+        assert_eq!(b.group_path(&group).unwrap()[0].name, "Lab");
+        assert!(
+            matches!(b.prepare(&saved).unwrap().confirm_current().unwrap(),ProtocolDraft::Telnet(ref c)if c==&config)
+        );
+        let stale_aba = b.prepare(&saved).unwrap();
+        b.set_favorite(&saved, false, true).unwrap();
+        b.set_favorite(&saved, true, false).unwrap();
+        assert!(stale_aba.confirm_current().is_err());
+        let bytes = fs::read(&path).unwrap();
+        let _ = ProtocolStore::at(path.clone()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn nested_group_assignment_duplicate_detach_and_foreign_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let root = store
+            .save_group(None, None, "Production", "#123456")
+            .unwrap();
+        let root_path = store.group_path(&root).unwrap();
+        let child = store
+            .save_group(None, Some(&root_path), "Core", "#654321")
+            .unwrap();
+        let child_path = store.group_path(&child).unwrap();
+        assert!(
+            store
+                .save_group(None, Some(&root_path), "Core", "#eeeeee")
+                .is_err()
+        );
+        assert!(
+            store
+                .save_group(Some(&root_path[0]), Some(&child_path), "Cycle", "#123456")
+                .is_err()
+        );
+        let row = store
+            .create_in_group(
+                ProtocolInput::serial("Board", &serial_fixture()).unwrap(),
+                Some(&child_path),
+            )
+            .unwrap();
+        store.set_favorite(&row, false, true).unwrap();
+        let dup = store
+            .duplicate_in_group(
+                &row,
+                Some(&child_path),
+                row.duplicate_input("Board copy").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(store.organization(&dup).unwrap().group, Some(child.clone()));
+        assert!(!store.organization(&dup).unwrap().favorite);
+        assert!(store.organization(&dup).unwrap().recent.is_none());
+        let other = tempfile::tempdir().unwrap();
+        let mut other = ProtocolStore::at(other.path().join(FILE)).unwrap();
+        let foreign = other.save_group(None, None, "Foreign", "#123456").unwrap();
+        let foreign_path = other.group_path(&foreign).unwrap();
+        assert!(
+            store
+                .assign_group(&row, Some(&child), Some(&foreign_path))
+                .is_err()
+        );
+        let stale_plan = store.group_delete_plan(&root).unwrap();
+        store.assign_group(&dup, Some(&child), None).unwrap();
+        assert!(store.delete_group(&stale_plan).is_err());
+        let plan = store.group_delete_plan(&root).unwrap();
+        assert_eq!(plan.members.len(), 1);
+        store.delete_group(&plan).unwrap();
+        assert_eq!(store.templates().len(), 2);
+        assert!(store.groups().is_empty());
+        assert_eq!(store.organization(&row).unwrap().group, None);
+        assert!(store.organization(&row).unwrap().favorite);
+        store.remove(&row).unwrap();
+        let reopened = ProtocolStore::at(path).unwrap();
+        assert_eq!(reopened.templates().len(), 1);
+        assert!(reopened.projections().0.is_empty());
+    }
+
+    #[test]
+    fn organized_corrupt_fields_foreign_links_and_cycles_preserve_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let root = store.save_group(None, None, "Root", "#123456").unwrap();
+        let root_path = store.group_path(&root).unwrap();
+        let child = store
+            .save_group(None, Some(&root_path), "Child", "#123456")
+            .unwrap();
+        let row = store
+            .create_in_group(
+                ProtocolInput::telnet("Test", &telnet_fixture()).unwrap(),
+                Some(&root_path),
+            )
+            .unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for variant in 0..7 {
+            let mut doc = original.clone();
+            match variant {
+                0 => doc["version"] = 1.into(), // v1 must reject present organizer
+                1 => doc["organizer"]["metadata"][0]["id"] = "foreign-key".into(),
+                2 => doc["organizer"]["metadata"][0]["value"]["group"] = "foreign-group".into(),
+                3 => {
+                    let groups = doc["organizer"]["groups"].as_array_mut().unwrap();
+                    let old = groups
+                        .iter_mut()
+                        .find(|g| g["id"] == root.as_str())
+                        .unwrap();
+                    old["parent"] = child.as_str().into();
+                }
+                4 => doc["organizer"]["password"] = "unsupported".into(),
+                5 => doc["catalog_id"] = "invalid".into(),
+                6 => {
+                    let groups = doc["organizer"]["groups"].as_array_mut().unwrap();
+                    groups.push(groups[0].clone());
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                ProtocolStore::at(path.clone()).is_err(),
+                "variant {variant}"
+            );
+            assert!(store.remove(&row).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn protocol_search_rank_source_revision_and_secret_rejection_no_recent_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let group = store
+            .save_group(None, None, "Network lab", "#123456")
+            .unwrap();
+        let group_path = store.group_path(&group).unwrap();
+        let a = store
+            .create_in_group(
+                ProtocolInput::telnet("Web gateway", &telnet_fixture()).unwrap(),
+                Some(&group_path),
+            )
+            .unwrap();
+        let b = store
+            .create_in_group(
+                ProtocolInput::telnet("Backup web", &telnet_fixture()).unwrap(),
+                Some(&group_path),
+            )
+            .unwrap();
+        store.set_favorite(&b, false, true).unwrap();
+        let rows = store.connection_search("web lab telnet");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].template == a);
+        assert!(rows[1].template == b);
+        assert_eq!(rows[0].group_label(), "Network lab");
+        for query in [
+            "ssh://u:p@host.invalid",
+            "rdp://user%3Asecret%40host",
+            "user@host.invalid",
+            "line\nfeed",
+        ] {
+            assert!(store.connection_search(query).is_empty());
+        }
+        assert!(store.connection_search(&"x".repeat(1025)).is_empty());
+        assert!(store.connection_search("no-match").is_empty());
+        let before = fs::read(&path).unwrap();
+        assert!(
+            store
+                .prepare_search_entry(&rows[0])
+                .unwrap()
+                .confirm_current()
+                .is_ok()
+        );
+        assert!(store.projections().1.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.set_favorite(&b, true, false).unwrap();
+        store.set_favorite(&b, false, true).unwrap();
+        let reopened = ProtocolStore::at(path).unwrap();
+        assert!(reopened.prepare_search_entry(&rows[0]).is_err());
+        assert!(!reopened.connection_search("web lab telnet")[0].same_source(&rows[0]));
     }
 }

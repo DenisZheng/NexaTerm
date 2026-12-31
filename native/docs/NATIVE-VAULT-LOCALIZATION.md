@@ -1,0 +1,7 @@
+# Native vault and saved binding localization
+
+This presentation-only slice translates the vault management panel and its saved SSH credential-binding section, including the review fields, lock/cancel, update/delete/rekey, one-shot connection, explicit V5-to-V6 upgrade, binding and unbinding, and reload controls.
+
+The catalog adds 107 static bilingual messages and 27 typed dynamic renderers. Dynamic renderers accept display strings from the same already-present metadata or error expressions; raw identifiers, revision numbers, host pins, escaped labels and worker errors remain intact. No secret value is read for localization. Existing masked input state, context-menu restrictions, clear-on-focus-loss, exact owner/epoch verification, metadata CAS, launch/lock and receipt assignments remain unchanged. The receipt test exercises both locales and distinguishes cancellation before execution, committed-but-retired, and unknown worker termination; the catalog test checks raw metadata and mismatch vs committed messages.
+
+Selection, binding and auth do not new-read production data, modify storage protocols, or start network activity merely because of a translation. Past notices/titles can keep their language at creation time, and raw core/worker errors remain as emitted. The advanced SSH pane's own review strings live elsewhere and are not part of this patch. Portable backup, legacy/MobaXterm import, WebDAV and other surfaces require separate migration. No GUI/IME or hardware acceptance is claimed by source formatting alone.

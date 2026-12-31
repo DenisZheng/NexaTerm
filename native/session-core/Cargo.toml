@@ -28,6 +28,8 @@ hyper-util = { version = "=0.1.22", default-features = false, features = ["clien
 http-body-util = "=0.1.5"
 # Experimental bounded MCP request-head parser; no server/listener feature.
 httparse = "=1.10.1"
+# Managed numeric-loopback listener: cached socket2 with Windows exclusive bind.
+socket2 = { version = "=0.6.7", features = ["all"] }
 hyper-rustls = { version = "=0.27.10", default-features = false, features = ["native-tokio", "http1", "ring", "tls12"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "=0.10.9"

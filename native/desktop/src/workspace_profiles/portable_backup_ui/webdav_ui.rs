@@ -2,6 +2,8 @@
 //! stays shared with the file flow. No raw opaque payload, stored service
 //! password, timer sync, automatic directory creation, or retry.
 use super::*;
+use crate::localization::{DavText, UiMessage, active};
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     profiles::portable::encrypted::UntrustedPortableEnvelope,
     webdav::{BasicCredential, WebDavEndpoint},
@@ -25,14 +27,15 @@ struct Target {
     username: Option<String>,
 }
 impl Target {
-    fn description(&self) -> String {
+    fn description(&self, locale: Locale) -> String {
         format!(
             "{} · collection {} · {}",
             self.scope.endpoint(),
             self.scope.collection(),
-            self.username
-                .as_ref()
-                .map_or_else(|| "明确匿名".into(), |user| format!("Basic 用户 {user}"))
+            self.username.as_ref().map_or_else(
+                || UiMessage::DavAnonymous.text(locale).into(),
+                |user| DavText::BasicUser([user.to_string()]).text(locale)
+            )
         )
     }
     fn credentials(
@@ -191,11 +194,11 @@ impl RemoteUi {
             _ => true,
         }
     }
-    pub(super) fn cancel_label(&self) -> &'static str {
+    pub(super) fn cancel_label(&self, locale: Locale) -> &'static str {
         if matches!(&self.phase, Phase::Running(_)) {
-            "取消请求，等待收据"
+            UiMessage::DavCancelWait.text(locale)
         } else {
-            "取消"
+            UiMessage::DavCancel.text(locale)
         }
     }
     fn cancel_running(&mut self) -> bool {
@@ -220,14 +223,16 @@ impl RemoteUi {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let credentials = target.credentials(&["本次 manifest GET 的独立服务密码"], window, cx);
+        let locale = active(cx).effective;
+        let credentials =
+            target.credentials(&[UiMessage::DavManifestPassword.text(locale)], window, cx);
         self.set_phase(Phase::Observe(Box::new(ObserveDraft {
             target,
             sealed,
             credentials,
         })));
     }
-    fn start(&mut self, operation: Operation, pending: Pending) {
+    fn start(&mut self, operation: Operation, pending: Pending, locale: Locale) {
         match self.worker.start(operation) {
             Ok(id) => {
                 self.set_phase(Phase::Running(Box::new(Running {
@@ -238,87 +243,100 @@ impl RemoteUi {
                 })));
             }
             Err(_) => {
-                self.receipt("网络任务未获准启动；没有自动重试。".into());
+                self.receipt(UiMessage::DavNotAdmitted.text(locale).into());
             }
         }
     }
 }
-fn problem_text(problem: Problem) -> String {
+fn problem_text(problem: Problem, locale: Locale) -> String {
     match problem {
-        Problem::Conflict => "远端条件冲突（412），请明确重新观察；不重试。".into(),
-        Problem::CredentialOwner => "认证账号或本次审核范围错误；未通过请求准入。".into(),
-        Problem::CancelledBeforeDispatch => "请求发送前取消。".into(),
-        Problem::CancelledPotentiallySent => "已请求取消，网络动作可能已发出。".into(),
-        Problem::TimedOutPotentiallySent => "请求超时，远端状态可能已改变。".into(),
-        Problem::TransportFailurePotentiallySent => "连接/响应失败，远端状态可能已改变。".into(),
-        Problem::HashMismatch | Problem::SizeMismatch => "密文哈希或长度不一致，停止。".into(),
-        Problem::InvalidEncryptedEnvelope => "远端密文封装无效，停止。".into(),
-        Problem::StrongEtagRequired => "远端 manifest 没有精确强 ETag，拒绝。".into(),
+        Problem::Conflict => UiMessage::DavConflict.text(locale).into(),
+        Problem::CredentialOwner => UiMessage::DavCredentialOwner.text(locale).into(),
+        Problem::CancelledBeforeDispatch => {
+            UiMessage::DavCancelledBeforeDispatch.text(locale).into()
+        }
+        Problem::CancelledPotentiallySent => {
+            UiMessage::DavCancelledPotentiallySent.text(locale).into()
+        }
+        Problem::TimedOutPotentiallySent => UiMessage::DavTimedOut.text(locale).into(),
+        Problem::TransportFailurePotentiallySent => {
+            UiMessage::DavTransportFailure.text(locale).into()
+        }
+        Problem::HashMismatch | Problem::SizeMismatch => {
+            UiMessage::DavHashMismatch.text(locale).into()
+        }
+        Problem::InvalidEncryptedEnvelope => UiMessage::DavInvalidEnvelope.text(locale).into(),
+        Problem::StrongEtagRequired => UiMessage::DavStrongEtag.text(locale).into(),
         Problem::UnsupportedManifest | Problem::InvalidManifest => {
-            "远端 manifest 协议或格式不匹配，拒绝。".into()
+            UiMessage::DavInvalidManifest.text(locale).into()
         }
         Problem::HttpStatus(code)
         | Problem::UnexpectedReceipt(code)
         | Problem::ResponseTooLarge(code)
-        | Problem::InvalidResponse(code) => format!("HTTP {code} 响应未满足本次严格协议；停止。"),
-        _ => "远端目标或请求未通过严格校验；停止。".into(),
+        | Problem::InvalidResponse(code) => DavText::HttpStatus([code.to_string()]).text(locale),
+        _ => UiMessage::DavInvalidTargetRequest.text(locale).into(),
     }
 }
-fn observation_summary(obs: &BackupObservation) -> String {
+fn observation_summary(obs: &BackupObservation, locale: Locale) -> String {
     match obs.manifest() {
-        Some(m) => format!(
-            "已观察：snapshot {} · {} B · SHA256 {} · 强 ETag {}",
+        Some(m) => DavText::ObservedManifest([
             m.snapshot_id().hex(),
-            m.bytes(),
+            m.bytes().to_string(),
             m.sha256_hex(),
-            obs.etag().map_or("缺失", |e| e.as_str())
-        ),
-        None => "已观察：manifest 404；首次发布仅允许 create-only。".into(),
+            obs.etag()
+                .map_or(UiMessage::DavMissing.text(locale), |e| e.as_str())
+                .to_string(),
+        ])
+        .text(locale),
+        None => UiMessage::DavObservedMissing.text(locale).into(),
     }
 }
-fn publish_receipt(outcome: PublishOutcome, summary: &str) -> String {
+fn publish_receipt(outcome: PublishOutcome, summary: &str, locale: Locale) -> String {
     match outcome {
-        PublishOutcome::ServerAccepted(r) => format!(
-            "{summary}\n服务器报告接受 HTTP {} · snapshot {} · {} B · SHA256 {}。不保证之后未被另一作者推进；不自动同步。",
-            r.status,
+        PublishOutcome::ServerAccepted(r) => DavText::ServerAccepted([
+            summary.to_string(),
+            r.status.to_string(),
             r.manifest.snapshot_id().hex(),
-            r.manifest.bytes(),
-            r.manifest.sha256_hex()
-        ),
+            r.manifest.bytes().to_string(),
+            r.manifest.sha256_hex(),
+        ])
+        .text(locale),
         PublishOutcome::Stopped(s) => {
             let stage = match s.stage {
-                PublishStage::Admission => "准入",
-                PublishStage::CreateObject => "创建对象",
-                PublishStage::VerifyObject => "读回校验",
-                PublishStage::CommitManifest => "提交 manifest",
+                PublishStage::Admission => UiMessage::DavAdmission.text(locale),
+                PublishStage::CreateObject => UiMessage::DavCreateObject.text(locale),
+                PublishStage::VerifyObject => UiMessage::DavVerifyObject.text(locale),
+                PublishStage::CommitManifest => UiMessage::DavCommitManifest.text(locale),
             };
             let object = match s.object {
-                ObjectState::NotAttempted => "未尝试",
-                ObjectState::ConditionRejected => "条件拒绝",
-                ObjectState::MayHaveChanged => "可能已改变",
-                ObjectState::CreatedReported => "服务报告已创建",
-                ObjectState::Verified => "完整读回已验证",
+                ObjectState::NotAttempted => UiMessage::DavNotAttempted.text(locale),
+                ObjectState::ConditionRejected => UiMessage::DavConditionRejected.text(locale),
+                ObjectState::MayHaveChanged => UiMessage::DavMayHaveChanged.text(locale),
+                ObjectState::CreatedReported => UiMessage::DavCreatedReported.text(locale),
+                ObjectState::Verified => UiMessage::DavVerified.text(locale),
             };
             let manifest = match s.manifest {
-                ManifestState::NotAttempted => "未尝试",
-                ManifestState::ConditionRejected => "条件拒绝",
-                ManifestState::MayHaveChanged => "可能已改变（明确重新观察）",
+                ManifestState::NotAttempted => UiMessage::DavNotAttempted.text(locale),
+                ManifestState::ConditionRejected => UiMessage::DavConditionRejected.text(locale),
+                ManifestState::MayHaveChanged => UiMessage::DavManifestMayHaveChanged.text(locale),
             };
-            format!(
-                "{summary}\n停止阶段：{stage}；对象 {}：{object}；manifest：{manifest}。{} 不自动重发或删除对象。",
+            DavText::PublishStopped([
+                summary.to_string(),
+                stage.to_string(),
                 s.snapshot_id.hex(),
-                problem_text(s.problem)
-            )
+                object.to_string(),
+                manifest.to_string(),
+                problem_text(s.problem, locale),
+            ])
+            .text(locale)
         }
     }
 }
-fn worker_unexpected(kind: Kind) -> &'static str {
+fn worker_unexpected(kind: Kind, locale: Locale) -> &'static str {
     match kind {
-        Kind::Observe => "观察工作线程未给出完整收据；请求可能已发出。",
-        Kind::Download => "下载工作线程未给出完整收据；不导入任何数据。",
-        Kind::Publish => {
-            "发布工作线程未给出完整收据；对象/manifest 状态未知，需明确重新观察，不重试。"
-        }
+        Kind::Observe => UiMessage::DavObserveNoReceipt.text(locale),
+        Kind::Download => UiMessage::DavDownloadNoReceipt.text(locale),
+        Kind::Publish => UiMessage::DavPublishNoReceipt.text(locale),
     }
 }
 impl Workspace {
@@ -373,6 +391,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         let BackupUi::Remote(d) = &mut self.profiles.portable_backup else {
             return;
         };
@@ -380,22 +399,23 @@ impl Workspace {
             return;
         }
         if d.cancel_running() {
-            self.profiles.message = Some("已请求取消；等待准确网络收据，不能重试。".into());
+            self.profiles.message = Some(UiMessage::DavCancellationRequested.text(locale).into());
             cx.notify();
             return;
         }
-        self.backup_fail("已取消；未应用本地连接配置。", window, cx);
+        self.backup_fail(UiMessage::DavCancelled.text(locale), window, cx);
     }
     pub(super) fn guard_remote_backup_close(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let locale = active(cx).effective;
         let BackupUi::Remote(d) = &mut self.profiles.portable_backup else {
             return true;
         };
         if d.cancel_running() || matches!(&d.phase, Phase::Receipt(_)) {
-            self.profiles.message = Some("请等待或明确确认 WebDAV 操作收据后关闭。".into());
+            self.profiles.message = Some(UiMessage::DavCloseWait.text(locale).into());
             cx.notify();
             return false;
         }
@@ -414,6 +434,7 @@ impl Workspace {
         }
     }
     pub(super) fn poll_remote_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let context = self.profile_import_context(window);
         let BackupUi::Remote(d) = &mut self.profiles.portable_backup else {
             return;
@@ -443,15 +464,15 @@ impl Workspace {
                 (Pending::Observe { target, sealed }, Outcome::Observed(Ok(obs)))
                     if valid && !revoked =>
                 {
-                    let prior = observation_summary(&obs);
+                    let prior = observation_summary(&obs, locale);
                     if let Some(sealed) = sealed {
                         match BackupPublishPlan::prepare(obs, sealed) {
                             Ok(plan) => {
                                 let credentials = target.credentials(
                                     &[
-                                        "独立输入：创建对象 PUT",
-                                        "独立输入：读回对象 GET",
-                                        "独立输入：条件 manifest PUT",
+                                        UiMessage::DavObjectPutPassword.text(locale),
+                                        UiMessage::DavVerifyGetPassword.text(locale),
+                                        UiMessage::DavManifestPutPassword.text(locale),
                                     ],
                                     window,
                                     cx,
@@ -463,16 +484,16 @@ impl Workspace {
                                     credentials,
                                 })));
                             }
-                            Err(p) => d.receipt(problem_text(p)),
+                            Err(p) => d.receipt(problem_text(p, locale)),
                         }
                     } else if obs.is_missing() {
-                        d.receipt("远端 manifest 缺失；没有可下载的加密备份。".into());
+                        d.receipt(UiMessage::DavNoRemoteBackup.text(locale).into());
                     } else {
                         match obs.download_target() {
                             Ok(Some(path)) => {
                                 let source = format!("{path}\n{prior}");
                                 let credentials = target.credentials(
-                                    &["本次 immutable object GET 的独立服务密码"],
+                                    &[UiMessage::DavObjectGetPassword.text(locale)],
                                     window,
                                     cx,
                                 );
@@ -483,14 +504,15 @@ impl Workspace {
                                     credentials,
                                 })));
                             }
-                            _ => d.receipt("已观察 manifest 不能生成精确对象目标；未下载。".into()),
+                            _ => d.receipt(UiMessage::DavObjectTargetInvalid.text(locale).into()),
                         }
                     }
                 }
                 (Pending::Download { source }, Outcome::Downloaded(Ok(envelope)))
                     if valid && !revoked =>
                 {
-                    let password = secret_field("输入此备份的独立加密口令", window, cx);
+                    let password =
+                        secret_field(UiMessage::DavBackupPassword.text(locale), window, cx);
                     d.set_phase(Phase::Unlock(Box::new(UnlockDraft {
                         envelope,
                         source,
@@ -498,32 +520,32 @@ impl Workspace {
                     })));
                 }
                 (Pending::Publish { summary }, Outcome::Published(outcome)) => {
-                    d.receipt(publish_receipt(outcome, &summary))
+                    d.receipt(publish_receipt(outcome, &summary, locale))
                 }
                 (Pending::Publish { summary }, Outcome::RuntimeUnavailableBeforeDispatch(_)) => {
-                    d.receipt(format!("{summary}\n工作线程运行时未启动；未发出网络请求。"))
+                    d.receipt(DavText::PublishRuntimeUnavailable([summary]).text(locale))
                 }
                 (Pending::Publish { summary }, Outcome::WorkerStoppedPotentiallySent(kind)) => {
-                    d.receipt(format!("{summary}\n{}", worker_unexpected(kind)))
+                    d.receipt(format!("{summary}\n{}", worker_unexpected(kind, locale)))
                 }
-                (Pending::Publish { summary }, _) => d.receipt(format!(
-                    "{summary}\n发布收据类型不匹配；远端状态未知，请明确重新观察，不重试。"
-                )),
+                (Pending::Publish { summary }, _) => {
+                    d.receipt(DavText::PublishReceiptMismatch([summary]).text(locale))
+                }
                 (_, Outcome::Observed(Err(p)) | Outcome::Downloaded(Err(p))) => {
-                    d.receipt(problem_text(p))
+                    d.receipt(problem_text(p, locale))
                 }
                 (_, Outcome::RuntimeUnavailableBeforeDispatch(_)) => {
-                    d.receipt("网络运行时未启动；未发出请求。".into())
+                    d.receipt(UiMessage::DavRuntimeUnavailable.text(locale).into())
                 }
                 (_, Outcome::WorkerStoppedPotentiallySent(kind)) => {
-                    d.receipt(worker_unexpected(kind).into())
+                    d.receipt(worker_unexpected(kind, locale).into())
                 }
                 // A retired read result never transitions to decrypt/plan.
                 (_, Outcome::Observed(Ok(_)) | Outcome::Downloaded(Ok(_))) => {
-                    d.receipt("读取结果已撤销；不继续下载、发布或导入。".into())
+                    d.receipt(UiMessage::DavReadRevoked.text(locale).into())
                 }
                 (_, Outcome::Published(_)) => {
-                    d.receipt("发布收据阶段不匹配；不重试，请明确观察远端状态。".into())
+                    d.receipt(UiMessage::DavPublishStageMismatch.text(locale).into())
                 }
             }
             self.profiles.message = None;
@@ -535,7 +557,7 @@ impl Workspace {
                 || matches!(&d.phase, Phase::Sealing | Phase::Decrypting))
                 && !window.is_window_active());
         if invalid {
-            self.backup_fail("WebDAV 审阅已撤销；未应用本地连接配置。", window, cx);
+            self.backup_fail(UiMessage::DavReviewRevoked.text(locale), window, cx);
         }
     }
     fn choose_remote_auth(
@@ -562,6 +584,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -580,8 +603,7 @@ impl Workspace {
             return;
         };
         let Ok(endpoint) = WebDavEndpoint::new(&endpoint) else {
-            self.profiles.message =
-                Some("目标 URL 无效；仅 HTTPS 或明确数字回环 HTTP，不含凭据/查询/片段。".into());
+            self.profiles.message = Some(UiMessage::DavInvalidUrl.text(locale).into());
             cx.notify();
             return;
         };
@@ -594,7 +616,7 @@ impl Workspace {
         let scope = match scope {
             Ok(scope) => scope,
             Err(p) => {
-                self.profiles.message = Some(problem_text(p));
+                self.profiles.message = Some(problem_text(p, locale));
                 cx.notify();
                 return;
             }
@@ -608,8 +630,8 @@ impl Workspace {
                 target,
                 review,
                 passwords: [
-                    secret_field("独立备份口令（至少12字符）", window, cx),
-                    secret_field("再次输入备份口令", window, cx),
+                    secret_field(UiMessage::DavEncryptPassword.text(locale), window, cx),
+                    secret_field(UiMessage::DavEncryptPasswordRepeat.text(locale), window, cx),
                 ],
             })));
         } else {
@@ -619,6 +641,7 @@ impl Workspace {
         cx.notify();
     }
     fn seal_remote_export(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -657,7 +680,7 @@ impl Workspace {
         let document = match document {
             Ok(doc) => doc,
             Err(e) => {
-                self.backup_fail(portable_error(e), window, cx);
+                self.backup_fail(portable_error(e, locale), window, cx);
                 return;
             }
         };
@@ -683,7 +706,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(sealed) => d.observe_ready(target, Some(sealed), window, cx),
-                    Err(_) => d.receipt("加密未完成；未发送任何 WebDAV 请求。".into()),
+                    Err(_) => d.receipt(UiMessage::DavEncryptionFailed.text(locale).into()),
                 }
                 cx.notify();
             });
@@ -697,6 +720,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -714,7 +738,7 @@ impl Workspace {
         let auth = match auth {
             Ok(auth) => auth,
             Err(p) => {
-                self.profiles.message = Some(problem_text(p));
+                self.profiles.message = Some(problem_text(p, locale));
                 cx.notify();
                 return;
             }
@@ -727,6 +751,7 @@ impl Workspace {
         d.start(
             Operation::Observe(scope, auth),
             Pending::Observe { target, sealed },
+            locale,
         );
         self.profiles.message = None;
         cx.notify();
@@ -737,6 +762,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -754,7 +780,7 @@ impl Workspace {
         let auth = match auth {
             Ok(auth) => auth,
             Err(p) => {
-                self.profiles.message = Some(problem_text(p));
+                self.profiles.message = Some(problem_text(p, locale));
                 cx.notify();
                 return;
             }
@@ -770,6 +796,7 @@ impl Workspace {
         d.start(
             Operation::Download(observation, auth),
             Pending::Download { source },
+            locale,
         );
         self.profiles.message = None;
         cx.notify();
@@ -780,6 +807,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -805,7 +833,7 @@ impl Workspace {
         let auth = match auth {
             Ok(auth) => auth,
             Err(p) => {
-                self.profiles.message = Some(problem_text(p));
+                self.profiles.message = Some(problem_text(p, locale));
                 cx.notify();
                 return;
             }
@@ -814,13 +842,17 @@ impl Workspace {
             return;
         };
         let PublishDraft { target, plan, .. } = *draft;
-        let summary = format!(
-            "{}\n对象：{}\nmanifest：{}",
-            target.description(),
-            plan.object_target(),
-            plan.manifest_target()
+        let summary = DavText::PublishSummary([
+            target.description(locale),
+            plan.object_target().to_string(),
+            plan.manifest_target().to_string(),
+        ])
+        .text(locale);
+        d.start(
+            Operation::Publish(plan, auth),
+            Pending::Publish { summary },
+            locale,
         );
-        d.start(Operation::Publish(plan, auth), Pending::Publish { summary });
         self.profiles.message = None;
         cx.notify();
     }
@@ -830,6 +862,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.backup_current(ticket, window, true) {
             return;
         }
@@ -862,36 +895,29 @@ impl Workspace {
                 if !this.backup_current(&ticket,window,true)||!matches!(&this.profiles.portable_backup,BackupUi::Remote(d) if matches!(&d.phase,Phase::Decrypting)){return;}
                 match result{
                     Ok(document)=>this.review_decrypted_portable(document,source,&ticket,window,cx),
-                    Err(_)=>this.backup_fail("密码错误、密文损坏或版本不支持；本地连接库未变，不自动重新下载。",window,cx),
+                    Err(_)=>this.backup_fail(UiMessage::DavDecryptFailed.text(locale),window,cx),
                 }
             });
         }).detach();
         cx.notify();
     }
     pub(super) fn render_remote_backup(&self, base: Div, d: &RemoteUi, cx: &Context<Self>) -> Div {
+        let locale = active(cx).effective;
         let ticket = d.ticket.clone();
-        let base=base.child(div().text_xs().child("WebDAV 独立加密命名空间。无自动同步、目录创建、重试或凭据保存；服务器目录须事先建立。服务密码与备份加密口令独立。"));
+        let base = base.child(div().text_xs().child(UiMessage::DavIntro.text(locale)));
         match &d.phase {
             Phase::Configure(config) => {
                 let anon = ticket.clone();
                 let basic = ticket.clone();
                 let confirm = ticket.clone();
                 base.child(if config.export.is_some() {
-                    "明确远端加密备份目标（未发送请求）"
+                    UiMessage::DavReviewDestination.text(locale)
                 } else {
-                    "明确远端恢复来源（未发送请求）"
+                    UiMessage::DavReviewSource.text(locale)
                 })
-                .child(
-                    div()
-                        .text_xs()
-                        .child("WebDAV 根 URL（仅 HTTPS；数字回环 HTTP 仅测试）"),
-                )
+                .child(div().text_xs().child(UiMessage::DavRootUrl.text(locale)))
                 .child(Input::new(&config.endpoint).small())
-                .child(
-                    div()
-                        .text_xs()
-                        .child("collection 标识：1–64 字节，小写字母、数字、-、_；不是任意路径"),
-                )
+                .child(div().text_xs().child(UiMessage::DavCollection.text(locale)))
                 .child(Input::new(&config.collection).small())
                 .child(
                     div()
@@ -902,9 +928,9 @@ impl Workspace {
                                 .small()
                                 .ghost()
                                 .label(if config.auth == Some(AuthChoice::Anonymous) {
-                                    "✓ 明确匿名"
+                                    UiMessage::DavAnonymousOn.text(locale)
                                 } else {
-                                    "□ 明确匿名"
+                                    UiMessage::DavAnonymousOff.text(locale)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.choose_remote_auth(
@@ -934,14 +960,14 @@ impl Workspace {
                         .child(
                             div()
                                 .text_xs()
-                                .child("明确服务用户名；密码将在各网络操作前分别输入，不保存。"),
+                                .child(UiMessage::DavBasicUserPrompt.text(locale)),
                         )
                         .child(Input::new(&config.username).small())
                 })
                 .child(
                     Button::new("webdav-review-target")
                         .small()
-                        .label("校验目标并审阅精确路径")
+                        .label(UiMessage::DavValidateReview.text(locale))
                         .disabled(config.auth.is_none())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm_remote_target(&confirm, window, cx)
@@ -951,19 +977,23 @@ impl Workspace {
             Phase::Seal(draft) => {
                 let fields = &draft.passwords;
                 let review = draft.review.document();
-                target_panel(base, &draft.target)
-                    .child(div().text_xs().child(format!(
-                        "已审阅源 revision {}；{} 连接、{} 组。先加密，尚不发送网络请求。",
-                        review.source_revision(),
-                        review.rows().len(),
-                        review.groups().len()
-                    )))
+                target_panel(base, &draft.target, locale)
+                    .child(
+                        div().text_xs().child(
+                            DavText::SourceReview([
+                                review.source_revision().to_string(),
+                                review.rows().len().to_string(),
+                                review.groups().len().to_string(),
+                            ])
+                            .text(locale),
+                        ),
+                    )
                     .child(Input::new(&fields[0]).small())
                     .child(Input::new(&fields[1]).small())
                     .child(
                         Button::new("webdav-seal")
                             .small()
-                            .label("确认独立备份口令并后台加密")
+                            .label(UiMessage::DavConfirmEncrypt.text(locale))
                             .disabled(
                                 !password_valid(&fields[0], cx, 12)
                                     || !password_valid(&fields[1], cx, 12)
@@ -978,32 +1008,29 @@ impl Workspace {
                             })),
                     )
             }
-            Phase::Sealing => base.child("正在后台加密已审阅元数据；尚未发出请求。"),
+            Phase::Sealing => base.child(UiMessage::DavEncrypting.text(locale)),
             Phase::Observe(draft) => {
-                let panel = target_panel(base, &draft.target);
+                let panel = target_panel(base, &draft.target, locale);
                 let panel = if let Some(sealed) = &draft.sealed {
-                    panel.child(div().text_xs().child(format!(
-                        "{} B 已完全加密；此步骤只读取远端 manifest，不写入。",
-                        sealed.as_bytes().len()
-                    )))
+                    panel.child(div().text_xs().child(
+                        DavText::ObserveExport([sealed.as_bytes().len().to_string()]).text(locale),
+                    ))
                 } else {
-                    panel.child("此步骤只读取远端 manifest，不下载或导入。")
+                    panel.child(UiMessage::DavObserveImport.text(locale))
                 };
-                service_fields(panel, &draft.credentials).child(
+                service_fields(panel, &draft.credentials, locale).child(
                     Button::new("webdav-observe")
                         .small()
-                        .label("明确发送一次 manifest GET")
+                        .label(UiMessage::DavConfirmManifestGet.text(locale))
                         .disabled(!all_service_fields_ready(&draft.credentials, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_remote_observe(&ticket, window, cx)
                         })),
                 )
             }
-            Phase::Download(draft) => target_panel(base, &draft.target)
+            Phase::Download(draft) => target_panel(base, &draft.target, locale)
                 .child(div().text_xs().child(draft.source.clone()))
-                .child(
-                    "只下载这次精确观察的不可变密文对象；长度和SHA256必须完全匹配。不是自动导入。",
-                )
+                .child(UiMessage::DavDownloadReview.text(locale))
                 .children(
                     draft
                         .credentials
@@ -1011,12 +1038,12 @@ impl Workspace {
                         .map(|field| Input::new(field).small()),
                 )
                 .when(draft.credentials.is_empty(), |panel| {
-                    panel.child("本次请求为明确匿名。")
+                    panel.child(UiMessage::DavAnonymousRequest.text(locale))
                 })
                 .child(
                     Button::new("webdav-download")
                         .small()
-                        .label("明确下载此已观察密文")
+                        .label(UiMessage::DavConfirmDownload.text(locale))
                         .disabled(!all_service_fields_ready(&draft.credentials, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_remote_download(&ticket, window, cx)
@@ -1025,15 +1052,43 @@ impl Workspace {
             Phase::Publish(draft) => {
                 let plan = &draft.plan;
                 let m = plan.manifest();
-                let panel=target_panel(base,&draft.target).child(div().text_xs().child(draft.prior.clone()))
-                    .child(div().text_xs().child(format!("新不可变对象：{} · {} B · SHA256 {}",m.snapshot_id().hex(),m.bytes(),m.sha256_hex())))
-                    .child(div().text_xs().child(format!("创建对象：{} · If-None-Match: *",plan.object_target())))
-                    .child(div().text_xs().child(format!("最终 manifest：{} · {}",plan.manifest_target(),plan.prior_etag().map_or_else(||"If-None-Match: *".into(),|tag|format!("If-Match: {}",tag.as_str())))))
-                    .child("顺序固定：独占创建对象、完整 GET 验证、最后条件提交 manifest。旧对象保留；冲突或结果未知不重发、不删除。");
-                service_fields(panel, &draft.credentials).child(
+                let panel = target_panel(base, &draft.target, locale)
+                    .child(div().text_xs().child(draft.prior.clone()))
+                    .child(
+                        div().text_xs().child(
+                            DavText::NewObject([
+                                m.snapshot_id().hex(),
+                                m.bytes().to_string(),
+                                m.sha256_hex(),
+                            ])
+                            .text(locale),
+                        ),
+                    )
+                    .child(
+                        div().text_xs().child(
+                            DavText::CreateObjectReview([plan.object_target().to_string()])
+                                .text(locale),
+                        ),
+                    )
+                    .child(
+                        div().text_xs().child(
+                            DavText::ManifestReview([
+                                plan.manifest_target().to_string(),
+                                plan.prior_etag()
+                                    .map_or_else(
+                                        || "If-None-Match: *".into(),
+                                        |tag| format!("If-Match: {}", tag.as_str()),
+                                    )
+                                    .to_string(),
+                            ])
+                            .text(locale),
+                        ),
+                    )
+                    .child(UiMessage::DavPublishReview.text(locale));
+                service_fields(panel, &draft.credentials, locale).child(
                     Button::new("webdav-publish")
                         .small()
-                        .label("明确发布该加密备份（一次条件事务）")
+                        .label(UiMessage::DavConfirmPublish.text(locale))
                         .disabled(!all_service_fields_ready(&draft.credentials, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_remote_publish(&ticket, window, cx)
@@ -1043,52 +1098,54 @@ impl Workspace {
             Phase::Running(r) => {
                 let label = match &r.pending {
                     Pending::Observe { .. } => "manifest GET",
-                    Pending::Download { .. } => "下载不可变密文 GET",
-                    Pending::Publish { .. } => "条件发布事务",
+                    Pending::Download { .. } => UiMessage::DavDownloading.text(locale),
+                    Pending::Publish { .. } => UiMessage::DavPublishing.text(locale),
                 };
                 let reviewed_target = match &r.pending {
                     Pending::Observe { target, .. } => format!(
                         "{} · {}",
-                        target.description(),
+                        target.description(locale),
                         target.scope.manifest_target().unwrap_or_default()
                     ),
                     Pending::Download { source } => source.clone(),
                     Pending::Publish { summary } => summary.clone(),
                 };
-                base.child(div().text_sm().child(format!("正在执行：{label}")))
-                    .child(div().text_xs().child(reviewed_target))
-                    .child(if r.cancelled {
-                        "已取消；等待真实收据，不会重试。"
-                    } else {
-                        "独立网络工作线程正在执行已明确审阅操作；失败不会自动重试。"
-                    })
-                    .when(matches!(&r.pending, Pending::Publish { .. }), |panel| {
-                        panel.child("发布可能已创建对象或更新指针；即使窗口/窗格变化也保留收据。")
-                    })
+                base.child(
+                    div()
+                        .text_sm()
+                        .child(DavText::Running([label.to_string()]).text(locale)),
+                )
+                .child(div().text_xs().child(reviewed_target))
+                .child(if r.cancelled {
+                    UiMessage::DavCancelledWait.text(locale)
+                } else {
+                    UiMessage::DavRunningReviewed.text(locale)
+                })
+                .when(matches!(&r.pending, Pending::Publish { .. }), |panel| {
+                    panel.child(UiMessage::DavPublishRetention.text(locale))
+                })
             }
             Phase::Unlock(draft) => base
                 .child(div().text_xs().child(draft.source.clone()))
-                .child(
-                    "远端密文传输哈希已验证，但内容仍未认证。请输入独立加密口令；不需要服务密码。",
-                )
+                .child(UiMessage::DavDecryptReview.text(locale))
                 .child(Input::new(&draft.password).small())
                 .child(
                     Button::new("webdav-unlock")
                         .small()
-                        .label("认证解密并进入本地差异审阅")
+                        .label(UiMessage::DavConfirmDecrypt.text(locale))
                         .disabled(!password_valid(&draft.password, cx, 1))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.unlock_remote_import(&ticket, window, cx)
                         })),
                 ),
-            Phase::Decrypting => base.child("正在认证解密；不会发出网络请求或应用连接配置。"),
+            Phase::Decrypting => base.child(UiMessage::DavDecrypting.text(locale)),
             Phase::Receipt(text) => base
-                .child(div().text_sm().child("WebDAV 操作收据"))
+                .child(div().text_sm().child(UiMessage::DavReceipt.text(locale)))
                 .child(div().text_xs().child(text.clone()))
                 .child(
                     Button::new("webdav-receipt-ack")
                         .small()
-                        .label("明确确认已读收据")
+                        .label(UiMessage::DavAcknowledge.text(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ack_remote_backup_receipt(&ticket, cx)
                         })),
@@ -1096,31 +1153,33 @@ impl Workspace {
         }
     }
 }
-fn target_panel(base: Div, target: &Target) -> Div {
+fn target_panel(base: Div, target: &Target, locale: Locale) -> Div {
     let manifest = target
         .scope
         .manifest_target()
-        .unwrap_or_else(|_| "目标无效（不会发送）".into());
+        .unwrap_or_else(|_| UiMessage::DavInvalidTarget.text(locale).into());
     base.child(
         div()
             .text_xs()
-            .child(format!("已规范化目标：{}", target.description())),
+            .child(DavText::NormalizedTarget([target.description(locale)]).text(locale)),
     )
     .child(
         div()
             .text_xs()
-            .child(format!("准确 manifest URL：{manifest}")),
+            .child(DavText::ManifestUrl([manifest]).text(locale)),
     )
 }
 fn all_service_fields_ready(fields: &[Entity<InputState>], cx: &App) -> bool {
     fields.iter().all(|field| password_valid(field, cx, 1))
 }
-fn service_fields(base: Div, fields: &[Entity<InputState>]) -> Div {
-    base.when(fields.is_empty(), |p| p.child("本次操作明确匿名。"))
-        .when(!fields.is_empty(), |p| {
-            p.child("分别输入本次一次性 Basic 服务密码；不会复制、复用、缓存或回退。")
-        })
-        .children(fields.iter().map(|field| Input::new(field).small()))
+fn service_fields(base: Div, fields: &[Entity<InputState>], locale: Locale) -> Div {
+    base.when(fields.is_empty(), |p| {
+        p.child(UiMessage::DavAnonymousOperation.text(locale))
+    })
+    .when(!fields.is_empty(), |p| {
+        p.child(UiMessage::DavServicePasswords.text(locale))
+    })
+    .children(fields.iter().map(|field| Input::new(field).small()))
 }
 
 #[cfg(test)]
@@ -1128,18 +1187,42 @@ mod tests {
     use super::*;
     use crate::workspace::test_profile_import_context;
     #[::core::prelude::v1::test]
+    fn localized_webdav_receipts_distinguish_no_dispatch_conflict_and_unknown() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let no_dispatch = problem_text(Problem::CancelledBeforeDispatch, locale);
+            let possibly_sent = problem_text(Problem::CancelledPotentiallySent, locale);
+            let conflict = problem_text(Problem::Conflict, locale);
+            assert_ne!(no_dispatch, possibly_sent);
+            assert_ne!(conflict, possibly_sent);
+            assert!(conflict.contains("412"));
+            let marker = "https://fixture.test/dav/雪";
+            let unknown = DavText::PublishReceiptMismatch([marker.into()]).text(locale);
+            assert!(unknown.contains(marker));
+            assert_ne!(unknown, conflict);
+            assert_ne!(
+                worker_unexpected(Kind::Publish, locale),
+                worker_unexpected(Kind::Observe, locale)
+            );
+        }
+        assert!(worker_unexpected(Kind::Publish, Locale::English).contains("unknown"));
+        assert!(
+            problem_text(Problem::CancelledPotentiallySent, Locale::English)
+                .contains("may have been sent")
+        );
+    }
+    #[::core::prelude::v1::test]
     fn webdav_backup_receipt_gate_and_scope_target_are_explicit() {
         let context = test_profile_import_context(5, 1);
         let ticket = Ticket::new(context);
         let mut remote = RemoteUi {
             ticket: ticket.clone(),
-            phase: Phase::Receipt(problem_text(Problem::Conflict)),
+            phase: Phase::Receipt(problem_text(Problem::Conflict, Locale::SimplifiedChinese)),
             worker: Worker::default(),
         };
         assert!(!remote.can_cancel());
         assert!(!remote.cancel_running());
         assert!(remote.ticket.same(&ticket));
-        remote.receipt(worker_unexpected(Kind::Publish).into());
+        remote.receipt(worker_unexpected(Kind::Publish, Locale::SimplifiedChinese).into());
         assert!(!remote.ticket.same(&ticket));
         assert!(!remote.can_cancel());
         assert!(

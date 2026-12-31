@@ -1,7 +1,9 @@
 //! Explicit persistent profile binding reviews. No plaintext, no authentication,
 //! no implicit migration or retry. Existing one-shot vault launch stays separate.
 use super::*;
+use crate::localization::{UiMessage, VaultText, active};
 use crate::workspace::ProfileTestContext;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     profiles::{ReviewedVaultUnbind, ReviewedVaultUpgrade, VaultBindingReceipt},
     vault::VaultError,
@@ -137,8 +139,12 @@ fn row_text(row: &SavedProfile) -> String {
         row.profile.address.escape_debug()
     )
 }
-fn ref_text(reference: SecretRef) -> String {
-    format!("ID {} · 修订 {}", reference.id_hex(), reference.revision())
+fn ref_text(reference: SecretRef, locale: Locale) -> String {
+    VaultText::VaultReference([
+        reference.id_hex().to_string(),
+        reference.revision().to_string(),
+    ])
+    .text(locale)
 }
 fn page_limit(len: usize) -> usize {
     len.saturating_sub(1) / PAGE
@@ -244,6 +250,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.binding_base_idle() {
             return;
         }
@@ -287,7 +294,7 @@ impl Workspace {
                 operation: Reviewed::Bind(Box::new(ticket)),
             });
         } else {
-            self.vault_ui.notice = Some("连接配置或凭据审核已变化，未写入；请重新选择。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultBindingReviewChanged.text(locale).into());
         }
         cx.notify();
     }
@@ -357,6 +364,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.vault_panel_current(panel, window, cx) {
             return;
         }
@@ -368,7 +376,7 @@ impl Workspace {
             .is_some_and(|r| Rc::ptr_eq(&r.token, token))
         {
             self.vault_ui.bindings.review = None;
-            self.vault_ui.notice = Some("审核已取消，未写入连接配置。".into());
+            self.vault_ui.notice = Some(UiMessage::VaultBindingReviewCancelled.text(locale).into());
             cx.notify();
         } else if self
             .vault_ui
@@ -388,6 +396,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.binding_base_idle() {
             return;
         }
@@ -415,14 +424,15 @@ impl Workspace {
                     .and_then(|store| store.enable_reviewed_vault_bindings(*ticket))
                 {
                     Ok(revision) => {
-                        self.vault_ui.notice = Some(format!(
-                            "已明确启用 V6（修订 {revision}）；没有绑定任何凭据。旧版本不能读取 V6。"
-                        ))
+                        self.vault_ui.notice = Some(
+                            VaultText::VaultUpgradeCompleted([revision.to_string()]).text(locale),
+                        )
                     }
                     Err(error) => {
                         self.vault_ui.bindings.refresh_required = true;
-                        self.vault_ui.notice =
-                            Some(format!("升级未获确认：{error}。请明确重新读取连接配置。"));
+                        self.vault_ui.notice = Some(
+                            VaultText::VaultUpgradeUnconfirmed([error.to_string()]).text(locale),
+                        );
                     }
                 }
             }
@@ -434,16 +444,19 @@ impl Workspace {
                 {
                     Ok(receipt) => {
                         self.vault_ui.bindings.bound_page = 0;
-                        self.vault_ui.notice = Some(format!(
-                            "已解除 {} 的关联（修订 {}）。未删除凭据，之后仅手动密码登录，不会自动连接。",
-                            receipt.profile().profile.label.escape_debug(),
-                            receipt.catalog_revision()
-                        ))
+                        self.vault_ui.notice = Some(
+                            VaultText::VaultUnbound([
+                                receipt.profile().profile.label.escape_debug().to_string(),
+                                receipt.catalog_revision().to_string(),
+                            ])
+                            .text(locale),
+                        )
                     }
                     Err(error) => {
                         self.vault_ui.bindings.refresh_required = true;
-                        self.vault_ui.notice =
-                            Some(format!("解除未获确认：{error}。请明确重新读取连接配置。"));
+                        self.vault_ui.notice = Some(
+                            VaultText::VaultUnbindUnconfirmed([error.to_string()]).text(locale),
+                        );
                     }
                 }
             }
@@ -454,12 +467,14 @@ impl Workspace {
                     || snapshot.status != Status::Unlocked
                     || !self.vault_ui.exact_row(epoch, ticket.metadata())
                 {
-                    self.vault_ui.notice = Some("凭据选择已退役，未写入；请重新解锁审核。".into());
+                    self.vault_ui.notice =
+                        Some(UiMessage::VaultBindingSelectionRetired.text(locale).into());
                     cx.notify();
                     return;
                 }
                 let Some(revision) = ticket.catalog_revision().checked_add(1) else {
-                    self.vault_ui.notice = Some("配置修订号已耗尽，未写入。".into());
+                    self.vault_ui.notice =
+                        Some(UiMessage::VaultRevisionExhausted.text(locale).into());
                     cx.notify();
                     return;
                 };
@@ -483,11 +498,13 @@ impl Workspace {
                             task,
                         });
                         self.vault_ui.notice =
-                            Some("后台保存关联中；锁定/关闭需等待明确回执。".into());
+                            Some(UiMessage::VaultBindingBusy.text(locale).into());
                     }
                     Err(error) => {
-                        self.vault_ui.notice =
-                            Some(format!("关联未获准（{error:?}），未写入；请重新审核。"))
+                        self.vault_ui.notice = Some(
+                            VaultText::VaultBindingAdmissionRejected([format!("{error:?}")])
+                                .text(locale),
+                        )
                     }
                 }
             }
@@ -500,6 +517,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if self.binding_scope(panel, window, cx).is_none()
             || self.vault_ui.busy()
             || self.vault_ui.requires_ack
@@ -519,19 +537,18 @@ impl Workspace {
             Ok(()) => {
                 self.vault_ui.bindings.refresh_required = false;
                 self.vault_ui.bindings.bound_page = 0;
-                self.vault_ui.notice =
-                    Some("已重新读取当前连接配置；不据此声称先前操作成功，不会自动重试。".into());
+                self.vault_ui.notice = Some(UiMessage::VaultBindingReloaded.text(locale).into());
             }
             Err(error) => {
                 self.vault_ui.bindings.refresh_required = true;
-                self.vault_ui.notice = Some(format!(
-                    "无法重新读取连接配置：{error}。请退出并重新打开应用；不继续使用旧配置。"
-                ));
+                self.vault_ui.notice =
+                    Some(VaultText::VaultBindingReloadFailed([error.to_string()]).text(locale));
             }
         }
         cx.notify();
     }
     pub(super) fn poll_bindings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         // Independent from CRUD receipt lanes and from the terminal launch.
         let panel = self.vault_ui.panel.clone();
         let scope = panel
@@ -588,9 +605,25 @@ impl Workspace {
             .decide(receipt, self.vault_ui.snapshot(), visible)
         {
             BindingResult::Applied(bound) => {
-                match self.profiles.vault_profile_store_mut().and_then(|store|store.reload_verified_vault_binding(&bound)){
-                    Ok(())=>{self.vault_ui.bindings.refresh_required=false;self.vault_ui.bindings.bound_page=0;self.vault_ui.notice=Some(format!("已保存 {} 的精确凭据关联（配置修订 {}）；未连接任何主机。",bound.profile().profile.label.escape_debug(),bound.catalog_revision()));}
-                    Err(error)=>self.binding_unknown(format!("关联已收到提交回执，但当前配置随后变化/无法核验：{error}。请知悉并明确重新读取。")),
+                match self
+                    .profiles
+                    .vault_profile_store_mut()
+                    .and_then(|store| store.reload_verified_vault_binding(&bound))
+                {
+                    Ok(()) => {
+                        self.vault_ui.bindings.refresh_required = false;
+                        self.vault_ui.bindings.bound_page = 0;
+                        self.vault_ui.notice = Some(
+                            VaultText::VaultBindingSaved([
+                                bound.profile().profile.label.escape_debug().to_string(),
+                                bound.catalog_revision().to_string(),
+                            ])
+                            .text(locale),
+                        );
+                    }
+                    Err(error) => self.binding_unknown(
+                        VaultText::VaultBindingCommitChanged([error.to_string()]).text(locale),
+                    ),
                 }
             }
             BindingResult::Failed(error) => {
@@ -598,17 +631,17 @@ impl Workspace {
                     self.vault_ui.bindings.refresh_required = true;
                 }
                 self.vault_ui.notice =
-                    Some(format!("关联未完成：{error}。未收到成功回执，不自动重试。"));
+                    Some(VaultText::VaultBindingFailed([error.to_string()]).text(locale));
             }
             BindingResult::Cancelled => {
-                self.vault_ui.notice = Some("关联审核已取消，未收到已提交回执。".into())
+                self.vault_ui.notice = Some(UiMessage::VaultBindingCancelled.text(locale).into())
             }
-            BindingResult::CommittedRetired => self.binding_unknown(
-                "关联已提交但审核已退役；请知悉并明确重新读取实际配置，不自动重试。".into(),
-            ),
-            BindingResult::Unknown => self.binding_unknown(
-                "关联回执未知或不匹配；请知悉并明确重新读取实际配置，勿直接重试。".into(),
-            ),
+            BindingResult::CommittedRetired => {
+                self.binding_unknown(UiMessage::VaultBindingRetired.text(locale).into())
+            }
+            BindingResult::Unknown => {
+                self.binding_unknown(UiMessage::VaultBindingUnknown.text(locale).into())
+            }
         }
         cx.notify();
     }
@@ -620,6 +653,7 @@ impl Workspace {
     }
 
     pub(super) fn render_binding_section(&self, panel: &Rc<()>, cx: &Context<Self>) -> AnyElement {
+        let locale = active(cx).effective;
         let state = &self.vault_ui.bindings;
         let store = self.profiles.snapshot_profile_store().ok();
         let revision = store.and_then(|store| store.vault_catalog_revision());
@@ -627,21 +661,34 @@ impl Workspace {
             .map(|store| store.search_records(""))
             .unwrap_or_default();
         let new_allowed = self.binding_new();
-        let mut root=div().flex().flex_col().gap_1().border_b_1().p_1()
-            .child(div().text_sm().child("保存的 SSH 凭据关联"))
-            .child(div().text_xs().child("仅保存精确凭据 ID/修订；每次登录仍需解锁并明确审核，不会静默改用新凭据或普通密码。"));
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_b_1()
+            .p_1()
+            .child(
+                div()
+                    .text_sm()
+                    .child(UiMessage::VaultBindingsTitle.text(locale)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .child(UiMessage::VaultBindingsIntro.text(locale)),
+            );
         if state.refresh_required {
             let panel = panel.clone();
             root = root
                 .child(
-                    div().text_xs().child(
-                        "需要重新读取实际连接配置；不能继续使用旧配置。可退出并重新打开应用。",
-                    ),
+                    div()
+                        .text_xs()
+                        .child(UiMessage::VaultBindingReloadWarning.text(locale)),
                 )
                 .child(
                     Button::new("vault-refresh-catalog")
                         .xsmall()
-                        .label("重新读取实际连接配置")
+                        .label(UiMessage::VaultReloadActual.text(locale))
                         .disabled(self.vault_ui.busy() || self.vault_ui.requires_ack)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.refresh_binding_catalog(&panel, window, cx)
@@ -653,7 +700,7 @@ impl Workspace {
         root = root.child(
             Button::new("vault-catalog-refresh-manual")
                 .xsmall()
-                .label("重新读取连接配置")
+                .label(UiMessage::VaultReloadConfig.text(locale))
                 .disabled(!new_allowed || store.is_none())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.refresh_binding_catalog(&refresh_panel, window, cx)
@@ -663,17 +710,35 @@ impl Workspace {
             None => {
                 let panel = panel.clone();
                 let has_eligible = profiles.iter().any(|row| eligible(row));
-                root=root.child(div().text_xs().child("当前仍为 V5。只有明确升级才启用保存关联；旧版本应用不能读取 V6。如需回退，请在无写入时另存升级前的 V5 配置；回退不包含升级后的更改。"))
-                    .child(Button::new("vault-enable-v6").xsmall().label("审核启用 V6…").disabled(!new_allowed||!has_eligible).on_click(cx.listener(move|this,_,window,cx|this.begin_upgrade(&panel,window,cx))));
+                root = root
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(UiMessage::VaultV5Warning.text(locale)),
+                    )
+                    .child(
+                        Button::new("vault-enable-v6")
+                            .xsmall()
+                            .label(UiMessage::VaultReviewV6.text(locale))
+                            .disabled(!new_allowed || !has_eligible)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.begin_upgrade(&panel, window, cx)
+                            })),
+                    );
                 if !has_eligible {
-                    root =
-                        root.child(div().text_xs().child(
-                            "先保存至少一个直连 SSH 密码连接；不会迁移空配置或私钥/代理连接。",
-                        ));
+                    root = root.child(
+                        div()
+                            .text_xs()
+                            .child(UiMessage::VaultV6Eligibility.text(locale)),
+                    );
                 }
             }
             Some(revision) => {
-                root = root.child(div().text_xs().child(format!("V6 · 配置修订 {revision}")));
+                root = root.child(
+                    div()
+                        .text_xs()
+                        .child(VaultText::VaultV6Revision([revision.to_string()]).text(locale)),
+                );
                 let rows: Vec<_> = profiles
                     .iter()
                     .copied()
@@ -681,12 +746,10 @@ impl Workspace {
                     .collect();
                 let page = state.bound_page.min(page_limit(rows.len()));
                 let pages = page_limit(rows.len());
-                root = root
-                    .child(
-                        div()
-                            .text_xs()
-                            .child(format!("已保存关联 {} 条", rows.len())),
-                    )
+                root =
+                    root.child(div().text_xs().child(
+                        VaultText::VaultBindingCount([rows.len().to_string()]).text(locale),
+                    ))
                     .children(rows.iter().skip(page * PAGE).take(PAGE).map(|row| {
                         let row = (*row).clone();
                         let reference = *row
@@ -694,13 +757,29 @@ impl Workspace {
                             .vault_password_ref
                             .as_deref()
                             .expect("bound row");
-                        let panel = panel.clone();let launch_panel=panel.clone();let launch_row=row.clone();
-                        let snapshot=self.vault_ui.snapshot();
-                        let current_metadata=(snapshot.status==Status::Unlocked && self.vault_ui.rows_epoch==Some(snapshot.epoch)).then(||self.vault_ui.rows.iter().find(|m|m.reference==reference).cloned()).flatten();
-                        let status = if snapshot.status != Status::Unlocked || self.vault_ui.rows_epoch != Some(snapshot.epoch) {
-                            "未核验（未解锁或元数据未刷新）"
-                        } else if current_metadata.is_some() {"当前元数据列表含此精确引用（登录时仍重新核验）"}
-                        else {"当前元数据列表无此引用（可能已替换/删除或不同凭据库）；必须明确换绑或解绑"};
+                        let panel = panel.clone();
+                        let launch_panel = panel.clone();
+                        let launch_row = row.clone();
+                        let snapshot = self.vault_ui.snapshot();
+                        let current_metadata = (snapshot.status == Status::Unlocked
+                            && self.vault_ui.rows_epoch == Some(snapshot.epoch))
+                        .then(|| {
+                            self.vault_ui
+                                .rows
+                                .iter()
+                                .find(|m| m.reference == reference)
+                                .cloned()
+                        })
+                        .flatten();
+                        let status = if snapshot.status != Status::Unlocked
+                            || self.vault_ui.rows_epoch != Some(snapshot.epoch)
+                        {
+                            UiMessage::VaultReferenceUnverified.text(locale)
+                        } else if current_metadata.is_some() {
+                            UiMessage::VaultReferencePresent.text(locale)
+                        } else {
+                            UiMessage::VaultReferenceMissing.text(locale)
+                        };
                         div()
                             .flex()
                             .flex_col()
@@ -708,13 +787,28 @@ impl Workspace {
                             .p_1()
                             .border_b_1()
                             .child(div().text_xs().child(row_text(&row)))
-                            .child(div().text_xs().child(ref_text(reference)))
+                            .child(div().text_xs().child(ref_text(reference, locale)))
                             .child(div().text_xs().child(status))
-                            .children(current_metadata.map(|metadata|Button::new(format!("vault-bound-open-{}",launch_row.id.as_str())).xsmall().label("审核本次已绑定连接…").disabled(!new_allowed).on_click(cx.listener(move|this,_,window,cx|this.open_bound_review(&launch_panel,page,launch_row.clone(),metadata.clone(),window,cx)))))
+                            .children(current_metadata.map(|metadata| {
+                                Button::new(format!("vault-bound-open-{}", launch_row.id.as_str()))
+                                    .xsmall()
+                                    .label(UiMessage::VaultReviewBoundLogin.text(locale))
+                                    .disabled(!new_allowed)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_bound_review(
+                                            &launch_panel,
+                                            page,
+                                            launch_row.clone(),
+                                            metadata.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    }))
+                            }))
                             .child(
                                 Button::new(format!("vault-unbind-{}", row.id.as_str()))
                                     .xsmall()
-                                    .label("解除关联…")
+                                    .label(UiMessage::VaultUnbind.text(locale))
                                     .disabled(!new_allowed)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.begin_unbind(&panel, page, row.clone(), window, cx)
@@ -731,7 +825,7 @@ impl Workspace {
                             .child(
                                 Button::new("vault-bound-prev")
                                     .xsmall()
-                                    .label("上一页")
+                                    .label(UiMessage::VaultPreviousPage.text(locale))
                                     .disabled(!new_allowed || page == 0)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.binding_new()
@@ -751,7 +845,7 @@ impl Workspace {
                             .child(
                                 Button::new("vault-bound-next")
                                     .xsmall()
-                                    .label("下一页")
+                                    .label(UiMessage::VaultNextPage.text(locale))
                                     .disabled(!new_allowed || page >= pages)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.binding_new()
@@ -782,14 +876,20 @@ impl Workspace {
             let cancel = token.clone();
             let cancel_panel = panel.clone();
             root = root
-                .child(div().text_xs().child(format!(
-                    "为 {} 选择要保存关联的连接；先审核，尚未写入。",
-                    pick.metadata.label.escape_debug()
-                )))
+                .child(
+                    div().text_xs().child(
+                        VaultText::VaultPickBinding([pick
+                            .metadata
+                            .label
+                            .escape_debug()
+                            .to_string()])
+                        .text(locale),
+                    ),
+                )
                 .child(
                     Button::new("vault-bind-pick-cancel")
                         .xsmall()
-                        .label("取消选择")
+                        .label(UiMessage::VaultCancelSelection.text(locale))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.cancel_binding_review(&cancel_panel, &cancel, window, cx)
                         })),
@@ -807,7 +907,11 @@ impl Workspace {
                         }))
                 }));
             if rows.is_empty() {
-                root = root.child(div().text_xs().child("无可关联的保存直连密码连接。"));
+                root = root.child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::VaultNoEligible.text(locale)),
+                );
             }
             if pages > 0 {
                 let previous = token.clone();
@@ -822,7 +926,7 @@ impl Workspace {
                             .child(
                                 Button::new("vault-bind-prev")
                                     .xsmall()
-                                    .label("上一页")
+                                    .label(UiMessage::VaultPreviousPage.text(locale))
                                     .disabled(page == 0)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.binding_scope(&p, window, cx).is_some()
@@ -845,7 +949,7 @@ impl Workspace {
                             .child(
                                 Button::new("vault-bind-next")
                                     .xsmall()
-                                    .label("下一页")
+                                    .label(UiMessage::VaultNextPage.text(locale))
                                     .disabled(page >= pages)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.binding_scope(&n, window, cx).is_some()
@@ -866,47 +970,86 @@ impl Workspace {
             }
         }
         if let Some(review) = &state.review {
-            let mut detail = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_1()
-                .border_1()
-                .child(div().text_sm().child("明确审核（尚未写入）"));
+            let mut detail = div().flex().flex_col().gap_1().p_1().border_1().child(
+                div()
+                    .text_sm()
+                    .child(UiMessage::VaultBindingReview.text(locale)),
+            );
             match &review.operation {
                 Reviewed::Upgrade(ticket) => {
-                    detail=detail.child(div().text_xs().child(format!("将 {} 条保存连接的目录升级为 V6，保留 ID、配置、分组和主题，不保存任何凭据关联。旧版 V5 应用不能读取新目录；解绑最后一个关联也不会降级。请在无写入时另存升级前的 V5 配置；旧版仅能恢复该快照，不包含后续更改。",ticket.profile_count())))
-                        .child(div().text_xs().child("以后若要恢复 V6 已绑定凭据，需要同一静止状态的 profiles.json、加密凭据库 nexaterm-native-vault-v1.enc 及解锁能力。请在退出应用、无其他写入时另存对应文件；仅配置或普通导出不能恢复凭据，本操作不创建备份。"));
+                    detail = detail
+                        .child(
+                            div().text_xs().child(
+                                VaultText::VaultUpgradeReview([ticket.profile_count().to_string()])
+                                    .text(locale),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(UiMessage::VaultPairRecoveryWarning.text(locale)),
+                        );
                 }
                 Reviewed::Bind(ticket) => {
                     let row = ticket.profile();
                     detail = detail
                         .child(div().text_xs().child(row_text(row)))
-                        .child(div().text_xs().child(format!(
-                            "可信指纹 {} · 配置修订 {}",
-                            row.profile.host_key,
-                            ticket.catalog_revision()
-                        )))
+                        .child(
+                            div().text_xs().child(
+                                VaultText::VaultPinRevision([
+                                    row.profile.host_key.to_string(),
+                                    ticket.catalog_revision().to_string(),
+                                ])
+                                .text(locale),
+                            ),
+                        )
                         .child(div().text_xs().child(
                             if let Some(old) = row.profile.vault_password_ref.as_deref() {
-                                format!("原关联：{}（只替换引用，不删除旧凭据）", ref_text(*old))
+                                VaultText::VaultOldReference([ref_text(*old, locale)]).text(locale)
                             } else {
-                                "原关联：无".into()
+                                UiMessage::VaultNoOldReference.text(locale).into()
                             },
                         ))
-                        .child(div().text_xs().child(format!(
-                            "新关联：{} · {}",
-                            ticket.metadata().label.escape_debug(),
-                            ref_text(ticket.metadata().reference)
-                        )))
-                        .child(div().text_xs().child(
-                            "只保存精确引用，不认证、不连接；以后必须解锁并明确核对此主机。恢复关联需同一静止状态的配置和加密凭据库及解锁能力；仅配置或普通导出不足。",
-                        ));
+                        .child(
+                            div().text_xs().child(
+                                VaultText::VaultNewReference([
+                                    ticket.metadata().label.escape_debug().to_string(),
+                                    ref_text(ticket.metadata().reference, locale),
+                                ])
+                                .text(locale),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(UiMessage::VaultSaveReferenceWarning.text(locale)),
+                        );
                 }
                 Reviewed::Unbind(ticket) => {
                     let row = ticket.profile();
-                    detail=detail.child(div().text_xs().child(row_text(row))).child(div().text_xs().child(format!("可信指纹 {} · 配置修订 {}",row.profile.host_key,ticket.catalog_revision())))
-                    .child(div().text_xs().child(format!("解除原关联：{}；不会删除凭据库记录，允许以后手动输入密码；不会自动连接。",ref_text(*row.profile.vault_password_ref.as_deref().expect("reviewed bound")))));
+                    detail = detail
+                        .child(div().text_xs().child(row_text(row)))
+                        .child(
+                            div().text_xs().child(
+                                VaultText::VaultPinRevision([
+                                    row.profile.host_key.to_string(),
+                                    ticket.catalog_revision().to_string(),
+                                ])
+                                .text(locale),
+                            ),
+                        )
+                        .child(
+                            div().text_xs().child(
+                                VaultText::VaultUnbindReview([ref_text(
+                                    *row.profile
+                                        .vault_password_ref
+                                        .as_deref()
+                                        .expect("reviewed bound"),
+                                    locale,
+                                )])
+                                .text(locale),
+                            ),
+                        );
                 }
             }
             let confirm = review.token.clone();
@@ -922,7 +1065,7 @@ impl Workspace {
                             Button::new("vault-binding-confirm")
                                 .xsmall()
                                 .primary()
-                                .label("确认此项写入")
+                                .label(UiMessage::VaultConfirmBindingWrite.text(locale))
                                 .disabled(!self.binding_base_idle())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.confirm_binding_review(&c, &confirm, window, cx)
@@ -931,7 +1074,7 @@ impl Workspace {
                         .child(
                             Button::new("vault-binding-cancel")
                                 .xsmall()
-                                .label("取消审核")
+                                .label(UiMessage::VaultCancelBindingReview.text(locale))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.cancel_binding_review(&d, &cancel, window, cx)
                                 })),

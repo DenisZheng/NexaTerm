@@ -7150,6 +7150,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "sha2 0.11.3",
+ "socket2",
  "ssh-key",
  "subtle",
  "tempfile",

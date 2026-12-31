@@ -1,8 +1,7 @@
-//! Transport-independent managed MCP HTTP request policy. No listener,
-//! network, process, filesystem, workspace data or SSH is opened here.
-//! A future mature HTTP server must validate parsed headers before reading
-//! body, enforce actual socket deadlines/concurrency, and keep each write
-//! lease alive through transport completion.
+//! Transport-independent managed MCP policy and explicit, separately owned
+//! bound numeric-loopback adapter. The pure policy path opens no socket or
+//! workspace data; only bound::BoundService::start can create a listener.
+//! No caller can activate transport by setting a policy boolean.
 use crate::mcp_protocol::{self, GrantOwner, Session, SnapshotGrant, SnapshotReview};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::{HeaderMap, Method, Request, StatusCode, Version, header::HeaderValue};
@@ -21,6 +20,8 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
+
+pub mod bound;
 
 pub const MAX_HEADER_BYTES: usize = 8192;
 pub const MAX_HEADERS: usize = 32;
@@ -122,8 +123,22 @@ impl ManagedReview {
         self,
         explicitly_approved: bool,
     ) -> Result<(ServiceOwner, Gateway, BearerPresentation), PolicyError> {
+        self.approve_inner(explicitly_approved, None)
+    }
+
+    fn approve_inner(
+        self,
+        explicitly_approved: bool,
+        transport: Option<Arc<bound::TransportLife>>,
+    ) -> Result<(ServiceOwner, Gateway, BearerPresentation), PolicyError> {
         if !explicitly_approved {
             return Err(PolicyError::Declined);
+        }
+        if transport
+            .as_ref()
+            .is_some_and(|t| !t.matches_endpoint(self.endpoint))
+        {
+            return Err(PolicyError::WrongOwner);
         }
         let (grant, grant_owner) = self
             .snapshot
@@ -147,6 +162,7 @@ impl ManagedReview {
             client: self.client,
             grant: Arc::new(grant),
             state: Mutex::new(state),
+            transport,
         });
         Ok((
             ServiceOwner {
@@ -309,13 +325,16 @@ struct Control {
     client: String,
     grant: Arc<SnapshotGrant>,
     state: Mutex<LeaseState>,
+    transport: Option<Arc<bound::TransportLife>>,
 }
 impl Control {
     fn lock(&self) -> Result<MutexGuard<'_, LeaseState>, PolicyError> {
         self.state.lock().map_err(|_| PolicyError::Unavailable)
     }
     fn live_at(&self, now: Instant) -> bool {
-        self.active.load(Ordering::Acquire) && self.grant.active_at(now)
+        self.active.load(Ordering::Acquire)
+            && self.grant.active_at(now)
+            && self.transport.as_ref().is_none_or(|t| t.is_ready())
     }
 }
 /// Unique trusted local lifecycle owner. Drop does not leave a usable
@@ -370,6 +389,9 @@ impl ServiceOwner {
         // This atomic and grant revocation are immediate even if an HTTP
         // parser task is holding the state mutex / a previous task poisoned it.
         self.control.active.store(false, Ordering::Release);
+        if let Some(transport) = &self.control.transport {
+            transport.retire();
+        }
         self.grant_owner.revoke();
         let mut state = self.control.state.lock().unwrap_or_else(|e| e.into_inner());
         // Poisoned state may only be discarded; admission never recovers it.
@@ -388,7 +410,8 @@ pub struct PolicyStatus {
     pub authorized: bool,
     pub session_present: bool,
     pub busy: bool,
-    /// Policy core has no bound socket. This is always false.
+    /// True only while the private actor owns a ready bound listener.
+    /// Policy-only approval is always false.
     pub transport_bound: bool,
 }
 pub struct Gateway {
@@ -409,6 +432,7 @@ pub struct ConnectionEpoch {
     generation: u64,
     peer: SocketAddr,
     cancel: CancellationToken,
+    bound: Option<Arc<bound::TransportLife>>,
 }
 impl ConnectionEpoch {
     pub fn peer(&self) -> SocketAddr {
@@ -735,6 +759,9 @@ impl Gateway {
         let authorized = self.control.live_at(Instant::now());
         if !authorized {
             self.control.active.store(false, Ordering::Release);
+            if let Some(transport) = &self.control.transport {
+                transport.retire();
+            }
             state.retire();
         }
         Ok(PolicyStatus {
@@ -742,13 +769,35 @@ impl Gateway {
             authorized,
             session_present: authorized && state.session.is_some(),
             busy: authorized && state.pending.is_some(),
-            transport_bound: false,
+            transport_bound: authorized
+                && self
+                    .control
+                    .transport
+                    .as_ref()
+                    .is_some_and(|t| t.is_ready()),
         })
     }
     /// Capture the actual socket peer/generation before header parsing. The
     /// future transport uses cancellation during header read and keeps this
     /// proof until the single request is admitted or closed.
     pub fn capture_peer(&self, peer: SocketAddr) -> Result<ConnectionEpoch, PolicyError> {
+        if self.control.transport.is_some() {
+            return Err(PolicyError::WrongOwner);
+        }
+        self.capture_peer_inner(peer, None)
+    }
+
+    fn capture_peer_inner(
+        &self,
+        peer: SocketAddr,
+        bound: Option<Arc<bound::TransportLife>>,
+    ) -> Result<ConnectionEpoch, PolicyError> {
+        match (&self.control.transport, &bound) {
+            (None, None) => (),
+            (Some(expected), Some(actual))
+                if Arc::ptr_eq(expected, actual) && actual.is_ready() => {}
+            _ => return Err(PolicyError::WrongOwner),
+        }
         if !matches!(peer,SocketAddr::V4(v) if v.ip()==&Ipv4Addr::LOCALHOST) {
             return Err(PolicyError::WrongPeer);
         }
@@ -761,6 +810,7 @@ impl Gateway {
             generation: state.generation,
             peer,
             cancel: state.cancellation.child_token(),
+            bound,
         })
     }
     /// Consume exact accepted connection proof with parsed headers only; no
@@ -785,6 +835,9 @@ impl Gateway {
         let mut state = self.control.lock()?;
         if !self.control.live_at(now) {
             self.control.active.store(false, Ordering::Release);
+            if let Some(transport) = &self.control.transport {
+                transport.retire();
+            }
             state.retire();
             return Err(PolicyError::Retired);
         }
@@ -863,34 +916,68 @@ impl Gateway {
         if body.len() != permit.body_len {
             return Err(PolicyError::InvalidBody);
         }
-        let data=match &permit.route{
-            Route::Health=>ResponseData{status:StatusCode::OK,
-                body:serde_json::to_vec(&json!({"policy_authorized":true,"generation":state.generation,"transport_bound":false})).map_err(|_|PolicyError::Unavailable)?,
-                session_id:None},
-            Route::Initialize=>{
-                if state.session.is_some(){return Err(PolicyError::SessionUnavailable);}
-                let mut protocol=Session::managed(self.control.grant.clone());
-                let response=protocol.managed_frame(body);
-                if protocol.negotiated(){
-                    let seq=state.next_session.checked_add(1).ok_or(PolicyError::Exhausted)?;
-                    let nonce=random::<16>()?;
-                    let id=format!("{:016x}-{seq:016x}-{}",state.generation,URL_SAFE_NO_PAD.encode(nonce.as_slice()));
-                    state.next_session=seq;
-                    state.session=Some(BoundSession{id:id.clone(),protocol});
-                    ResponseData::rpc(response,Some(id))
-                }else{
-                    if response.is_none(){return Err(PolicyError::InvalidBody);}
-                    ResponseData::rpc(response,None)
+        let data = match &permit.route {
+            Route::Health => {
+                let transport_bound = permit
+                    ._connection
+                    .bound
+                    .as_ref()
+                    .zip(self.control.transport.as_ref())
+                    .is_some_and(|(actual, expected)| {
+                        Arc::ptr_eq(actual, expected) && actual.is_ready()
+                    });
+                ResponseData { status: StatusCode::OK,
+                    body: serde_json::to_vec(&json!({"policy_authorized": true, "generation": state.generation, "transport_bound": transport_bound})).map_err(|_|PolicyError::Unavailable)?,
+                    session_id: None }
+            }
+            Route::Initialize => {
+                if state.session.is_some() {
+                    return Err(PolicyError::SessionUnavailable);
+                }
+                let mut protocol = Session::managed(self.control.grant.clone());
+                let response = protocol.managed_frame(body);
+                if protocol.negotiated() {
+                    let seq = state
+                        .next_session
+                        .checked_add(1)
+                        .ok_or(PolicyError::Exhausted)?;
+                    let nonce = random::<16>()?;
+                    let id = format!(
+                        "{:016x}-{seq:016x}-{}",
+                        state.generation,
+                        URL_SAFE_NO_PAD.encode(nonce.as_slice())
+                    );
+                    state.next_session = seq;
+                    state.session = Some(BoundSession {
+                        id: id.clone(),
+                        protocol,
+                    });
+                    ResponseData::rpc(response, Some(id))
+                } else {
+                    if response.is_none() {
+                        return Err(PolicyError::InvalidBody);
+                    }
+                    ResponseData::rpc(response, None)
                 }
             }
-            Route::Rpc(id)=>{
-                let session=state.session.as_mut().filter(|s|s.id==*id).ok_or(PolicyError::SessionUnavailable)?;
-                ResponseData::rpc(session.protocol.managed_frame(body),None)
+            Route::Rpc(id) => {
+                let session = state
+                    .session
+                    .as_mut()
+                    .filter(|s| s.id == *id)
+                    .ok_or(PolicyError::SessionUnavailable)?;
+                ResponseData::rpc(session.protocol.managed_frame(body), None)
             }
-            Route::Delete(id)=>{
-                if !state.session.as_ref().is_some_and(|s|s.id==*id){return Err(PolicyError::SessionUnavailable);}
-                state.session=None;
-                ResponseData{status:StatusCode::NO_CONTENT,body:Vec::new(),session_id:None}
+            Route::Delete(id) => {
+                if !state.session.as_ref().is_some_and(|s| s.id == *id) {
+                    return Err(PolicyError::SessionUnavailable);
+                }
+                state.session = None;
+                ResponseData {
+                    status: StatusCode::NO_CONTENT,
+                    body: Vec::new(),
+                    session_id: None,
+                }
             }
         };
         // Outer grant/generation can be revoked by owner while serialization

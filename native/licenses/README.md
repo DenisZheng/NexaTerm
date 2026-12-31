@@ -39,4 +39,6 @@
 
 - Experimental native MCP pure request-head parser: adds a direct edge to already locked `httparse 1.10.1` (MIT OR Apache-2.0), preserving cached crate license texts (the extra terminal blank line of LICENSE-MIT is normalized). No new package identity, server feature or live listener.
 
+- Explicit MCP bound library: direct reuse of already locked socket2 0.6.7 (MIT OR Apache-2.0), `all` feature for Windows exclusive-address bind before listener creation. Actual cached license texts preserved; no new package identity or version.
+
 - dprint-plugin-typescript 0.100.0 also bundles MIT notices for Tailwind CSS and prettier-plugin-tailwindcss at `src/tailwind/LICENSE.tailwindcss` and `src/tailwind/LICENSE.prettier-plugin-tailwindcss`. Both exact archive texts are preserved separately here; the archived dprint crate was verified against Cargo.lock. This does not establish complete transitive or embedded-asset license coverage.

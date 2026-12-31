@@ -1007,10 +1007,14 @@ impl Workspace {
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        "MobaXterm 导入草稿仅允许创建独立直连配置。",
+                        tr(cx, M::MobaIndependentOnly),
                     ));
                 }
-                draft.validate_save(&profile, connect)?;
+                draft.validate_save(
+                    &profile,
+                    connect,
+                    crate::localization::active(cx).effective,
+                )?;
             }
             verify_jump_choice(
                 store,
@@ -1581,7 +1585,11 @@ impl Workspace {
                 .when(form.duplicate.is_some(), |panel| {
                     panel.child(div().text_sm().child(tr(cx, M::DuplicateNewProfile)))
                 })
-                .children(form.mobaxterm.as_ref().map(|draft| draft.explanation()))
+                .children(
+                    form.mobaxterm
+                        .as_ref()
+                        .map(|draft| draft.explanation(crate::localization::active(cx).effective)),
+                )
                 .children(form.group.as_ref().map(|path| {
                     div().text_xs().child(format!(
                         "{}: {}",
