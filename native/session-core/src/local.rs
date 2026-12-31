@@ -81,6 +81,7 @@ impl LocalLaunch {
 struct Worker {
     input: mpsc::Receiver<Input>,
     history: mpsc::Receiver<LocalTerminalRequest>,
+    display: mpsc::Receiver<crate::live_display::Request>,
     sizes: SizeReceiver,
     frames: FrameSender,
     status: watch::Sender<Status>,
@@ -104,6 +105,7 @@ impl Connection {
     fn start_local_launch(viewport: Viewport, program: LocalLaunch) -> io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
+        let (display_requests, display_worker) = mpsc::channel(1);
         let (sizes, size) = watch::channel(viewport);
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
@@ -119,6 +121,7 @@ impl Connection {
                 let mut worker = Worker {
                     input: keys,
                     history: history_requests,
+                    display: display_worker,
                     sizes: size,
                     frames: frames_tx,
                     status: status_tx,
@@ -139,7 +142,7 @@ impl Connection {
             files: None,
             exec: None,
             reviewed_input: None,
-            display_requests: None,
+            display_requests: Some(display_requests),
             sizes,
             frames,
             status,
@@ -495,6 +498,13 @@ impl Worker {
             if !terminal.synchronizing()
                 && let Ok(request) = self.history.try_recv()
                 && request.apply(terminal, &self.sizes, &self.frames, false)
+            {
+                dirty = false;
+            }
+            if exited.is_none()
+                && !terminal.synchronizing()
+                && let Ok(request) = self.display.try_recv()
+                && request.apply(terminal, &self.frames)
             {
                 dirty = false;
             }

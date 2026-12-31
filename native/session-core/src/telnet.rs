@@ -116,6 +116,7 @@ impl Reviewed {
 struct Worker {
     input: mpsc::Receiver<Input>,
     history: mpsc::Receiver<LocalTerminalRequest>,
+    display: mpsc::Receiver<crate::live_display::Request>,
     sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: watch::Sender<Status>,
@@ -129,6 +130,7 @@ impl Connection {
     pub fn start_telnet(reviewed: Reviewed) -> io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
+        let (display_requests, display_worker) = mpsc::channel(1);
         let (sizes, size) = watch::channel(reviewed.viewport);
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
@@ -147,6 +149,7 @@ impl Connection {
                 let mut worker = Worker {
                     input: keys,
                     history: history_requests,
+                    display: display_worker,
                     sizes: size,
                     frames: frames_tx,
                     status: status_tx,
@@ -167,7 +170,7 @@ impl Connection {
             files: None,
             exec: None,
             reviewed_input: None,
-            display_requests: None,
+            display_requests: Some(display_requests),
             sizes,
             frames,
             status,
@@ -289,6 +292,7 @@ impl Worker {
             Input(Option<Input>),
             Resize(Result<(), watch::error::RecvError>),
             History(Option<LocalTerminalRequest>),
+            Display(Option<crate::live_display::Request>),
             Tick,
         }
         let mut buffer = [0u8; 8192];
@@ -307,6 +311,7 @@ impl Worker {
                         input=self.input.recv()=>Event::Input(input),
                         size=self.sizes.changed()=>Event::Resize(size),
                         history=self.history.recv(), if !terminal.synchronizing()=>Event::History(history),
+                        display=self.display.recv(), if !terminal.synchronizing()=>Event::Display(display),
                         _=tick.tick()=>Event::Tick,
                     }
                 }=>event,
@@ -334,7 +339,10 @@ impl Worker {
                         dirty = true;
                     }
                 }
-                Event::Input(None) | Event::Resize(Err(_)) | Event::History(None) => return Ok(()),
+                Event::Input(None)
+                | Event::Resize(Err(_))
+                | Event::History(None)
+                | Event::Display(None) => return Ok(()),
                 Event::Input(Some(input)) => {
                     if *self.status.borrow() != Status::Connected
                         || !matches!(
@@ -375,6 +383,11 @@ impl Worker {
                 }
                 Event::History(Some(request)) => {
                     if request.apply(terminal, &self.sizes, &self.frames, false) {
+                        dirty = false;
+                    }
+                }
+                Event::Display(Some(request)) => {
+                    if request.apply(terminal, &self.frames) {
                         dirty = false;
                     }
                 }
@@ -531,6 +544,30 @@ mod tests {
                 "search completeness: {:?}",
                 plan.completeness()
             );
+            let before = c.frames.borrow().as_ref().unwrap().clone();
+            let visual = crate::live_display::fixture_visual(&before);
+            let mut display = crate::live_display::request(
+                c.display_requests.as_ref().unwrap(),
+                1,
+                before.display_revision,
+                visual,
+            )
+            .unwrap();
+            let receipt = timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(result) = display.poll() {
+                        break result.unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(receipt.generation, 1);
+            assert_eq!(receipt.revision, before.display_revision + 1);
+            assert_eq!(receipt.visual, visual);
+            let after = c.frames.borrow().as_ref().unwrap().clone();
+            crate::live_display::assert_fixture_visual(&before, &after, visual);
             let mut navigation = c.request_search_navigation(1, plan, 0).unwrap();
             timeout(Duration::from_secs(2), async {
                 loop {

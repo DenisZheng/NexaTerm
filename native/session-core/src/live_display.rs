@@ -90,6 +90,25 @@ impl Request {
         terminal: &mut Terminal,
         frames: &watch::Sender<Option<Arc<Frame>>>,
     ) -> bool {
+        self.apply_frame(terminal, frames, false)
+    }
+
+    /// Serial is display-only for remote mouse modes, including frames
+    /// published by a local visual change (not just ordinary serial output).
+    pub(crate) fn apply_serial(
+        self,
+        terminal: &mut Terminal,
+        frames: &watch::Sender<Option<Arc<Frame>>>,
+    ) -> bool {
+        self.apply_frame(terminal, frames, true)
+    }
+
+    fn apply_frame(
+        self,
+        terminal: &mut Terminal,
+        frames: &watch::Sender<Option<Arc<Frame>>>,
+        mask_remote_mouse: bool,
+    ) -> bool {
         if self.reply.is_closed() {
             return false;
         }
@@ -97,7 +116,11 @@ impl Request {
             let _ = self.reply.send(Err(Error::Stale));
             return false;
         };
-        frames.send_replace(Some(Arc::new(terminal.frame())));
+        let mut frame = terminal.frame();
+        if mask_remote_mouse {
+            frame.remote_mouse = false;
+        }
+        frames.send_replace(Some(Arc::new(frame)));
         let _ = self.reply.send(Ok(Receipt {
             generation: self.generation,
             revision,
@@ -105,6 +128,56 @@ impl Request {
         }));
         true
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_visual(before: &Frame) -> VisualSettings {
+    use terminal_runtime::display::{CursorMode, Scheme};
+    VisualSettings {
+        cursor: if before.display.cursor == CursorMode::Bar {
+            CursorMode::Underline
+        } else {
+            CursorMode::Bar
+        },
+        scheme: if before.display.scheme == Scheme::Native {
+            Scheme::NexaTerm
+        } else {
+            Scheme::Native
+        },
+    }
+}
+#[cfg(test)]
+pub(crate) fn assert_fixture_visual(before: &Frame, after: &Frame, visual: VisualSettings) {
+    use terminal_runtime::{
+        CellPoint,
+        display::{CursorMode, RenderCursorShape},
+    };
+    assert_eq!(after.display_revision, before.display_revision + 1);
+    assert_eq!(after.display.visual(), visual);
+    assert_eq!(after.display.metrics(), before.display.metrics());
+    assert_eq!(after.grid_stamp(), before.grid_stamp());
+    assert_eq!(after.grid_dimensions(), before.grid_dimensions());
+    assert_eq!(after.display_offset, before.display_offset);
+    assert_eq!(after.cursor_cell, before.cursor_cell);
+    assert_ne!(after.default_foreground, before.default_foreground);
+    let rgb = after.display.foreground().to_be_bytes();
+    assert_eq!(after.default_foreground, [rgb[1], rgb[2], rgb[3]]);
+    let expected_cursor = match visual.cursor {
+        CursorMode::Block => RenderCursorShape::Block,
+        CursorMode::Bar => RenderCursorShape::Beam,
+        CursorMode::Underline => RenderCursorShape::Underline,
+    };
+    assert_eq!(after.cursor_shape, expected_cursor);
+    let (cols, rows) = before.grid_dimensions();
+    let first = CellPoint { row: 0, col: 0 };
+    let last = CellPoint {
+        row: rows - 1,
+        col: cols - 1,
+    };
+    assert_eq!(
+        after.selected_text(first, last),
+        before.selected_text(first, last)
+    );
 }
 
 #[cfg(test)]

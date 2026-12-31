@@ -1,10 +1,12 @@
 //! Inline active-grid search. All requests and decorations belong to one pane,
 //! its current generation, exact terminal frame and explicit local query.
 use super::*;
+use crate::shortcut_runtime;
 use gpui_kit::component::{
     Selectable, WindowExt,
     input::{Input as TextInput, InputEvent, InputState},
 };
+use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 use session_core::terminal_local::{NavigationReceipt, NavigationTask, SearchTask};
 use std::sync::Arc;
 use terminal_runtime::{
@@ -12,29 +14,21 @@ use terminal_runtime::{
     search::{Completeness, GridStamp, SearchPlan, SearchQuery, VisibleRange},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Command {
-    Open,
-    Next,
-    Previous,
-    Close,
-}
-
-fn shortcut(key: &Keystroke, held: bool, character_input: bool) -> Option<Command> {
-    let m = key.modifiers;
-    if held || character_input || m.alt || m.platform {
+// Escape and Enter remain local panel controls, not configurable routes.
+fn local_panel_key(event: &KeyDownEvent) -> Option<&str> {
+    let m = event.keystroke.modifiers;
+    if event.is_held
+        || event.prefer_character_input
+        || m.control
+        || m.alt
+        || m.platform
+        || m.function
+    {
         return None;
     }
-    if m.control && m.shift && key.key.eq_ignore_ascii_case("f") {
-        return Some(Command::Open);
-    }
-    if m.control {
-        return None;
-    }
-    match key.key.as_str() {
-        "f3" if m.shift => Some(Command::Previous),
-        "f3" => Some(Command::Next),
-        "escape" if !m.shift => Some(Command::Close),
+    match event.keystroke.key.as_str() {
+        "escape" if !m.shift => Some("escape"),
+        "enter" => Some("enter"),
         _ => None,
     }
 }
@@ -437,33 +431,23 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(command) = shortcut(
-            &event.keystroke,
-            event.is_held,
-            event.prefer_character_input,
-        ) else {
-            return false;
-        };
-        if !self.focus.is_focused(window) {
-            return false;
-        }
-        if command == Command::Open {
-            return self.open_live_search(self.session.generation(), window, cx);
-        }
-        let Some(token) = self.live_search.as_ref().map(|s| s.token.clone()) else {
-            return false;
-        };
-        if !self.search_matches(&token, window, cx) {
+        let generation = self.session.generation();
+        if !self.focus.is_focused(window)
+            || cx.has_active_drag()
+            || !self.live_search_scope(window, cx)
+            || self.connected_generation() != Some(generation)
+            || self.session.frame().grid_stamp().is_none()
+            || self
+                .live_search
+                .as_ref()
+                .is_some_and(|s| s.input.read(cx).is_composing())
+        {
             return false;
         }
-        match command {
-            Command::Next => self.navigate_live_search(&token, false, window, cx),
-            Command::Previous => self.navigate_live_search(&token, true, window, cx),
-            Command::Close => {
-                self.close_live_search(&token, window, cx);
-                true
-            }
-            Command::Open => false,
+        match shortcut_runtime::decide(cx, event, false, Focus::Terminal, &[ActionId::Find]) {
+            Some(Invocation::Run(ActionId::Find)) => self.open_live_search(generation, window, cx),
+            Some(Invocation::Held(ActionId::Find)) => true,
+            _ => false,
         }
     }
 
@@ -474,27 +458,54 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.is_held || event.prefer_character_input || !self.search_matches(token, window, cx)
-        {
+        if cx.has_active_drag() || !self.search_matches(token, window, cx) {
             return;
         }
-        let key = &event.keystroke;
-        let m = key.modifiers;
-        let handled = match shortcut(key, false, false) {
-            Some(Command::Close) => {
-                self.close_live_search(token, window, cx);
-                true
+        // Next/previous can only be consumed for an exact current query and
+        // grid stamp with an actual navigable plan and no pending job.
+        let navigable = self.live_search.as_ref().is_some_and(|s| {
+            s.current(self.session.generation(), self.session.frame(), cx)
+                && s.pending.is_none()
+                && s.plan.as_ref().is_some_and(|p| p.count() > 0)
+        });
+        let available: &[ActionId] = if navigable {
+            &[ActionId::Find, ActionId::FindNext, ActionId::FindPrevious]
+        } else if self.session.frame().grid_stamp().is_some() {
+            &[ActionId::Find]
+        } else {
+            &[]
+        };
+        let invocation =
+            shortcut_runtime::decide(cx, event, false, Focus::TerminalSearch, available);
+        let handled = match invocation {
+            Some(Invocation::Held(_)) => true,
+            Some(Invocation::Run(ActionId::Find)) => {
+                self.open_live_search(self.session.generation(), window, cx)
             }
-            Some(Command::Open) => true,
-            Some(Command::Next) => self.navigate_live_search(token, false, window, cx),
-            Some(Command::Previous) => self.navigate_live_search(token, true, window, cx),
-            None if key.key == "enter" && !m.alt && !m.platform && !m.control => {
-                if !self.navigate_live_search(token, m.shift, window, cx) {
-                    self.submit_live_search(token, window, cx);
+            Some(Invocation::Run(ActionId::FindNext)) => {
+                self.navigate_live_search(token, false, window, cx)
+            }
+            Some(Invocation::Run(ActionId::FindPrevious)) => {
+                self.navigate_live_search(token, true, window, cx)
+            }
+            _ => match local_panel_key(event) {
+                Some("escape") => {
+                    self.close_live_search(token, window, cx);
+                    true
                 }
-                true
-            }
-            None => false,
+                Some("enter") => {
+                    if !self.navigate_live_search(
+                        token,
+                        event.keystroke.modifiers.shift,
+                        window,
+                        cx,
+                    ) {
+                        self.submit_live_search(token, window, cx);
+                    }
+                    true
+                }
+                _ => false,
+            },
         };
         if handled {
             cx.stop_propagation();
@@ -707,24 +718,30 @@ mod tests {
     use super::*;
     use terminal_runtime::Terminal;
     #[::core::prelude::v1::test]
-    fn shortcut_only_intercepts_exact_non_composing_nonrepeated_keys() {
-        let mut key = Keystroke {
-            key: "f".into(),
-            ..Default::default()
+    fn local_search_panel_controls_never_claim_ime_fn_or_held_keys() {
+        let mut event = KeyDownEvent {
+            keystroke: Keystroke {
+                key: "escape".into(),
+                ..Default::default()
+            },
+            is_held: false,
+            prefer_character_input: false,
         };
-        key.modifiers.control = true;
-        key.modifiers.shift = true;
-        assert_eq!(shortcut(&key, false, false), Some(Command::Open));
-        assert_eq!(shortcut(&key, true, false), None);
-        assert_eq!(shortcut(&key, false, true), None);
-        key.modifiers.alt = true;
-        assert_eq!(shortcut(&key, false, false), None);
-        key.modifiers.alt = false;
-        key.modifiers.control = false;
-        key.key = "f3".into();
-        assert_eq!(shortcut(&key, false, false), Some(Command::Previous));
-        key.modifiers.shift = false;
-        assert_eq!(shortcut(&key, false, false), Some(Command::Next));
+        assert_eq!(local_panel_key(&event), Some("escape"));
+        event.is_held = true;
+        assert_eq!(local_panel_key(&event), None);
+        event.is_held = false;
+        event.prefer_character_input = true;
+        assert_eq!(local_panel_key(&event), None);
+        event.prefer_character_input = false;
+        event.keystroke.modifiers.function = true;
+        assert_eq!(local_panel_key(&event), None);
+        event.keystroke.modifiers.function = false;
+        event.keystroke.key = "enter".into();
+        event.keystroke.modifiers.shift = true;
+        assert_eq!(local_panel_key(&event), Some("enter"));
+        event.keystroke.modifiers.alt = true;
+        assert_eq!(local_panel_key(&event), None);
     }
     #[::core::prelude::v1::test]
     fn exact_binding_rejects_same_text_other_owner_generation_case_and_changed_grid() {

@@ -14,6 +14,8 @@ mod file_compare;
 mod ime_state;
 mod language_ui;
 mod localization;
+mod shortcut_runtime;
+mod shortcut_ui;
 mod split_view;
 mod ssh_history;
 #[cfg(windows)]

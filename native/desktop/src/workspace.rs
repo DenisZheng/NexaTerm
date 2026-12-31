@@ -48,6 +48,33 @@ mod vault_ui;
 mod windows_subsystem;
 mod x11_ui;
 
+#[derive(Clone, Copy)]
+enum UiSettingsKind {
+    Language,
+    Shortcuts,
+}
+
+enum UiSettingsDialog {
+    Language(crate::language_ui::LanguageDialog),
+    Shortcuts(crate::shortcut_ui::ShortcutDialog),
+}
+
+impl UiSettingsDialog {
+    fn should_close(&self, window: &Window) -> bool {
+        match self {
+            Self::Language(dialog) => dialog.should_close(window),
+            Self::Shortcuts(dialog) => dialog.should_close(window),
+        }
+    }
+
+    fn close(self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Language(dialog) => dialog.close(window, cx),
+            Self::Shortcuts(dialog) => dialog.close(window, cx),
+        }
+    }
+}
+
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
     group_connect: group_connect::BatchUi,
@@ -64,7 +91,7 @@ pub(crate) struct Workspace {
     macro_ui: macros_ui::MacroUi,
     ai_ui: ai_ui::AiUi,
     display_settings: terminal_display_ui::DisplayUi,
-    language_dialog: Option<crate::language_ui::LanguageDialog>,
+    ui_settings_dialog: Option<UiSettingsDialog>,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
     local_profiles_setup: Option<local_profiles_ui::LocalProfilesSetup>,
     local_template_commit: Option<local_profiles_ui::TemplateCommit>,
@@ -527,7 +554,7 @@ impl Workspace {
             macro_ui: Default::default(),
             ai_ui: Default::default(),
             display_settings: Default::default(),
-            language_dialog: None,
+            ui_settings_dialog: None,
             telnet_setup: None,
             local_profiles_setup: None,
             local_template_commit: None,
@@ -583,7 +610,7 @@ impl Workspace {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                this.close_language_settings(window, cx);
+                this.close_ui_settings(window, cx);
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
                 this.retire_vault_window(window, cx);
@@ -615,7 +642,7 @@ impl Workspace {
                 if this
                     .update_in(cx, |this, window, cx| {
                         this.poll_pane_modal(window, cx);
-                        this.poll_language_settings(window, cx);
+                        this.poll_ui_settings(window, cx);
                         this.poll_files(window, cx);
                         this.poll_editors(window, cx);
                         this.poll_saved_ready(cx);
@@ -668,7 +695,7 @@ impl Workspace {
                     if !this.guard_local_template_commit_close(cx) {
                         return false;
                     }
-                    this.close_language_settings(window, cx);
+                    this.close_ui_settings(window, cx);
                     if !this.guard_portable_backup_close(window, cx) {
                         return false;
                     }
@@ -965,7 +992,7 @@ impl Workspace {
     ) -> Option<PaneModalToken> {
         if !window.is_window_active()
             || window.has_active_dialog(cx)
-            || self.language_dialog.is_some()
+            || self.ui_settings_dialog.is_some()
             || self
                 .active()
                 .is_none_or(|tab| !tab.panes.iter().any(|pane| pane.entity_id() == owner))
@@ -986,8 +1013,13 @@ impl Workspace {
         Some(token)
     }
 
-    fn open_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.language_dialog.is_some()
+    fn open_ui_settings(
+        &mut self,
+        kind: UiSettingsKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_settings_dialog.is_some()
             || self.pane_modal.active()
             || !self.launcher_surface_clear(cx)
             || !self.can_open_display_settings(window, cx)
@@ -999,22 +1031,28 @@ impl Workspace {
         self.cancel_pending_jump_reviews(cx);
         self.cancel_pending_telnet_reviews(cx);
         self.cancel_pending_x11_reviews(cx);
-        self.language_dialog = crate::language_ui::LanguageDialog::open(window, cx);
+        self.ui_settings_dialog = match kind {
+            UiSettingsKind::Language => {
+                crate::language_ui::LanguageDialog::open(window, cx).map(UiSettingsDialog::Language)
+            }
+            UiSettingsKind::Shortcuts => crate::shortcut_ui::ShortcutDialog::open(window, cx)
+                .map(UiSettingsDialog::Shortcuts),
+        };
         cx.notify();
     }
 
-    fn poll_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn poll_ui_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
-            .language_dialog
+            .ui_settings_dialog
             .as_ref()
             .is_some_and(|d| d.should_close(window))
         {
-            self.close_language_settings(window, cx);
+            self.close_ui_settings(window, cx);
         }
     }
 
-    fn close_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.language_dialog.take() {
+    fn close_ui_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.ui_settings_dialog.take() {
             dialog.close(window, cx);
             self.advance_files_context();
             cx.notify();
@@ -1064,7 +1102,7 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
-            self.close_language_settings(window, cx);
+            self.close_ui_settings(window, cx);
             for pane in self.panes() {
                 pane.update(cx, |p, cx| {
                     p.invalidate_special_review();
@@ -1527,7 +1565,7 @@ impl Workspace {
     }
 
     fn guard_close(&mut self, target: Close, cx: &mut Context<Self>) -> bool {
-        if self.closing.is_some() || self.language_dialog.is_some() {
+        if self.closing.is_some() || self.ui_settings_dialog.is_some() {
             return false;
         }
         for pane in self.panes() {
@@ -1874,10 +1912,14 @@ impl Render for Workspace {
         let display_available =
             !macro_open && !ai_open && self.can_open_display_settings(window, cx);
         let display_open = self.display_settings.panel_open();
-        let language_open = self.language_dialog.is_some();
+        let language_open = matches!(self.ui_settings_dialog, Some(UiSettingsDialog::Language(_)));
+        let shortcuts_open = matches!(
+            self.ui_settings_dialog,
+            Some(UiSettingsDialog::Shortcuts(_))
+        );
         let language_available = display_available
             && !self.pane_modal.active()
-            && !language_open
+            && self.ui_settings_dialog.is_none()
             && self.launcher_surface_clear(cx);
         let quick_search_available = !macro_open && self.can_open_global_search(window, cx);
         let multi_exec_available = !macro_open && self.can_open_multi_exec(window, cx);
@@ -2254,7 +2296,18 @@ impl Render for Workspace {
                             .disabled(!language_available)
                             .selected(language_open)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_language_settings(window, cx)
+                                this.open_ui_settings(UiSettingsKind::Language, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("workspace-shortcuts")
+                            .small()
+                            .ghost()
+                            .label(crate::shortcut_ui::toolbar_label(cx))
+                            .disabled(!language_available)
+                            .selected(shortcuts_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_ui_settings(UiSettingsKind::Shortcuts, window, cx)
                             })),
                     )
                     .child(

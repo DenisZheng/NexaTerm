@@ -1418,10 +1418,41 @@ impl PaneSession {
             .request_special(expected_generation, key)
     }
 
-    /// Same-grid transient style; first slice only direct ordinary connected SSH.
+    /// Same-grid transient style. Keep ordinary SSH reviewed admission
+    /// unchanged; actual connected local/WSL/reviewed shell, Serial and
+    /// Telnet workers have their own appearance lane, never SSH input access.
     pub fn live_display_ready(&self, generation: u64) -> bool {
-        self.reviewed_input_connection(generation)
+        self.live_display_connection(generation)
             .is_ok_and(|c| c.display_requests.is_some())
+    }
+
+    fn live_display_connection(
+        &self,
+        generation: u64,
+    ) -> Result<&Connection, crate::live_display::Error> {
+        use crate::live_display::Error;
+        if self.is_ssh() {
+            return self
+                .reviewed_input_connection(generation)
+                .map_err(|_| Error::Unsupported);
+        }
+        if self.generation != generation {
+            return Err(Error::Stale);
+        }
+        if self.state != PaneStatus::Connected {
+            return Err(Error::Unsupported);
+        }
+        let connection = self.connection.as_ref().ok_or(Error::Unsupported)?;
+        if *connection.status.borrow() != Status::Connected
+            || connection
+                .cancel
+                .as_ref()
+                .is_none_or(tokio::sync::oneshot::Sender::is_closed)
+            || connection.frames.borrow().is_none()
+        {
+            return Err(Error::Closed);
+        }
+        Ok(connection)
     }
     pub fn request_live_display(
         &self,
@@ -1433,9 +1464,7 @@ impl PaneSession {
         if self.generation != generation || self.frame.display_revision != expected {
             return Err(Error::Stale);
         }
-        let connection = self
-            .reviewed_input_connection(generation)
-            .map_err(|_| Error::Unsupported)?;
+        let connection = self.live_display_connection(generation)?;
         let sender = connection
             .display_requests
             .as_ref()
@@ -1884,6 +1913,25 @@ mod tests {
                     .unwrap()
                     .success()
             );
+            // Read the actual synthetic slave PTY geometry without a new
+            // dependency or a shell. The query is read-only.
+            let read_winsize = || {
+                let output = std::process::Command::new("/bin/stty")
+                    .arg("size")
+                    .stdin(std::process::Stdio::inherit())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let values = std::str::from_utf8(&output.stdout)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|v| v.parse::<u16>().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(values.len(), 2);
+                (values[1], values[0])
+            };
+            let initial_geometry = read_winsize();
+            assert_eq!(initial_geometry, (44, 6));
             println!("\n{FIXTURE_SEARCH_NEEDLE}");
             for i in 0..40 {
                 println!("synthetic scrollback {i:02}");
@@ -1898,6 +1946,11 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert_eq!(
+                read_winsize(),
+                initial_geometry,
+                "local display/search changed actual PTY size"
+            );
             let mut unexpected = [0; 64];
             assert_eq!(
                 std::io::stdin().read(&mut unexpected).unwrap(),
@@ -2022,6 +2075,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(plan.count(), 1);
+        assert!(pane.live_display_ready(generation));
+        assert!(!pane.live_display_ready(generation + 1));
+        let before = pane.snapshot();
+        let visual = crate::live_display::fixture_visual(&before);
+        let mut display = pane
+            .request_live_display(generation, before.display_revision, visual)
+            .unwrap();
+        let receipt = loop {
+            pane.poll(Some(size));
+            if let Some(result) = display.poll() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "local visual result timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(receipt.revision, before.display_revision + 1);
+        assert_eq!(receipt.visual, visual);
+        while pane.frame().display_revision != receipt.revision {
+            pane.poll(Some(size));
+            assert!(Instant::now() < deadline, "local visual frame timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        crate::live_display::assert_fixture_visual(&before, pane.frame(), visual);
+        // Same-grid display did not invalidate the old opaque search plan.
         let mut navigation = pane.request_search_navigation(generation, plan, 0).unwrap();
         let receipt = loop {
             pane.poll(Some(size));
@@ -2077,6 +2155,7 @@ mod tests {
         std::fs::write(root.join(FIXTURE_SEARCH_RELEASE), b"release").unwrap();
         wait_reviewed_local_terminal(&mut pane, size);
         assert_eq!(pane.status(), &PaneStatus::Closed(Some(0)));
+        assert!(!pane.live_display_ready(generation));
         assert!(!pane.reconnect());
     }
 

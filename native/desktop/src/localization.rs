@@ -59,12 +59,14 @@ fn publish(runtime: LanguageRuntime, cx: &mut App) {
 }
 pub(crate) fn initialize(cx: &mut App) {
     let store = UiPreferencesStore::open().ok();
+    crate::shortcut_runtime::publish(store.as_ref(), cx);
     publish(
         LanguageRuntime::resolve(store.as_ref(), system_preferred().as_deref()),
         cx,
     );
 }
 pub(crate) fn apply_saved(store: &UiPreferencesStore, window: &mut Window, cx: &mut App) {
+    crate::shortcut_runtime::publish(Some(store), cx);
     publish(
         LanguageRuntime::resolve(Some(store), system_preferred().as_deref()),
         cx,

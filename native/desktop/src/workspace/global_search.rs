@@ -2,11 +2,13 @@
 //! displayed query, ranked row, live profile/group snapshot and pane epoch.
 use super::*;
 use crate::localization::{UiMessage as M, tr};
+use crate::shortcut_runtime;
 use gpui_kit::component::{
     WindowExt,
     dialog::{DialogEntrance, DialogId},
     input::{Input, InputEvent},
 };
+use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 use session_core::profiles::{
     QuickTarget, SearchEntry, offer_quick, parse_quick, query_contains_password,
 };
@@ -136,32 +138,46 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let k = &event.keystroke;
-        if !k.key.eq_ignore_ascii_case("o")
-            || !k.modifiers.control
-            || !k.modifiers.shift
-            || k.modifiers.alt
-            || k.modifiers.platform
-            || event.prefer_character_input
+        if !self.can_open_global_search(window, cx) {
+            return;
+        }
+        // Narrow actual focus: exact current terminal, the ordinary organizer
+        // search input, or unfocused empty workspace. Other widget/editor/
+        // menu focus is not treated as a generic workspace shortcut target.
+        let focus = if self
+            .active_pane()
+            .is_some_and(|p| p.read(cx).focus_handle().is_focused(window))
         {
-            return;
-        }
-        // While actively composing, retain the platform's ownership of input.
-        if self.profiles.search_composing(cx)
-            || self
-                .active_pane()
-                .is_some_and(|p| !p.read(cx).quick_search_allowed())
+            Focus::Terminal
+        } else if self
+            .profiles
+            .grow_search()
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || (self.active_tab.is_none() && window.focused(cx).is_none())
         {
+            Focus::Workspace
+        } else {
             return;
-        }
-        if !self.search_surface_clear(cx) {
-            return;
-        }
-        cx.stop_propagation();
-        if !event.is_held {
-            self.open_global_search(window, cx);
+        };
+        match shortcut_runtime::decide(
+            cx,
+            event,
+            self.profiles.search_composing(cx),
+            focus,
+            &[ActionId::QuickOpen],
+        ) {
+            Some(Invocation::Run(ActionId::QuickOpen)) => {
+                // The exact same live gates were checked before consuming.
+                cx.stop_propagation();
+                self.open_global_search(window, cx);
+            }
+            Some(Invocation::Held(ActionId::QuickOpen)) => cx.stop_propagation(),
+            _ => {}
         }
     }
+
     pub(super) fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_global_search(window, cx) {
             return;

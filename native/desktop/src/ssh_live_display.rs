@@ -71,7 +71,7 @@ impl SshView {
                 self.pending_display = None;
                 self.selection = None;
                 self.display_notice =
-                    Some("已应用本窗格显示；未调整尺寸或重连，远端显式颜色/光标优先。");
+                    Some("已应用本窗格显示；未调整尺寸或重连，程序显式颜色/光标优先。");
                 cx.notify();
             } else if self.session.status() != &PaneStatus::Connected {
                 self.pending_display = None;
@@ -176,7 +176,7 @@ impl SshView {
             let token = closed.clone();
             let modal = modal.clone();
             dialog
-                .title("本次 SSH 窗格显示")
+                .title("本次终端窗格显示")
                 .width((window.viewport_size().width - px(48.)).clamp(px(340.), px(590.)))
                 .child(rendered.clone())
                 .on_close(move |_, _, _| {
@@ -252,7 +252,7 @@ impl Render for Review {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.live(w, cx);
         div().track_focus(&self.scope).flex().flex_col().gap_2()
-            .child("仅影响当前 SSH 窗格的配色及默认静态光标，保留终端内容、历史及原连接；远端显式颜色和光标优先。不会保存为全局设置或改动字体、字号、闪烁、尺寸。重连恢复全局默认。")
+            .child("仅影响当前终端窗格的配色及默认静态光标，保留终端内容、历史及原连接；程序显式颜色和光标优先。不会保存为全局设置或改动字体、字号、闪烁、尺寸。重连恢复全局默认。")
             .child(format!("连接代次 {}，显示修订 {}",self.generation,self.expected))
             .child(div().flex().gap_1().children([Scheme::Native,Scheme::NexaTerm].into_iter().enumerate().map(|(i,v)|{
                 Button::new(("pane-scheme",i)).small().label(format!("{} {}",if self.draft.scheme==v{"✓"}else{"□"},scheme_label(v))).disabled(!live).on_click(cx.listener(move|d,_,w,cx|{if d.live(w,cx){d.draft.scheme=v;cx.notify();}}))

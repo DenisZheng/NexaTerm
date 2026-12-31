@@ -118,6 +118,7 @@ pub fn list_ports() -> Result<Vec<String>, String> {
 struct Worker {
     input: mpsc::Receiver<Input>,
     history: mpsc::Receiver<LocalTerminalRequest>,
+    display: mpsc::Receiver<crate::live_display::Request>,
     sizes: watch::Receiver<Viewport>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     status: watch::Sender<Status>,
@@ -140,6 +141,7 @@ impl Connection {
     ) -> io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
+        let (display_requests, display_worker) = mpsc::channel(1);
         let (sizes, size) = watch::channel(viewport);
         let (frames_tx, frames) = watch::channel(None);
         let (status_tx, status) = watch::channel(Status::Connecting);
@@ -155,6 +157,7 @@ impl Connection {
                 let mut worker = Worker {
                     input: keys,
                     history: history_requests,
+                    display: display_worker,
                     sizes: size,
                     frames: frames_tx,
                     status: status_tx,
@@ -175,7 +178,7 @@ impl Connection {
             files: None,
             exec: None,
             reviewed_input: None,
-            display_requests: None,
+            display_requests: Some(display_requests),
             sizes,
             frames,
             status,
@@ -330,6 +333,12 @@ impl Worker {
             {
                 dirty = false;
             }
+            if !terminal.synchronizing()
+                && let Ok(request) = self.display.try_recv()
+                && request.apply_serial(terminal, &self.frames)
+            {
+                dirty = false;
+            }
         }
     }
 }
@@ -393,6 +402,7 @@ mod tests {
             let size = Viewport::new(20, 10);
             let (input_tx, input) = mpsc::channel(64);
             let (_, history) = mpsc::channel(1);
+            let (_, display) = mpsc::channel(1);
             let (_, sizes) = watch::channel(size);
             let (frames, _) = watch::channel(None);
             let (status, _) = watch::channel(Status::Connecting);
@@ -401,6 +411,7 @@ mod tests {
             let mut worker = Worker {
                 input,
                 history,
+                display,
                 sizes,
                 frames,
                 status,
@@ -466,6 +477,7 @@ mod tests {
         let size = Viewport::new(80, 24);
         let (input_tx, input) = mpsc::channel(64);
         let (_hist_tx, history) = mpsc::channel(1);
+        let (_display_tx, display) = mpsc::channel(1);
         let (_size_tx, sizes) = watch::channel(size);
         let (frames, shown) = watch::channel(None);
         let (status, _) = watch::channel(Status::Connecting);
@@ -480,6 +492,7 @@ mod tests {
             let mut worker = Worker {
                 input,
                 history,
+                display,
                 sizes,
                 frames,
                 status,
@@ -631,7 +644,7 @@ mod tests {
         wait(|| *connection.status.borrow() == Status::Connected);
         assert!(connection.files.is_none());
         // DSR is received and displayed/parsed without generating a serial write.
-        peer.write_all(b"serial-fixture\x1b[6n\x1b[?1000h").unwrap();
+        peer.write_all(b"\x1b[6n\x1b[?1000hserial-fixture").unwrap();
         wait(|| {
             connection.frames.borrow().as_ref().is_some_and(|frame| {
                 frame.rows.iter().any(|row| {
@@ -665,6 +678,29 @@ mod tests {
         });
         let plan = plan.unwrap();
         assert_eq!(plan.count(), 1);
+        let before = connection.frames.borrow().as_ref().unwrap().clone();
+        let visual = crate::live_display::fixture_visual(&before);
+        let mut display = crate::live_display::request(
+            connection.display_requests.as_ref().unwrap(),
+            1,
+            before.display_revision,
+            visual,
+        )
+        .unwrap();
+        let mut receipt = None;
+        wait(|| {
+            if let Some(result) = display.poll() {
+                receipt = Some(result.unwrap());
+            }
+            receipt.is_some()
+        });
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.generation, 1);
+        assert_eq!(receipt.revision, before.display_revision + 1);
+        assert_eq!(receipt.visual, visual);
+        let after = connection.frames.borrow().as_ref().unwrap().clone();
+        crate::live_display::assert_fixture_visual(&before, &after, visual);
+        assert!(!after.remote_mouse);
         let mut navigation = connection.request_search_navigation(1, plan, 0).unwrap();
         let mut navigated = false;
         wait(|| {
