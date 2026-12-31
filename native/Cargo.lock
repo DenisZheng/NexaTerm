@@ -4650,6 +4650,7 @@ dependencies = [
  "raffia",
  "raw-window-handle",
  "rustix",
+ "serde_json",
  "session-core",
  "similar",
  "sys-locale",

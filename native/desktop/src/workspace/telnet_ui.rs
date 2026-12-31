@@ -327,11 +327,13 @@ impl Workspace {
         pane.update(cx, |pane, cx| pane.bind_telnet_scope(scope, cx));
     }
     pub(super) fn cancel_pending_telnet_reviews(&self, cx: &mut Context<Self>) {
+        self.revoke_saved_serial_setup();
         for pane in self.panes() {
             pane.update(cx, |pane, cx| {
                 pane.cancel_pending_telnet(cx);
                 // Shared parked visible-launch teardown, never an admitted worker.
                 pane.cancel_pending_reviewed_local(cx);
+                pane.cancel_pending_reviewed_serial(cx);
             });
         }
     }

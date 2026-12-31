@@ -51,8 +51,8 @@ impl Label {
         let (en, zh) = match self {
             Self::Title => ("Keyboard shortcuts", "快捷键"),
             Self::Policy => (
-                "Quick-open, live terminal search, new/close current instance, command sender toggle and local AI review are available. Open Settings is unavailable. Edit one chord or explicitly disable/reset it; changes take effect after Apply. No global toolkit rebind, no restart.",
-                "快捷打开、实时终端搜索、新建/关闭当前实例、命令发送器切换、AI 本地审核已接入；打开设置尚未接入。编辑一个组合键或明确禁用/重置；应用后生效，不重绑全局组件键表，不重启。",
+                "Preferences, quick-open, live terminal search, new/close current instance, command sender toggle and local AI review are available in their actual contexts. Edit one chord or explicitly disable/reset it; changes take effect after Apply. No global toolkit rebind, no restart.",
+                "设置、快捷打开、实时终端搜索、新建/关闭当前实例、命令发送器切换、AI 本地审核均在实际适用范围内接入。编辑一个组合键或明确禁用/重置；应用后生效，不重绑全局组件键表，不重启。",
             ),
             Self::StartupUnreadable => (
                 "Startup preferences unreadable; native defaults are active.",
@@ -119,7 +119,7 @@ pub(crate) fn toolbar_label(cx: &App) -> &'static str {
 fn action_label(id: ActionId, cx: &App) -> &'static str {
     let (en, zh) = match id {
         ActionId::QuickOpen => ("Quick open connection", "快速打开连接"),
-        ActionId::OpenSettings => ("Open settings", "打开设置"),
+        ActionId::OpenSettings => ("Open Preferences", "打开设置"),
         ActionId::NewTab => (
             "New terminal (same saved SSH/default local)",
             "新建终端（相同已保存 SSH / 默认本地）",
@@ -556,7 +556,7 @@ mod tests {
     use super::*;
     use session_core::profiles::ui_preferences::LocalePreference;
     #[::core::prelude::v1::test]
-    fn explicit_cas_preserves_locale_unavailable_bindings_and_stale_writer() {
+    fn explicit_cas_preserves_locale_other_bindings_and_stale_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir
             .path()
@@ -578,7 +578,10 @@ mod tests {
         store.save(settings.clone()).unwrap();
         let mut draft = Draft::new(Some(open()), &Overrides::default());
         assert!(draft.update(ActionId::Find, None));
-        assert!(!draft.update(ActionId::OpenSettings, None));
+        assert!(draft.update(
+            ActionId::OpenSettings,
+            Some(Chord::parse("Ctrl+Shift+Y").unwrap())
+        ));
         assert!(draft.save().is_some());
         assert_eq!(
             open().settings().locale,
@@ -609,7 +612,7 @@ mod tests {
                 .settings()
                 .shortcuts
                 .effective(ActionId::OpenSettings),
-            settings.shortcuts.effective(ActionId::OpenSettings)
+            Some(ActionId::OpenSettings.default_binding())
         );
     }
 }

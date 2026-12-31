@@ -10,6 +10,7 @@ use session_core::profiles::ui_preferences::{
 
 pub(crate) const ROUTED: &[ActionId] = &[
     ActionId::QuickOpen,
+    ActionId::OpenSettings,
     ActionId::NewTab,
     ActionId::CloseTab,
     ActionId::CommandSender,
@@ -276,7 +277,51 @@ mod tests {
     }
 
     #[test]
-    fn physical_ctrl_letters_clipboard_and_unimplemented_actions_remain_unclaimed() {
+    fn preferences_binding_can_be_reassigned_disabled_and_never_uses_stale_default() {
+        let mut bindings = Overrides::default();
+        let available = [ActionId::OpenSettings];
+        let focus = context(Focus::Workspace);
+        bindings
+            .edit(
+                ActionId::OpenSettings,
+                Some(Chord::parse("Ctrl+Shift+Y").unwrap()),
+                ROUTED,
+            )
+            .unwrap();
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &event(",", true, false),
+                false,
+                focus,
+                &available
+            ),
+            None
+        );
+        assert_eq!(
+            decide_for(&bindings, &event("y", true, true), false, focus, &available),
+            Some(Invocation::Run(ActionId::OpenSettings))
+        );
+        bindings.edit(ActionId::OpenSettings, None, ROUTED).unwrap();
+        assert_eq!(
+            decide_for(&bindings, &event("y", true, true), false, focus, &available),
+            None
+        );
+        bindings.reset(ActionId::OpenSettings, ROUTED).unwrap();
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &event(",", true, false),
+                false,
+                focus,
+                &available
+            ),
+            Some(Invocation::Run(ActionId::OpenSettings))
+        );
+    }
+
+    #[test]
+    fn physical_ctrl_letters_clipboard_and_ineligible_settings_remain_unclaimed() {
         let bindings = Overrides::default();
         for key in ["a", "c", "d", "v", "z"] {
             assert_eq!(
@@ -308,6 +353,48 @@ mod tests {
                 &event(",", true, false),
                 false,
                 context(Focus::Terminal),
+                &[ActionId::OpenSettings]
+            ),
+            Some(Invocation::Run(ActionId::OpenSettings))
+        );
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &event(",", true, false),
+                false,
+                context(Focus::Other),
+                &[ActionId::OpenSettings]
+            ),
+            None
+        );
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &event(",", true, false),
+                false,
+                context(Focus::Workspace),
+                &[]
+            ),
+            None
+        );
+        let mut held = event(",", true, false);
+        held.is_held = true;
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &held,
+                false,
+                context(Focus::Workspace),
+                &[ActionId::OpenSettings]
+            ),
+            Some(Invocation::Held(ActionId::OpenSettings))
+        );
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &held,
+                true,
+                context(Focus::Workspace),
                 &[ActionId::OpenSettings]
             ),
             None

@@ -78,6 +78,18 @@ impl Frame {
     }
 
     pub fn selected_text(&self, a: CellPoint, b: CellPoint) -> Option<String> {
+        self.selected_text_bounded(a, b, usize::MAX)
+    }
+
+    /// Exact same display-only projection as ordinary copy, but refuse the
+    /// entire selection before appending a slice beyond the byte budget.
+    /// This includes combining characters and inserted line breaks.
+    pub fn selected_text_bounded(
+        &self,
+        a: CellPoint,
+        b: CellPoint,
+        max_bytes: usize,
+    ) -> Option<String> {
         let (first, last) = (a.min(b), a.max(b));
         self.copy_rows.get(last.row)?;
         let mut text = String::new();
@@ -94,12 +106,22 @@ impl Frame {
                 .map_or(line.text.len(), |&n| n as usize);
             let part = &line.text[left..right];
             let to_end = columns.end == line.starts.len();
-            if to_end && !line.wrapped {
-                text.push_str(part.trim_end_matches(' '));
+            let part = if to_end && !line.wrapped {
+                part.trim_end_matches(' ')
             } else {
-                text.push_str(part);
+                part
+            };
+            let newline = row != last.row && !line.wrapped;
+            if text
+                .len()
+                .checked_add(part.len())?
+                .checked_add(usize::from(newline))?
+                > max_bytes
+            {
+                return None;
             }
-            if row != last.row && !line.wrapped {
+            text.push_str(part);
+            if newline {
                 text.push('\n');
             }
         }
@@ -156,5 +178,22 @@ mod tests {
             frame.selected_text(at(0, 0), at(2, 0)).as_deref(),
             Some("abcd中a\nZ")
         );
+    }
+    #[test]
+    fn bounded_projection_never_returns_a_partial_unicode_selection() {
+        let mut terminal = Terminal::new(Viewport::new(8, 3));
+        terminal.feed("甲e\u{301}\x1b[8mS\x1b[28mXYZ\r\n末".as_bytes());
+        let frame = terminal.frame();
+        let a = at(0, 0);
+        let b = at(2, 7);
+        let exact = frame.selected_text(a, b).unwrap();
+        assert!(exact.contains("甲e\u{301}") && exact.contains("末"));
+        assert!(!exact.contains('S'));
+        assert_eq!(
+            frame.selected_text_bounded(a, b, exact.len()).as_deref(),
+            Some(exact.as_str())
+        );
+        assert_eq!(frame.selected_text_bounded(a, b, exact.len() - 1), None);
+        assert_eq!(frame.selected_text_bounded(a, b, 0), None);
     }
 }

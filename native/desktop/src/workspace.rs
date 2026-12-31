@@ -41,6 +41,7 @@ mod pane_modal;
 pub(crate) use pane_modal::PaneModalToken;
 mod scheduled_inventory_ui;
 mod serial_terminal;
+mod settings_hub;
 mod snapshots;
 mod telnet_ui;
 mod terminal_display_ui;
@@ -49,32 +50,7 @@ mod vault_ui;
 mod windows_subsystem;
 mod x11_ui;
 
-#[derive(Clone, Copy)]
-enum UiSettingsKind {
-    Language,
-    Shortcuts,
-}
-
-enum UiSettingsDialog {
-    Language(crate::language_ui::LanguageDialog),
-    Shortcuts(crate::shortcut_ui::ShortcutDialog),
-}
-
-impl UiSettingsDialog {
-    fn should_close(&self, window: &Window) -> bool {
-        match self {
-            Self::Language(dialog) => dialog.should_close(window),
-            Self::Shortcuts(dialog) => dialog.should_close(window),
-        }
-    }
-
-    fn close(self, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Language(dialog) => dialog.close(window, cx),
-            Self::Shortcuts(dialog) => dialog.close(window, cx),
-        }
-    }
-}
+use settings_hub::UiSettingsDialog;
 
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
@@ -93,6 +69,7 @@ pub(crate) struct Workspace {
     ai_ui: ai_ui::AiUi,
     display_settings: terminal_display_ui::DisplayUi,
     ui_settings_dialog: Option<UiSettingsDialog>,
+    settings_notice: Option<crate::localization::UiMessage>,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
     local_profiles_setup: Option<local_profiles_ui::LocalProfilesSetup>,
     local_template_commit: Option<local_profiles_ui::TemplateCommit>,
@@ -557,6 +534,7 @@ impl Workspace {
             ai_ui: Default::default(),
             display_settings: Default::default(),
             ui_settings_dialog: None,
+            settings_notice: None,
             telnet_setup: None,
             local_profiles_setup: None,
             local_template_commit: None,
@@ -1018,52 +996,6 @@ impl Workspace {
         self.advance_files_context();
         cx.notify();
         Some(token)
-    }
-
-    fn open_ui_settings(
-        &mut self,
-        kind: UiSettingsKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.ui_settings_dialog.is_some()
-            || self.pane_modal.active()
-            || !self.launcher_surface_clear(cx)
-            || !self.can_open_display_settings(window, cx)
-        {
-            return;
-        }
-        self.profiles.invalidate_organizer_drag();
-        self.advance_files_context();
-        self.cancel_pending_jump_reviews(cx);
-        self.cancel_pending_telnet_reviews(cx);
-        self.cancel_pending_x11_reviews(cx);
-        self.ui_settings_dialog = match kind {
-            UiSettingsKind::Language => {
-                crate::language_ui::LanguageDialog::open(window, cx).map(UiSettingsDialog::Language)
-            }
-            UiSettingsKind::Shortcuts => crate::shortcut_ui::ShortcutDialog::open(window, cx)
-                .map(UiSettingsDialog::Shortcuts),
-        };
-        cx.notify();
-    }
-
-    fn poll_ui_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .ui_settings_dialog
-            .as_ref()
-            .is_some_and(|d| d.should_close(window))
-        {
-            self.close_ui_settings(window, cx);
-        }
-    }
-
-    fn close_ui_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.ui_settings_dialog.take() {
-            dialog.close(window, cx);
-            self.advance_files_context();
-            cx.notify();
-        }
     }
 
     fn poll_pane_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1916,18 +1848,9 @@ impl Render for Workspace {
         let ai_open = self.ai_ui.panel_open();
         let vault_available = !macro_open && !ai_open && self.can_open_vault(window, cx);
         let vault_open = self.vault_ui.panel_open();
-        let display_available =
-            !macro_open && !ai_open && self.can_open_display_settings(window, cx);
         let display_open = self.display_settings.panel_open();
-        let language_open = matches!(self.ui_settings_dialog, Some(UiSettingsDialog::Language(_)));
-        let shortcuts_open = matches!(
-            self.ui_settings_dialog,
-            Some(UiSettingsDialog::Shortcuts(_))
-        );
-        let language_available = display_available
-            && !self.pane_modal.active()
-            && self.ui_settings_dialog.is_none()
-            && self.launcher_surface_clear(cx);
+        let settings_open = self.ui_settings_dialog.is_some() || display_open;
+        let settings_available = self.can_open_settings_hub(window, cx);
         let quick_search_available = !macro_open && self.can_open_global_search(window, cx);
         let multi_exec_available = !macro_open && self.can_open_multi_exec(window, cx);
         let snapshot_available = !macro_open
@@ -2279,42 +2202,17 @@ impl Render for Workspace {
                             .on_click(cx.listener(|this, _, w, cx| this.open_macro(w, cx))),
                     )
                     .child(
-                        Button::new("workspace-display-settings")
+                        Button::new("workspace-preferences")
                             .small()
                             .ghost()
                             .label(crate::localization::tr(
                                 cx,
-                                crate::localization::UiMessage::TerminalDisplay,
+                                crate::localization::UiMessage::Preferences,
                             ))
-                            .disabled(!display_available)
-                            .selected(display_open)
+                            .disabled(!settings_available)
+                            .selected(settings_open)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_display_settings(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("workspace-language")
-                            .small()
-                            .ghost()
-                            .label(crate::localization::tr(
-                                cx,
-                                crate::localization::UiMessage::Language,
-                            ))
-                            .disabled(!language_available)
-                            .selected(language_open)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_ui_settings(UiSettingsKind::Language, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("workspace-shortcuts")
-                            .small()
-                            .ghost()
-                            .label(crate::shortcut_ui::toolbar_label(cx))
-                            .disabled(!language_available)
-                            .selected(shortcuts_open)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_ui_settings(UiSettingsKind::Shortcuts, window, cx)
+                                this.open_settings_hub(window, cx)
                             })),
                     )
                     .child(
@@ -2364,6 +2262,12 @@ impl Render for Workspace {
                     .children(self.wsl_button(cx))
                     .child(self.serial_button(cx)),
             )
+            .children(self.settings_notice.map(|notice| {
+                div()
+                    .p_2()
+                    .text_sm()
+                    .child(crate::localization::tr(cx, notice))
+            }))
             .children(
                 self.snapshot_notice
                     .as_ref()

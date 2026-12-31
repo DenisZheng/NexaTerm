@@ -1,7 +1,11 @@
 //! Explicit, one-shot AI request. Workspace-local drafts, review, credential
-//! and result are different lifetimes. No terminal capture/command execution.
+//! and result are different lifetimes. Terminal snapshots are only attached
+//! by explicit action; no automatic capture, storage or command execution.
 use super::*;
-use crate::shortcut_runtime;
+use crate::{
+    shortcut_runtime,
+    ssh_view::{AiContextKind, AiContextOffer},
+};
 use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 #[path = "ai_catalog_ui.rs"]
 mod catalog_ui;
@@ -27,6 +31,7 @@ struct Raw {
     model: String,
     question: String,
     context: String,
+    attachments: Attachments,
 }
 impl Raw {
     #[cfg(test)]
@@ -39,11 +44,12 @@ impl Raw {
         catalog: Option<&AiCatalog>,
     ) -> Option<PreparedRequest> {
         let provider = Provider::new(self.format, &self.endpoint, &self.model).ok()?;
-        let contexts = if self.context.is_empty() {
+        let mut contexts = if self.context.is_empty() {
             vec![]
         } else {
             vec![ContextBlock::new("手工输入的上下文".into(), self.context.clone()).ok()?]
         };
+        contexts.extend(self.attachments.blocks.iter().flatten().cloned());
         selection
             .prepare(catalog, provider, self.question.clone(), contexts)
             .ok()
@@ -56,6 +62,71 @@ struct Owner {
     files_context: u64,
     close_epoch: u64,
 }
+const ATTACHMENT_KINDS: [AiContextKind; 2] = [AiContextKind::Selection, AiContextKind::Visible];
+
+fn attachment_index(kind: AiContextKind) -> usize {
+    match kind {
+        AiContextKind::Selection => 0,
+        AiContextKind::Visible => 1,
+    }
+}
+
+struct AttachmentOffer {
+    owner: Owner,
+    revision: u64,
+    kind: AiContextKind,
+    frame: AiContextOffer,
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+struct Attachments {
+    revision: u64,
+    owner: Option<Owner>,
+    blocks: [Option<ContextBlock>; 2],
+}
+impl Attachments {
+    fn matches_owner(&self, owner: Owner) -> bool {
+        self.owner.is_none() || self.owner == Some(owner)
+    }
+    fn get(&self, kind: AiContextKind) -> Option<&ContextBlock> {
+        self.blocks[attachment_index(kind)].as_ref()
+    }
+    fn attach(&mut self, owner: Owner, kind: AiContextKind, text: String) -> bool {
+        if owner.pane.is_none() || !self.matches_owner(owner) || self.get(kind).is_some() {
+            return false;
+        }
+        let (Some(next), Ok(block)) = (
+            self.revision.checked_add(1),
+            ContextBlock::new(kind.label().into(), text),
+        ) else {
+            return false;
+        };
+        self.revision = next;
+        self.owner = Some(owner);
+        self.blocks[attachment_index(kind)] = Some(block);
+        true
+    }
+    fn remove(&mut self, kind: AiContextKind) -> bool {
+        let removed = self.blocks[attachment_index(kind)].take().is_some();
+        if removed {
+            self.revision = self.revision.saturating_add(1);
+        }
+        if self.blocks.iter().all(Option::is_none) {
+            self.owner = None;
+        }
+        removed
+    }
+    fn clear(&mut self) -> bool {
+        let present = self.owner.is_some();
+        if present {
+            self.owner = None;
+            self.blocks = [None, None];
+            self.revision = self.revision.saturating_add(1);
+        }
+        present
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AuthChoice {
     NoAuth,
@@ -112,6 +183,7 @@ struct Panel {
     model: Entity<InputState>,
     question: Entity<TextareaState>,
     context: Entity<TextareaState>,
+    attachments: Attachments,
     provider_name: Entity<InputState>,
     provider_auth: AuthMode,
     catalog: Option<AiCatalog>,
@@ -132,6 +204,7 @@ impl Panel {
             model: self.model.read(cx).value().to_string(),
             question: self.question.read(cx).value().to_string(),
             context: self.context.read(cx).value().to_string(),
+            attachments: self.attachments.clone(),
         }
     }
     fn composing(&self, cx: &App) -> bool {
@@ -155,11 +228,13 @@ impl Panel {
             auth: self.provider_auth,
         }
     }
-    fn clear_context(&self, w: &mut Window, cx: &mut App) {
+    fn clear_context(&mut self, w: &mut Window, cx: &mut App) {
+        self.attachments.clear();
         self.question.update(cx, |i, cx| i.set_value("", w, cx));
         self.context.update(cx, |i, cx| i.set_value("", w, cx));
     }
     fn retire_selection(&mut self, w: &mut Window, cx: &mut App) {
+        self.attachments.clear();
         if self.selection.provider.is_some() || self.selection.conversation.is_some() {
             self.clear_context(w, cx);
         }
@@ -423,6 +498,7 @@ impl Workspace {
             model,
             question,
             context,
+            attachments: Attachments::default(),
             provider_name,
             provider_auth: AuthMode::PromptEachRequest,
             catalog: None,
@@ -466,7 +542,14 @@ impl Workspace {
     }
     pub(super) fn invalidate_ai_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
+        let owner = self.ai_owner(cx);
+        let surface = self.ai_surface_clear(cx);
+        let source_live = self.ai_attachment_source_live(cx);
         if let Some(p) = self.ai_ui.panel.as_mut() {
+            let dropped_attachment =
+                (!surface || !source_live || !p.attachments.matches_owner(owner))
+                    && p.attachments.clear();
+            changed |= dropped_attachment;
             changed |= p.selection.included.take().is_some();
             p.include_owner = None;
             changed |= p.delete.take().is_some();
@@ -476,7 +559,9 @@ impl Workspace {
                 }
                 changed = true;
             }
-            if changed {
+            if dropped_attachment {
+                p.notice = Some("会话或界面范围变化，已清除终端附件；手工草稿保留，须重新审核。");
+            } else if changed {
                 p.notice = Some("审核失效；一次性密钥/历史发送许可已清空，需重新审核。");
             }
         }
@@ -527,7 +612,9 @@ impl Workspace {
         let Some(p) = self.ai_ui.panel.as_ref() else {
             return false;
         };
-        if p.selection.included.is_some() && p.include_owner != Some(owner)
+        if !p.attachments.matches_owner(owner)
+            || (p.attachments.owner.is_some() && !self.ai_attachment_source_live(cx))
+            || p.selection.included.is_some() && p.include_owner != Some(owner)
             || p.raw(cx)
                 .prepare_selected(&p.selection, p.catalog.as_ref())
                 .is_none()
@@ -547,9 +634,16 @@ impl Workspace {
             return;
         }
         let owner = self.ai_owner(cx);
+        let source_live = self.ai_attachment_source_live(cx);
         let Some(p) = self.ai_ui.panel.as_mut() else {
             return;
         };
+        if !p.attachments.matches_owner(owner) || (p.attachments.owner.is_some() && !source_live) {
+            p.attachments.clear();
+            p.notice = Some("原会话终端附件已清除；请重新添加并审核。");
+            cx.notify();
+            return;
+        }
         if p.selection.included.is_some() && p.include_owner != Some(owner) {
             p.selection.included = None;
             p.include_owner = None;
@@ -602,7 +696,9 @@ impl Workspace {
             && self.ai_ui.worker.task().is_none()
             && self.ai_ui.panel.as_ref().is_some_and(|p| {
                 p.review.as_ref().is_some_and(|r| {
-                    r.selection == p.selection
+                    p.attachments.matches_owner(self.ai_owner(cx))
+                        && (p.attachments.owner.is_none() || self.ai_attachment_source_live(cx))
+                        && r.selection == p.selection
                         && r.matches(review, self.ai_owner(cx), &p.raw(cx), p.composing(cx))
                 })
             })
@@ -706,6 +802,9 @@ impl Workspace {
         let model = r.request.provider().model().to_owned();
         match self.ai_ui.worker.start(p.epoch, r.request, key) {
             Ok(task) => {
+                // Captured blocks are one-shot: the worker owns the already
+                // reviewed immutable request. No automatic reattachment.
+                p.attachments.clear();
                 self.ai_ui.run = Some(Run {
                     panel: p.ticket.clone(),
                     task,
@@ -725,6 +824,14 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn poll_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_ui.panel.as_ref().is_some_and(|p| {
+            p.attachments.owner.is_some()
+                && (!p.attachments.matches_owner(self.ai_owner(cx))
+                    || !self.ai_attachment_source_live(cx)
+                    || !self.ai_surface_clear(cx))
+        }) {
+            self.invalidate_ai_review(window, cx);
+        }
         if let Some(p) = self.ai_ui.panel.as_ref()
             && ((p.selection.included.is_some() && p.include_owner != Some(self.ai_owner(cx)))
                 || (self
@@ -819,6 +926,100 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|p| p.review.is_none())
     }
+    fn ai_attachment_source_live(&self, cx: &App) -> bool {
+        self.active_pane()
+            .is_some_and(|pane| pane.read(cx).ai_context_owner_live())
+    }
+
+    fn ai_attachment_idle(&self, t: &Rc<()>, w: &mut Window, cx: &mut App) -> bool {
+        self.ai_catalog_idle(t, w, cx)
+            && self.ai_ui.run.is_none()
+            && !self.pane_modal.active()
+            && self
+                .ai_ui
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.delete.is_none())
+    }
+
+    fn ai_attach_context(
+        &mut self,
+        t: &Rc<()>,
+        offered: &AttachmentOffer,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let AttachmentOffer {
+            owner,
+            revision,
+            kind,
+            frame,
+        } = offered;
+        let (owner, revision, kind) = (*owner, *revision, *kind);
+        if !self.ai_panel_matches(t) {
+            return;
+        }
+        if !self.ai_attachment_idle(t, w, cx) || self.ai_owner(cx) != owner {
+            self.invalidate_ai_review(w, cx);
+            return;
+        }
+        let Some(p) = self.ai_ui.panel.as_ref() else {
+            return;
+        };
+        if p.attachments.revision != revision
+            || !p.attachments.matches_owner(owner)
+            || p.attachments.get(kind).is_some()
+        {
+            return;
+        }
+        let text = self
+            .active_pane()
+            .and_then(|pane| pane.read(cx).capture_ai_context(kind, frame));
+        // Re-check draft/owner after extracting only the local exact frame.
+        if !self.ai_attachment_idle(t, w, cx) || self.ai_owner(cx) != owner {
+            return;
+        }
+        self.invalidate_ai_review(w, cx);
+        let Some(p) = self.ai_ui.panel.as_mut() else {
+            return;
+        };
+        if p.attachments.revision != revision {
+            return;
+        }
+        p.notice = Some(
+            if text.is_some_and(|text| p.attachments.attach(owner, kind, text)) {
+                "已添加本地终端快照，尚未发送。输出可能含敏感信息；请审核完整正文。"
+            } else {
+                "选区/画面变化、为空或超过 8000 字符/32 KiB，或含不合法字符；未添加。"
+            },
+        );
+        cx.notify();
+    }
+
+    fn ai_remove_context(
+        &mut self,
+        t: &Rc<()>,
+        revision: u64,
+        kind: AiContextKind,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_attachment_idle(t, w, cx)
+            || self.ai_ui.panel.as_ref().is_none_or(|p| {
+                p.attachments.revision != revision || p.attachments.get(kind).is_none()
+            })
+        {
+            return;
+        }
+        self.invalidate_ai_review(w, cx);
+        if let Some(p) = self.ai_ui.panel.as_mut()
+            && p.attachments.remove(kind)
+        {
+            p.notice = Some("已移除本地终端附件；手工上下文保留。");
+            cx.notify();
+        }
+    }
+
     fn ai_load_catalog(&mut self, t: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
         if !self.ai_catalog_idle(t, w, cx) {
             return;
@@ -946,6 +1147,7 @@ impl Workspace {
             return;
         }
         // Viewing a local record is not permission to transmit it.
+        p.attachments.clear();
         p.selection.select_conversation(Some(row.clone()));
         p.delete = None;
         p.scope.focus(w, cx);
@@ -1403,6 +1605,7 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if this.ai_catalog_idle(&clear, w, cx) {
                                 let p = this.ai_ui.panel.as_mut().unwrap();
+                                p.attachments.clear();
                                 p.selection.select_conversation(None);
                                 p.history_preview = None;
                                 cx.notify();
@@ -1578,6 +1781,62 @@ impl Workspace {
         }
         row.into_any_element()
     }
+    fn render_ai_attachments(&self, p: &Panel, cx: &Context<Self>) -> AnyElement {
+        let owner = self.ai_owner(cx);
+        let revision = p.attachments.revision;
+        let mut body = div().flex().flex_col().gap_1().child(
+            div()
+                .text_xs()
+                .child("终端附件 · 仅当前选区/可见画面，不读取隐藏文字、滚动历史或剪贴板。"),
+        );
+        for kind in ATTACHMENT_KINDS {
+            let ticket = p.ticket.clone();
+            let index = attachment_index(kind);
+            if let Some(block) = p.attachments.get(kind) {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().flex_1().text_xs().child(format!(
+                            "{} · {} 字符（静态快照）",
+                            block.title(),
+                            block.content().chars().count()
+                        )))
+                        .child(
+                            Button::new(("ai-remove-attachment", index))
+                                .small()
+                                .label("移除")
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.ai_remove_context(&ticket, revision, kind, w, cx)
+                                })),
+                        ),
+                );
+            } else {
+                let offer = self
+                    .active_pane()
+                    .and_then(|pane| pane.read(cx).ai_context_offer(kind))
+                    .map(|frame| AttachmentOffer {
+                        owner,
+                        revision,
+                        kind,
+                        frame,
+                    });
+                body = body.child(
+                    Button::new(("ai-add-attachment", index))
+                        .small()
+                        .label(format!("添加{}", kind.label()))
+                        .disabled(offer.is_none() || !p.attachments.matches_owner(owner))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if let Some(offer) = &offer {
+                                this.ai_attach_context(&ticket, offer, w, cx);
+                            }
+                        })),
+                );
+            }
+        }
+        body.into_any_element()
+    }
     pub(super) fn render_ai(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = self.ai_ui.panel.as_ref()?;
         let busy = self.ai_ui.worker.task().is_some();
@@ -1585,7 +1844,7 @@ impl Workspace {
         let close = ticket.clone();
         let mut d=div().id("native-ai-panel").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
             .child(div().text_sm().child("AI 助手 · 单次请求"))
-            .child(div().text_xs().child("仅发送明确审核的手工问题/上下文。不会自动读取终端、附加历史或执行命令。服务元数据和完整对话仅按明确选择本地保存；不保存 API Key。"))
+            .child(div().text_xs().child("仅发送明确审核的问题、手工上下文及明确选择的终端快照。不会自动读取终端、附加历史或执行命令。完整对话（含附件）仅按明确选择本地保存；不保存 API Key。"))
             .children(p.notice.map(|s|div().text_xs().child(s)));
         if let Some(run) = self.ai_ui.run.as_ref() {
             d = d.child(self.render_ai_run(run, cx));
@@ -1717,6 +1976,7 @@ impl Workspace {
                 .child(Input::new(&p.model))
                 .child(Textarea::new(&p.question))
                 .child(Textarea::new(&p.context))
+                .child(self.render_ai_attachments(p, cx))
                 .child(
                     Button::new("ai-review")
                         .small()
@@ -1751,6 +2011,7 @@ mod tests {
             model: "fixture".into(),
             question: "问题一次".into(),
             context: "手工上下文".into(),
+            attachments: Attachments::default(),
         };
         let request = raw.prepare().unwrap();
         assert_eq!(
@@ -1767,6 +2028,78 @@ mod tests {
         changed.question = "其他问题".into();
         assert_ne!(changed.prepare().unwrap().body(), request.body());
     }
+    #[::core::prelude::v1::test]
+    fn actual_openai_and_anthropic_review_preserves_manual_and_terminal_blocks() {
+        let owner = Owner {
+            tab: Some(TabId(4)),
+            pane: Some((EntityId::from(10_u64), 8)),
+            files_context: 9,
+            close_epoch: 3,
+        };
+        let mut attachments = Attachments::default();
+        assert!(attachments.attach(owner, AiContextKind::Selection, "选区雪\nmarker".into()));
+        assert!(!attachments.attach(owner, AiContextKind::Selection, "must-not-overwrite".into()));
+        let mut other = owner;
+        other.pane = Some((EntityId::from(11_u64), 8));
+        assert!(!attachments.matches_owner(other));
+        assert!(!attachments.attach(other, AiContextKind::Visible, "wrong-pane".into()));
+        assert!(attachments.attach(owner, AiContextKind::Visible, "visible fixture".into()));
+        assert!(!attachments.matches_owner(Owner {
+            pane: Some((EntityId::from(10_u64), 9)),
+            ..owner
+        }));
+        assert!(!attachments.matches_owner(Owner {
+            close_epoch: 4,
+            ..owner
+        }));
+        for format in [ApiFormat::OpenaiCompatible, ApiFormat::Anthropic] {
+            let mut raw = Raw {
+                format,
+                endpoint: "https://fixture.invalid/v1".into(),
+                model: "fixture".into(),
+                question: "test question".into(),
+                context: "manual fixture".into(),
+                attachments: attachments.clone(),
+            };
+            let prepared = raw.prepare().unwrap();
+            let current = prepared.current_user_content().unwrap();
+            let blocks = current
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect::<Vec<_>>();
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[0]["content"], "manual fixture");
+            assert_eq!(blocks[1]["title"], AiContextKind::Selection.label());
+            assert_eq!(blocks[1]["content"], "选区雪\nmarker");
+            assert_eq!(blocks[2]["title"], AiContextKind::Visible.label());
+            assert_eq!(blocks[2]["content"], "visible fixture");
+            assert!(
+                current.ends_with("test question")
+                    && !current.contains("wrong-pane")
+                    && !current.contains("must-not-overwrite")
+            );
+            let reviewed = raw.clone();
+            let ticket = Rc::new(());
+            let rev = raw.attachments.revision;
+            assert!(raw.attachments.remove(AiContextKind::Selection));
+            assert!(raw.attachments.revision > rev);
+            assert_eq!(raw.context, "manual fixture");
+            assert!(!review_identity_matches(
+                &ticket, &ticket, owner, owner, &reviewed, &raw, false
+            ));
+            assert_ne!(raw.prepare().unwrap().body(), prepared.body());
+            assert!(raw.attachments.clear());
+            assert!(raw.attachments.owner.is_none());
+            assert!(
+                raw.prepare()
+                    .unwrap()
+                    .current_user_content()
+                    .unwrap()
+                    .contains("manual fixture")
+            );
+        }
+    }
+
     #[::core::prelude::v1::test]
     fn paged_plain_output_keeps_unicode_and_exposes_control_characters() {
         let s = format!("{}雪{}", "a".repeat(PAGE_BYTES - 1), "b".repeat(PAGE_BYTES));
@@ -1785,6 +2118,7 @@ mod tests {
             model: "fixture".into(),
             question: "manual".into(),
             context: String::new(),
+            attachments: Attachments::default(),
         };
         let ticket = Rc::new(());
         let owner = Owner {

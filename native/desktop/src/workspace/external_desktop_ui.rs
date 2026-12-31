@@ -1,10 +1,13 @@
 //! Experimental, explicit external RDP/VNC launcher. This surface never
-//! creates a terminal pane, an SSH connection, saved profile or credential.
+//! creates a terminal pane, an SSH connection or credential. Saved templates
+//! remain inert metadata until a fresh explicit runner review.
 use super::*;
+mod saved;
 use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent},
 };
+use saved::{Saved, confirmed_saved};
 use session_core::external_desktop::{
     LaunchError, LaunchPlan, Protocol, ReviewedLaunch, RunnerKind, RunnerProbe, RunnerProcess,
     RunnerState, TigerVncVersion, prepare_launch, probe_runners,
@@ -322,6 +325,8 @@ impl Run {
 pub(super) struct ExternalDesktopPanel {
     ticket: Rc<()>,
     owner: Owner,
+    choice_epoch: Rc<()>,
+    saved: Option<Saved>,
     scope: FocusHandle,
     host: Entity<InputState>,
     port: Entity<InputState>,
@@ -337,6 +342,15 @@ pub(super) struct ExternalDesktopPanel {
 }
 impl ExternalDesktopPanel {
     fn raw(&self, cx: &App) -> Raw {
+        if let Some(draft) = self.saved.as_ref().and_then(Saved::draft) {
+            return Raw {
+                protocol: Some(draft.protocol()),
+                selected: self.selected,
+                tiger_version: self.tiger_version,
+                host: draft.host().into(),
+                port: draft.port().to_string(),
+            };
+        }
         Raw {
             protocol: self.protocol,
             selected: self.selected,
@@ -346,6 +360,9 @@ impl ExternalDesktopPanel {
         }
     }
     fn composing(&self, cx: &App) -> bool {
+        if self.saved.is_some() {
+            return false;
+        }
         self.host.read(cx).is_composing() || self.port.read(cx).is_composing()
     }
 }
@@ -512,6 +529,7 @@ impl Workspace {
         subscriptions.push(cx.on_focus_out(&scope, w, move |this, _, _, cx| {
             if this.external_matches(&focus_token) {
                 this.invalidate_external_review(cx);
+                this.invalidate_saved_external(cx);
             }
         }));
         let (tx, rx) = mpsc::channel();
@@ -524,6 +542,8 @@ impl Workspace {
         self.external_desktop = Some(ExternalDesktopPanel {
             ticket: ticket.clone(),
             owner,
+            choice_epoch: Rc::new(()),
+            saved: None,
             scope: scope.clone(),
             host,
             port,
@@ -632,14 +652,17 @@ impl Workspace {
         }
         if panel.composing(cx) || !panel.scope.contains_focused(w, cx) {
             self.invalidate_external_review(cx);
+            self.invalidate_saved_external(cx);
+            return;
         }
+        self.poll_saved_external(cx);
     }
     fn prepare_external_review(&mut self, ticket: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
         if !self.external_setup_live(ticket, w, cx) {
             return;
         }
         let panel = self.external_desktop.as_mut().unwrap();
-        if panel.review.is_some() || panel.probing.is_some() {
+        if panel.review.is_some() || panel.probing.is_some() || !panel.saved_ready() {
             return;
         }
         let raw = panel.raw(cx);
@@ -648,7 +671,9 @@ impl Workspace {
                 .selected
                 .and_then(|i| panel.probes.get(i))
                 .filter(|runner| {
-                    Some(runner.kind().protocol()) == raw.protocol && reviewable_runner(runner)
+                    Some(runner.kind().protocol()) == raw.protocol
+                        && reviewable_runner(runner)
+                        && panel.accepts_saved_runner(runner.kind())
                 })
                 .ok_or(LaunchError::RunnerUnavailable)?;
             prepare_launch(runner, &raw.host, port, raw.tiger_version)
@@ -710,6 +735,22 @@ impl Workspace {
             .application()
             .map(|path| path.display().to_string());
         let runner = review.plan.kind();
+        if let Some(saved) = panel.saved.take() {
+            let valid = match saved {
+                Saved::Selected { prepared, .. } => confirmed_saved(prepared, &review.raw, runner),
+                _ => false,
+            };
+            if !valid {
+                panel.saved = Some(Saved::Failed);
+                panel.reset_choices();
+                panel.probing = None;
+                panel.probes.clear();
+                panel.notice =
+                    Some("保存模板已变化或不可核对；未启动外部客户端，请重新选择。".into());
+                cx.notify();
+                return;
+            }
+        }
         let worker = Worker::start(review.plan.confirm()).ok();
         panel.run = Some(Run {
             ticket: Rc::new(()),
@@ -854,6 +895,13 @@ impl Workspace {
             return Some(d.into_any_element());
         }
         if let Some(r) = &p.review {
+            if let Some(Saved::Selected { label, .. }) = &p.saved {
+                d = d.child(
+                    div()
+                        .text_xs()
+                        .child(format!("本机模板：{label}；启动前再次核对目录。")),
+                );
+            }
             let confirm_panel = ticket.clone();
             let confirm = r.ticket.clone();
             let edit_panel = ticket.clone();
@@ -872,18 +920,20 @@ impl Workspace {
                         if this.external_matches(&edit_panel) && this.external_desktop.as_ref().and_then(|p|p.review.as_ref()).is_some_and(|r|Rc::ptr_eq(&r.ticket,&edit)){this.invalidate_external_review(cx);}
                     })));
         } else {
-            d = d
-                .child(
-                    div()
-                        .text_xs()
-                        .whitespace_normal()
-                        .child("协议（必须再明确选择 runner）"),
-                )
-                .child(
-                    div().flex().gap_1().children(
+            d = d.child(self.render_saved_external(p, cx));
+            if p.saved.is_none() {
+                d = d
+                    .child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .child("协议（必须再明确选择 runner）"),
+                    )
+                    .child(div().flex().gap_1().children(
                         [Protocol::Rdp, Protocol::Vnc].into_iter().enumerate().map(
                             |(i, protocol)| {
                                 let token = ticket.clone();
+                                let epoch = p.choice_epoch.clone();
                                 Button::new(("external-desktop-protocol", i))
                                     .small()
                                     .label(if protocol == Protocol::Rdp {
@@ -896,11 +946,12 @@ impl Workspace {
                                         if this.external_setup_live(&token, w, cx)
                                             && let Some(p) = &mut this.external_desktop
                                             && p.review.is_none()
+                                            && p.saved.is_none()
+                                            && Rc::ptr_eq(&p.choice_epoch, &epoch)
                                             && p.protocol != Some(protocol)
                                         {
                                             p.protocol = Some(protocol);
-                                            p.selected = None;
-                                            p.tiger_version = None;
+                                            p.reset_choices();
                                             p.notice = None;
                                             p.port.update(cx, |field, cx| {
                                                 field.set_value(
@@ -918,116 +969,145 @@ impl Workspace {
                                     }))
                             },
                         ),
-                    ),
-                )
-                .child(div().text_xs().whitespace_normal().child("主机 / 端口"))
-                .child(Input::new(&p.host))
-                .child(Input::new(&p.port));
-            if p.probing.is_some() {
-                d = d.child(
-                    div()
-                        .text_xs()
-                        .whitespace_normal()
-                        .child("正在探测固定安装路径（不会执行任何客户端）。"),
-                );
+                    ))
+                    .child(div().text_xs().whitespace_normal().child("主机 / 端口"))
+                    .child(Input::new(&p.host))
+                    .child(Input::new(&p.port));
             }
-            let mut listed = false;
-            for (i, runner) in p
-                .probes
-                .iter()
-                .enumerate()
-                .filter(|(_, runner)| Some(runner.kind().protocol()) == p.protocol)
-            {
-                listed = true;
-                let token = ticket.clone();
-                d = d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().whitespace_normal().child(format!(
-                            "{}：{}",
-                            runner_label(runner.kind()),
-                            if reviewable_runner(runner) {
-                                "路径存在，尚未验证版本/连通性"
-                            } else {
-                                "未找到 / 路径不可完整审核"
-                            }
-                        )))
-                        .child(
-                            div()
-                                .text_xs()
-                                .whitespace_normal()
-                                .child(runner.executable().display().to_string()),
-                        )
-                        .children(runner.application().map(|app| {
-                            div()
-                                .text_xs()
-                                .whitespace_normal()
-                                .child(app.display().to_string())
-                        }))
-                        .child(
-                            Button::new(("external-desktop-runner", i))
-                                .small()
-                                .label("选择此已知类型及路径")
-                                .disabled(!reviewable_runner(runner))
-                                .selected(p.selected == Some(i))
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    if this.external_setup_live(&token, w, cx)
-                                        && let Some(p) = &mut this.external_desktop
-                                        && p.review.is_none()
-                                        && p.probes.get(i).is_some_and(|r| {
-                                            Some(r.kind().protocol()) == p.protocol
-                                                && reviewable_runner(r)
-                                        })
-                                    {
-                                        p.selected = Some(i);
-                                        p.tiger_version = None;
-                                        p.notice = None;
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                );
-            }
-            if !listed && p.probing.is_none() && p.protocol.is_some() {
-                d = d.child(
-                    div()
-                        .text_xs()
-                        .whitespace_normal()
-                        .child("此平台没有可列出的已知 runner 路径；不会启动其他程序。"),
-                );
-            }
-            if p.selected
-                .and_then(|i| p.probes.get(i))
-                .is_some_and(|r| r.kind() == RunnerKind::TigerVnc)
-            {
-                d=d.child(div().text_xs().whitespace_normal().child("请自行确认安装的确实是 TigerVNC（非其他同名程序），且版本为以下系列。本应用不会自动执行 --version。"))
+            if p.saved_ready() {
+                if p.probing.is_some() {
+                    d = d.child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .child("正在探测固定安装路径（不会执行任何客户端）。"),
+                    );
+                }
+                let mut listed = false;
+                for (i, runner) in p
+                    .probes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, runner)| Some(runner.kind().protocol()) == p.protocol)
+                {
+                    listed = true;
+                    let token = ticket.clone();
+                    let epoch = p.choice_epoch.clone();
+                    d = d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().whitespace_normal().child(format!(
+                                "{}：{}",
+                                runner_label(runner.kind()),
+                                if reviewable_runner(runner) {
+                                    "路径存在，尚未验证版本/连通性"
+                                } else {
+                                    "未找到 / 路径不可完整审核"
+                                }
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(runner.executable().display().to_string()),
+                            )
+                            .children(runner.application().map(|app| {
+                                div()
+                                    .text_xs()
+                                    .whitespace_normal()
+                                    .child(app.display().to_string())
+                            }))
+                            .child(
+                                Button::new(("external-desktop-runner", i))
+                                    .small()
+                                    .label("选择此已知类型及路径")
+                                    .disabled(
+                                        !reviewable_runner(runner)
+                                            || !p.accepts_saved_runner(runner.kind()),
+                                    )
+                                    .selected(p.selected == Some(i))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if this.external_setup_live(&token, w, cx)
+                                            && let Some(p) = &mut this.external_desktop
+                                            && p.review.is_none()
+                                            && p.probing.is_none()
+                                            && Rc::ptr_eq(&p.choice_epoch, &epoch)
+                                            && p.probes.get(i).is_some_and(|r| {
+                                                Some(r.kind().protocol()) == p.protocol
+                                                    && reviewable_runner(r)
+                                                    && p.accepts_saved_runner(r.kind())
+                                            })
+                                        {
+                                            p.selected = Some(i);
+                                            p.tiger_version = None;
+                                            p.notice = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    );
+                }
+                if p.probing.is_none()
+                    && p.saved
+                        .as_ref()
+                        .and_then(Saved::draft)
+                        .is_some_and(|draft| draft.desired_runner().is_some())
+                    && !p.probes.iter().any(|runner| {
+                        p.accepts_saved_runner(runner.kind()) && reviewable_runner(runner)
+                    })
+                {
+                    d = d.child("模板指定的客户端不可用；不会改选其他客户端。");
+                }
+                if !listed && p.probing.is_none() && p.protocol.is_some() {
+                    d = d.child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .child("此平台没有可列出的已知 runner 路径；不会启动其他程序。"),
+                    );
+                }
+                if p.selected
+                    .and_then(|i| p.probes.get(i))
+                    .is_some_and(|r| r.kind() == RunnerKind::TigerVnc)
+                {
+                    d=d.child(div().text_xs().whitespace_normal().child("请自行确认安装的确实是 TigerVNC（非其他同名程序），且版本为以下系列。本应用不会自动执行 --version。"))
                     .child(div().flex().flex_wrap().gap_1().children([TigerVncVersion::V1_15,TigerVncVersion::V1_16].into_iter().enumerate().map(|(i,v)|{
                         let ticket=ticket.clone();
+                        let epoch=p.choice_epoch.clone();
                         Button::new(("external-desktop-version",i)).small().label(version_label(v)).selected(p.tiger_version==Some(v))
                             .on_click(cx.listener(move|this,_,w,cx|{
-                                if this.external_setup_live(&ticket,w,cx) && let Some(p)=&mut this.external_desktop && p.review.is_none()
-                                    && p.selected.and_then(|i|p.probes.get(i)).is_some_and(|r|r.kind()==RunnerKind::TigerVnc) {p.tiger_version=Some(v);p.notice=None;cx.notify();}
+                                if this.external_setup_live(&ticket,w,cx) && let Some(p)=&mut this.external_desktop && p.review.is_none() && Rc::ptr_eq(&p.choice_epoch,&epoch)
+                                    && p.selected.and_then(|i|p.probes.get(i)).is_some_and(|r|r.kind()==RunnerKind::TigerVnc&&p.accepts_saved_runner(r.kind())) {p.tiger_version=Some(v);p.notice=None;cx.notify();}
                             }))
                     })));
+                }
+                let confirm = ticket.clone();
+                let epoch = p.choice_epoch.clone();
+                let selected = p.selected.and_then(|i| p.probes.get(i));
+                d = d.child(
+                    Button::new("external-desktop-prepare")
+                        .small()
+                        .primary()
+                        .label("审核目标与外部客户端")
+                        .disabled(selected.is_none_or(|r| {
+                            !reviewable_runner(r)
+                                || Some(r.kind().protocol()) != p.protocol
+                                || !p.accepts_saved_runner(r.kind())
+                                || r.kind() == RunnerKind::TigerVnc && p.tiger_version.is_none()
+                        }))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this
+                                .external_desktop
+                                .as_ref()
+                                .is_some_and(|p| Rc::ptr_eq(&p.choice_epoch, &epoch))
+                            {
+                                this.prepare_external_review(&confirm, w, cx)
+                            }
+                        })),
+                );
             }
-            let confirm = ticket.clone();
-            let selected = p.selected.and_then(|i| p.probes.get(i));
-            d = d.child(
-                Button::new("external-desktop-prepare")
-                    .small()
-                    .primary()
-                    .label("审核目标与外部客户端")
-                    .disabled(selected.is_none_or(|r| {
-                        !reviewable_runner(r)
-                            || Some(r.kind().protocol()) != p.protocol
-                            || r.kind() == RunnerKind::TigerVnc && p.tiger_version.is_none()
-                    }))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.prepare_external_review(&confirm, w, cx)
-                    })),
-            );
         }
         let close = ticket;
         Some(

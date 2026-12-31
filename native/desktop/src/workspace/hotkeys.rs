@@ -144,6 +144,7 @@ impl Workspace {
                 ActionId::NewTab,
                 ActionId::CloseTab,
                 ActionId::CommandSender,
+                ActionId::OpenSettings,
             ],
         );
         match invocation {
@@ -201,6 +202,17 @@ impl Workspace {
                 cx.stop_propagation();
                 if matches!(invocation, Some(Invocation::Run(_))) {
                     self.open_multi_exec(window, cx);
+                }
+            }
+            Some(
+                Invocation::Run(ActionId::OpenSettings) | Invocation::Held(ActionId::OpenSettings),
+            ) => {
+                if !self.can_open_settings_hub(window, cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                if matches!(invocation, Some(Invocation::Run(_))) {
+                    self.open_settings_hub(window, cx);
                 }
             }
             _ => self.global_search_shortcut(event, window, cx),

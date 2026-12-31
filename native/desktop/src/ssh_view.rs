@@ -32,6 +32,10 @@ use ssh_vault::VaultLink;
 #[path = "ssh_telnet.rs"]
 mod ssh_telnet;
 use ssh_telnet::TelnetLink;
+#[path = "ssh_reviewed_serial.rs"]
+mod ssh_reviewed_serial;
+use ssh_reviewed_serial::SerialReviewLink;
+pub(crate) use ssh_reviewed_serial::reviewed_serial_summary;
 #[path = "ssh_x11.rs"]
 mod ssh_x11;
 #[cfg(target_os = "linux")]
@@ -54,6 +58,9 @@ mod ssh_reviewed_local;
 mod ssh_select_all;
 use ssh_reviewed_local::LocalReviewLink;
 pub(crate) use ssh_reviewed_local::{LocalReviewPlan, local_review_preview};
+#[path = "ssh_ai_context.rs"]
+mod ssh_ai_context;
+pub(crate) use ssh_ai_context::{AiContextKind, AiContextOffer};
 #[path = "ssh_output_log.rs"]
 mod ssh_output_log;
 #[path = "ssh_pointer.rs"]
@@ -168,6 +175,7 @@ pub struct SshView {
     jump: Option<Box<JumpLink>>,
     vault: Option<Box<VaultLink>>,
     telnet: Option<Box<TelnetLink>>,
+    reviewed_serial: Option<Box<SerialReviewLink>>,
     reviewed_local: Option<Box<LocalReviewLink>>,
     #[cfg(target_os = "linux")]
     x11: Option<Box<X11Link>>,
@@ -323,6 +331,21 @@ impl SshView {
         view
     }
 
+    pub(crate) fn new_parked_saved_serial(
+        session: PaneSession,
+        workspace: WeakEntity<crate::workspace::Workspace>,
+        label: String,
+        prepared: session_core::profiles::protocol_templates::PreparedProtocolTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::build(session, "", true, Default::default(), window, cx);
+        view.reviewed_serial = Some(Box::new(SerialReviewLink::new(
+            workspace, window, label, prepared, cx,
+        )));
+        view
+    }
+
     pub(crate) fn new_local(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(
             PaneSession::new_local(),
@@ -415,6 +438,7 @@ impl SshView {
             jump: None,
             vault: None,
             telnet: None,
+            reviewed_serial: None,
             reviewed_local: None,
             #[cfg(target_os = "linux")]
             x11: None,
@@ -493,6 +517,7 @@ impl SshView {
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
         self.cancel_pending_reviewed_local(cx);
+        self.cancel_pending_reviewed_serial(cx);
         self.cancel_pending_x11(cx);
         self.clear_auth_prompt(window, cx);
         self.abandon_ime();
@@ -1242,6 +1267,7 @@ impl Render for SshView {
         let vault_proof = self.vault_render(window, cx);
         let telnet_proof = self.telnet_render(window, cx);
         let reviewed_local_proof = self.reviewed_local_render(window, cx);
+        let reviewed_serial_proof = self.reviewed_serial_render(window, cx);
         let x11_proof = self.x11_render(window, cx);
         let admission_canvas = self
             .restore_canvas(restore_proof)
@@ -1249,6 +1275,7 @@ impl Render for SshView {
             .or_else(|| self.vault_canvas(vault_proof))
             .or_else(|| self.telnet_canvas(telnet_proof))
             .or_else(|| self.reviewed_local_canvas(reviewed_local_proof))
+            .or_else(|| self.reviewed_serial_canvas(reviewed_serial_proof))
             .or_else(|| self.x11_canvas(x11_proof));
         let state = self.session.status();
         let local = !self.is_ssh();
@@ -1281,6 +1308,9 @@ impl Render for SshView {
             }
             PaneStatus::Closed(_) if telnet => "Telnet：已断开/取消；可重新审核".into(),
             PaneStatus::Failed(e) if telnet => format!("Telnet：{e}"),
+            PaneStatus::Closed(None) if self.session.pending_reviewed_serial_review().is_some() => {
+                "串口：等待明确确认，尚未打开".into()
+            }
             PaneStatus::WaitingForLayout if serial => "串口：等待窗格布局…".into(),
             PaneStatus::Connecting if serial => "串口：正在打开…".into(),
             PaneStatus::Connected if serial => "串口：已连接".into(),
@@ -1346,6 +1376,22 @@ impl Render for SshView {
                             review_id,
                             reviewed_local_proof,
                             window,
+                            cx,
+                        )
+                    })),
+            )
+        } else if let Some(review_id) = self.session.pending_reviewed_serial_review() {
+            let generation = self.session.generation();
+            Some(
+                Button::new("serial-start-reviewed")
+                    .label("确认打开此串口")
+                    .disabled(reviewed_serial_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, w, cx| {
+                        pane.start_reviewed_serial(
+                            generation,
+                            review_id,
+                            reviewed_serial_proof,
+                            w,
                             cx,
                         )
                     })),
@@ -1512,6 +1558,21 @@ impl Render for SshView {
                         }
                     }))
             });
+        let cancel_reviewed_serial =
+            self.session
+                .pending_reviewed_serial_review()
+                .map(|review_id| {
+                    Button::new("serial-cancel-reviewed")
+                        .label("取消审核")
+                        .xsmall()
+                        .compact()
+                        .flex_none()
+                        .on_click(cx.listener(move |pane, _, _, cx| {
+                            if pane.session.pending_reviewed_serial_review() == Some(review_id) {
+                                pane.cancel_pending_reviewed_serial(cx);
+                            }
+                        }))
+                });
         let cancel_telnet = self.session.pending_telnet_review().map(|review_id| {
             Button::new("telnet-cancel-review")
                 .label("取消审核")
@@ -1572,6 +1633,8 @@ impl Render for SshView {
         let surface = terminal_frame_surface(shown);
         let surface = if let Some(scope) = self.reviewed_local_focus_scope() {
             surface.track_focus(&scope)
+        } else if let Some(scope) = self.reviewed_serial_focus_scope() {
+            surface.track_focus(&scope)
         } else {
             surface
         };
@@ -1600,12 +1663,14 @@ impl Render for SshView {
                     .children(cancel_vault)
                     .children(cancel_telnet)
                     .children(cancel_reviewed_local)
+                    .children(cancel_reviewed_serial)
                     .children(self.x11_cancel_button(cx)),
             )
             .children(self.special_key_banner(cx))
             .children(self.jump_review_panel())
             .children(self.vault_review_panel())
             .children(self.telnet_review_panel())
+            .children(self.reviewed_serial_review_panel())
             .children(self.reviewed_local_review_panel(window, cx, reviewed_local_proof))
             .children(self.x11_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))

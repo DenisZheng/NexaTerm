@@ -96,6 +96,13 @@ macro_rules! messages {
     };
 }
 messages! {
+    Preferences => ("Preferences", "设置"),
+    PreferencesPolicy => ("Choose a settings category. Opening a category does not start connections, access credentials or apply changes.", "请选择设置分类。打开分类不会启动连接、访问凭据或应用修改。"),
+    PreferencesLanguage => ("Application language, with explicit save.", "界面语言，明确保存后生效。"),
+    PreferencesShortcuts => ("Configure actual keyboard routes without changing terminal input or restarting.", "配置实际快捷键路由，不改变终端输入或重启。"),
+    PreferencesDisplay => ("Global terminal display defaults for next launch. Per-pane live appearance remains in the terminal context menu.", "下次启动使用的全局终端显示默认值。窗格实时外观仍在终端右键菜单。"),
+    PreferencesClose => ("Close Preferences", "关闭设置"),
+    PreferencesExpired => ("Settings selection expired or the category is unavailable. Reopen Preferences.", "设置选择已失效或分类不可用，请重新打开设置。"),
     ForwardActive => ("Active", "在途"),
     ForwardCompleted => ("Completed", "完成"),
     ForwardTasksReceipts => ("Tasks and receipts", "任务与回执"),

@@ -2218,16 +2218,52 @@ mod tests {
         let generation = pane.generation();
         let query =
             terminal_runtime::search::SearchQuery::new(FIXTURE_SEARCH_NEEDLE, true).unwrap();
-        let mut search = pane
-            .request_search(generation, pane.frame().grid_stamp().unwrap(), query)
-            .unwrap();
-        let plan = loop {
+        // The child flushes its last marker then waits behind the explicit
+        // release file. Wait for its final split PTY bytes/frame to settle,
+        // not merely for the first frame showing the marker.
+        let mut stamp = pane.frame().grid_stamp().unwrap();
+        let mut settled_since = Instant::now();
+        loop {
             pane.poll(Some(size));
-            if let Some(result) = search.poll() {
-                break result.unwrap();
+            let current = pane.frame().grid_stamp().unwrap();
+            if current != stamp {
+                stamp = current;
+                settled_since = Instant::now();
             }
-            assert!(Instant::now() < deadline, "search result timed out");
+            if settled_since.elapsed() >= Duration::from_millis(30) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "search fixture did not settle");
             std::thread::sleep(Duration::from_millis(5));
+        }
+        use terminal_runtime::search::{Completeness, PartialReason};
+        // A loaded test host can exhaust the explicit cooperative wall-time
+        // budget even on a tiny fixture. Verify a COMPLETE plan on the same
+        // stable grid; do not accept a partial/zero result or relax the
+        // production scan limit. Retry only the time-budget outcome.
+        let plan = loop {
+            assert_eq!(pane.frame().grid_stamp(), Some(stamp));
+            let mut search = pane
+                .request_search(generation, stamp, query.clone())
+                .unwrap();
+            let result = loop {
+                pane.poll(Some(size));
+                if let Some(result) = search.poll() {
+                    break result.unwrap();
+                }
+                assert!(Instant::now() < deadline, "search result timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            match result.completeness() {
+                Completeness::Complete => break result,
+                Completeness::Partial(PartialReason::Time) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "complete search fixture timed out"
+                    );
+                }
+                other => panic!("tiny search fixture unexpectedly incomplete: {other:?}"),
+            }
         };
         assert_eq!(plan.count(), 1);
         assert!(pane.live_display_ready(generation));
