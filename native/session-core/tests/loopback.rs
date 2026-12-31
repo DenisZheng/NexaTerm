@@ -48,6 +48,7 @@ enum PasswordReply {
 #[derive(Clone, Copy)]
 enum ShellReply {
     Normal,
+    SearchFinalMarker,
     Delayed,
     ImmediateClose,
     Reject,
@@ -357,7 +358,7 @@ MXEND	processes
                 let _ = self.seen.send(Seen::ShellRequested);
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            ShellReply::Normal => {}
+            ShellReply::Normal | ShellReply::SearchFinalMarker => {}
             ShellReply::LegacyGbk => {
                 // Same decoder must survive both acknowledgement phases.
                 session.data(id, [0xe3].as_slice())?;
@@ -390,7 +391,11 @@ MXEND	processes
         }
         if self.generation == 0 {
             session.data(id, b"fixture $ \x1b[6".as_slice())?;
-            session.data(id, b"n\x1b[?1h".as_slice())
+            if matches!(self.shell_reply, ShellReply::SearchFinalMarker) {
+                session.data(id, b"n\x1b[?1h\r\nsearch-ready".as_slice())
+            } else {
+                session.data(id, b"n\x1b[?1h".as_slice())
+            }
         } else {
             session.data(id, b"fresh   $ \x1b[6n".as_slice())
         }
@@ -840,11 +845,24 @@ async fn pty_keys_query_resize_exit_and_final_output() {
 #[tokio::test]
 async fn actual_live_search_navigation_is_local_and_exact_owner() {
     use terminal_runtime::search::SearchQuery;
-    let mut fixture = Fixture::new(false).await;
+    let mut fixture = Fixture::start_with_shell(
+        false,
+        1,
+        false,
+        None,
+        None,
+        None,
+        ShellReply::SearchFinalMarker,
+    )
+    .await;
     let mut pane = PaneSession::new(fixture.target.clone());
     let size = Viewport::new(80, 24);
     wait_pane(&mut pane, size, |p| {
-        p.status() == &PaneStatus::Connected && has_marker(p, "fixture $")
+        // The second fragment also updates the grid revision. A DSR reply
+        // can reach the peer before this pane observes the final frame.
+        p.status() == &PaneStatus::Connected
+            && has_marker(p, "fixture $")
+            && has_marker(p, "search-ready")
     })
     .await;
     assert_eq!(fixture.event().await, Seen::Auth);
@@ -901,6 +919,7 @@ async fn actual_live_search_navigation_is_local_and_exact_owner() {
         terminal_runtime::CopyCompleteness::Complete
     );
     assert!(selected.as_str().contains("fixture $"));
+    assert!(selected.as_str().contains("search-ready"));
     assert!(pane.request_verify_copy(generation + 1, &selected).is_err());
     let mut verify = pane.request_verify_copy(generation, &selected).unwrap();
     let receipt = timeout(Duration::from_secs(3), async {
