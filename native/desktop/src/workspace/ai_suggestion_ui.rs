@@ -37,7 +37,7 @@ pub(super) struct CopyReview {
 /// The exact review is consumed on its own confirmation, even if it has
 /// become stale. A wrong old nonce cannot clear or authorize a new review.
 /// The injectable sink is called only for the admitted deliberate action.
-fn consume_copy(
+fn consume_review(
     review: &mut Option<CopyReview>,
     nonce: &Rc<()>,
     actual: Binding,
@@ -59,6 +59,25 @@ fn consume_copy(
     };
     sink(text);
     true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HandoffOutcome {
+    OpenFailed,
+    ClearFailed,
+    Opened,
+}
+
+/// The old explicit completed receipt can only be cleared after its new
+/// inert draft actually opened, never on a failed modal preflight.
+fn complete_handoff(opened: bool, clear: impl FnOnce() -> bool) -> HandoffOutcome {
+    if !opened {
+        return HandoffOutcome::OpenFailed;
+    }
+    if !clear() {
+        return HandoffOutcome::ClearFailed;
+    }
+    HandoffOutcome::Opened
 }
 
 impl Run {
@@ -222,7 +241,7 @@ impl Workspace {
             return;
         };
         let actual = Binding { owner, ..binding };
-        let copied = consume_copy(
+        let copied = consume_review(
             &mut run.suggestion_review,
             nonce,
             actual,
@@ -241,6 +260,98 @@ impl Workspace {
             } else {
                 UiMessage::AiSuggestionStale.text(locale)
             });
+        }
+        cx.notify();
+    }
+
+    fn ai_sender_suggestion(
+        &mut self,
+        panel: &Rc<()>,
+        task: TaskId,
+        nonce: &Rc<()>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ai_panel_matches(panel) {
+            return;
+        }
+        let live = self.ai_live(panel, window, cx);
+        let owner = self.ai_owner(cx);
+        let target = self.active_single_command_target(cx);
+        let Some(run) = self
+            .ai_ui
+            .run
+            .as_mut()
+            .filter(|r| r.task == task && Rc::ptr_eq(&r.panel, panel))
+        else {
+            return;
+        };
+        if !run
+            .suggestion_review
+            .as_ref()
+            .is_some_and(|r| Rc::ptr_eq(&r.nonce, nonce))
+        {
+            return;
+        }
+        let Some((binding, command)) = run
+            .suggestion_binding(index)
+            .map(|(b, s)| (b, s.to_owned()))
+        else {
+            run.suggestion_review = None;
+            cx.notify();
+            return;
+        };
+        let actual = Binding { owner, ..binding };
+        let mut handoff = None;
+        let admitted = consume_review(
+            &mut run.suggestion_review,
+            nonce,
+            actual,
+            live && owner == binding.owner && target.is_some(),
+            Some(&command),
+            |text| handoff = Some(text.to_owned()),
+        );
+        let locale = active(cx).effective;
+        let (Some(target), Some(text)) = (target, handoff.filter(|_| admitted)) else {
+            if let Some(p) = self.ai_ui.panel.as_mut() {
+                p.notice = Some(UiMessage::AiSuggestionStale.text(locale));
+            }
+            cx.notify();
+            return;
+        };
+        // The normal sender excludes an open AI panel. Temporarily park the
+        // exact panel in this same synchronous UI action; keep worker/run
+        // untouched until the actual *new inert modal* has opened. No
+        // ordinary-sender gates are bypassed and no task is ever sent here.
+        let Some(mut parked) = self.ai_ui.panel.take() else {
+            return;
+        };
+        let opened = self.open_ai_command_draft(&target, text, window, cx);
+        match complete_handoff(opened, || self.ai_ui.worker.clear(task)) {
+            HandoffOutcome::Opened => {
+                // User explicitly chose this destination including clearing
+                // the old terminal receipt. Conversation save is separate.
+                self.ai_ui.run = None;
+            }
+            HandoffOutcome::OpenFailed => {
+                parked.notice = Some(UiMessage::AiSuggestionSenderFailed.text(locale));
+                self.ai_ui.panel = Some(parked);
+            }
+            HandoffOutcome::ClearFailed => {
+                // Defensive rollback: no confirmation or selection can
+                // occur during this same synchronous handler.
+                self.close_multi_exec_on_window_close(window, cx);
+                parked.notice = Some(UiMessage::AiSuggestionSenderFailed.text(locale));
+                let scope = parked.scope.clone();
+                self.ai_ui.panel = Some(parked);
+                if window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && self.ai_owner(cx) == owner
+                {
+                    scope.focus(window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -339,8 +450,16 @@ impl Workspace {
         {
             let panel = run.panel.clone();
             let panel2 = panel.clone();
+            let panel3 = panel.clone();
             let nonce = review.nonce.clone();
             let nonce2 = nonce.clone();
+            let nonce3 = nonce.clone();
+            let source_target = owner_current
+                .then(|| self.active_single_command_target(cx))
+                .flatten();
+            let sender_available = source_target.is_some()
+                && self.multi_exec.is_none()
+                && self.multi_exec_receipt.is_none();
             let task = run.task;
             let index = current.candidate;
             base = base.child(
@@ -357,6 +476,16 @@ impl Workspace {
                     .child(div().text_xs().child(warnings(row, locale)))
                     .child(
                         div()
+                            .text_xs()
+                            .child(UiMessage::AiSuggestionSenderWarning.text(locale)),
+                    )
+                    .children(
+                        source_target
+                            .as_ref()
+                            .map(|target| div().text_xs().child(visible_text(target.label()))),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .gap_1()
                             .flex_wrap()
@@ -368,6 +497,17 @@ impl Workspace {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.ai_copy_suggestion(
                                             &panel, task, &nonce, index, window, cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-suggestion-sender")
+                                    .small()
+                                    .label(UiMessage::AiSuggestionSender.text(locale))
+                                    .disabled(!sender_available)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.ai_sender_suggestion(
+                                            &panel3, task, &nonce3, index, window, cx,
                                         )
                                     })),
                             )
@@ -439,7 +579,7 @@ mod tests {
         };
         let mut writes = Vec::new();
         let mut current = review();
-        assert!(!consume_copy(
+        assert!(!consume_review(
             &mut current,
             &Rc::new(()),
             expected,
@@ -448,7 +588,7 @@ mod tests {
             |s| writes.push(s.to_owned())
         ));
         assert!(current.is_some());
-        assert!(consume_copy(
+        assert!(consume_review(
             &mut current,
             &nonce,
             expected,
@@ -456,7 +596,7 @@ mod tests {
             Some("ls"),
             |s| writes.push(s.to_owned())
         ));
-        assert!(!consume_copy(
+        assert!(!consume_review(
             &mut current,
             &nonce,
             expected,
@@ -493,7 +633,7 @@ mod tests {
             },
         ] {
             let mut current = review();
-            assert!(!consume_copy(
+            assert!(!consume_review(
                 &mut current,
                 &nonce,
                 actual,
@@ -504,7 +644,7 @@ mod tests {
             assert!(current.is_none());
         }
         let mut current = review();
-        assert!(!consume_copy(
+        assert!(!consume_review(
             &mut current,
             &nonce,
             expected,
@@ -513,7 +653,7 @@ mod tests {
             |s| writes.push(s.to_owned())
         ));
         let mut current = review();
-        assert!(!consume_copy(
+        assert!(!consume_review(
             &mut current,
             &nonce,
             expected,
@@ -522,5 +662,58 @@ mod tests {
             |s| writes.push(s.to_owned())
         ));
         assert_eq!(writes, vec!["ls"]);
+    }
+    #[::core::prelude::v1::test]
+    fn handoff_only_clears_old_receipt_after_actual_new_modal() {
+        let clears = std::cell::Cell::new(0);
+        assert_eq!(
+            complete_handoff(false, || {
+                clears.set(clears.get() + 1);
+                true
+            }),
+            HandoffOutcome::OpenFailed
+        );
+        assert_eq!(clears.get(), 0);
+        assert_eq!(
+            complete_handoff(true, || {
+                clears.set(clears.get() + 1);
+                false
+            }),
+            HandoffOutcome::ClearFailed
+        );
+        assert_eq!(clears.get(), 1);
+        assert_eq!(
+            complete_handoff(true, || {
+                clears.set(clears.get() + 1);
+                true
+            }),
+            HandoffOutcome::Opened
+        );
+        assert_eq!(clears.get(), 2);
+        // The same review nonce cannot seed twice or be reused by Copy.
+        let binding = binding();
+        let nonce = Rc::new(());
+        let mut review = Some(CopyReview {
+            nonce: nonce.clone(),
+            binding,
+        });
+        let mut seeded = Vec::new();
+        assert!(consume_review(
+            &mut review,
+            &nonce,
+            binding,
+            true,
+            Some("ls"),
+            |text| seeded.push(text.to_owned())
+        ));
+        assert!(!consume_review(
+            &mut review,
+            &nonce,
+            binding,
+            true,
+            Some("ls"),
+            |text| seeded.push(text.to_owned())
+        ));
+        assert_eq!(seeded, vec!["ls"]);
     }
 }

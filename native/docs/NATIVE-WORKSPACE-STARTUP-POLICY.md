@@ -8,3 +8,38 @@ The snapshot read now uses the existing bounded ordinary-file helper, rechecks o
 The desktop now exposes Preferences → Workspace startup. The user explicitly saves the next-launch restore setting through the same exact-CAS policy store; an unconfirmed/stale save disables changes until explicit reload. This changes no currently displayed workspace, and the independent record_layouts field is preserved. Persistent recorder activation remains deferred and is explicitly described as unavailable in this slice; the existing per-window recording action is unchanged.
 
 Only normal Workspace construction calls the startup planner, synchronously before user interaction/first display. The exact initial WindowId, tab/active/next-tab identity and context/close epoch must still describe the original blank workspace. No delayed startup callback can overwrite a newly created tab. On a verified complete current snapshot, the existing parked hydration builds single/dual/quad layouts with the preserved slot/order/ratio/active and Files state. No network worker, authentication, private-key read, command, old remote directory, process, SFTP or automatic recorder starts. Failed/blocked candidates show a typed manual review explanation; no automatic previous or partial restore. CLI SSH/Split routes remain unchanged. This synchronous constructor path does not query the gpui-component WindowState before the root plugin is installed. Final close-time snapshot completion remains separate. Tests use temporary native configuration metadata and synthetic rows only; no actual host, credential or executable access. Windows/macOS GUI acceptance and integrated build validation remain separate.
+
+### Persistent recorder disk admission (core, not yet automatically armed)
+
+The explicit saved `record_layouts` opt-in yields an opaque exact
+`RecordingAuthority` only after `WorkspacePolicyStore::recording_authority`
+verifies its whole observed policy. A desktop recorder must still be armed by
+an explicit successful nonempty snapshot capture or an exact successful
+parked restore, track the owner/window and accepted job sequence, and retain
+unresolved receipts. The flag alone cannot arm a cold blank window. A
+`RecordingWrite` is move-only and requires an existing nonempty exact
+`LoadedWorkspace` baseline plus a validated nonempty proposed capture.
+An unsupported-only/empty layout cannot replace a useful baseline; mixed
+captures preserve their omitted count and are not eligible for automatic
+partial startup restore.
+
+The worker acquires the policy writer lock, verifies the exact revision and
+flag, then acquires the sibling workspace.json writer lock and checks the
+exact whole baseline. Both locks stay held during the existing atomic
+snapshot persistence. The lock ordering is policy -> snapshot, while
+ordinary writers acquire only their respective lock. A cooperating disable
+or edit/revert winning before admission rejects the old authority; an
+already admitted write can finish, never implicitly revives or retries.
+This is cooperative locking, not protection against arbitrary filesystem
+replacement by a noncooperating writer.
+
+The typed outcome is Recorded (actual loaded document), NotAdmitted
+(distinct policy/snapshot lock or exact-document failure; no snapshot write
+by that job), or Unknown (any failure after admission, possibly published).
+A missing worker receipt after dispatch is conservatively Unknown.
+`confirmed_for` checks the exact submitted capture, including its capture
+marker; UI ownership/sequence still must match. Neither known rejection nor
+Unknown is authority to retry automatically. Retain actual receipt or
+explicitly reconcile current disk state. The existing manual snapshot
+and clear APIs retain their semantics. This slice neither starts workers
+on launch nor changes final-close/UI behavior.

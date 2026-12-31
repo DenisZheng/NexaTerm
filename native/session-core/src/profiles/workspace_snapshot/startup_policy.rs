@@ -1,6 +1,7 @@
 //! Explicit native-only workspace startup policy. Read-only preparation and
 //! consumption of an exact startup snapshot produce inert SSH target metadata,
 //! never a connection, credential read, process, or terminal input.
+pub mod recording;
 use super::{ApprovedWorkspace, LoadedWorkspace, MAX_REVIEW_PANES, review_workspace_rows, stale};
 use crate::{
     Target,
@@ -414,7 +415,7 @@ mod tests {
             initial_dir: None,
         }
     }
-    fn fixture() -> (tempfile::TempDir, ProfileStore, SavedProfile, SavedProfile) {
+    pub(super) fn fixture() -> (tempfile::TempDir, ProfileStore, SavedProfile, SavedProfile) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = ProfileStore::at(root(&dir).join("profiles.json")).unwrap();
         let a = store.insert_with_id(profile("A", 2221)).unwrap();
@@ -423,7 +424,7 @@ mod tests {
         let b = store.get_by_id(&b).unwrap().clone();
         (dir, store, a, b)
     }
-    fn single(a: &SavedProfile) -> WorkspaceSnapshot {
+    pub(super) fn single(a: &SavedProfile) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             capture: Capture::Checkpoint,
             tabs: vec![StoredTab {
@@ -479,7 +480,7 @@ mod tests {
             .unwrap();
         policy
     }
-    fn save(store: &ProfileStore, snapshot: WorkspaceSnapshot) -> LoadedWorkspace {
+    pub(super) fn save(store: &ProfileStore, snapshot: WorkspaceSnapshot) -> LoadedWorkspace {
         let store = store.workspace_snapshot_store().unwrap();
         let expected = store.load().unwrap();
         store.save(expected.as_ref(), snapshot).unwrap()

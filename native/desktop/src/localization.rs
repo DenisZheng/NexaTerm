@@ -870,6 +870,11 @@ messages! {
     AiSuggestionOmitted => ("Other blocks may be omitted for unsupported syntax/dialect, incompleteness, size, duplicate, invisible/control characters or potential credentials. Original reply remains untrusted.", "不支持的语法/终端类型、未闭合、多行、超限、重复、不可见/控制字符或疑似凭据的内容会被省略。原始回复仍未经验证。"),
     AiSuggestionReview => ("Review candidate", "审阅候选"),
     AiSuggestionCopy => ("Explicitly copy reviewed candidate", "明确复制已审阅候选"),
+    AiSuggestionSender => ("Open command sender draft; clear this AI result", "打开命令发送草稿并清除此 AI 回执"),
+    AiSuggestionSenderWarning => ("This opens a fresh local draft for the original connected SSH pane only, with no target selected. On successful opening, this completed AI result is explicitly cleared and the AI panel closes. Save the conversation separately first if needed. No sending or history write; independently select, edit, review and confirm in the sender.", "仅为原已连接 SSH 窗格打开新本地草稿，目标不预选。成功打开后明确清除此已完成 AI 回执并关闭 AI 面板；如需保留会话，请先单独保存。不发送、不写历史；须在发送台独立选择、编辑、审核及确认。"),
+    AiSuggestionSenderFailed => ("New sender draft was not opened; the AI result is retained. Review the candidate again.", "未打开新发送草稿；原 AI 回执保留，请重新审阅候选。"),
+    AiSenderDraftNotice => ("AI-origin local draft, original pane only. No target was preselected; independently review current text. History is disabled for this draft, including after edits. Possible credentials and unsupported command text are refused.", "AI 来源本地草稿，仅限原窗格。未预选目标，请独立核对当前文本。此草稿及其编辑均禁用历史记录；疑似凭据及不支持的命令文本均拒绝。"),
+
     AiSuggestionCancel => ("Cancel candidate review", "取消候选审阅"),
     AiSuggestionCopied => ("Reviewed candidate submitted to system clipboard once. Nothing was sent to a terminal.", "已审阅候选已提交至系统剪贴板一次。未向终端发送任何内容。"),
     AiSuggestionStale => ("Original result or terminal/view changed; candidate action unavailable.", "原始结果或终端/界面已变化；候选操作不可用。"),

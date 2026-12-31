@@ -340,12 +340,22 @@ impl WorkspaceSnapshotStore {
         if loaded.as_ref() != expected {
             return Err(stale());
         }
-        if let Some(old) = &loaded
+        self.save_locked(loaded.as_ref(), snapshot)
+    }
+
+    // Caller holds the snapshot writer lock and has checked the exact document.
+    // Used by persistent recording after policy -> snapshot admission.
+    fn save_locked(
+        &self,
+        loaded: Option<&LoadedWorkspace>,
+        snapshot: WorkspaceSnapshot,
+    ) -> io::Result<LoadedWorkspace> {
+        if let Some(old) = loaded
             && old.current.as_ref() == Some(&snapshot)
         {
             return Ok(old.clone());
         }
-        let previous = loaded.as_ref().and_then(|old| {
+        let previous = loaded.and_then(|old| {
             if old
                 .current
                 .as_ref()
@@ -356,7 +366,7 @@ impl WorkspaceSnapshotStore {
                 old.current.clone()
             }
         });
-        self.persist(loaded.as_ref(), Some(snapshot), previous)
+        self.persist(loaded, Some(snapshot), previous)
     }
 
     /// Explicit forget writes a new revision tombstone, not delete/recreate

@@ -54,3 +54,42 @@ command sender handoff, snippet-save and deliberate send are not implemented
 by this slice. No distinct “terminal optimizer” UI exists in the fixed Tauri
 source; the existing reviewed question/context request remains available
 for troubleshooting/generation and no optimization request is auto-sent.
+
+## Explicit AI candidate → original-pane command sender draft
+
+A distinct destination action is now available in the same exact local
+candidate review. The user is warned that a **successful** fresh sender
+opening clears only the completed AI result and closes its panel; saving
+the conversation is a separate normal action. The same one-shot review
+nonce is consumed for either Copy or sender handoff, not both, and requires
+unchanged completed task/revision/candidate span/digest/original owner and
+current active AI scope. Preflight and failed/retired modal opening retain
+the old AI result; no automatic fallback or result clear on failed open.
+The current AI panel is parked only during this synchronous, explicitly
+reviewed action so the existing ordinary modal admission checks remain
+authoritative. The completed exact worker receipt is then cleared only
+after the new inert sender exists; a defensive clear failure closes that
+new inert modal and restores the old AI panel, never queues anything.
+
+The seed is the exact unmodified single-line candidate (widget roundtrip
+checked), and the new sender roster contains only the original currently
+connected SSH pane with its exact generation. Empty target selection,
+zero revision and no review/queue/CR decision are initialized; the user
+must independently select that pane, edit/review if needed, and use the
+normal fresh confirmation. No target preselected or broadened, no
+terminal bytes on handoff. Current edited AI-origin text is checked
+against the same bounded single-line/known-command/possible-credential
+heuristic at draft preparation and again at the actual admission boundary;
+it is not proven safe. The provenance stays AI-origin even after editing.
+The history button is disabled and backend rejects the record=true route
+for this draft, preserving ordinary sender/history behavior. No command
+history or snippet write on handoff, no automatic send, API request,
+clipboard copy or connection. Original exact target/roster/generation
+preflight and actual queue receipt semantics remain unchanged. This is
+the Tauri insert-to-command-sender equivalent with conservative
+single-line/one-origin restrictions; broader script/multiline and new
+snippet-save handoff are still separate work.
+
+Tests use only synthetic strings, fake local review sinks and target
+records; no actual endpoint/terminal/clipboard/API/user data is accessed
+by the new fixtures.

@@ -138,29 +138,20 @@ impl Suggestions {
             self.omitted.invalid += 1;
             return;
         };
-        if CommandText::new(text, false).is_none()
-            || text.trim() != text
-            || text.chars().any(disallowed_invisible)
-            || text.ends_with('\\')
-            || text.contains("<<")
-        {
-            self.omitted.invalid += 1;
-            return;
-        }
-        // Use the native privacy heuristic plus the additional literal
-        // key/token indicators from fixed Tauri AI's own check. Even an
-        // unflagged candidate is not a guarantee that secrets are absent.
-        if sensitive(text) || additional_sensitive(text) {
-            self.omitted.sensitive += 1;
-            return;
-        }
-        let Some(first) = text.split_ascii_whitespace().next() else {
-            self.omitted.invalid += 1;
-            return;
-        };
-        if !known_command(first) {
-            self.omitted.unsupported += 1;
-            return;
+        match candidate_error(text) {
+            Some(CandidateError::Invalid) => {
+                self.omitted.invalid += 1;
+                return;
+            }
+            Some(CandidateError::Sensitive) => {
+                self.omitted.sensitive += 1;
+                return;
+            }
+            Some(CandidateError::Unsupported) => {
+                self.omitted.unsupported += 1;
+                return;
+            }
+            None => (),
         }
         if self.rows.iter().any(|row| row.text(output) == Some(text)) {
             self.omitted.duplicate += 1;
@@ -179,6 +170,42 @@ impl Suggestions {
             risks: local_risks(text),
         });
     }
+}
+
+#[derive(Clone, Copy)]
+enum CandidateError {
+    Invalid,
+    Sensitive,
+    Unsupported,
+}
+
+fn candidate_error(text: &str) -> Option<CandidateError> {
+    if CommandText::new(text, false).is_none()
+        || text.trim() != text
+        || text.chars().any(disallowed_invisible)
+        || text.ends_with('\\')
+        || text.contains("<<")
+    {
+        return Some(CandidateError::Invalid);
+    }
+    if sensitive(text) || additional_sensitive(text) {
+        return Some(CandidateError::Sensitive);
+    }
+    if !text
+        .split_ascii_whitespace()
+        .next()
+        .is_some_and(known_command)
+    {
+        return Some(CandidateError::Unsupported);
+    }
+    None
+}
+
+/// Recheck the current literal AI-origin draft after any manual edit.
+/// Heuristic privacy/lexical limits only; this never authorizes dispatch,
+/// safe execution, terminal addressing or history persistence.
+pub fn eligible_draft_text(text: &str) -> bool {
+    candidate_error(text).is_none()
 }
 
 struct Marker<'a> {
@@ -489,5 +516,20 @@ mod tests {
         let s = Suggestions::extract(&total);
         assert!(s.rows().iter().map(|r| r.span().len()).sum::<usize>() <= MAX_SUGGESTION_BYTES);
         assert!(s.omitted().limit > 0);
+    }
+    #[test]
+    fn edited_ai_origin_draft_rechecks_literal_privacy_limits() {
+        assert!(eligible_draft_text("ls 雪"));
+        for bad in [
+            "ls\necho x",
+            "echo token=fixture",
+            "sudo ls",
+            "cat <<EOF",
+            "echo \u{202e}x",
+            "unknown-command",
+            " echo x",
+        ] {
+            assert!(!eligible_draft_text(bad));
+        }
     }
 }

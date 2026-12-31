@@ -10,6 +10,7 @@ use gpui_kit::component::{
 };
 use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 use session_core::{
+    ai_suggestions::eligible_draft_text,
     multi_exec::{CommandText, MAX_COMMAND_BYTES, MAX_TARGETS, QueueReceipt},
     profiles::{
         ProfileId,
@@ -96,6 +97,49 @@ impl Snapshot {
     }
 }
 
+/// Initial local draft only; no reviewed target set, history, or queue
+/// capability. The AI route never broadens to the full current roster.
+struct SenderSeed {
+    roster: Vec<TargetRow>,
+    snapshot: Snapshot,
+    ai_origin: bool,
+}
+impl SenderSeed {
+    fn ordinary(roster: Vec<TargetRow>) -> Self {
+        Self {
+            roster,
+            snapshot: Snapshot {
+                revision: 0,
+                text: String::new(),
+                targets: Vec::new(),
+            },
+            ai_origin: false,
+        }
+    }
+    fn ai(
+        target: &SingleCommandTarget,
+        current: Option<&SingleCommandTarget>,
+        existing_receipt: bool,
+        text: String,
+    ) -> Option<Self> {
+        if existing_receipt || current != Some(target) || !eligible_draft_text(&text) {
+            return None;
+        }
+        Some(Self {
+            roster: vec![target.row.clone()],
+            snapshot: Snapshot {
+                revision: 0,
+                text,
+                targets: Vec::new(),
+            },
+            ai_origin: true,
+        })
+    }
+}
+fn origin_policy(ai_origin: bool, record: bool, text: &str) -> bool {
+    !ai_origin || (!record && eligible_draft_text(text))
+}
+
 #[derive(Clone)]
 struct Review {
     snapshot: Snapshot,
@@ -127,6 +171,7 @@ pub(super) struct Draft {
     closed: Rc<Cell<bool>>,
     retired: Rc<Cell<bool>>,
     child: Entity<SenderView>,
+    ai_origin: bool,
 }
 
 struct SenderView {
@@ -136,6 +181,7 @@ struct SenderView {
     scope: FocusHandle,
     roster: Vec<TargetRow>,
     selected: Vec<TargetRow>,
+    ai_origin: bool,
     revision: u64,
     review: Option<Review>,
     retired: Rc<Cell<bool>>,
@@ -285,17 +331,65 @@ impl Workspace {
         if !self.can_open_multi_exec(window, cx) {
             return;
         }
-        self.profiles.invalidate_organizer_drag();
-        let token = Rc::new(());
-        let retired = Rc::new(Cell::new(false));
-        let closed = Rc::new(Cell::new(false));
-        let roster = self.multi_exec_roster(cx);
+        let seed = SenderSeed::ordinary(self.multi_exec_roster(cx));
+        let _ = self.present_multi_exec(seed, window, cx);
+    }
+
+    /// Explicit AI review hands off an inert local draft. Caller parks the
+    /// AI panel only during this same synchronous presentation and restores
+    /// it if admission fails. No existing draft or receipt is replaced.
+    pub(super) fn open_ai_command_draft(
+        &mut self,
+        target: &SingleCommandTarget,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_open_multi_exec(window, cx) {
+            return false;
+        }
+        let current = self.active_single_command_target(cx);
+        let Some(seed) = SenderSeed::ai(
+            target,
+            current.as_ref(),
+            self.multi_exec_receipt.is_some(),
+            text,
+        ) else {
+            return false;
+        };
+        self.present_multi_exec(seed, window, cx)
+    }
+
+    fn present_multi_exec(
+        &mut self,
+        seed: SenderSeed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_open_multi_exec(window, cx) {
+            return false;
+        }
+        let SenderSeed {
+            roster,
+            snapshot,
+            ai_origin,
+        } = seed;
         let origin = self.multi_exec_origin(cx);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(2)
                 .placeholder("输入单行命令文本")
         });
+        if ai_origin {
+            input.update(cx, |i, cx| i.set_value(snapshot.text.as_str(), window, cx));
+            if input.read(cx).value() != snapshot.text {
+                return false;
+            }
+        }
+        self.profiles.invalidate_organizer_drag();
+        let token = Rc::new(());
+        let retired = Rc::new(Cell::new(false));
+        let closed = Rc::new(Cell::new(false));
         let scope = cx.focus_handle();
         let owner = cx.weak_entity();
         let child = cx.new(|cx| {
@@ -321,8 +415,9 @@ impl Workspace {
                 input: input.clone(),
                 scope: scope.clone(),
                 roster: roster.clone(),
-                selected: Vec::new(),
-                revision: 0,
+                selected: snapshot.targets,
+                ai_origin,
+                revision: snapshot.revision,
                 review: None,
                 retired: retired.clone(),
                 notice: None,
@@ -354,6 +449,21 @@ impl Workspace {
                 .child(div().h(px(490.)).child(child_for_dialog.clone()))
                 .on_close(move |_, _, _| on_closed.set(true))
         });
+        // An immediately dismissed/retired modal or source change is a
+        // failed AI handoff, not a reason to discard the prior AI receipt.
+        if ai_origin
+            && (closed.get()
+                || retired.get()
+                || origin != self.multi_exec_origin(cx)
+                || !roster
+                    .iter()
+                    .all(|row| self.multi_exec_roster(cx).contains(row)))
+        {
+            if !closed.get() {
+                window.close_dialog_by_id(dialog, cx);
+            }
+            return false;
+        }
         self.multi_exec = Some(Draft {
             token,
             origin,
@@ -363,8 +473,10 @@ impl Workspace {
             closed,
             retired,
             child,
+            ai_origin,
         });
         cx.notify();
+        true
     }
 
     pub(super) fn invalidate_multi_exec(&mut self, cx: &mut Context<Self>) {
@@ -496,7 +608,10 @@ impl Workspace {
         let Some(draft) = self.multi_exec_live(token, window, cx) else {
             return false;
         };
-        if self.multi_exec_receipt.is_some() || !review.snapshot.reviewable(review.append_enter) {
+        if self.multi_exec_receipt.is_some()
+            || !review.snapshot.reviewable(review.append_enter)
+            || !origin_policy(draft.ai_origin, record, &review.snapshot.text)
+        {
             return false;
         }
         let current = self.multi_exec_roster(cx);
@@ -671,6 +786,7 @@ impl SenderView {
         if !self.live(window, cx)
             || !displayed.matches(&self.snapshot(cx), self.input.read(cx).is_composing())
             || !displayed.reviewable(append_enter)
+            || !origin_policy(self.ai_origin, false, &displayed.text)
         {
             return;
         }
@@ -691,6 +807,7 @@ impl SenderView {
         cx: &mut Context<Self>,
     ) {
         if !self.live(window, cx)
+            || !origin_policy(self.ai_origin, record, &displayed.snapshot.text)
             || self
                 .review
                 .as_ref()
@@ -750,11 +867,20 @@ impl Render for SenderView {
         });
         let draft_live = scope_live && !self.retired.get();
         let snapshot = self.snapshot(cx);
-        let ready = draft_live && !self.input.read(cx).is_composing() && snapshot.reviewable(false);
+        let ready = draft_live
+            && !self.input.read(cx).is_composing()
+            && snapshot.reviewable(false)
+            && origin_policy(self.ai_origin, false, &snapshot.text);
         let revision = self.revision;
         let mut content = div().id("multi-exec-sender").size_full().flex().flex_col().gap_2().track_focus(&self.scope).capture_key_down(cx.listener(Self::toggle_shortcut))
             .child(div().text_xs().child("仅向明确选中的已连接 SSH 窗格发送一次。文本是原始终端输入；没有 shell 探针、括号粘贴包装或实时广播。"))
             .child(div().text_xs().child("请确认实际终端当前状态，勿输入密码。即使不添加回车，远端程序也可能立即处理输入。"));
+        if self.ai_origin {
+            content = content.child(div().text_xs().child(crate::localization::tr(
+                cx,
+                crate::localization::UiMessage::AiSenderDraftNotice,
+            )));
+        }
         if let Some(receipt) = receipt {
             let queued = receipt
                 .deliveries
@@ -937,7 +1063,7 @@ impl Render for SenderView {
                             )
                             .child(Button::new("multi-exec-confirm-history").small()
                                 .label("确认入队并保存本地明文历史")
-                                .disabled(!ready)
+                                .disabled(!ready || self.ai_origin)
                                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                     if !event.is_keyboard() { this.confirm(&record_exact, true, window, cx); }
                                 })))
@@ -980,6 +1106,47 @@ mod tests {
             label: "same profile / identical label".into(),
             saved_profile: None,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn ai_seed_is_exact_single_origin_inert_and_history_disabled() {
+        let first = row(1, 2, 3);
+        let origin = Origin {
+            tab: Some(first.tab),
+            pane: Some((first.owner, first.generation)),
+            files_context: 7,
+            close_epoch: 8,
+        };
+        let target = SingleCommandTarget {
+            origin: origin.clone(),
+            row: first.clone(),
+        };
+        let seed = SenderSeed::ai(&target, Some(&target), false, "ls 雪".into()).unwrap();
+        assert!(seed.ai_origin);
+        assert_eq!(seed.roster.len(), 1);
+        assert!(seed.roster[0] == first);
+        assert_eq!(seed.snapshot.text, "ls 雪");
+        assert!(seed.snapshot.targets.is_empty());
+        assert_eq!(seed.snapshot.revision, 0);
+        assert!(!seed.snapshot.reviewable(false)); // no selected target
+        let stale = SingleCommandTarget {
+            origin: Origin {
+                files_context: 9,
+                ..origin
+            },
+            row: first,
+        };
+        assert!(SenderSeed::ai(&target, Some(&stale), false, "ls".into()).is_none());
+        assert!(SenderSeed::ai(&target, None, false, "ls".into()).is_none());
+        assert!(SenderSeed::ai(&target, Some(&target), true, "ls".into()).is_none());
+        assert!(
+            SenderSeed::ai(&target, Some(&target), false, "echo api_key=fixture".into()).is_none()
+        );
+        assert!(origin_policy(true, false, "ls"));
+        assert!(!origin_policy(true, true, "ls"));
+        assert!(!origin_policy(true, false, "echo password=fixture"));
+        assert!(!origin_policy(true, false, "ls\necho extra"));
+        assert!(origin_policy(false, true, "echo password=fixture")); // ordinary path unchanged
     }
 
     #[::core::prelude::v1::test]
