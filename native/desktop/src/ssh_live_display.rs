@@ -1,6 +1,9 @@
 //! Same-grid transient appearance. Worker frame, not GUI guesses, is authoritative.
 use super::*;
-use crate::workspace::PaneModalToken;
+use crate::{
+    localization::{self as i18n, UiMessage as M, tr},
+    workspace::PaneModalToken,
+};
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use session_core::live_display::{Receipt, Task as DisplayTask};
 use terminal_runtime::display::{CursorMode, Scheme, VisualSettings, process_display};
@@ -251,18 +254,116 @@ impl Review {
 impl Render for Review {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.live(w, cx);
-        div().track_focus(&self.scope).flex().flex_col().gap_2()
-            .child("仅影响当前终端窗格的配色及默认静态光标，保留终端内容、历史及原连接；程序显式颜色和光标优先。不会保存为全局设置或改动字体、字号、闪烁、尺寸。重连恢复全局默认。")
-            .child(format!("连接代次 {}，显示修订 {}",self.generation,self.expected))
-            .child(div().flex().gap_1().children([Scheme::Native,Scheme::NexaTerm].into_iter().enumerate().map(|(i,v)|{
-                Button::new(("pane-scheme",i)).small().label(format!("{} {}",if self.draft.scheme==v{"✓"}else{"□"},scheme_label(v))).disabled(!live).on_click(cx.listener(move|d,_,w,cx|{if d.live(w,cx){d.draft.scheme=v;cx.notify();}}))
-            })))
-            .child(div().flex().gap_1().children([CursorMode::Block,CursorMode::Bar,CursorMode::Underline].into_iter().enumerate().map(|(i,v)|{
-                Button::new(("pane-cursor",i)).small().label(format!("{} {}",if self.draft.cursor==v{"✓"}else{"□"},cursor_label(v))).disabled(!live).on_click(cx.listener(move|d,_,w,cx|{if d.live(w,cx){d.draft.cursor=v;cx.notify();}}))
-            })))
-            .child(Button::new("pane-display-default").small().label("恢复本次启动全局默认").disabled(!live).on_click(cx.listener(|d,_,w,cx|{if d.live(w,cx){d.draft=process_display().visual();cx.notify();}})))
-            .child(Button::new("pane-display-apply").label("应用本窗格显示").disabled(!live||self.current==self.draft).on_click(cx.listener(|d,_,w,cx|d.apply(w,cx))))
-            .child(Button::new("pane-display-cancel").label("取消").on_click(cx.listener(|d,_,w,cx|d.close(w,cx))))
+        div()
+            .track_focus(&self.scope)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(tr(cx, M::DisplayPaneBlinkPolicy))
+            .child(format!(
+                "连接代次 {}，显示修订 {}",
+                self.generation, self.expected
+            ))
+            .child(
+                div().flex().gap_1().children(
+                    [Scheme::Native, Scheme::NexaTerm]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            Button::new(("pane-scheme", i))
+                                .small()
+                                .label(format!(
+                                    "{} {}",
+                                    if self.draft.scheme == v { "✓" } else { "□" },
+                                    scheme_label(v)
+                                ))
+                                .disabled(!live)
+                                .on_click(cx.listener(move |d, _, w, cx| {
+                                    if d.live(w, cx) {
+                                        d.draft.scheme = v;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                ),
+            )
+            .child(
+                div().flex().gap_1().children(
+                    [CursorMode::Block, CursorMode::Bar, CursorMode::Underline]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            Button::new(("pane-cursor", i))
+                                .small()
+                                .label(format!(
+                                    "{} {}",
+                                    if self.draft.cursor == v { "✓" } else { "□" },
+                                    cursor_label(v)
+                                ))
+                                .disabled(!live)
+                                .on_click(cx.listener(move |d, _, w, cx| {
+                                    if d.live(w, cx) {
+                                        d.draft.cursor = v;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .children([false, true].into_iter().enumerate().map(|(i, enabled)| {
+                        let label = (if enabled {
+                            M::DisplayBlinkOn
+                        } else {
+                            M::DisplayBlinkOff
+                        })
+                        .text(i18n::active(cx).effective);
+                        Button::new(("pane-cursor-blink", i))
+                            .small()
+                            .label(format!(
+                                "{} {}",
+                                if self.draft.cursor_blink == enabled {
+                                    "✓"
+                                } else {
+                                    "□"
+                                },
+                                label
+                            ))
+                            .disabled(!live)
+                            .on_click(cx.listener(move |d, _, w, cx| {
+                                if d.live(w, cx) {
+                                    d.draft.cursor_blink = enabled;
+                                    cx.notify();
+                                }
+                            }))
+                    })),
+            )
+            .child(
+                Button::new("pane-display-default")
+                    .small()
+                    .label("恢复本次启动全局默认")
+                    .disabled(!live)
+                    .on_click(cx.listener(|d, _, w, cx| {
+                        if d.live(w, cx) {
+                            d.draft = process_display().visual();
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("pane-display-apply")
+                    .label("应用本窗格显示")
+                    .disabled(!live || self.current == self.draft)
+                    .on_click(cx.listener(|d, _, w, cx| d.apply(w, cx))),
+            )
+            .child(
+                Button::new("pane-display-cancel")
+                    .label("取消")
+                    .on_click(cx.listener(|d, _, w, cx| d.close(w, cx))),
+            )
     }
 }
 
@@ -280,6 +381,7 @@ mod tests {
         let mut terminal = terminal_runtime::Terminal::new(Viewport::new(20, 4));
         let visual = VisualSettings {
             cursor: CursorMode::Bar,
+            cursor_blink: true,
             scheme: Scheme::NexaTerm,
         };
         let receipt = Receipt {

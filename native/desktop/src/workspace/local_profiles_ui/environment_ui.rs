@@ -2,6 +2,7 @@
 //! are moved into the typed plan only after exact path/owner review, and are
 //! never persisted, populated from ambient values or shown in template lists.
 use super::*;
+use crate::localization::{UiMessage, active};
 use session_core::local_profiles::{EnvironmentOverrides, ProfileError};
 
 const MAX_ROWS: usize = 32;
@@ -92,6 +93,7 @@ impl Workspace {
     }
 
     fn add_environment_row(&mut self, panel: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.local_profiles_live(panel, w, cx) {
             return;
         }
@@ -109,12 +111,14 @@ impl Workspace {
         let Some(next) = id.checked_add(1) else {
             return;
         };
-        let key = cx.new(|cx| InputState::new(w, cx).placeholder("变量名"));
+        let key = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(UiMessage::ShellEnvKeyPlaceholder.text(locale))
+        });
         let value = cx.new(|cx| {
             InputState::new(w, cx)
                 .masked(true)
                 .context_menu(false)
-                .placeholder("本次值（可为空）")
+                .placeholder(UiMessage::ShellEnvValuePlaceholder.text(locale))
         });
         let mut subscriptions = Vec::new();
         for field in [&key, &value] {
@@ -209,22 +213,51 @@ impl Workspace {
         p: &LocalProfilesSetup,
         cx: &Context<Self>,
     ) -> Div {
+        let locale = active(cx).effective;
         let panel = p.ticket.clone();
-        div().flex().flex_col().gap_1()
-            .child(div().text_xs().child("本次环境变量覆盖（可选；不会保存或改变系统环境）"))
-            .child(div().text_xs().child("环境变量会影响程序执行，可被子进程或系统读取。不要输入密码、令牌等秘密；请在审核时核对精确值。"))
-            .children(p.environment.rows.iter().map(|row|{
-                let panel=panel.clone();let id=row.id;
-                div().flex().flex_col().gap_1()
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().child(UiMessage::ShellEnvIntro.text(locale)))
+            .child(
+                div()
+                    .text_xs()
+                    .child(UiMessage::ShellEnvWarning.text(locale)),
+            )
+            .children(p.environment.rows.iter().map(|row| {
+                let panel = panel.clone();
+                let id = row.id;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .child(Input::new(&row.key))
-                    .child(div().flex().items_center().gap_1()
-                        .child(div().min_w(px(0.)).flex_1().child(Input::new(&row.value)))
-                        .child(Button::new(("local-env-remove",id)).small().label("删除")
-                            .on_click(cx.listener(move|this,_,w,cx|this.remove_environment_row(&panel,id,w,cx)))))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().min_w(px(0.)).flex_1().child(Input::new(&row.value)))
+                            .child(
+                                Button::new(("local-env-remove", id))
+                                    .small()
+                                    .label(UiMessage::ShellEnvRemove.text(locale))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.remove_environment_row(&panel, id, w, cx)
+                                    })),
+                            ),
+                    )
             }))
-            .child(Button::new("local-env-add").small().label("添加环境变量")
-                .disabled(p.environment.rows.len()>=MAX_ROWS)
-                .on_click(cx.listener(move|this,_,w,cx|this.add_environment_row(&panel,w,cx))))
+            .child(
+                Button::new("local-env-add")
+                    .small()
+                    .label(UiMessage::ShellEnvAdd.text(locale))
+                    .disabled(p.environment.rows.len() >= MAX_ROWS)
+                    .on_click(
+                        cx.listener(move |this, _, w, cx| this.add_environment_row(&panel, w, cx)),
+                    ),
+            )
     }
 }
 

@@ -139,6 +139,7 @@ pub(crate) fn fixture_visual(before: &Frame) -> VisualSettings {
         } else {
             CursorMode::Bar
         },
+        cursor_blink: !before.display.cursor_blink,
         scheme: if before.display.scheme == Scheme::Native {
             Scheme::NexaTerm
         } else {
@@ -168,6 +169,7 @@ pub(crate) fn assert_fixture_visual(before: &Frame, after: &Frame, visual: Visua
         CursorMode::Underline => RenderCursorShape::Underline,
     };
     assert_eq!(after.cursor_shape, expected_cursor);
+    assert_eq!(after.cursor_blinking, visual.cursor_blink);
     let (cols, rows) = before.grid_dimensions();
     let first = CellPoint { row: 0, col: 0 };
     let last = CellPoint {
@@ -194,6 +196,7 @@ mod tests {
         let mut t = Terminal::new(Viewport::new(20, 5));
         let visual = VisualSettings {
             cursor: CursorMode::Bar,
+            cursor_blink: true,
             scheme: Scheme::NexaTerm,
         };
         let dropped = request(&tx, 9, 0, visual).unwrap();

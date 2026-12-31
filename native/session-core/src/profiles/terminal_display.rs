@@ -33,13 +33,19 @@ pub enum SchemeSetting {
 pub struct DisplaySettings {
     pub font_size: u8,
     pub cursor: CursorSetting,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cursor_blink: bool,
     pub scheme: SchemeSetting,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
             font_size: 16,
             cursor: CursorSetting::Block,
+            cursor_blink: false,
             scheme: SchemeSetting::Native,
         }
     }
@@ -58,6 +64,7 @@ impl DisplaySettings {
                 SchemeSetting::NexaTerm => Scheme::NexaTerm,
             },
         )
+        .map(|config| config.with_cursor_blink(self.cursor_blink))
         .ok_or_else(invalid)
     }
 }
@@ -208,6 +215,23 @@ impl DisplayStore {
 mod tests {
     use super::*;
     #[test]
+    fn old_settings_without_blink_are_static_and_explicit_true_round_trips() {
+        let old: DisplaySettings =
+            serde_json::from_str(r#"{"font_size":16,"cursor":"block","scheme":"native"}"#).unwrap();
+        assert!(!old.cursor_blink);
+        assert!(!old.runtime().unwrap().cursor_blink);
+        let serialized = serde_json::to_value(old).unwrap();
+        assert!(serialized.get("cursor_blink").is_none());
+        let enabled = DisplaySettings {
+            cursor_blink: true,
+            ..old
+        };
+        let reread: DisplaySettings =
+            serde_json::from_value(serde_json::to_value(enabled).unwrap()).unwrap();
+        assert_eq!(reread, enabled);
+        assert!(reread.runtime().unwrap().cursor_blink);
+    }
+    #[test]
     fn restart_settings_round_trip_default_and_stale_writer() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(FILE);
@@ -218,6 +242,7 @@ mod tests {
         let edited = DisplaySettings {
             font_size: 12,
             cursor: CursorSetting::Bar,
+            cursor_blink: true,
             scheme: SchemeSetting::NexaTerm,
         };
         first.save(edited).unwrap();

@@ -11,6 +11,7 @@ enum Category {
     Language,
     Shortcuts,
     TerminalDisplay,
+    FileTransfers,
 }
 
 #[derive(Default)]
@@ -82,6 +83,11 @@ impl Render for HubPanel {
                         Category::TerminalDisplay,
                         tr(cx, M::TerminalDisplay),
                         tr(cx, M::PreferencesDisplay),
+                    ),
+                    (
+                        Category::FileTransfers,
+                        tr(cx, M::TransferSettings),
+                        tr(cx, M::TransferSettingsSummary),
                     ),
                 ]
                 .into_iter()
@@ -251,6 +257,7 @@ pub(super) enum UiSettingsDialog {
     Handoff(PendingSettings),
     Language(crate::language_ui::LanguageDialog),
     Shortcuts(crate::shortcut_ui::ShortcutDialog),
+    FileTransfers(crate::transfer_settings_ui::TransferSettingsDialog),
 }
 impl UiSettingsDialog {
     fn close(self, window: &mut Window, cx: &mut App) {
@@ -259,6 +266,7 @@ impl UiSettingsDialog {
             Self::Handoff(_) => {} // dropping the exact token revokes deferred open
             Self::Language(dialog) => dialog.close(window, cx),
             Self::Shortcuts(dialog) => dialog.close(window, cx),
+            Self::FileTransfers(dialog) => dialog.close(window, cx),
         }
     }
 }
@@ -338,6 +346,12 @@ impl Workspace {
             Category::TerminalDisplay => {
                 self.open_display_settings(window, cx);
                 self.display_settings.panel_open()
+            }
+            Category::FileTransfers => {
+                self.ui_settings_dialog =
+                    crate::transfer_settings_ui::TransferSettingsDialog::open(window, cx)
+                        .map(UiSettingsDialog::FileTransfers);
+                self.ui_settings_dialog.is_some()
             }
         }
     }
@@ -442,6 +456,7 @@ impl Workspace {
             }
             Some(UiSettingsDialog::Language(dialog)) => dialog.should_close(window),
             Some(UiSettingsDialog::Shortcuts(dialog)) => dialog.should_close(window),
+            Some(UiSettingsDialog::FileTransfers(dialog)) => dialog.should_close(window),
             None => false,
         };
         if close {

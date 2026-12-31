@@ -87,6 +87,8 @@ pub struct Frame {
     pub display_revision: u64,
     pub cursor_cell: CellPoint,
     pub cursor_shape: display::RenderCursorShape,
+    /// Effective Alacritty style, including application overrides.
+    pub cursor_blinking: bool,
     pub cursor_color: Option<[u8; 3]>,
     pub default_foreground: [u8; 3],
     pub default_background: [u8; 3],
@@ -154,7 +156,7 @@ impl Terminal {
     fn with_display(viewport: Viewport, display: display::DisplayConfig) -> Self {
         let events = TerminalEvents::default();
         let config = Config {
-            default_cursor_style: display.cursor.default_style(),
+            default_cursor_style: display.cursor.default_style(display.cursor_blink),
             ..Config::default()
         };
         Self {
@@ -251,8 +253,8 @@ impl Terminal {
         }
         let revision = self.display_revision.checked_add(1)?;
         let next = self.display.with_visual(visual);
-        if next.cursor != self.display.cursor {
-            self.config.default_cursor_style = next.cursor.default_style();
+        if next.cursor != self.display.cursor || next.cursor_blink != self.display.cursor_blink {
+            self.config.default_cursor_style = next.cursor.default_style(next.cursor_blink);
             self.term.set_options(self.config.clone());
         }
         self.display = next;
@@ -420,6 +422,7 @@ fn frame(
         copy_rows,
         alternate_screen: terminal.mode().contains(TermMode::ALT_SCREEN),
         cursor_shape: cursor.shape,
+        cursor_blinking: terminal.cursor_style().blinking,
         cursor_color,
         default_foreground: named(NamedColor::Foreground),
         default_background: named(NamedColor::Background),
@@ -483,6 +486,52 @@ mod tests {
     }
 
     #[test]
+    fn blink_default_live_settings_and_remote_override_same_grid() {
+        use display::{CursorMode, RenderCursorShape, Scheme, VisualSettings};
+        let mut t = Terminal::with_display(Viewport::new(20, 4), display::DisplayConfig::default());
+        t.feed("甲e\u{301}".as_bytes());
+        let before = t.frame();
+        assert!(!before.cursor_blinking);
+        assert_eq!(before.cursor_shape, RenderCursorShape::Block);
+        let next = VisualSettings {
+            cursor: CursorMode::Bar,
+            cursor_blink: true,
+            scheme: Scheme::Native,
+        };
+        assert_eq!(t.set_visual(0, next), Some(1));
+        let after = t.frame();
+        assert!(after.cursor_blinking);
+        assert_eq!(after.cursor_shape, RenderCursorShape::Beam);
+        assert_eq!(before.grid_stamp(), after.grid_stamp());
+        assert_eq!(before.grid_dimensions(), after.grid_dimensions());
+        assert_eq!(before.rows, after.rows);
+        t.feed(b"\x1b[4 q");
+        let steady = t.frame();
+        assert_eq!(steady.cursor_shape, RenderCursorShape::Underline);
+        assert!(!steady.cursor_blinking);
+        let new_default = VisualSettings {
+            cursor: CursorMode::Block,
+            cursor_blink: false,
+            scheme: Scheme::NexaTerm,
+        };
+        assert_eq!(t.set_visual(1, new_default), Some(2));
+        assert_eq!(t.frame().cursor_shape, RenderCursorShape::Underline);
+        assert!(!t.frame().cursor_blinking);
+        t.feed(b"\x1b[3 q");
+        assert_eq!(t.frame().cursor_shape, RenderCursorShape::Underline);
+        assert!(t.frame().cursor_blinking);
+        t.feed(b"\x1b[?12l");
+        assert!(!t.frame().cursor_blinking);
+        t.feed(b"\x1b[?12h");
+        assert!(t.frame().cursor_blinking);
+        t.feed(b"\x1b[?25l");
+        assert_eq!(t.frame().cursor_shape, RenderCursorShape::Hidden);
+        t.feed(b"\x1b[?25h\x1bc");
+        assert_eq!(t.frame().cursor_shape, RenderCursorShape::Block);
+        assert!(!t.frame().cursor_blinking);
+    }
+
+    #[test]
     fn live_visual_preserves_parser_grid_truecolor_remote_overrides_and_modes() {
         use display::{CursorMode, DisplayConfig, RenderCursorShape, Scheme, VisualSettings};
         let cfg = DisplayConfig::new(16, CursorMode::Block, Scheme::Native).unwrap();
@@ -493,6 +542,7 @@ mod tests {
         assert_eq!(before.cursor_shape, RenderCursorShape::Underline);
         let next = VisualSettings {
             cursor: CursorMode::Bar,
+            cursor_blink: true,
             scheme: Scheme::NexaTerm,
         };
         assert_eq!(t.set_visual(0, next), Some(1));
@@ -505,6 +555,10 @@ mod tests {
         assert!(t.application_cursor() && t.bracketed_paste());
         assert_eq!(after.display.metrics(), cfg.metrics());
         assert_eq!(after.cursor_shape, RenderCursorShape::Underline);
+        assert!(
+            !after.cursor_blinking,
+            "remote steady cursor remains explicit"
+        );
         assert_eq!(after.default_background, [0x33, 0x44, 0x55]);
         assert_eq!(after.cursor_color, Some([0xaa, 0xbb, 0xcc]));
         assert!(

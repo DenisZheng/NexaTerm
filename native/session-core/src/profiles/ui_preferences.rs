@@ -85,11 +85,48 @@ pub fn linux_preferred_language<'a>(
         .find(|s| !s.is_empty())
         .or(effective)
 }
+/// Bounded, persisted global transfer dispatch limit. The default preserves
+/// older documents and the existing queue's three-slot policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct TransferConcurrency(u8);
+impl TransferConcurrency {
+    pub const MIN: u8 = 1;
+    pub const MAX: u8 = 10;
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+    pub const fn is_default(&self) -> bool {
+        self.0 == 3
+    }
+}
+impl Default for TransferConcurrency {
+    fn default() -> Self {
+        Self(3)
+    }
+}
+impl TryFrom<u8> for TransferConcurrency {
+    type Error = &'static str;
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        if (Self::MIN..=Self::MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err("transfer concurrency must be between 1 and 10")
+        }
+    }
+}
+impl From<TransferConcurrency> for u8 {
+    fn from(value: TransferConcurrency) -> Self {
+        value.0
+    }
+}
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiPreferences {
     pub locale: LocalePreference,
     pub shortcuts: Overrides,
+    #[serde(default, skip_serializing_if = "TransferConcurrency::is_default")]
+    pub transfer_concurrency: TransferConcurrency,
 }
 impl UiPreferences {
     fn validate(&self) -> io::Result<()> {
@@ -338,6 +375,54 @@ mod tests {
             ErrorKind::WouldBlock
         );
         assert!(!path.exists());
+    }
+    #[test]
+    fn transfer_concurrency_legacy_default_exact_cas_and_invalid_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = path(&tmp);
+        let legacy = br#"{"schema":"nexaterm-native-ui-preferences","version":1,"revision":"0123456789abcdef0123456789abcdef","settings":{"locale":"en","shortcuts":{}}}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let mut a = UiPreferencesStore::at(path.clone()).unwrap();
+        let mut b = UiPreferencesStore::at(path.clone()).unwrap();
+        assert_eq!(a.settings().transfer_concurrency.get(), 3);
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        let mut settings = a.settings();
+        settings.transfer_concurrency = TransferConcurrency::try_from(10).unwrap();
+        a.save(settings.clone()).unwrap();
+        assert_eq!(
+            UiPreferencesStore::at(path.clone()).unwrap().settings(),
+            settings
+        );
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["settings"]["transfer_concurrency"],
+            10
+        );
+        assert_eq!(
+            b.save(b.settings()).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        b.reload().unwrap();
+        let mut reset = b.settings();
+        reset.transfer_concurrency = TransferConcurrency::default();
+        b.save(reset).unwrap();
+        assert!(!serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["settings"].as_object().unwrap().contains_key("transfer_concurrency"));
+        assert_eq!(
+            UiPreferencesStore::at(path.clone())
+                .unwrap()
+                .settings()
+                .locale,
+            LocalePreference::English
+        );
+        for invalid_value in ["0", "11", "-1", "3.5", r#""3""#, "null"] {
+            let mut invalid = serde_json::from_slice::<serde_json::Value>(legacy).unwrap();
+            invalid["settings"]["transfer_concurrency"] =
+                serde_json::from_str(invalid_value).unwrap();
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(UiPreferencesStore::at(path.clone()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
     #[test]
     fn malformed_unknown_oversize_never_repaired() {

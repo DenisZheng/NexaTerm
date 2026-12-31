@@ -48,7 +48,6 @@ use crate::{ssh_view::SshView, workspace::Workspace, workspace_editor::Document}
 
 const ROWS_PER_PAGE: usize = 200;
 const MAX_TRANSFER_ROWS: usize = 128;
-const DEFAULT_TRANSFER_CONCURRENCY: usize = 3;
 const UPLOAD_SELECTION_MAX: usize = 32;
 const CWD_STARTUP_UI_LIMIT: Duration = Duration::from_secs(10);
 const FOLLOW_MIN_INTERVAL: Duration = Duration::from_millis(300);
@@ -921,14 +920,14 @@ impl Transfer {
 fn drain_transfer_rows(
     transfers: &mut [Transfer],
     paused: bool,
+    limit: usize,
     current: impl Fn(Lane<EntityId>) -> bool,
     mut submit: impl FnMut(Lane<EntityId>, &str, TransferSpec) -> Option<Result<UploadTask, String>>,
 ) -> bool {
     let mut changed = false;
     loop {
         let rows: Vec<_> = transfers.iter().map(Transfer::row).collect();
-        let Some(action) = next_action(&rows, paused, DEFAULT_TRANSFER_CONCURRENCY, &current)
-        else {
+        let Some(action) = next_action(&rows, paused, limit, &current) else {
             break;
         };
         let id = match action {
@@ -1199,6 +1198,7 @@ impl Workspace {
         drain_transfer_rows(
             &mut self.transfers,
             paused,
+            crate::transfer_settings_ui::active(cx).get().into(),
             current,
             |lane, remote, spec| {
                 let pane = panes.iter().find(|pane| {
@@ -3087,11 +3087,16 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .px_1()
-                    .child(div().text_xs().child(if self.transfer_paused {
-                        tr(cx, M::TransferQueuePaused)
-                    } else {
-                        tr(cx, M::TransferQueueAll)
-                    }))
+                    .child(div().text_xs().child(format!(
+                        "{} · {}: {}",
+                        if self.transfer_paused {
+                            tr(cx, M::TransferQueuePaused)
+                        } else {
+                            tr(cx, M::TransferQueueAll)
+                        },
+                        tr(cx, M::TransferSettingsRunning),
+                        crate::transfer_settings_ui::active(cx).get(),
+                    )))
                     .child(
                         Button::new("native-transfer-pause")
                             .label(if self.transfer_paused {
@@ -3819,9 +3824,9 @@ mod tests {
         let live = |lane: super::Lane<EntityId>| {
             lane.owner == ticket.owner && lane.generation == ticket.generation
         };
-        assert!(!drain_transfer_rows(&mut rows, true, live, &mut submit));
-        assert!(drain_transfer_rows(&mut rows, false, live, &mut submit));
-        assert!(!drain_transfer_rows(&mut rows, false, live, &mut submit));
+        assert!(!drain_transfer_rows(&mut rows, true, 3, live, &mut submit));
+        assert!(drain_transfer_rows(&mut rows, false, 3, live, &mut submit));
+        assert!(!drain_transfer_rows(&mut rows, false, 3, live, &mut submit));
         assert_eq!(calls.len(), 2);
         for (call, entry) in calls.iter().zip(entries) {
             assert_eq!(call.0.owner, ticket.owner);
@@ -3912,13 +3917,37 @@ mod tests {
             calls.push((lane, remote.to_owned(), spec.local, spec.tree));
             Some(Err("fixture rejected request".into()))
         };
-        assert!(drain_transfer_rows(&mut rows, true, current, &mut submit));
+        assert!(drain_transfer_rows(
+            &mut rows,
+            true,
+            3,
+            current,
+            &mut submit
+        ));
         assert_eq!(rows[1].row().phase, Phase::Cancelled);
         assert!(!rows[0].finished());
         assert!(!rows[0].remove_allowed());
-        assert!(!drain_transfer_rows(&mut rows, true, current, &mut submit));
-        assert!(drain_transfer_rows(&mut rows, false, current, &mut submit));
-        assert!(!drain_transfer_rows(&mut rows, false, current, &mut submit));
+        assert!(!drain_transfer_rows(
+            &mut rows,
+            true,
+            3,
+            current,
+            &mut submit
+        ));
+        assert!(drain_transfer_rows(
+            &mut rows,
+            false,
+            3,
+            current,
+            &mut submit
+        ));
+        assert!(!drain_transfer_rows(
+            &mut rows,
+            false,
+            3,
+            current,
+            &mut submit
+        ));
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0.owner, a);
         assert_eq!(calls[0].0.direction, Direction::Upload);
@@ -3943,6 +3972,7 @@ mod tests {
         assert!(super::drain_transfer_rows(
             &mut rows,
             false,
+            3,
             |_| true,
             |_, _, _| {
                 attempts += 1;
@@ -3954,6 +3984,7 @@ mod tests {
         assert!(!super::drain_transfer_rows(
             &mut rows,
             false,
+            3,
             |_| true,
             |_, _, _| { panic!("cancelled row must never dispatch again") }
         ));

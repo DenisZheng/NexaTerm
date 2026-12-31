@@ -187,6 +187,7 @@ pub struct SshView {
     wheel_local: Option<bool>,
     notice: Option<&'static str>,
     polling: Option<Task<()>>,
+    cursor_blink: crate::cursor_blink::BlinkState,
     history_loading: bool,
     pane_modal_workspace: Option<(WeakEntity<crate::workspace::Workspace>, WindowId)>,
     output_log_path: Option<(session_core::session_log::Ticket, PathBuf)>,
@@ -450,6 +451,7 @@ impl SshView {
             wheel_local: None,
             notice: None,
             polling: None,
+            cursor_blink: crate::cursor_blink::BlinkState::default(),
             history_loading: false,
             pane_modal_workspace: None,
             output_log_path: None,
@@ -971,6 +973,20 @@ impl SshView {
         Some((self.session.take_ssh_ready()?, saved.clone()))
     }
 
+    fn update_cursor_blink(&mut self, window: &Window) -> bool {
+        use crate::cursor_blink::{BlinkKey, CursorScope};
+        let scope = CursorScope {
+            connected: self.session.status() == &PaneStatus::Connected,
+            active_window: window.is_window_active(),
+            focused_grid: self.focus.is_rendered(window) && self.focus.is_focused(window),
+            selection: self.selection.is_some() || self.full_selection.is_some(),
+            remote_drag: self.remote_drag,
+            input_ready: self.quick_search_allowed(),
+        };
+        let key = BlinkKey::for_frame(self.session.frame(), self.session.generation(), scope);
+        self.cursor_blink.update(key, Instant::now())
+    }
+
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let size = self
             .grid_bounds
@@ -1002,6 +1018,9 @@ impl SshView {
         let log = self.log_status();
         if log != self.last_output_log {
             self.last_output_log = log;
+            cx.notify();
+        }
+        if self.update_cursor_blink(window) {
             cx.notify();
         }
         (!self.session.status().can_reconnect() && !self.session.status().awaits_secret())
@@ -1255,6 +1274,8 @@ impl SshView {
 
 impl Render for SshView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_cursor_blink(window);
+        let cursor_visible = self.cursor_blink.visible();
         let focus_marker = if self.label.is_empty() {
             ""
         } else if self.focus.is_focused(window) {
@@ -1702,6 +1723,7 @@ impl Render for SshView {
                                 shown,
                                 self.current_keywords(),
                                 state == &PaneStatus::Connected,
+                                cursor_visible,
                             ))
                             .children({
                                 #[cfg(windows)]

@@ -136,6 +136,34 @@ mod tests {
     }
 
     #[test]
+    fn live_limit_change_does_not_cancel_or_retarget_accepted_jobs() {
+        let mut rows = vec![
+            upload(1, 1, Phase::Submitted),
+            upload(2, 2, Phase::Submitted),
+            upload(3, 3, Phase::Submitted),
+            upload(4, 3, Phase::Waiting),
+            upload(5, 4, Phase::Waiting),
+        ];
+        assert_eq!(next_action(&rows, false, 1, |_| true), None);
+        assert_eq!(next_action(&rows, false, 10, |_| true), None); // FIFO lane 3 remains busy
+        rows[2].phase = Phase::Complete;
+        assert_eq!(next_action(&rows, false, 1, |_| true), None);
+        assert_eq!(next_action(&rows, false, 2, |_| true), None);
+        assert_eq!(
+            next_action(&rows, false, 4, |_| true),
+            Some(Action::Dispatch(4))
+        );
+        rows[3].phase = Phase::Submitted;
+        assert_eq!(next_action(&rows, true, 10, |_| true), None);
+        assert_eq!(
+            next_action(&rows, false, 4, |_| true),
+            Some(Action::Dispatch(5))
+        );
+        assert_eq!(rows[0].phase, Phase::Submitted);
+        assert_eq!(rows[1].phase, Phase::Submitted);
+        assert_eq!(rows[3].lane.owner, 3);
+    }
+    #[test]
     fn strict_fifo_and_no_backend_backlog() {
         let mut rows = vec![
             upload(1, 1, Phase::Submitted),

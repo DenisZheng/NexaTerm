@@ -60,6 +60,7 @@ fn publish(runtime: LanguageRuntime, cx: &mut App) {
 pub(crate) fn initialize(cx: &mut App) {
     let store = UiPreferencesStore::open().ok();
     crate::shortcut_runtime::publish(store.as_ref(), cx);
+    crate::transfer_settings_ui::publish(store.as_ref(), cx);
     publish(
         LanguageRuntime::resolve(store.as_ref(), system_preferred().as_deref()),
         cx,
@@ -96,6 +97,113 @@ macro_rules! messages {
     };
 }
 messages! {
+    TransferSettings => ("File transfers", "文件传输"),
+    TransferSettingsSummary => ("Set the global dispatch limit. Existing jobs finish without interruption.", "设置全局派发并发上限，已提交任务继续执行。"),
+    TransferSettingsPolicy => ("1–10 concurrent submitted jobs across the workspace. One job per connection generation and direction; FIFO and pause remain enforced.", "工作区同时提交 1–10 项；每个连接代次、每个方向仍最多 1 项，保留 FIFO 与暂停规则。"),
+    TransferSettingsRunning => ("Current dispatch limit", "当前派发上限"),
+    TransferSettingsDisk => ("Saved dispatch limit", "已保存派发上限"),
+    TransferSettingsDraft => ("Choose the new limit", "选择新上限"),
+    TransferSettingsUnknown => ("Settings could not be saved or verified. The current dispatch limit is unchanged; reload before retrying.", "设置保存或核验未确认。当前派发上限不变，重新读取后再操作。"),
+    TransferSettingsApplied => ("Saved. The next dispatch uses the new limit; accepted jobs are not cancelled.", "已保存，下一次派发使用新上限；不会取消已提交任务。"),
+    ShellSetupCustomExecutable => ("Absolute path of a custom executable", "自选程序的绝对路径"),
+    ShellSetupWorkingDirectory => ("Absolute local working-directory path", "本地工作目录的绝对路径"),
+    ShellSetupTemplateUnavailable => ("Cannot read saved local templates; detected or custom executables are still selectable.", "无法读取本机保存模板；仍可选择已检测或自选程序。"),
+    ShellSetupPriorProbeBusy => ("Previous local path verification is not finished; close and retry. No program started.", "之前的本地路径核对尚未结束；可关闭后重试，未启动程序。"),
+    ShellSetupReviewRevoked => ("Review revoked; no program started.", "审核已撤销；尚未启动任何程序。"),
+    ShellSetupProbeIncomplete => ("Path detection incomplete; no program started.", "路径探测未完成；未启动程序。"),
+    ShellSetupProbeFailed => ("Cannot complete local path verification; no program started.", "无法完成本地路径核对；未启动程序。"),
+    ShellSetupReviewStale => ("Original review expired; no program started.", "原审核已失效；未启动程序。"),
+    ShellSetupArgPlaceholder => ("Independent argument; may explicitly be empty", "单独参数，可明确留空"),
+    ShellSetupInvalidPathArgs => ("Paths or individual arguments invalid or beyond limits; no program started.", "路径或独立参数超限/无效；未启动程序。"),
+    ShellSetupProbeStillRunning => ("Local path verification in progress; retry later. No program started.", "本地路径核对正在进行，请稍后重试；未启动程序。"),
+    ShellSetupWaitingPicker => ("Waiting for system path selection; old review revoked.", "等待系统选择路径；旧审核已撤销。"),
+    ShellSetupClosePicker => ("Close picker (no launch)", "关闭选择器（未启动）"),
+    ShellSetupTitle => ("Select local Shell / program", "选择本地 Shell / 程序"),
+    ShellSetupIntro => ("Only locating program paths, no program executed. Review each time and explicitly confirm in the actual pane.", "仅查找程序路径，未执行任何程序。每次必须核对并在实际窗格点击确认。"),
+    ShellSetupDetecting => ("Locating local installations and saved templates…", "正在查找本机安装及保存模板…"),
+    ShellSetupReviewEnvironment => ("View and review environment values for this launch", "查看并审核本次环境变量值"),
+    ShellSetupParkPane => ("Create pane awaiting confirmation (no launch yet)", "创建待确认窗格（尚不启动）"),
+    ShellSetupBackEdit => ("Back to edit", "返回修改"),
+    ShellSetupDetectedPrograms => ("Detected programs", "已检测到的程序"),
+    ShellSetupSavedTemplates => ("Saved local templates", "本机保存模板"),
+    ShellSetupCustomProgram => ("Custom absolute executable path", "自选绝对路径程序"),
+    ShellSetupChooseExecutable => ("Choose executable file…", "选择程序文件…"),
+    ShellSetupChooseCwd => ("Choose working directory…", "选择工作目录…"),
+    ShellSetupResetCwd => ("Restore template directory", "恢复使用模板目录"),
+    ShellSetupOverrideCwd => ("Override working directory for this launch", "仅本次覆盖工作目录"),
+    ShellSetupOneShotCwd => ("For this launch only; not saved to template.", "仅用于本次启动，不保存到模板。"),
+    ShellSetupPickOneShotCwd => ("Choose working directory for this launch…", "选择本次工作目录…"),
+    ShellSetupArgWarning => ("One independent argument per row; adding an empty row explicitly adds an empty argument. Do not enter passwords or tokens; nothing is saved.", "每行一个独立参数；明确添加空行即一个空参数。不要填写密码或令牌，不会保存。"),
+    ShellSetupRemove => ("Remove", "删除"),
+    ShellSetupAddArg => ("Add one argument", "添加一项参数"),
+    ShellSetupCheckingPath => ("Verifying paths…", "正在核对路径…"),
+    ShellSetupReviewExecutable => ("Review executable and arguments", "审核程序与参数"),
+    ShellSetupClose => ("Close (no launch)", "关闭（未启动）"),
+    ShellTemplateCreate => ("Create", "新增"),
+    ShellTemplateEdit => ("Edit", "编辑"),
+    ShellTemplateDuplicate => ("Duplicate", "复制"),
+    ShellTemplateInvalidFields => ("Template fields invalid or beyond limits; nothing written.", "模板字段超限或无效；未写入。"),
+    ShellTemplateReviewRevoked => ("Template review revoked; nothing written.", "模板审核已撤销；未写入。"),
+    ShellTemplateSaved => ("Template write completed; no program started.", "模板写入已完成；没有启动程序。"),
+    ShellTemplateStale => ("Template changed or write-locked; previous review not admitted. Reopen to read.", "模板已变化或处于写入锁定，未接纳旧审核；请重新打开读取。"),
+    ShellTemplateUnknown => ("Write not confirmed and may have been written; reload and inspect, no automatic retry.", "写入未确认，可能已写入；请重新读取核对，不自动重试。"),
+    ShellTemplateNotStarted => ("Cannot start local write task; nothing written.", "无法启动本地写入任务；未写入。"),
+    ShellTemplateLabelPlaceholder => ("Local template name", "本机模板名称"),
+    ShellTemplateExecutablePlaceholder => ("Absolute executable path", "程序绝对路径"),
+    ShellTemplateCwdPlaceholder => ("Absolute working directory path", "工作目录绝对路径"),
+    ShellTemplateArgPlaceholder => ("Independent argument; may explicitly be empty", "独立参数，可明确留空"),
+    ShellTemplateOtherProbeBusy => ("Another local metadata check is in progress; retry later.", "其他本地元数据核对仍在进行；请稍后重试。"),
+    ShellTemplateProbeIncomplete => ("Template verification task incomplete; nothing written.", "模板核对任务未完成；未写入。"),
+    ShellTemplateReviewExpired => ("Old review expired; nothing written.", "旧审核已失效；未写入。"),
+    ShellTemplateNameInvalid => ("Template name or reviewed fields invalid; nothing written.", "模板名称或审核字段无效；未写入。"),
+    ShellTemplatePreviousProbe => ("Previous local verification is in progress; nothing written.", "之前的本地核对仍在进行；未写入。"),
+    ShellTemplateReload => ("Close and reopen the selector to read the actual latest templates.", "请关闭后重新打开选择器，读取真实最新模板。"),
+    ShellTemplateWriting => ("Writing local template… Do not close the window.", "正在写入本机模板…请勿关闭窗口。"),
+    ShellTemplateAcknowledge => ("Receipt checked", "已核对回执"),
+    ShellTemplateCreateButton => ("New template", "新建模板"),
+    ShellTemplateEditButton => ("Edit template", "编辑模板"),
+    ShellTemplateDuplicateButton => ("Duplicate template", "复制模板"),
+    ShellTemplateDeleteButton => ("Delete template", "删除模板"),
+    ShellTemplateDeleteReviewTitle => ("Confirm deletion of local template", "确认删除本机模板"),
+    ShellTemplateDeleteWarning => ("Delete only this template record, not the executable, working directory or files. Running processes are not stopped.", "仅删除此模板记录，不删除程序、工作目录或文件，不停止已经运行的进程。"),
+    ShellTemplateConfirmDelete => ("Confirm deleting this template", "确认删除此模板"),
+    ShellTemplateSaveWithoutArgs => ("Save template (without arguments)", "保存模板（不保存参数）"),
+    ShellTemplateSaveFixedArgs => ("Save template (fixed arguments)", "保存模板（固定参数）"),
+    ShellTemplatePlaintextWarning => ("Optional: explicitly save all custom arguments above in plaintext to the local template. Arguments may include passwords, tokens or commands; do not save sensitive values. Not saved by default.", "可选：明确将上方全部自选参数明文保存到本机模板。参数可能包含密码、令牌或命令；不要保存敏感值。默认不保存。"),
+    ShellTemplateConfirmPlaintext => ("Confirm saving the above arguments in plaintext", "确认明文保存上述参数"),
+    ShellTemplateBackEdit => ("Back to edit", "返回修改"),
+    ShellTemplateFieldName => ("Template name", "模板名称"),
+    ShellTemplateChooseExecutable => ("Choose executable file…", "选择程序文件…"),
+    ShellTemplateChooseCwd => ("Choose working directory…", "选择工作目录…"),
+    ShellTemplatePriorPlaintextWarning => ("Original template contains plaintext arguments; not loaded or copied by default. Explicitly load to review each item.", "原模板有明文参数，默认不载入、不复制。可明确载入后逐项核对。"),
+    ShellTemplateRevealPrior => ("Load old plaintext arguments for review", "载入旧明文参数以审核"),
+    ShellTemplateArgWarning => ("Independent arguments, one input each; explicit empty row means empty argument.", "独立参数，每项单独输入；明确空行表示空参数。"),
+    ShellTemplateRemove => ("Remove", "删除"),
+    ShellTemplateAddArg => ("Add argument", "添加参数"),
+    ShellTemplateCheckingPath => ("Verifying paths…", "正在核对路径…"),
+    ShellTemplateReviewTemplate => ("Review template", "审核模板"),
+    ShellTemplateCancel => ("Cancel and return (nothing written)", "取消并返回（未写入）"),
+    ShellPathPickerBusy => ("Previous system path picker still running; complete or cancel it first.", "之前的系统路径选择仍在进行，请先完成或取消。"),
+    ShellPathPickerWaiting => ("Waiting for system path selection; old review revoked, no program started.", "等待系统选择路径；旧审核已撤销，未启动程序。"),
+    ShellPathPickExecutable => ("Select a local executable file", "选择本机程序文件"),
+    ShellPathPickWorkingDirectory => ("Select local working directory", "选择本地工作目录"),
+    ShellPathPickerFilled => ("Selected path entered; review again.", "已填入所选路径；请重新审核。"),
+    ShellPathPickerCancelled => ("No path selected; old review revoked.", "未选择路径；旧审核已撤销。"),
+    ShellPathPickerInvalid => ("Only a single displayable absolute local path is accepted; field unchanged.", "仅接受单个可显示的本地绝对路径；未修改字段。"),
+    ShellEnvKeyPlaceholder => ("Variable name", "变量名"),
+    ShellEnvValuePlaceholder => ("Value for this launch (may be empty)", "本次值（可为空）"),
+    ShellEnvIntro => ("Environment overrides for this launch (optional; not saved and do not alter system environment)", "本次环境变量覆盖（可选；不会保存或改变系统环境）"),
+    ShellEnvWarning => ("Environment variables affect program execution and can be read by child processes or the system. Do not enter passwords, tokens or other secrets; review exact values.", "环境变量会影响程序执行，可被子进程或系统读取。不要输入密码、令牌等秘密；请在审核时核对精确值。"),
+    ShellEnvRemove => ("Remove", "删除"),
+    ShellEnvAdd => ("Add environment variable", "添加环境变量"),
+    ShellPaneWarning => ("The program may execute instructions in arguments, startup scripts or inherit local environment. Environment variables affect execution and can be read by child processes or the system. Do not enter passwords or tokens in arguments or variables. Program signature has not been verified.", "程序可能执行参数中的指令、启动脚本或继承本机环境；环境变量会影响程序执行并可能被子进程或系统读取。不要在参数或变量中填写密码或令牌。未校验程序签名。"),
+    ShellPaneReviewCancelled => ("Local Shell review cancelled or layout invalid; not started. Select again.", "本地 Shell 审核已取消或布局失效；未启动，请重新选择。"),
+    ShellPaneEnvReviewRequired => ("Explicitly view environment values in the current focused pane first; not started.", "请在当前聚焦窗格先明确查看本次环境值；未启动。"),
+    ShellPaneTemplateChanged => ("Saved template changed or could not be verified; not started. Select again.", "保存模板已变化或无法核对；未启动，请重新选择。"),
+    ShellPaneReviewRejected => ("Local Shell review not admitted; no automatic retry.", "本地 Shell 审核未获准；未自动重试。"),
+    ShellPaneReviewPrompt => ("Review the complete executable, directory and each argument, then explicitly start this pane.", "核对完整程序、目录与各参数后再明确启动当前窗格。"),
+    ShellPaneRevealEnvironment => ("View and review environment values for this launch", "查看并审核本次环境值"),
+
     MobaIndependentOnly => ("MobaXterm import drafts may only create independent direct connections.", "MobaXterm 导入草稿仅允许创建独立直连配置。"),
     MobaDirectSaveOnly => ("Import draft permits saving only a direct connection; no connection or other route configuration.", "导入草稿只允许仅保存直连配置；不会连接或设置其他路由。"),
     MobaAuthRequired => ("Explicitly select SSH authentication method.", "请明确选择 SSH 认证方式。"),
@@ -515,7 +623,11 @@ messages! {
     ForwardRuleDeleteUnconfirmed => ("Deletion unconfirmed; reload", "无法确认删除，请重新读取"),
     DisplayBar => ("Bar", "竖线"),
     DisplayBlock => ("Block", "方块"),
-    DisplayCursorPolicy => ("Default cursor shape (static; remote control may still change or hide it)", "默认光标形状（静态；远端控制仍可改变形状或隐藏）"),
+    DisplayCursorPolicy => ("Default cursor shape (remote control may override or hide it)", "默认光标形状（远端控制仍可覆盖或隐藏）"),
+    DisplayBlink => ("Default cursor blinking (remote control may override it)", "默认光标闪烁（远端控制仍可覆盖）"),
+    DisplayBlinkOn => ("Blink", "闪烁"),
+    DisplayBlinkOff => ("Static", "静态"),
+    DisplayPaneBlinkPolicy => ("Changes only this pane's palette and default cursor shape/blink. Remote overrides take priority. Preserves content, history, connection, font and size; reconnect restores launch defaults.", "仅修改当前窗格配色、默认光标形状和闪烁，远端显式覆盖优先。保留内容、历史、连接、字体及尺寸；重连恢复本次启动默认值。"),
     DisplayDirtyClose => ("Unsaved display settings. Save or explicitly cancel before closing window.", "存在未保存的显示设置。请保存或明确取消后关闭窗口。"),
     DisplayDirtySuffix => (" · Unsaved changes", " · 有未保存修改"),
     DisplayDiscardClose => ("Close (discard unsaved changes)", "关闭（放弃未保存修改）"),
@@ -2209,6 +2321,137 @@ impl MobaText {
             }
             (Self::ExistingDuplicate([a]), Locale::SimplifiedChinese) => {
                 format!("现有连接：{a}")
+            }
+        }
+    }
+}
+
+pub(crate) enum ShellSetupText {
+    ShellSetupExecutable([String; 1]),
+    ShellSetupSavedExecutableCwd([String; 2]),
+}
+impl ShellSetupText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::ShellSetupExecutable([a]), Locale::English) => format!("Actual executable: {a}"),
+            (Self::ShellSetupExecutable([a]), Locale::SimplifiedChinese) => {
+                format!("实际程序：{a}")
+            }
+            (Self::ShellSetupSavedExecutableCwd([a, b]), Locale::English) => {
+                format!("Saved executable: {a}; directory: {b}")
+            }
+            (Self::ShellSetupSavedExecutableCwd([a, b]), Locale::SimplifiedChinese) => {
+                format!("保存程序：{a}；目录：{b}")
+            }
+        }
+    }
+}
+
+pub(crate) enum ShellTemplateText {
+    Source([String; 1]),
+    Executable([String; 1]),
+    Cwd([String; 1]),
+    ArgCount([String; 1]),
+    CommitDescription([String; 2]),
+    DeleteDescription([String; 1]),
+    ReviewExecutable([String; 1]),
+    ReviewCwd([String; 1]),
+    FormTitle([String; 1]),
+    ReviewType([String; 1]),
+    ReviewName([String; 1]),
+}
+impl ShellTemplateText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::Source([a]), Locale::English) => format!("Source: {a}"),
+            (Self::Source([a]), Locale::SimplifiedChinese) => format!("来源：{a}"),
+            (Self::Executable([a]), Locale::English) => {
+                format!("Actual executable: {a}")
+            }
+            (Self::Executable([a]), Locale::SimplifiedChinese) => {
+                format!("实际程序：{a}")
+            }
+            (Self::Cwd([a]), Locale::English) => format!("Working directory: {a}"),
+            (Self::Cwd([a]), Locale::SimplifiedChinese) => format!("工作目录：{a}"),
+            (Self::ArgCount([a]), Locale::English) => {
+                format!("Independent arguments ({a} items)")
+            }
+            (Self::ArgCount([a]), Locale::SimplifiedChinese) => {
+                format!("独立参数（{a} 项）")
+            }
+            (Self::CommitDescription([a, b]), Locale::English) => {
+                format!("{a} local Shell template: {b}")
+            }
+            (Self::CommitDescription([a, b]), Locale::SimplifiedChinese) => {
+                format!("{a}本机 Shell 模板：{b}")
+            }
+            (Self::DeleteDescription([a]), Locale::English) => {
+                format!("Delete local Shell template: {a}")
+            }
+            (Self::DeleteDescription([a]), Locale::SimplifiedChinese) => {
+                format!("删除本机 Shell 模板：{a}")
+            }
+            (Self::ReviewExecutable([a]), Locale::English) => {
+                format!("Executable: {a}")
+            }
+            (Self::ReviewExecutable([a]), Locale::SimplifiedChinese) => {
+                format!("程序：{a}")
+            }
+            (Self::ReviewCwd([a]), Locale::English) => format!("Directory: {a}"),
+            (Self::ReviewCwd([a]), Locale::SimplifiedChinese) => format!("目录：{a}"),
+            (Self::FormTitle([a]), Locale::English) => {
+                format!("{a} local Shell template")
+            }
+            (Self::FormTitle([a]), Locale::SimplifiedChinese) => {
+                format!("{a}本机 Shell 模板")
+            }
+            (Self::ReviewType([a]), Locale::English) => {
+                format!("Type: {a}; save template only, no program launch.")
+            }
+            (Self::ReviewType([a]), Locale::SimplifiedChinese) => {
+                format!("类型：{a}；仅保存模板，不启动程序。")
+            }
+            (Self::ReviewName([a]), Locale::English) => format!("Name: {a}"),
+            (Self::ReviewName([a]), Locale::SimplifiedChinese) => format!("名称：{a}"),
+        }
+    }
+}
+
+pub(crate) enum ShellPaneText {
+    Kind([String; 1]),
+    Source([String; 1]),
+    Executable([String; 1]),
+    Cwd([String; 1]),
+    ArgCount([String; 1]),
+    EnvCount([String; 1]),
+    HiddenEnv([String; 1]),
+}
+impl ShellPaneText {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::Kind([a]), Locale::English) => format!("Type: {a}"),
+            (Self::Kind([a]), Locale::SimplifiedChinese) => format!("类型：{a}"),
+            (Self::Source([a]), Locale::English) => format!("Source: {a}"),
+            (Self::Source([a]), Locale::SimplifiedChinese) => format!("来源：{a}"),
+            (Self::Executable([a]), Locale::English) => format!("Actual executable: {a}"),
+            (Self::Executable([a]), Locale::SimplifiedChinese) => format!("实际程序：{a}"),
+            (Self::Cwd([a]), Locale::English) => format!("Working directory: {a}"),
+            (Self::Cwd([a]), Locale::SimplifiedChinese) => format!("工作目录：{a}"),
+            (Self::ArgCount([a]), Locale::English) => {
+                format!("Independent arguments ({a} items)")
+            }
+            (Self::ArgCount([a]), Locale::SimplifiedChinese) => {
+                format!("独立参数（{a} 项）")
+            }
+            (Self::EnvCount([a]), Locale::English) => {
+                format!("Environment overrides for this launch ({a} items, not saved)")
+            }
+            (Self::EnvCount([a]), Locale::SimplifiedChinese) => {
+                format!("本次环境覆盖（{a} 项，不保存）")
+            }
+            (Self::HiddenEnv([a]), Locale::English) => format!("{a} = (value hidden)"),
+            (Self::HiddenEnv([a]), Locale::SimplifiedChinese) => {
+                format!("{a} = （值已隐藏）")
             }
         }
     }

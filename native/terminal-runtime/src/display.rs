@@ -11,14 +11,14 @@ pub enum CursorMode {
     Underline,
 }
 impl CursorMode {
-    pub(crate) fn default_style(self) -> CursorStyle {
+    pub(crate) fn default_style(self, blinking: bool) -> CursorStyle {
         CursorStyle {
             shape: match self {
                 Self::Block => CursorShape::Block,
                 Self::Bar => CursorShape::Beam,
                 Self::Underline => CursorShape::Underline,
             },
-            blinking: false,
+            blinking,
         }
     }
 }
@@ -31,6 +31,7 @@ pub enum Scheme {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VisualSettings {
     pub cursor: CursorMode,
+    pub cursor_blink: bool,
     pub scheme: Scheme,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +43,7 @@ pub struct Metrics {
 pub struct DisplayConfig {
     font_size: u8,
     pub cursor: CursorMode,
+    pub cursor_blink: bool,
     pub scheme: Scheme,
 }
 impl Default for DisplayConfig {
@@ -49,6 +51,7 @@ impl Default for DisplayConfig {
         Self {
             font_size: 16,
             cursor: CursorMode::Block,
+            cursor_blink: false,
             scheme: Scheme::Native,
         }
     }
@@ -58,18 +61,25 @@ impl DisplayConfig {
         (12..=16).contains(&font_size).then_some(Self {
             font_size,
             cursor,
+            cursor_blink: false,
             scheme,
         })
+    }
+    pub fn with_cursor_blink(mut self, enabled: bool) -> Self {
+        self.cursor_blink = enabled;
+        self
     }
     pub fn visual(self) -> VisualSettings {
         VisualSettings {
             cursor: self.cursor,
+            cursor_blink: self.cursor_blink,
             scheme: self.scheme,
         }
     }
     pub(crate) fn with_visual(self, visual: VisualSettings) -> Self {
         Self {
             cursor: visual.cursor,
+            cursor_blink: visual.cursor_blink,
             scheme: visual.scheme,
             ..self
         }

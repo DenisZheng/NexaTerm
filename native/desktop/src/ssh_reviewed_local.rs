@@ -1,8 +1,10 @@
 //! Selected local Shell starts only from its own fresh measured parked pane.
 //! No default fallback, saved SSH origin, or background paint-triggered launch.
 use super::*;
+use crate::localization::{ShellPaneText, UiMessage, active};
 use crate::workspace::{RestoreScope, Workspace};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     local_profiles::{EnvironmentOverrides, ReviewedShell, ShellReview},
     profiles::local_shell_templates::TemplateReview,
@@ -41,18 +43,22 @@ impl LocalReviewPlan {
 
 /// Every argv item is shown independently, preserving empty values, spaces
 /// and punctuation. This is a display only, not a reconstructed command line.
-pub(crate) fn local_review_preview(plan: &LocalReviewPlan, environment_visible: bool) -> Div {
+pub(crate) fn local_review_preview(
+    plan: &LocalReviewPlan,
+    environment_visible: bool,
+    locale: Locale,
+) -> Div {
     let review = plan.review();
     div()
         .flex()
         .flex_col()
         .gap_1()
         .text_xs()
-        .child(format!("类型：{}", review.kind().label()))
-        .child(format!("来源：{}", review.source().display()))
-        .child(format!("实际程序：{}", review.executable().display()))
-        .child(format!("工作目录：{}", review.cwd().display()))
-        .child(format!("独立参数（{} 项）", review.args().len()))
+        .child(ShellPaneText::Kind([review.kind().label().to_string()]).text(locale))
+        .child(ShellPaneText::Source([review.source().display().to_string()]).text(locale))
+        .child(ShellPaneText::Executable([review.executable().display().to_string()]).text(locale))
+        .child(ShellPaneText::Cwd([review.cwd().display().to_string()]).text(locale))
+        .child(ShellPaneText::ArgCount([review.args().len().to_string()]).text(locale))
         .children(
             review
                 .args()
@@ -60,17 +66,17 @@ pub(crate) fn local_review_preview(plan: &LocalReviewPlan, environment_visible: 
                 .enumerate()
                 .map(|(i, arg)| div().child(format!("[{}] {:?}", i + 1, arg))),
         )
-        .child(format!("本次环境覆盖（{} 项，不保存）",review.environment().len()))
-        .children(review.environment().entries().map(|(key,value)| {
+        .child(ShellPaneText::EnvCount([review.environment().len().to_string()]).text(locale))
+        .children(review.environment().entries().map(|(key, value)| {
             // Only a focused, explicitly revealed exact review passes true.
             // Never expose these values in a list, status, log or receipt.
             if environment_visible {
                 div().child(format!("{key} = {value:?}"))
             } else {
-                div().child(format!("{key} = （值已隐藏）"))
+                div().child(ShellPaneText::HiddenEnv([key.to_string()]).text(locale))
             }
         }))
-        .child("程序可能执行参数中的指令、启动脚本或继承本机环境；环境变量会影响程序执行并可能被子进程或系统读取。不要在参数或变量中填写密码或令牌。未校验程序签名。")
+        .child(UiMessage::ShellPaneWarning.text(locale))
 }
 
 pub(super) struct LocalReviewLink {
@@ -144,6 +150,7 @@ impl SshView {
     }
 
     pub(crate) fn cancel_pending_reviewed_local(&mut self, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let removed = self.reviewed_local.as_mut().is_some_and(|link| {
             let removed = link.plan.take().is_some();
             if removed {
@@ -154,7 +161,7 @@ impl SshView {
         });
         let cancelled = self.session.cancel_pending_reviewed_local();
         if removed || cancelled {
-            self.notice = Some("本地 Shell 审核已取消或布局失效；未启动，请重新选择。");
+            self.notice = Some(UiMessage::ShellPaneReviewCancelled.text(locale));
             cx.notify();
         }
     }
@@ -279,6 +286,7 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if self.session.generation() != generation
             || self.session.pending_reviewed_local_review() != Some(review_id)
         {
@@ -294,7 +302,7 @@ impl SshView {
             return;
         }
         if !self.reviewed_local_environment_ready(window, cx, proof) {
-            self.notice = Some("请在当前聚焦窗格先明确查看本次环境值；未启动。");
+            self.notice = Some(UiMessage::ShellPaneEnvReviewRequired.text(locale));
             cx.notify();
             return;
         }
@@ -317,7 +325,7 @@ impl SshView {
             Ok(launch) => launch,
             Err(_) => {
                 self.cancel_pending_reviewed_local(cx);
-                self.notice = Some("保存模板已变化或无法核对；未启动，请重新选择。");
+                self.notice = Some(UiMessage::ShellPaneTemplateChanged.text(locale));
                 cx.notify();
                 return;
             }
@@ -339,7 +347,7 @@ impl SshView {
             self.focus.focus(window, cx);
             self.start_polling(window, cx);
         } else {
-            self.notice = Some("本地 Shell 审核未获准；未自动重试。");
+            self.notice = Some(UiMessage::ShellPaneReviewRejected.text(locale));
         }
         cx.notify();
     }
@@ -350,6 +358,7 @@ impl SshView {
         cx: &Context<Self>,
         proof: Option<RestoreProof>,
     ) -> Option<AnyElement> {
+        let locale = active(cx).effective;
         let review_id = self.session.pending_reviewed_local_review()?;
         let link = self.reviewed_local.as_ref()?;
         let plan = link.plan.as_ref()?;
@@ -363,11 +372,11 @@ impl SshView {
                 .max_h(px(150.))
                 .overflow_y_scroll()
                 .p_1()
-                .child("核对完整程序、目录与各参数后再明确启动当前窗格。")
+                .child(UiMessage::ShellPaneReviewPrompt.text(locale))
                 .children((has_environment && !link.env_revealed).then(|| {
                     Button::new("local-env-final-reveal")
                         .xsmall()
-                        .label("查看并审核本次环境值")
+                        .label(UiMessage::ShellPaneRevealEnvironment.text(locale))
                         .disabled(!focused)
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             pane.reveal_reviewed_local_environment(
@@ -375,7 +384,7 @@ impl SshView {
                             )
                         }))
                 }))
-                .child(local_review_preview(plan, visible))
+                .child(local_review_preview(plan, visible, locale))
                 .into_any_element(),
         )
     }
@@ -388,6 +397,32 @@ fn final_env_review_ready(empty: bool, revealed: bool, focused: bool, measured: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn localized_review_shows_raw_path_and_hides_environment_values() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let path = "/fixture/程序 with spaces";
+            let key = "TEST_KEY";
+            let actual = ShellPaneText::Executable([path.into()]).text(locale);
+            let hidden = ShellPaneText::HiddenEnv([key.into()]).text(locale);
+            assert!(actual.contains(path));
+            assert!(hidden.contains(key));
+            assert!(!hidden.contains("fixture-environment-value"));
+            assert_ne!(
+                UiMessage::ShellPaneReviewRejected.text(locale),
+                UiMessage::ShellPaneTemplateChanged.text(locale)
+            );
+        }
+        assert!(
+            ShellPaneText::HiddenEnv(["KEY".into()])
+                .text(Locale::English)
+                .contains("value hidden")
+        );
+        assert!(
+            UiMessage::ShellPaneWarning
+                .text(Locale::English)
+                .contains("Do not enter passwords")
+        );
+    }
     #[::core::prelude::v1::test]
     fn final_environment_launch_requires_its_own_reveal_focus_and_measured_proof() {
         assert!(final_env_review_ready(true, false, false, true));

@@ -44,15 +44,24 @@ fn scheme_label(scheme: SchemeSetting, locale: Locale) -> &'static str {
         SchemeSetting::NexaTerm => M::DisplayTauri.text(locale),
     }
 }
+fn blink_label(blink: bool, locale: Locale) -> &'static str {
+    (if blink {
+        M::DisplayBlinkOn
+    } else {
+        M::DisplayBlinkOff
+    })
+    .text(locale)
+}
 fn summary(s: DisplaySettings, locale: Locale) -> String {
     let metrics = s.runtime().expect("valid settings").metrics();
     format!(
-        "{}px · {}×{} {} · {} · {}",
+        "{}px · {}×{} {} · {} · {} · {}",
         s.font_size,
         metrics.width,
         metrics.height,
         M::DisplayGrid.text(locale),
         cursor_label(s.cursor, locale),
+        blink_label(s.cursor_blink, locale),
         scheme_label(s.scheme, locale)
     )
 }
@@ -61,6 +70,7 @@ fn active_settings() -> DisplaySettings {
     let d = terminal_runtime::display::process_display();
     DisplaySettings {
         font_size: d.font_size(),
+        cursor_blink: d.cursor_blink,
         cursor: match d.cursor {
             CursorMode::Block => CursorSetting::Block,
             CursorMode::Bar => CursorSetting::Bar,
@@ -309,6 +319,30 @@ impl Workspace {
                                 }))
                         }),
                     ),
+                )
+                .child(div().text_xs().child(tr(cx, M::DisplayBlink)))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .children([false, true].into_iter().enumerate().map(|(i, enabled)| {
+                            let ticket = p.ticket.clone();
+                            Button::new(("global-display-blink", i))
+                                .small()
+                                .selected(p.draft.cursor_blink == enabled)
+                                .label(blink_label(enabled, i18n::active(cx).effective))
+                                .disabled(!p.readable)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if this.display_live(&ticket, w, cx)
+                                        && let Some(p) = this.display_settings.panel.as_mut()
+                                        && p.readable
+                                    {
+                                        p.draft.cursor_blink = enabled;
+                                        p.notice = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
                 )
                 .child(div().text_xs().child(tr(cx, M::DisplayScheme)))
                 .child(

@@ -613,6 +613,7 @@ async fn same_grid_live_visual_actual_two_ssh_panes_without_resize_or_new_bytes(
     let visual = VisualSettings {
         scheme: Scheme::NexaTerm,
         cursor: CursorMode::Bar,
+        cursor_blink: true,
     };
     assert!(matches!(
         pa.request_live_display(generation + 1, 0, visual),
@@ -639,6 +640,10 @@ async fn same_grid_live_visual_actual_two_ssh_panes_without_resize_or_new_bytes(
     assert_eq!(pa.frame().grid_dimensions(), before.grid_dimensions());
     assert_eq!(pa.frame().cursor_cell, before.cursor_cell);
     assert_eq!(pa.frame().cursor_shape, RenderCursorShape::Underline);
+    assert!(
+        !pa.frame().cursor_blinking,
+        "explicit steady remote style overrides default blink"
+    );
     assert!(
         pa.frame()
             .rows

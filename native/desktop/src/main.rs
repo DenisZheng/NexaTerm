@@ -22,6 +22,7 @@ mod ssh_history;
 mod ssh_ime;
 mod ssh_selection;
 mod ssh_view;
+mod transfer_settings_ui;
 mod workspace;
 mod workspace_editor;
 mod workspace_files;
@@ -48,8 +49,11 @@ fn terminal_foreground() -> u32 {
     terminal_runtime::display::process_display().foreground()
 }
 
-fn render_run(frame: &Frame, run: &Run) -> Div {
-    use terminal_runtime::display::RenderCursorShape;
+mod cursor_blink;
+
+fn render_run(frame: &Frame, run: &Run, cursor_visible: bool) -> Div {
+    use cursor_blink::CursorPresentation;
+    let cursor_presentation = cursor_blink::presentation(frame, run, cursor_visible);
     let foreground = color(run.foreground.unwrap_or(frame.default_foreground));
     let background = color(run.background.unwrap_or(frame.default_background));
     let cursor = frame.cursor_color.map(color).unwrap_or(foreground);
@@ -59,7 +63,7 @@ fn render_run(frame: &Frame, run: &Run) -> Div {
         .w(px(run.columns as f32 * cell_width()))
         .h(px(line_height()))
         .child(run.text.clone());
-    if run.cursor && frame.cursor_shape == RenderCursorShape::Block {
+    if cursor_presentation == CursorPresentation::Block {
         return element.bg(rgb(cursor)).text_color(rgb(background));
     }
     let element = element.text_color(rgb(foreground));
@@ -68,11 +72,8 @@ fn render_run(frame: &Frame, run: &Run) -> Div {
     } else {
         element
     };
-    if !run.cursor {
-        return element;
-    }
-    match frame.cursor_shape {
-        RenderCursorShape::Beam => element.child(
+    match cursor_presentation {
+        CursorPresentation::Beam => element.child(
             div()
                 .absolute()
                 .left_0()
@@ -81,7 +82,7 @@ fn render_run(frame: &Frame, run: &Run) -> Div {
                 .h_full()
                 .bg(rgb(cursor)),
         ),
-        RenderCursorShape::Underline => element.child(
+        CursorPresentation::Underline => element.child(
             div()
                 .absolute()
                 .left_0()
@@ -90,7 +91,7 @@ fn render_run(frame: &Frame, run: &Run) -> Div {
                 .h(px(2.))
                 .bg(rgb(cursor)),
         ),
-        RenderCursorShape::HollowBlock => element.child(
+        CursorPresentation::HollowBlock => element.child(
             div()
                 .absolute()
                 .top_0()
@@ -99,7 +100,7 @@ fn render_run(frame: &Frame, run: &Run) -> Div {
                 .border_1()
                 .border_color(rgb(cursor)),
         ),
-        RenderCursorShape::Block | RenderCursorShape::Hidden => element,
+        CursorPresentation::Block | CursorPresentation::None => element,
     }
 }
 fn color([r, g, b]: [u8; 3]) -> u32 {
@@ -136,12 +137,13 @@ fn terminal_surface_colors(
         .p(px(PADDING))
 }
 fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
-    render_keyword_rows(frame, None, false)
+    render_keyword_rows(frame, None, false, true)
 }
 fn render_keyword_rows<'a>(
     frame: &'a Frame,
     keywords: Option<&'a terminal_runtime::keyword::Matcher>,
     semantic: bool,
+    cursor_visible: bool,
 ) -> impl Iterator<Item = Div> + 'a {
     frame.rows.iter().enumerate().map(move |(row, runs)| {
         let styled = if semantic {
@@ -150,11 +152,10 @@ fn render_keyword_rows<'a>(
             keywords.and_then(|m| frame.keyword_row(row, m))
         };
         let runs = styled.as_deref().unwrap_or(runs);
-        div()
-            .flex()
-            .flex_none()
-            .h(px(line_height()))
-            .children(runs.iter().map(|run| render_run(frame, run)))
+        div().flex().flex_none().h(px(line_height())).children(
+            runs.iter()
+                .map(|run| render_run(frame, run, cursor_visible)),
+        )
     })
 }
 

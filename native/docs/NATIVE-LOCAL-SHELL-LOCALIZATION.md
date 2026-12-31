@@ -1,0 +1,6 @@
+# Local Shell, program and template localization
+This presentation-only slice covers the actual local program chooser, path picker, optional one-time environment overrides, saved template editor/duplicate/delete, accepted template-write receipts and final measured parked-pane review. It adds 98 static and 20 typed dynamic messages.
+
+Existing exact program, directory, independently escaped argv and environment values remain the same. A masked review renderer receives only the key; it cannot receive the hidden value. No value appears in a new receipt or log. Previously generated tab captions and suggested duplicate-template labels are left unchanged because they become stored/frozen data; no locale switch changes that identity. Existing exact template CAS, explicit plaintext-argv setting and launch admission remain unchanged. A write that may have happened, stale/locked review and not-started task have distinct messages.
+
+Bilingual regression source tests check exact path/label preservation, hidden-value presentation and receipt distinction. This patch does not start executables, use real user data, alter worker protocol or establish real GUI/IME/hardware validation. Past admitted receipt descriptions can retain their language at review time; raw worker errors remain unchanged.

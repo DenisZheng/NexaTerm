@@ -573,9 +573,27 @@ mod tests {
             assert!(spec.verify_retry_identity(lane.direction, remote).is_ok());
             Some(Err("test only".into()))
         };
-        assert!(!drain_transfer_rows(&mut rows, true, current, &mut submit));
-        assert!(drain_transfer_rows(&mut rows, false, current, &mut submit));
-        assert!(!drain_transfer_rows(&mut rows, false, current, &mut submit));
+        assert!(!drain_transfer_rows(
+            &mut rows,
+            true,
+            3,
+            current,
+            &mut submit
+        ));
+        assert!(drain_transfer_rows(
+            &mut rows,
+            false,
+            3,
+            current,
+            &mut submit
+        ));
+        assert!(!drain_transfer_rows(
+            &mut rows,
+            false,
+            3,
+            current,
+            &mut submit
+        ));
         assert_eq!(calls, 1);
         assert!(rows[0].needs_acknowledgement());
         assert_eq!(rows[0].retried_as, Some(32));

@@ -2,6 +2,7 @@
 //! draft field; it never prepares/reviews/launches a program or writes a
 //! template. The pending chooser is the only inactive-window exception.
 use super::*;
+use crate::localization::{UiMessage, active};
 use std::path::{Component, PathBuf};
 
 static PICKER_BUSY: AtomicBool = AtomicBool::new(false);
@@ -146,6 +147,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.local_profiles_live(panel, w, cx) {
             return;
         }
@@ -160,7 +162,7 @@ impl Workspace {
         };
         let Some(permit) = Permit::acquire() else {
             if let Some(p) = self.local_profiles_setup.as_mut() {
-                p.notice = Some("之前的系统路径选择仍在进行，请先完成或取消。".into());
+                p.notice = Some(UiMessage::ShellPathPickerBusy.text(locale).into());
                 cx.notify();
             }
             return;
@@ -188,16 +190,16 @@ impl Workspace {
             override_cwd: p.saved_cwd_override,
             stage: Stage::Waiting,
         });
-        p.notice = Some("等待系统选择路径；旧审核已撤销，未启动程序。".into());
+        p.notice = Some(UiMessage::ShellPathPickerWaiting.text(locale).into());
         let response = cx.prompt_for_paths(PathPromptOptions {
             files: executable,
             directories: !executable,
             multiple: false,
             prompt: Some(
                 if executable {
-                    "选择本机程序文件"
+                    UiMessage::ShellPathPickExecutable.text(locale)
                 } else {
-                    "选择本地工作目录"
+                    UiMessage::ShellPathPickWorkingDirectory.text(locale)
                 }
                 .into(),
             ),
@@ -240,6 +242,7 @@ impl Workspace {
     }
 
     pub(super) fn poll_local_path_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let Some(picker) = self
             .local_profiles_setup
             .as_ref()
@@ -278,12 +281,14 @@ impl Workspace {
                 // review. This action fills literal input only.
                 field.update(cx, |input, cx| input.set_value(value, w, cx));
                 if let Some(p) = self.local_profiles_setup.as_mut() {
-                    p.notice = Some("已填入所选路径；请重新审核。".into());
+                    p.notice = Some(UiMessage::ShellPathPickerFilled.text(locale).into());
                 }
             }
-            Selection::Cancelled => p.notice = Some("未选择路径；旧审核已撤销。".into()),
+            Selection::Cancelled => {
+                p.notice = Some(UiMessage::ShellPathPickerCancelled.text(locale).into())
+            }
             Selection::Invalid => {
-                p.notice = Some("仅接受单个可显示的本地绝对路径；未修改字段。".into())
+                p.notice = Some(UiMessage::ShellPathPickerInvalid.text(locale).into())
             }
         }
         cx.notify();

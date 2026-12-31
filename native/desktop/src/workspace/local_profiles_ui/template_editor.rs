@@ -2,6 +2,8 @@
 //! CAS; accepted write receipts outlive selector focus/closure and no action
 //! in this module starts a terminal or modifies an executable.
 use super::*;
+use crate::localization::{ShellTemplateText, UiMessage, active};
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     local_profiles::ShellKind,
     profiles::local_shell_templates::{ArgumentPersistence, TemplateInput},
@@ -15,11 +17,11 @@ enum Mode {
     Duplicate(Template),
 }
 impl Mode {
-    fn action(&self) -> &'static str {
+    fn action(&self, locale: Locale) -> &'static str {
         match self {
-            Self::Create => "新增",
-            Self::Edit(_) => "编辑",
-            Self::Duplicate(_) => "复制",
+            Self::Create => UiMessage::ShellTemplateCreate.text(locale),
+            Self::Edit(_) => UiMessage::ShellTemplateEdit.text(locale),
+            Self::Duplicate(_) => UiMessage::ShellTemplateDuplicate.text(locale),
         }
     }
 
@@ -63,9 +65,9 @@ impl Draft {
             && (self.kind == ShellKind::Custom || self.argv.is_empty())
     }
 
-    fn prepare(&self) -> Result<ShellReview, String> {
+    fn prepare(&self, locale: Locale) -> Result<ShellReview, String> {
         if !self.valid() {
-            return Err("模板字段超限或无效；未写入。".into());
+            return Err(UiMessage::ShellTemplateInvalidFields.text(locale).into());
         }
         if self.kind == ShellKind::Custom {
             ShellReview::custom(
@@ -136,11 +138,11 @@ impl Form {
                 .iter()
                 .any(|arg| arg.input.read(cx).is_composing())
     }
-    fn invalidate(&mut self) -> bool {
+    fn invalidate(&mut self, locale: Locale) -> bool {
         let review = self.review.take().is_some();
         let preparing = self.preparing.take().is_some();
         if review || preparing {
-            self.notice = Some("模板审核已撤销；未写入。".into());
+            self.notice = Some(UiMessage::ShellTemplateReviewRevoked.text(locale).into());
         }
         review || preparing
     }
@@ -193,12 +195,12 @@ enum Outcome {
     NotStarted,
 }
 impl Outcome {
-    fn text(self) -> &'static str {
+    fn text(self, locale: Locale) -> &'static str {
         match self {
-            Self::Saved => "模板写入已完成；没有启动程序。",
-            Self::Stale => "模板已变化或处于写入锁定，未接纳旧审核；请重新打开读取。",
-            Self::FailedOrUnknown => "写入未确认，可能已写入；请重新读取核对，不自动重试。",
-            Self::NotStarted => "无法启动本地写入任务；未写入。",
+            Self::Saved => UiMessage::ShellTemplateSaved.text(locale),
+            Self::Stale => UiMessage::ShellTemplateStale.text(locale),
+            Self::FailedOrUnknown => UiMessage::ShellTemplateUnknown.text(locale),
+            Self::NotStarted => UiMessage::ShellTemplateNotStarted.text(locale),
         }
     }
 }
@@ -219,16 +221,18 @@ impl Mutation {
 
 /// Exact review-only display. Never render stored or draft values in the
 /// ordinary template list or a mutation receipt.
-fn template_preview(review: &ShellReview) -> Div {
+fn template_preview(review: &ShellReview, locale: Locale) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_1()
         .text_xs()
-        .child(format!("来源：{}", review.source().display()))
-        .child(format!("实际程序：{}", review.executable().display()))
-        .child(format!("工作目录：{}", review.cwd().display()))
-        .child(format!("独立参数（{} 项）", review.args().len()))
+        .child(ShellTemplateText::Source([review.source().display().to_string()]).text(locale))
+        .child(
+            ShellTemplateText::Executable([review.executable().display().to_string()]).text(locale),
+        )
+        .child(ShellTemplateText::Cwd([review.cwd().display().to_string()]).text(locale))
+        .child(ShellTemplateText::ArgCount([review.args().len().to_string()]).text(locale))
         .children(
             review
                 .args()
@@ -280,11 +284,12 @@ impl Workspace {
         })
     }
     pub(super) fn invalidate_template_editor_review(&mut self, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let Some(p) = self.local_profiles_setup.as_mut() else {
             return;
         };
         let changed = match p.editor.as_mut() {
-            Some(TemplateEditor::Form(form)) => form.invalidate(),
+            Some(TemplateEditor::Form(form)) => form.invalidate(locale),
             Some(TemplateEditor::Delete(_)) => {
                 p.editor = None;
                 true
@@ -303,6 +308,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.local_profiles_live(panel, w, cx) || self.local_template_commit.is_some() {
             return;
         }
@@ -363,17 +369,17 @@ impl Workspace {
         let ticket = Rc::new(());
         let label = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("本机模板名称")
+                .placeholder(UiMessage::ShellTemplateLabelPlaceholder.text(locale))
                 .default_value(label)
         });
         let source = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("程序绝对路径")
+                .placeholder(UiMessage::ShellTemplateExecutablePlaceholder.text(locale))
                 .default_value(source)
         });
         let cwd = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("工作目录绝对路径")
+                .placeholder(UiMessage::ShellTemplateCwdPlaceholder.text(locale))
                 .default_value(cwd)
         });
         let mut subs = Vec::new();
@@ -443,6 +449,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<ArgField> {
+        let locale = active(cx).effective;
         let Some(TemplateEditor::Form(form)) = self.local_profiles_setup.as_mut()?.editor.as_mut()
         else {
             return None;
@@ -451,7 +458,7 @@ impl Workspace {
         form.next_arg = id.checked_add(1)?;
         let input = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("独立参数，可明确留空")
+                .placeholder(UiMessage::ShellTemplateArgPlaceholder.text(locale))
                 .default_value(value)
         });
         let panel = panel.clone();
@@ -474,6 +481,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.editor_current(panel, editor, w, cx) {
             return;
         }
@@ -489,7 +497,7 @@ impl Workspace {
             return;
         };
         form.args.push(field);
-        form.invalidate();
+        form.invalidate(locale);
         cx.notify();
     }
     fn remove_template_arg(
@@ -500,6 +508,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.editor_current(panel, editor, w, cx) {
             return;
         }
@@ -512,7 +521,7 @@ impl Workspace {
         };
         if let Some(i) = form.args.iter().position(|arg| arg.id == id) {
             form.args.remove(i);
-            form.invalidate();
+            form.invalidate(locale);
             cx.notify();
         }
     }
@@ -524,6 +533,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.editor_current(panel, editor, w, cx) {
             return;
         }
@@ -561,7 +571,7 @@ impl Workspace {
         };
         form.loaded_prior = true;
         form.args = fields;
-        form.invalidate();
+        form.invalidate(locale);
         cx.notify();
     }
 
@@ -572,6 +582,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.editor_current(panel, editor, w, cx) {
             return;
         }
@@ -587,24 +598,25 @@ impl Workspace {
         }
         let draft = form.draft(cx);
         if !draft.valid() {
-            form.notice = Some("模板字段超限或无效；未写入。".into());
+            form.notice = Some(UiMessage::ShellTemplateInvalidFields.text(locale).into());
             cx.notify();
             return;
         }
         let snapshot = draft.clone();
-        match background_job(move || snapshot.prepare()) {
+        match background_job(move || snapshot.prepare(locale)) {
             Some(receiver) => {
                 form.preparing = Some(EditorPreparing { draft, receiver });
                 form.notice = None;
             }
             None => {
-                form.notice = Some("其他本地元数据核对仍在进行；请稍后重试。".into());
+                form.notice = Some(UiMessage::ShellTemplateOtherProbeBusy.text(locale).into());
             }
         }
         cx.notify();
     }
 
     pub(super) fn poll_template_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let Some(p) = self.local_profiles_setup.as_mut() else {
             return;
         };
@@ -616,7 +628,9 @@ impl Workspace {
         };
         let result = match preparing.receiver.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("模板核对任务未完成；未写入。".into()),
+            Err(TryRecvError::Disconnected) => {
+                Err(UiMessage::ShellTemplateProbeIncomplete.text(locale).into())
+            }
             Err(TryRecvError::Empty) => return,
         };
         let draft = form
@@ -625,7 +639,7 @@ impl Workspace {
             .expect("current editor preparation")
             .draft;
         if form.draft(cx) != draft || form.composing(cx) || !p.scope.contains_focused(w, cx) {
-            form.notice = Some("旧审核已失效；未写入。".into());
+            form.notice = Some(UiMessage::ShellTemplateReviewExpired.text(locale).into());
         } else {
             match result {
                 Ok(review) => {
@@ -651,6 +665,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.editor_current(panel, editor, w, cx) {
             return;
         }
@@ -689,17 +704,17 @@ impl Workspace {
                         .as_mut()
                         .and_then(|p| p.editor.as_mut())
                     {
-                        form.notice = Some("模板名称或审核字段无效；未写入。".into());
+                        form.notice = Some(UiMessage::ShellTemplateNameInvalid.text(locale).into());
                         cx.notify();
                     }
                     return;
                 }
             };
-        let description = format!(
-            "{}本机 Shell 模板：{}",
-            form.mode.action(),
-            prepared.draft.label.trim()
-        );
+        let description = ShellTemplateText::CommitDescription([
+            form.mode.action(locale).to_string(),
+            prepared.draft.label.trim().to_string(),
+        ])
+        .text(locale);
         let mutation = form.mode.mutation(input);
         self.start_template_commit(panel, description, mutation, w, cx);
     }
@@ -710,6 +725,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if !self.editor_current(panel, editor, w, cx) {
             return;
         }
@@ -720,7 +736,8 @@ impl Workspace {
         else {
             return;
         };
-        let description = format!("删除本机 Shell 模板：{}", delete.row.label());
+        let description =
+            ShellTemplateText::DeleteDescription([delete.row.label().to_string()]).text(locale);
         let mutation = Mutation::Remove(delete.row.clone());
         self.start_template_commit(panel, description, mutation, w, cx);
     }
@@ -732,6 +749,7 @@ impl Workspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         if self.local_template_commit.is_some() || !self.local_profiles_matches(panel) {
             return;
         }
@@ -742,7 +760,7 @@ impl Workspace {
             .is_err()
         {
             if let Some(p) = self.local_profiles_setup.as_mut() {
-                p.notice = Some("之前的本地核对仍在进行；未写入。".into());
+                p.notice = Some(UiMessage::ShellTemplatePreviousProbe.text(locale).into());
             }
             cx.notify();
             return;
@@ -785,6 +803,7 @@ impl Workspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
+        let locale = active(cx).effective;
         let Some(commit) = self.local_template_commit.as_mut() else {
             return;
         };
@@ -813,7 +832,7 @@ impl Workspace {
                 }
             } else {
                 p.template_store = None;
-                p.template_notice = Some("请关闭后重新打开选择器，读取真实最新模板。".into());
+                p.template_notice = Some(UiMessage::ShellTemplateReload.text(locale).into());
             }
         }
         cx.notify();
@@ -833,6 +852,7 @@ impl Workspace {
         &self,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let locale = active(cx).effective;
         let commit = self.local_template_commit.as_ref()?;
         let ticket = commit.ticket.clone();
         Some(
@@ -847,12 +867,14 @@ impl Workspace {
                 .child(
                     commit
                         .outcome
-                        .map_or("正在写入本机模板…请勿关闭窗口。", Outcome::text),
+                        .map_or(UiMessage::ShellTemplateWriting.text(locale), |outcome| {
+                            outcome.text(locale)
+                        }),
                 )
                 .children(commit.outcome.map(|_| {
                     Button::new("local-template-write-ack")
                         .small()
-                        .label("已核对回执")
+                        .label(UiMessage::ShellTemplateAcknowledge.text(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this
                                 .local_template_commit
@@ -873,12 +895,13 @@ impl Workspace {
         p: &LocalProfilesSetup,
         cx: &Context<Self>,
     ) -> Div {
+        let locale = active(cx).effective;
         let panel = p.ticket.clone();
         let enabled = p.template_store.is_some() && self.local_template_commit.is_none();
         let mut d = div().flex().flex_wrap().gap_1().child(
             Button::new("local-template-new")
                 .small()
-                .label("新建模板")
+                .label(UiMessage::ShellTemplateCreateButton.text(locale))
                 .disabled(!enabled)
                 .on_click({
                     let panel = panel.clone();
@@ -897,7 +920,7 @@ impl Workspace {
                 .child(
                     Button::new("local-template-edit")
                         .small()
-                        .label("编辑模板")
+                        .label(UiMessage::ShellTemplateEditButton.text(locale))
                         .disabled(!enabled)
                         .on_click({
                             let token = panel.clone();
@@ -909,7 +932,7 @@ impl Workspace {
                 .child(
                     Button::new("local-template-duplicate")
                         .small()
-                        .label("复制模板")
+                        .label(UiMessage::ShellTemplateDuplicateButton.text(locale))
                         .disabled(!enabled)
                         .on_click({
                             let token = panel.clone();
@@ -926,7 +949,7 @@ impl Workspace {
                 .child(
                     Button::new("local-template-delete")
                         .small()
-                        .label("删除模板")
+                        .label(UiMessage::ShellTemplateDeleteButton.text(locale))
                         .disabled(!enabled)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.open_template_delete(&panel, delete.clone(), w, cx)
@@ -940,6 +963,7 @@ impl Workspace {
         p: &LocalProfilesSetup,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let locale = active(cx).effective;
         let editor = p.editor.as_ref()?;
         let panel = p.ticket.clone();
         let ticket = editor.ticket().clone();
@@ -958,16 +982,29 @@ impl Workspace {
             TemplateEditor::Delete(delete) => {
                 let row = &delete.row;
                 d = d
-                    .child(div().text_sm().child("确认删除本机模板"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(UiMessage::ShellTemplateDeleteReviewTitle.text(locale)),
+                    )
                     .child(format!("{} · {}", row.label(), row.kind().label()))
-                    .child(format!("程序：{}", row.executable_expected().display()))
-                    .child(format!("目录：{}", row.cwd_expected().display()))
-                    .child("仅删除此模板记录，不删除程序、工作目录或文件，不停止已经运行的进程。")
+                    .child(
+                        ShellTemplateText::ReviewExecutable([row
+                            .executable_expected()
+                            .display()
+                            .to_string()])
+                        .text(locale),
+                    )
+                    .child(
+                        ShellTemplateText::ReviewCwd([row.cwd_expected().display().to_string()])
+                            .text(locale),
+                    )
+                    .child(UiMessage::ShellTemplateDeleteWarning.text(locale))
                     .child(
                         Button::new("local-delete-confirm")
                             .small()
                             .primary()
-                            .label("确认删除此模板")
+                            .label(UiMessage::ShellTemplateConfirmDelete.text(locale))
                             .on_click({
                                 let panel = panel.clone();
                                 let ticket = ticket.clone();
@@ -980,14 +1017,14 @@ impl Workspace {
             TemplateEditor::Form(form) => {
                 d = d
                     .child(
-                        div()
-                            .text_sm()
-                            .child(format!("{}本机 Shell 模板", form.mode.action())),
+                        div().text_sm().child(
+                            ShellTemplateText::FormTitle([form.mode.action(locale).to_string()])
+                                .text(locale),
+                        ),
                     )
-                    .child(div().text_xs().child(format!(
-                        "类型：{}；仅保存模板，不启动程序。",
-                        form.kind.label()
-                    )))
+                    .child(div().text_xs().child(
+                        ShellTemplateText::ReviewType([form.kind.label().to_string()]).text(locale),
+                    ))
                     .children(
                         form.notice
                             .as_ref()
@@ -995,16 +1032,19 @@ impl Workspace {
                     );
                 if let Some(review) = &form.review {
                     d = d
-                        .child(format!("名称：{}", review.draft.label.trim()))
-                        .child(template_preview(&review.review))
+                        .child(
+                            ShellTemplateText::ReviewName([review.draft.label.trim().to_string()])
+                                .text(locale),
+                        )
+                        .child(template_preview(&review.review, locale))
                         .child(
                             Button::new("local-template-save-no-argv")
                                 .small()
                                 .primary()
                                 .label(if form.kind == ShellKind::Custom {
-                                    "保存模板（不保存参数）"
+                                    UiMessage::ShellTemplateSaveWithoutArgs.text(locale)
                                 } else {
-                                    "保存模板（固定参数）"
+                                    UiMessage::ShellTemplateSaveFixedArgs.text(locale)
                                 })
                                 .on_click({
                                     let panel = panel.clone();
@@ -1023,14 +1063,37 @@ impl Workspace {
                                 }),
                         );
                     if form.kind == ShellKind::Custom {
-                        d=d.child(div().text_xs().child("可选：明确将上方全部自选参数明文保存到本机模板。参数可能包含密码、令牌或命令；不要保存敏感值。默认不保存。"))
-                            .child(Button::new("local-template-save-plaintext-argv").small().label("确认明文保存上述参数")
-                                .on_click({let panel=panel.clone();let ticket=ticket.clone();let exact=review.ticket.clone();cx.listener(move|this,_,w,cx|this.save_template_form(&panel,&ticket,&exact,ArgumentPersistence::ExplicitPlaintext,w,cx))}));
+                        d = d
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child(UiMessage::ShellTemplatePlaintextWarning.text(locale)),
+                            )
+                            .child(
+                                Button::new("local-template-save-plaintext-argv")
+                                    .small()
+                                    .label(UiMessage::ShellTemplateConfirmPlaintext.text(locale))
+                                    .on_click({
+                                        let panel = panel.clone();
+                                        let ticket = ticket.clone();
+                                        let exact = review.ticket.clone();
+                                        cx.listener(move |this, _, w, cx| {
+                                            this.save_template_form(
+                                                &panel,
+                                                &ticket,
+                                                &exact,
+                                                ArgumentPersistence::ExplicitPlaintext,
+                                                w,
+                                                cx,
+                                            )
+                                        })
+                                    }),
+                            );
                     }
                     d = d.child(
                         Button::new("local-template-return-draft")
                             .small()
-                            .label("返回修改")
+                            .label(UiMessage::ShellTemplateBackEdit.text(locale))
                             .on_click({
                                 let panel = panel.clone();
                                 let ticket = ticket.clone();
@@ -1043,22 +1106,22 @@ impl Workspace {
                     );
                 } else {
                     d = d
-                        .child("模板名称")
+                        .child(UiMessage::ShellTemplateFieldName.text(locale))
                         .child(Input::new(&form.label))
-                        .child("程序绝对路径")
+                        .child(UiMessage::ShellTemplateExecutablePlaceholder.text(locale))
                         .child(Input::new(&form.source))
                         .child(self.path_picker_button(
                             &panel,
                             PickerTarget::EditorExecutable(ticket.clone()),
-                            "选择程序文件…",
+                            UiMessage::ShellTemplateChooseExecutable.text(locale),
                             cx,
                         ))
-                        .child("工作目录绝对路径")
+                        .child(UiMessage::ShellTemplateCwdPlaceholder.text(locale))
                         .child(Input::new(&form.cwd))
                         .child(self.path_picker_button(
                             &panel,
                             PickerTarget::EditorCwd(ticket.clone()),
-                            "选择工作目录…",
+                            UiMessage::ShellTemplateChooseCwd.text(locale),
                             cx,
                         ));
                     if form.kind == ShellKind::Custom {
@@ -1067,13 +1130,11 @@ impl Workspace {
                             && form.args.is_empty()
                         {
                             d = d
-                                .child(
-                                    "原模板有明文参数，默认不载入、不复制。可明确载入后逐项核对。",
-                                )
+                                .child(UiMessage::ShellTemplatePriorPlaintextWarning.text(locale))
                                 .child(
                                     Button::new("local-template-reveal-old-args")
                                         .small()
-                                        .label("载入旧明文参数以审核")
+                                        .label(UiMessage::ShellTemplateRevealPrior.text(locale))
                                         .on_click({
                                             let panel = panel.clone();
                                             let ticket = ticket.clone();
@@ -1084,7 +1145,7 @@ impl Workspace {
                                 );
                         }
                         d = d
-                            .child("独立参数，每项单独输入；明确空行表示空参数。")
+                            .child(UiMessage::ShellTemplateArgWarning.text(locale))
                             .children(form.args.iter().map(|arg| {
                                 let panel = panel.clone();
                                 let ticket = ticket.clone();
@@ -1099,7 +1160,7 @@ impl Workspace {
                                     .child(
                                         Button::new(("local-template-remove-arg", id))
                                             .small()
-                                            .label("删除")
+                                            .label(UiMessage::ShellTemplateRemove.text(locale))
                                             .on_click(cx.listener(move |this, _, w, cx| {
                                                 this.remove_template_arg(&panel, &ticket, id, w, cx)
                                             })),
@@ -1108,7 +1169,7 @@ impl Workspace {
                             .child(
                                 Button::new("local-template-add-arg")
                                     .small()
-                                    .label("添加参数")
+                                    .label(UiMessage::ShellTemplateAddArg.text(locale))
                                     .disabled(form.args.len() >= MAX_ARGS)
                                     .on_click({
                                         let panel = panel.clone();
@@ -1124,9 +1185,9 @@ impl Workspace {
                             .small()
                             .primary()
                             .label(if form.preparing.is_some() {
-                                "正在核对路径…"
+                                UiMessage::ShellTemplateCheckingPath.text(locale)
                             } else {
-                                "审核模板"
+                                UiMessage::ShellTemplateReviewTemplate.text(locale)
                             })
                             .disabled(form.preparing.is_some())
                             .on_click({
@@ -1144,7 +1205,7 @@ impl Workspace {
             d.child(
                 Button::new("local-template-cancel-edit")
                     .small()
-                    .label("取消并返回（未写入）")
+                    .label(UiMessage::ShellTemplateCancel.text(locale))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.editor_matches(&panel, &ticket) {
                             if let Some(p) = this.local_profiles_setup.as_mut() {
@@ -1170,6 +1231,35 @@ mod tests {
             cwd: "cwd".into(),
             argv: vec!["a b".into(), "".into()],
         }
+    }
+    #[::core::prelude::v1::test]
+    fn template_localization_preserves_distinct_write_outcomes_and_exact_label() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let saved = Outcome::Saved.text(locale);
+            let unknown = Outcome::FailedOrUnknown.text(locale);
+            let stale = Outcome::Stale.text(locale);
+            let not_started = Outcome::NotStarted.text(locale);
+            assert_ne!(saved, unknown);
+            assert_ne!(stale, unknown);
+            assert_ne!(not_started, unknown);
+            let marker = "template:[label] 雪";
+            let description = ShellTemplateText::CommitDescription([
+                Mode::Create.action(locale).to_owned(),
+                marker.into(),
+            ])
+            .text(locale);
+            assert!(description.contains(marker));
+        }
+        assert!(
+            Outcome::FailedOrUnknown
+                .text(Locale::English)
+                .contains("may have been written")
+        );
+        assert!(
+            Outcome::NotStarted
+                .text(Locale::English)
+                .contains("nothing written")
+        );
     }
     #[::core::prelude::v1::test]
     fn editor_review_exact_draft_and_ticket() {

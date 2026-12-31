@@ -1,6 +1,7 @@
 //! Explicit local profile discovery and review, plus separate device-local
 //! saved template management. No implicit persistence or launch.
 use super::*;
+use crate::localization::{ShellSetupText, UiMessage, active};
 use crate::ssh_view::{LocalReviewPlan, local_review_preview};
 use gpui_kit::component::input::{Input, InputEvent};
 use session_core::{
@@ -259,6 +260,7 @@ impl Workspace {
             && !cx.has_active_drag()
     }
     pub(super) fn open_local_profiles_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if !self.can_open_local_profiles(w, cx) {
             return;
         }
@@ -269,13 +271,15 @@ impl Workspace {
         let owner = self.local_profiles_owner(w, cx);
         let ticket = Rc::new(());
         let scope = cx.focus_handle();
-        let executable = cx.new(|cx| InputState::new(w, cx).placeholder("自选程序的绝对路径"));
+        let executable = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(UiMessage::ShellSetupCustomExecutable.text(locale))
+        });
         let home = std::env::home_dir()
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_default();
         let cwd = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("本地工作目录的绝对路径")
+                .placeholder(UiMessage::ShellSetupWorkingDirectory.text(locale))
                 .default_value(home)
         });
         let mut subscriptions = Vec::new();
@@ -294,15 +298,18 @@ impl Workspace {
                 this.invalidate_local_profiles_review(cx);
             }
         }));
-        let scan = background_job(|| {
+        let scan = background_job(move || {
             let detected = discover();
-            let templates = TemplateStore::open()
-                .map_err(|_| "无法读取本机保存模板；仍可选择已检测或自选程序。".to_owned());
+            let templates = TemplateStore::open().map_err(|_| {
+                UiMessage::ShellSetupTemplateUnavailable
+                    .text(locale)
+                    .to_owned()
+            });
             (detected, templates)
         });
         let notice = scan
             .is_none()
-            .then(|| "之前的本地路径核对尚未结束；可关闭后重试，未启动程序。".to_owned());
+            .then(|| UiMessage::ShellSetupPriorProbeBusy.text(locale).to_owned());
         self.local_profiles_setup = Some(LocalProfilesSetup {
             owner,
             ticket: ticket.clone(),
@@ -358,17 +365,19 @@ impl Workspace {
         })
     }
     fn invalidate_local_profiles_review(&mut self, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         self.invalidate_template_editor_review(cx);
         if let Some(p) = self.local_profiles_setup.as_mut() {
             let prepared = p.review.take().is_some();
             let preparing = p.preparing.take().is_some();
             if prepared || preparing {
-                p.notice = Some("审核已撤销；尚未启动任何程序。".into());
+                p.notice = Some(UiMessage::ShellSetupReviewRevoked.text(locale).into());
                 cx.notify();
             }
         }
     }
     pub(super) fn poll_local_profiles_setup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         let Some(p) = self.local_profiles_setup.as_ref() else {
             return;
         };
@@ -410,7 +419,7 @@ impl Workspace {
                 }
                 Err(TryRecvError::Disconnected) => {
                     p.scan = None;
-                    p.notice = Some("路径探测未完成；未启动程序。".into());
+                    p.notice = Some(UiMessage::ShellSetupProbeIncomplete.text(locale).into());
                     cx.notify();
                 }
                 Err(TryRecvError::Empty) => {}
@@ -425,7 +434,9 @@ impl Workspace {
         };
         let result = match preparing.result.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("无法完成本地路径核对；未启动程序。".into()),
+            Err(TryRecvError::Disconnected) => {
+                Err(UiMessage::ShellSetupProbeFailed.text(locale).into())
+            }
             Err(TryRecvError::Empty) => return,
         };
         let prepared = p.preparing.take().expect("active preparation");
@@ -435,7 +446,7 @@ impl Workspace {
             || p.composing(cx)
             || !p.scope.contains_focused(w, cx)
         {
-            p.notice = Some("原审核已失效；未启动程序。".into());
+            p.notice = Some(UiMessage::ShellSetupReviewStale.text(locale).into());
         } else {
             match result {
                 Ok(plan) => {
@@ -522,6 +533,7 @@ impl Workspace {
         cx.notify();
     }
     fn add_local_arg(&mut self, ticket: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if self
             .local_profiles_setup
             .as_ref()
@@ -540,7 +552,9 @@ impl Workspace {
             return;
         };
         let id = p.next_arg;
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("单独参数，可明确留空"));
+        let input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(UiMessage::ShellSetupArgPlaceholder.text(locale))
+        });
         let token = ticket.clone();
         let sub = cx.subscribe(&input, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
@@ -586,6 +600,7 @@ impl Workspace {
         }
     }
     fn prepare_local_profile(&mut self, panel: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        let locale = active(cx).effective;
         if self
             .local_profiles_setup
             .as_ref()
@@ -603,7 +618,7 @@ impl Workspace {
         let Some(work) = p.chosen() else { return };
         let raw = p.raw(cx);
         if !raw.bounded() || (!p.accepts_args() && !raw.argv.is_empty()) {
-            p.notice = Some("路径或独立参数超限/无效；未启动程序。".into());
+            p.notice = Some(UiMessage::ShellSetupInvalidPathArgs.text(locale).into());
             cx.notify();
             return;
         }
@@ -627,7 +642,7 @@ impl Workspace {
                 });
                 p.notice = None;
             }
-            None => p.notice = Some("本地路径核对正在进行，请稍后重试；未启动程序。".into()),
+            None => p.notice = Some(UiMessage::ShellSetupProbeStillRunning.text(locale).into()),
         }
         cx.notify();
     }
@@ -695,6 +710,7 @@ impl Workspace {
         w: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let locale = active(cx).effective;
         let p = self.local_profiles_setup.as_ref()?;
         if p.picker.is_some() {
             let ticket = p.ticket.clone();
@@ -706,11 +722,11 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child("等待系统选择路径；旧审核已撤销。")
+                    .child(UiMessage::ShellSetupWaitingPicker.text(locale))
                     .child(
                         Button::new("local-picker-retire")
                             .small()
-                            .label("关闭选择器（未启动）")
+                            .label(UiMessage::ShellSetupClosePicker.text(locale))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if this.local_profiles_matches(&ticket) {
                                     this.retire_local_profiles_setup(w, cx);
@@ -736,17 +752,21 @@ impl Workspace {
             .gap_2()
             .p_2()
             .track_focus(&p.scope)
-            .child(div().text_sm().child("选择本地 Shell / 程序"))
+            .child(
+                div()
+                    .text_sm()
+                    .child(UiMessage::ShellSetupTitle.text(locale)),
+            )
             .child(
                 div()
                     .text_xs()
-                    .child("仅查找程序路径，未执行任何程序。每次必须核对并在实际窗格点击确认。"),
+                    .child(UiMessage::ShellSetupIntro.text(locale)),
             )
-            .children(
-                p.scan
-                    .as_ref()
-                    .map(|_| div().text_xs().child("正在查找本机安装及保存模板…")),
-            )
+            .children(p.scan.as_ref().map(|_| {
+                div()
+                    .text_xs()
+                    .child(UiMessage::ShellSetupDetecting.text(locale))
+            }))
             .children(
                 p.template_notice
                     .as_ref()
@@ -771,7 +791,7 @@ impl Workspace {
                 body = body.child(
                     Button::new("local-env-setup-reveal")
                         .small()
-                        .label("查看并审核本次环境变量值")
+                        .label(UiMessage::ShellSetupReviewEnvironment.text(locale))
                         .disabled(!focused_review)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.reveal_setup_environment(&reveal_panel, &reveal_review, w, cx)
@@ -779,12 +799,12 @@ impl Workspace {
                 );
             }
             body = body
-                .child(local_review_preview(&review.plan, env_visible))
+                .child(local_review_preview(&review.plan, env_visible, locale))
                 .child(
                     Button::new("park-local-reviewed")
                         .primary()
                         .small()
-                        .label("创建待确认窗格（尚不启动）")
+                        .label(UiMessage::ShellSetupParkPane.text(locale))
                         .disabled(!environment_review_ready(
                             !environment_nonempty,
                             review.environment_revealed,
@@ -797,7 +817,7 @@ impl Workspace {
                 .child(
                     Button::new("cancel-local-review")
                         .small()
-                        .label("返回修改")
+                        .label(UiMessage::ShellSetupBackEdit.text(locale))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.local_profiles_matches(&cancel_panel)
                                 && this
@@ -812,7 +832,11 @@ impl Workspace {
                 );
         } else {
             body = body
-                .child(div().text_xs().child("已检测到的程序"))
+                .child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::ShellSetupDetectedPrograms.text(locale)),
+                )
                 .children(p.detected.iter().enumerate().map(|(i, row)| {
                     let token = ticket.clone();
                     Button::new(("local-detected", i))
@@ -827,7 +851,11 @@ impl Workspace {
                             this.choose_local_profile(&token, Choice::Detected(i), w, cx)
                         }))
                 }))
-                .child(div().text_xs().child("本机保存模板"))
+                .child(
+                    div()
+                        .text_xs()
+                        .child(UiMessage::ShellSetupSavedTemplates.text(locale)),
+                )
                 .children(p.templates.iter().enumerate().map(|(i, row)| {
                     let token = ticket.clone();
                     Button::new(("local-template", i))
@@ -842,7 +870,7 @@ impl Workspace {
                     Button::new("local-custom")
                         .small()
                         .selected(p.selected == Some(Choice::Custom))
-                        .label("自选绝对路径程序")
+                        .label(UiMessage::ShellSetupCustomProgram.text(locale))
                         .on_click({
                             let token = ticket.clone();
                             cx.listener(move |this, _, w, cx| {
@@ -857,14 +885,14 @@ impl Workspace {
                         .child(self.path_picker_button(
                             &ticket,
                             PickerTarget::SelectorExecutable,
-                            "选择程序文件…",
+                            UiMessage::ShellSetupChooseExecutable.text(locale),
                             cx,
                         ))
                         .child(Input::new(&p.cwd))
                         .child(self.path_picker_button(
                             &ticket,
                             PickerTarget::SelectorCwd,
-                            "选择工作目录…",
+                            UiMessage::ShellSetupChooseCwd.text(locale),
                             cx,
                         ));
                 }
@@ -872,35 +900,43 @@ impl Workspace {
                     if let Some(row) = p.detected.get(i) {
                         body = body
                             .child(
-                                div()
-                                    .text_xs()
-                                    .child(format!("实际程序：{}", row.executable().display())),
+                                div().text_xs().child(
+                                    ShellSetupText::ShellSetupExecutable([row
+                                        .executable()
+                                        .display()
+                                        .to_string()])
+                                    .text(locale),
+                                ),
                             )
                             .child(Input::new(&p.cwd))
                             .child(self.path_picker_button(
                                 &ticket,
                                 PickerTarget::SelectorCwd,
-                                "选择工作目录…",
+                                UiMessage::ShellSetupChooseCwd.text(locale),
                                 cx,
                             ));
                     }
                 }
                 Some(Choice::Saved(i)) => {
                     if let Some(row) = p.templates.get(i) {
-                        body = body.child(div().text_xs().child(format!(
-                            "保存程序：{}；目录：{}",
-                            row.executable_expected().display(),
-                            row.cwd_expected().display()
-                        )));
+                        body = body.child(
+                            div().text_xs().child(
+                                ShellSetupText::ShellSetupSavedExecutableCwd([
+                                    row.executable_expected().display().to_string(),
+                                    row.cwd_expected().display().to_string(),
+                                ])
+                                .text(locale),
+                            ),
+                        );
                         let panel = ticket.clone();
                         body = body.child(
                             Button::new("local-saved-cwd-override")
                                 .small()
                                 .selected(p.saved_cwd_override)
                                 .label(if p.saved_cwd_override {
-                                    "恢复使用模板目录"
+                                    UiMessage::ShellSetupResetCwd.text(locale)
                                 } else {
-                                    "仅本次覆盖工作目录"
+                                    UiMessage::ShellSetupOverrideCwd.text(locale)
                                 })
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     this.toggle_saved_cwd_override(&panel, w, cx)
@@ -908,12 +944,16 @@ impl Workspace {
                         );
                         if p.saved_cwd_override {
                             body = body
-                                .child(div().text_xs().child("仅用于本次启动，不保存到模板。"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child(UiMessage::ShellSetupOneShotCwd.text(locale)),
+                                )
                                 .child(Input::new(&p.cwd))
                                 .child(self.path_picker_button(
                                     &ticket,
                                     PickerTarget::SelectorCwd,
-                                    "选择本次工作目录…",
+                                    UiMessage::ShellSetupPickOneShotCwd.text(locale),
                                     cx,
                                 ));
                         }
@@ -922,17 +962,39 @@ impl Workspace {
                 None => {}
             }
             if p.accepts_args() {
-                body=body.child(div().text_xs().child("每行一个独立参数；明确添加空行即一个空参数。不要填写密码或令牌，不会保存。"))
+                body = body
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(UiMessage::ShellSetupArgWarning.text(locale)),
+                    )
                     .children(p.arguments.iter().map(|arg| {
-                        let token=ticket.clone();
-                        let id=arg.id;
-                        div().flex().items_center().gap_1()
+                        let token = ticket.clone();
+                        let id = arg.id;
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .child(div().min_w(px(0.)).flex_1().child(Input::new(&arg.input)))
-                            .child(Button::new(("local-arg-remove",id)).small().label("删除")
-                                .on_click(cx.listener(move |this,_,w,cx|this.remove_local_arg(&token,id,w,cx))))
+                            .child(
+                                Button::new(("local-arg-remove", id))
+                                    .small()
+                                    .label(UiMessage::ShellSetupRemove.text(locale))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        this.remove_local_arg(&token, id, w, cx)
+                                    })),
+                            )
                     }))
-                    .child(Button::new("local-arg-add").small().label("添加一项参数").disabled(p.arguments.len()>=MAX_ARGS)
-                        .on_click({let token=ticket.clone();cx.listener(move |this,_,w,cx|this.add_local_arg(&token,w,cx))}));
+                    .child(
+                        Button::new("local-arg-add")
+                            .small()
+                            .label(UiMessage::ShellSetupAddArg.text(locale))
+                            .disabled(p.arguments.len() >= MAX_ARGS)
+                            .on_click({
+                                let token = ticket.clone();
+                                cx.listener(move |this, _, w, cx| this.add_local_arg(&token, w, cx))
+                            }),
+                    );
             }
             if p.selected.is_some() {
                 body = body.child(self.render_environment_draft(p, cx));
@@ -945,9 +1007,9 @@ impl Workspace {
                         .primary()
                         .small()
                         .label(if p.preparing.is_some() {
-                            "正在核对路径…"
+                            UiMessage::ShellSetupCheckingPath.text(locale)
                         } else {
-                            "审核程序与参数"
+                            UiMessage::ShellSetupReviewExecutable.text(locale)
                         })
                         .disabled(p.preparing.is_some())
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -960,7 +1022,7 @@ impl Workspace {
             body.child(
                 Button::new("local-profiles-close")
                     .small()
-                    .label("关闭（未启动）")
+                    .label(UiMessage::ShellSetupClose.text(locale))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if this.local_profiles_matches(&close) {
                             this.retire_local_profiles_setup(w, cx);
