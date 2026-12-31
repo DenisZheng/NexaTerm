@@ -462,7 +462,10 @@ fn receipt_label(receipt: Receipt) -> String {
 
 impl Workspace {
     pub(super) fn launcher_panel_open(&self) -> bool {
-        self.telnet_setup.is_some() || self.external_desktop.is_some() || self.x11_setup_open()
+        self.telnet_setup.is_some()
+            || self.external_desktop.is_some()
+            || self.x11_setup_open()
+            || self.language_dialog.is_some()
     }
     fn external_owner(&self, w: &Window, cx: &App) -> Owner {
         Owner {

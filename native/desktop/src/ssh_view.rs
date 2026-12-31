@@ -46,6 +46,8 @@ mod ssh_passphrase;
 mod ssh_keyword;
 #[path = "ssh_live_display.rs"]
 mod ssh_live_display;
+#[path = "ssh_live_search.rs"]
+mod ssh_live_search;
 #[path = "ssh_output_log.rs"]
 mod ssh_output_log;
 #[path = "ssh_pointer.rs"]
@@ -181,6 +183,8 @@ pub struct SshView {
     display_review: Option<Rc<Cell<bool>>>,
     pending_display: Option<ssh_live_display::Pending>,
     display_notice: Option<&'static str>,
+    live_search: Option<ssh_live_search::LiveSearch>,
+    search_scope: FocusHandle,
     focus: FocusHandle,
 }
 
@@ -362,6 +366,19 @@ impl SshView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        let search_scope = cx.focus_handle();
+        cx.on_focus_out(&search_scope, window, |pane, _, _, cx| {
+            if pane.invalidate_live_search() {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |pane, window, cx| {
+            if !window.is_window_active() && pane.invalidate_live_search() {
+                cx.notify();
+            }
+        })
+        .detach();
         if initially_focused {
             focus.focus(window, cx);
         }
@@ -407,6 +424,8 @@ impl SshView {
             display_review: None,
             pending_display: None,
             display_notice: None,
+            live_search: None,
+            search_scope,
             focus,
         };
         view.start_polling(window, cx);
@@ -424,6 +443,7 @@ impl SshView {
     pub(crate) fn mark_split_left(&mut self, cx: &mut Context<Self>) {
         self.invalidate_special_review();
         self.invalidate_display_review();
+        self.invalidate_live_search();
         self.label = "窗格 A · ";
         cx.notify();
     }
@@ -431,6 +451,7 @@ impl SshView {
     pub(crate) fn join_split_right(&mut self, shared: SharedIme, cx: &mut Context<Self>) {
         self.invalidate_special_review();
         self.invalidate_display_review();
+        self.invalidate_live_search();
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
         self.ime = shared;
@@ -441,6 +462,7 @@ impl SshView {
     pub(crate) fn mark_single(&mut self, cx: &mut Context<Self>) {
         self.invalidate_special_review();
         self.invalidate_display_review();
+        self.invalidate_live_search();
         self.label = "";
         cx.notify();
     }
@@ -448,6 +470,7 @@ impl SshView {
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_special_review();
         self.invalidate_display_review();
+        self.invalidate_live_search();
         self.cancel_pending_jump(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
@@ -777,7 +800,13 @@ impl SshView {
         self.polling = Some(cx.spawn_in(window, async move |view, cx| {
             loop {
                 executor.timer(Duration::from_millis(16)).await;
-                if !view.update(cx, Self::refresh).unwrap_or(false) {
+                if !cx
+                    .update(|window, app| {
+                        view.update(app, |pane, cx| pane.refresh(window, cx))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+                {
                     break;
                 }
             }
@@ -891,7 +920,7 @@ impl SshView {
         Some((self.session.take_ssh_ready()?, saved.clone()))
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let size = self
             .grid_bounds
             .get()
@@ -902,6 +931,7 @@ impl SshView {
                 self.keywords = None;
                 self.invalidate_special_review();
                 self.invalidate_display_review();
+                self.invalidate_live_search();
                 self.abandon_ime();
                 self.reset_pointer();
             }
@@ -915,6 +945,7 @@ impl SshView {
         }
         self.poll_special_key(cx);
         self.poll_live_display(cx);
+        self.poll_live_search(window, cx);
         let log = self.log_status();
         if log != self.last_output_log {
             self.last_output_log = log;
@@ -931,6 +962,7 @@ impl SshView {
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_special_review();
         self.invalidate_display_review();
+        self.invalidate_live_search();
         self.clear_auth_prompt(window, cx);
         if self.session.reconnect() {
             self.display_notice = None;
@@ -947,6 +979,7 @@ impl SshView {
     fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_special_review();
         self.invalidate_display_review();
+        self.invalidate_live_search();
         self.clear_auth_prompt(window, cx);
         if self.session.disconnect() {
             self.keywords = None;
@@ -1097,6 +1130,10 @@ impl SshView {
         }
         // 组合中由平台处理候选键，不能同时送给 PTY。
         if self.ime.borrow().marked(self.ticket()).is_some() {
+            return;
+        }
+        if self.live_search_shortcut(event, window, cx) {
+            cx.stop_propagation();
             return;
         }
         let key = &event.keystroke;
@@ -1417,6 +1454,7 @@ impl Render for SshView {
                     .flex_none()
                     .on_click(cx.listener(|pane, _, window, cx| pane.open_output_log(window, cx)))
             });
+        let live_search_panel = self.render_live_search(window, cx);
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -1424,6 +1462,9 @@ impl Render for SshView {
             .as_ref()
             .map(|selection| &*selection.frame)
             .unwrap_or_else(|| self.session.frame());
+        let search_overlays = self.search_overlays(shown, window, cx);
+        let search_display = shown.display;
+        let search_geometry = shown.grid_dimensions();
         let pane = cx.weak_entity();
         let menu_focus = self.focus.clone();
         #[cfg(windows)]
@@ -1476,184 +1517,214 @@ impl Render for SshView {
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(
                 div()
-                    .id(("ssh-grid", cx.entity_id()))
-                    .track_focus(&self.focus)
                     .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h(px(0.0))
+                    .min_h(px(0.))
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
-                    .on_mouse_move(cx.listener(Self::update_selection))
-                    .on_scroll(cx.listener(Self::wheel))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
-                    .children(render_keyword_rows(
-                        shown,
-                        self.current_keywords(),
-                        state == &PaneStatus::Connected,
-                    ))
-                    .children({
-                        #[cfg(windows)]
-                        let overlay = preedit.map(|(cursor, text)| {
-                            div()
-                                .absolute()
-                                .left(px(cursor.col as f32 * cell_width()))
-                                .top(px(cursor.row as f32 * line_height()))
-                                .h(px(line_height()))
-                                .bg(rgb(TERMINAL_LINE))
-                                .underline()
-                                .child(text)
-                        });
-                        #[cfg(not(windows))]
-                        let overlay: Option<Div> = None;
-                        overlay
-                    })
+                    .track_focus(&self.search_scope)
                     .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                grid_bounds.set(Some(bounds));
-                                if let Some((stamp, proof)) = &admission_canvas {
-                                    stamp.measure(*proof, bounds.size);
-                                }
-                            },
-                            move |bounds, (), window, _cx| {
-                                #[cfg(windows)]
-                                if let Some((focus, pane, ticket, cursor, last, marked)) =
-                                    native_input
-                                    && focus.is_focused(window)
-                                {
-                                    let caret = caret_bounds(bounds, cursor);
-                                    window.handle_input(
-                                        &focus,
-                                        TerminalInput {
-                                            pane,
-                                            ticket,
-                                            caret,
-                                        },
-                                        _cx,
-                                    );
-                                    if last.replace(Some(caret)) != Some(caret) && marked {
-                                        window.invalidate_character_coordinates();
-                                    }
-                                }
-                                if let Some(selection) = selection {
-                                    selection.paint(bounds, window);
-                                }
-                            },
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    )
-                    .context_menu(move |menu, _, cx| {
-                        let Some(view) = pane.upgrade() else {
-                            return menu;
-                        };
-                        let model = view.read(cx);
-                        let generation = model.session.generation();
-                        let has_selection = model.selection.is_some();
-                        let connected = model.session.status() == &PaneStatus::Connected;
-                        let copy = pane.clone();
-                        let paste = pane.clone();
-                        let history = pane.clone();
-                        let keyword = pane.clone();
-                        let keyword_allowed = model.is_ssh() && connected;
-                        let loading = model.history_loading;
-                        let special_allowed = model.special_key_ready(generation);
-                        let display_allowed = model.live_display_ready(generation);
-                        let display = pane.clone();
-                        let interrupt = pane.clone();
-                        let suspend = pane.clone();
-                        let eof = pane.clone();
-                        menu.action_context(menu_focus.clone())
-                            .item(
-                                PopupMenuItem::new("复制")
-                                    .disabled(!has_selection)
-                                    .on_click(move |_, _, app| {
-                                        let _ =
-                                            copy.update(app, |pane, cx| pane.copy(generation, cx));
-                                    }),
-                            )
-                            .item(PopupMenuItem::new("粘贴").disabled(!connected).on_click(
-                                move |_, window, app| {
-                                    let _ = paste
-                                        .update(app, |pane, cx| pane.paste(generation, window, cx));
-                                },
+                        div()
+                            .id(("ssh-grid", cx.entity_id()))
+                            .track_focus(&self.focus)
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::begin_selection))
+                            .on_mouse_move(cx.listener(Self::update_selection))
+                            .on_scroll(cx.listener(Self::wheel))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
+                            .children(render_keyword_rows(
+                                shown,
+                                self.current_keywords(),
+                                state == &PaneStatus::Connected,
                             ))
-                            .item(
-                                PopupMenuItem::new("当前窗格显示…")
-                                    .disabled(!display_allowed)
-                                    .on_click(move |_, window, app| {
-                                        let _ = display.update(app, |p, cx| {
-                                            p.open_live_display(generation, window, cx)
-                                        });
-                                    }),
+                            .children({
+                                #[cfg(windows)]
+                                let overlay = preedit.map(|(cursor, text)| {
+                                    div()
+                                        .absolute()
+                                        .left(px(cursor.col as f32 * cell_width()))
+                                        .top(px(cursor.row as f32 * line_height()))
+                                        .h(px(line_height()))
+                                        .bg(rgb(TERMINAL_LINE))
+                                        .underline()
+                                        .child(text)
+                                });
+                                #[cfg(not(windows))]
+                                let overlay: Option<Div> = None;
+                                overlay
+                            })
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        grid_bounds.set(Some(bounds));
+                                        if let Some((stamp, proof)) = &admission_canvas {
+                                            stamp.measure(*proof, bounds.size);
+                                        }
+                                    },
+                                    move |bounds, (), window, _cx| {
+                                        #[cfg(windows)]
+                                        if let Some((focus, pane, ticket, cursor, last, marked)) =
+                                            native_input
+                                            && focus.is_focused(window)
+                                        {
+                                            let caret = caret_bounds(bounds, cursor);
+                                            window.handle_input(
+                                                &focus,
+                                                TerminalInput {
+                                                    pane,
+                                                    ticket,
+                                                    caret,
+                                                },
+                                                _cx,
+                                            );
+                                            if last.replace(Some(caret)) != Some(caret) && marked {
+                                                window.invalidate_character_coordinates();
+                                            }
+                                        }
+                                        ssh_live_search::paint_overlays(
+                                            &search_overlays,
+                                            search_display,
+                                            search_geometry,
+                                            bounds,
+                                            window,
+                                        );
+                                        if let Some(selection) = selection {
+                                            selection.paint(bounds, window);
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
                             )
-                            .item(
-                                PopupMenuItem::new("关键词高亮…")
-                                    .disabled(!keyword_allowed)
-                                    .on_click(move |_, window, app| {
-                                        let _ = keyword.update(app, |pane, cx| {
-                                            pane.open_keywords(generation, window, cx)
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("特殊键 Ctrl+C…")
-                                    .disabled(!special_allowed)
-                                    .on_click(move |_, window, app| {
-                                        let _ = interrupt.update(app, |p, cx| {
-                                            p.open_special_key(
+                            .context_menu(move |menu, _, cx| {
+                                let Some(view) = pane.upgrade() else {
+                                    return menu;
+                                };
+                                let model = view.read(cx);
+                                let generation = model.session.generation();
+                                let has_selection = model.selection.is_some();
+                                let connected = model.session.status() == &PaneStatus::Connected;
+                                let copy = pane.clone();
+                                let paste = pane.clone();
+                                let history = pane.clone();
+                                let find = pane.clone();
+                                let keyword = pane.clone();
+                                let keyword_allowed = model.is_ssh() && connected;
+                                let loading = model.history_loading;
+                                let special_allowed = model.special_key_ready(generation);
+                                let display_allowed = model.live_display_ready(generation);
+                                let display = pane.clone();
+                                let interrupt = pane.clone();
+                                let suspend = pane.clone();
+                                let eof = pane.clone();
+                                menu.action_context(menu_focus.clone())
+                                    .item(
+                                        PopupMenuItem::new("复制")
+                                            .disabled(!has_selection)
+                                            .on_click(move |_, _, app| {
+                                                let _ = copy.update(app, |pane, cx| {
+                                                    pane.copy(generation, cx)
+                                                });
+                                            }),
+                                    )
+                                    .item(PopupMenuItem::new("粘贴").disabled(!connected).on_click(
+                                        move |_, window, app| {
+                                            let _ = paste.update(app, |pane, cx| {
+                                                pane.paste(generation, window, cx)
+                                            });
+                                        },
+                                    ))
+                                    .item(
+                                        PopupMenuItem::new("当前窗格显示…")
+                                            .disabled(!display_allowed)
+                                            .on_click(move |_, window, app| {
+                                                let _ = display.update(app, |p, cx| {
+                                                    p.open_live_display(generation, window, cx)
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("关键词高亮…")
+                                            .disabled(!keyword_allowed)
+                                            .on_click(move |_, window, app| {
+                                                let _ = keyword.update(app, |pane, cx| {
+                                                    pane.open_keywords(generation, window, cx)
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("特殊键 Ctrl+C…")
+                                            .disabled(!special_allowed)
+                                            .on_click(move |_, window, app| {
+                                                let _ = interrupt.update(app, |p, cx| {
+                                                    p.open_special_key(
                                                 generation,
                                                 session_core::reviewed_input::SpecialKey::Interrupt,
                                                 window,
                                                 cx,
                                             )
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("特殊键 Ctrl+Z…")
-                                    .disabled(!special_allowed)
-                                    .on_click(move |_, window, app| {
-                                        let _ = suspend.update(app, |p, cx| {
-                                            p.open_special_key(
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("特殊键 Ctrl+Z…")
+                                            .disabled(!special_allowed)
+                                            .on_click(move |_, window, app| {
+                                                let _ = suspend.update(app, |p, cx| {
+                                                    p.open_special_key(
                                                 generation,
                                                 session_core::reviewed_input::SpecialKey::Suspend,
                                                 window,
                                                 cx,
                                             )
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("特殊键 Ctrl+D…")
-                                    .disabled(!special_allowed)
-                                    .on_click(move |_, window, app| {
-                                        let _ = eof.update(app, |p, cx| {
-                                            p.open_special_key(
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("特殊键 Ctrl+D…")
+                                            .disabled(!special_allowed)
+                                            .on_click(move |_, window, app| {
+                                                let _ = eof.update(app, |p, cx| {
+                                                    p.open_special_key(
                                                 generation,
                                                 session_core::reviewed_input::SpecialKey::Eof,
                                                 window,
                                                 cx,
                                             )
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("查找／导出滚动区…")
-                                    .disabled(!connected || loading)
-                                    .on_click(move |_, window, app| {
-                                        let _ = history.update(app, |pane, cx| {
-                                            pane.open_history(generation, window, cx);
-                                        });
-                                    }),
-                            )
-                    })
-                    .occlude(true),
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("查找当前终端…")
+                                            .disabled(!connected)
+                                            .on_click(move |_, window, app| {
+                                                let _ = find.update(app, |pane, cx| {
+                                                    pane.open_live_search(generation, window, cx);
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("查找／导出滚动区…")
+                                            .disabled(!connected || loading)
+                                            .on_click(move |_, window, app| {
+                                                let _ = history.update(app, |pane, cx| {
+                                                    pane.open_history(generation, window, cx);
+                                                });
+                                            }),
+                                    )
+                            })
+                            .occlude(true),
+                    )
+                    .children(live_search_panel),
             )
     }
 }

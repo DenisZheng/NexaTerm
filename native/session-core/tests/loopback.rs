@@ -842,6 +842,24 @@ async fn actual_live_search_navigation_is_local_and_exact_owner() {
     assert_eq!(receipt.stamp, stamp);
     pane.poll(Some(size));
     assert_eq!(pane.frame().grid_stamp(), Some(stamp));
+    assert!(pane.request_select_all(generation + 1, stamp).is_err());
+    let mut select_all = pane.request_select_all(generation, stamp).unwrap();
+    let selected = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(result) = select_all.poll() {
+                break result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(selected.stamp(), stamp);
+    assert_eq!(
+        selected.completeness(),
+        terminal_runtime::CopyCompleteness::Complete
+    );
+    assert!(selected.as_str().contains("fixture $"));
     assert!(
         timeout(Duration::from_millis(80), fixture.events.recv())
             .await

@@ -3,7 +3,10 @@
 pub mod display;
 
 mod history;
-pub use history::HistoryText;
+pub use history::{
+    BufferKind, CopyCompleteness, CopyPartialReason, HistoryText, SELECT_ALL_MAX_BYTES,
+    SELECT_ALL_MAX_CELLS, SelectAllError, SelectAllText,
+};
 pub mod keyword;
 mod mouse;
 pub mod search;

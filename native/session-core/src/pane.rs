@@ -79,6 +79,13 @@ struct SavedX11Pane {
     attempt: Option<crate::profiles::x11_review::SavedX11Attempt>,
 }
 
+// A parked selected executable uses one runtime-only nonce. Never reopen it
+// or switch it to the clone-able default/WSL lane, even after failure.
+struct ReviewedLocalPane {
+    review_id: u128,
+    pending: bool,
+}
+
 struct TelnetPane {
     config: crate::telnet::Config,
     review_id: u64,
@@ -93,6 +100,7 @@ pub struct PaneSession {
     saved_x11: Option<Box<SavedX11Pane>>,
     telnet: Option<TelnetPane>,
     local_program: crate::local::LocalProgram,
+    reviewed_local: Option<ReviewedLocalPane>,
     serial: Option<crate::serial::SerialConfig>,
     state: PaneStatus,
     connection: Option<Connection>,
@@ -416,6 +424,89 @@ impl PaneSession {
         Self::with_target(None)
     }
 
+    /// Inert, non-SSH selected-profile pane. It can only consume a fresh
+    /// reviewed local launch from its exact visible, measured pane callback.
+    pub fn new_parked_reviewed_local() -> Self {
+        let mut pane = Self::with_target(None);
+        pane.reviewed_local = Some(ReviewedLocalPane {
+            review_id: rand::random::<u128>(),
+            pending: true,
+        });
+        pane.state = PaneStatus::Closed(None);
+        pane
+    }
+
+    pub fn is_reviewed_local(&self) -> bool {
+        self.reviewed_local.is_some()
+    }
+
+    pub fn pending_reviewed_local_review(&self) -> Option<u128> {
+        self.reviewed_local
+            .as_ref()
+            .filter(|r| r.pending)
+            .map(|r| r.review_id)
+    }
+
+    pub fn cancel_pending_reviewed_local(&mut self) -> bool {
+        let Some(review) = self.reviewed_local.as_mut().filter(|r| r.pending) else {
+            return false;
+        };
+        review.pending = false;
+        self.state = PaneStatus::Closed(None);
+        true
+    }
+
+    /// The caller must supply the actual current measured viewport and exact
+    /// pane nonce/generation. Different stale callbacks do not consume the
+    /// current review. A matching failure consumes it permanently.
+    pub fn admit_reviewed_local(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        viewport: Option<Viewport>,
+        launch: crate::local_profiles::ReviewedShell,
+    ) -> bool {
+        if self.generation != generation || self.pending_reviewed_local_review() != Some(review_id)
+        {
+            return false;
+        }
+        let Some(review) = self.reviewed_local.as_mut() else {
+            return false;
+        };
+        review.pending = false;
+        let valid = self.state == PaneStatus::Closed(None)
+            && self.connection.is_none()
+            && !self.is_ssh()
+            && !self.is_serial()
+            && !self.is_telnet()
+            && self.batch.is_none()
+            && !self.restore_controlled;
+        let Some(size) = viewport.filter(|_| valid) else {
+            self.state = PaneStatus::Failed("本地 Shell 审核或实际布局已失效；请重新选择。".into());
+            return false;
+        };
+        let Some(next) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("本地 Shell 连接代次已耗尽。".into());
+            return false;
+        };
+
+        match Connection::start_reviewed_local(size, launch) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = next;
+                self.stop_error = None;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(_) => {
+                self.state = PaneStatus::Failed("无法启动本地 Shell 后台任务；请重新选择。".into());
+                false
+            }
+        }
+    }
+
     #[cfg(windows)]
     pub fn new_wsl(launch: crate::wsl::WslLaunch) -> Self {
         let mut pane = Self::new_local();
@@ -557,6 +648,7 @@ impl PaneSession {
             && !self.is_saved_x11()
             && !self.is_serial()
             && !self.is_telnet()
+            && !self.is_reviewed_local()
             && self.state.can_reconnect()
     }
 
@@ -576,6 +668,7 @@ impl PaneSession {
             saved_x11: None,
             telnet: None,
             local_program: crate::local::LocalProgram::default(),
+            reviewed_local: None,
             serial: None,
             state: PaneStatus::WaitingForLayout,
             connection: None,
@@ -946,6 +1039,22 @@ impl PaneSession {
         }
     }
 
+    /// Explicit select-all snapshot of the exact currently observed active buffer.
+    pub fn request_select_all(
+        &self,
+        generation: u64,
+        expected: terminal_runtime::search::GridStamp,
+    ) -> Result<crate::terminal_local::SelectAllTask, SendError> {
+        match (&self.state, &self.connection) {
+            (PaneStatus::Connected, Some(connection))
+                if self.generation == generation && self.frame().grid_stamp() == Some(expected) =>
+            {
+                connection.request_select_all(generation, expected)
+            }
+            _ => Err(SendError::Closed),
+        }
+    }
+
     pub fn request_search_navigation(
         &self,
         generation: u64,
@@ -1123,6 +1232,7 @@ impl PaneSession {
             || self.cancel_pending_saved_vault()
             || self.cancel_pending_saved_x11()
             || self.cancel_pending_telnet()
+            || self.cancel_pending_reviewed_local()
         {
             return true;
         }
@@ -1394,6 +1504,13 @@ impl PaneSession {
 
     fn poll_impl(&mut self, viewport: Option<Viewport>, restore_authorized: bool) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            if self.is_reviewed_local() {
+                self.cancel_pending_reviewed_local();
+                self.state = PaneStatus::Failed(
+                    "须在当前可见窗格明确审核本地 Shell；不回退默认终端。".into(),
+                );
+                return true;
+            }
             if self.is_telnet() {
                 self.cancel_pending_telnet();
                 self.state = PaneStatus::Failed("Telnet 必须由可见窗格明确审核启动。".into());
@@ -1575,7 +1692,7 @@ impl PaneSession {
 
 impl Drop for PaneSession {
     fn drop(&mut self) {
-        if (self.is_telnet() || self.is_saved_x11())
+        if (self.is_telnet() || self.is_saved_x11() || self.is_reviewed_local())
             && let Some(connection) = self.connection.as_mut()
         {
             connection.cancel();
@@ -1594,6 +1711,374 @@ fn blank(size: Viewport) -> Arc<Frame> {
 mod tests {
     use super::*;
     use crate::Fingerprint;
+
+    fn inert_reviewed_local_fixture(
+        root: &std::path::Path,
+    ) -> crate::local_profiles::ReviewedShell {
+        let name = if cfg!(windows) {
+            "fixture.exe"
+        } else {
+            "fixture"
+        };
+        let executable = root.join(name);
+        if !executable.exists() {
+            std::fs::write(&executable, b"synthetic file; never execute").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+        }
+        crate::local_profiles::ShellReview::custom(&executable, vec![], root)
+            .unwrap()
+            .confirm()
+    }
+
+    #[test]
+    fn parked_reviewed_local_never_polls_or_reconnects_and_wrong_nonce_is_inert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let size = Viewport::new(80, 24);
+        let mut a = PaneSession::new_parked_reviewed_local();
+        let mut b = PaneSession::new_parked_reviewed_local();
+        let a_id = a.pending_reviewed_local_review().unwrap();
+        let b_id = b.pending_reviewed_local_review().unwrap();
+        assert_ne!(a_id, b_id);
+        assert!(a.is_reviewed_local() && !a.is_ssh());
+        assert!(!a.poll(None) && !a.poll(Some(size)));
+        assert!(!a.reconnect());
+        assert!(!a.admit_reviewed_local(
+            1,
+            a_id,
+            Some(size),
+            inert_reviewed_local_fixture(tmp.path())
+        ));
+        assert!(!b.admit_reviewed_local(
+            0,
+            a_id,
+            Some(size),
+            inert_reviewed_local_fixture(tmp.path())
+        ));
+        assert_eq!(a.pending_reviewed_local_review(), Some(a_id));
+        assert_eq!(b.pending_reviewed_local_review(), Some(b_id));
+        assert!(a.connection.is_none() && b.connection.is_none());
+        assert!(a.list(".").is_err());
+        // The matching nonce but absent real measured layout consumes the
+        // attempt; a subsequent callback cannot revive it.
+        assert!(!a.admit_reviewed_local(0, a_id, None, inert_reviewed_local_fixture(tmp.path())));
+        assert!(matches!(a.status(), PaneStatus::Failed(_)));
+        assert!(a.pending_reviewed_local_review().is_none());
+        assert!(!a.admit_reviewed_local(
+            0,
+            a_id,
+            Some(size),
+            inert_reviewed_local_fixture(tmp.path())
+        ));
+        assert!(!a.poll(Some(size)) && !a.reconnect() && a.connection.is_none());
+        assert!(b.disconnect());
+        assert!(b.pending_reviewed_local_review().is_none());
+        assert!(!b.admit_reviewed_local(
+            0,
+            b_id,
+            Some(size),
+            inert_reviewed_local_fixture(tmp.path())
+        ));
+        assert!(b.connection.is_none());
+    }
+
+    #[test]
+    fn reviewed_local_lane_never_falls_through_to_default_even_if_waiting() {
+        let mut pane = PaneSession::new_parked_reviewed_local();
+        pane.state = PaneStatus::WaitingForLayout;
+        assert!(pane.poll(Some(Viewport::new(80, 24))));
+        assert!(matches!(pane.status(), PaneStatus::Failed(_)));
+        assert!(pane.pending_reviewed_local_review().is_none());
+        assert!(pane.is_reviewed_local() && !pane.reconnect());
+        assert!(pane.connection.is_none());
+    }
+
+    const FIXTURE_CHILD_ARGS: [&str; 4] = [
+        "--exact",
+        "pane::tests::reviewed_local_fixture_child",
+        "--ignored",
+        "--nocapture",
+    ];
+    const FIXTURE_SENTINEL: &str = ".nexaterm-reviewed-pty-test-only";
+    const FIXTURE_MARKER: &str = "reviewed-local-fixture-executed";
+    const FIXTURE_OUTPUT: &str = "NEXATERM_REVIEWED_LOCAL_FIXTURE";
+
+    #[cfg(unix)]
+    const FIXTURE_SEARCH_GATE: &str = "reviewed-local-search-fixture";
+    #[cfg(unix)]
+    const FIXTURE_SEARCH_RELEASE: &str = "reviewed-local-search-release";
+    #[cfg(unix)]
+    const FIXTURE_SEARCH_NEEDLE: &str = "REVIEWED_LOCAL_OLD_NEEDLE";
+    #[cfg(unix)]
+    const FIXTURE_SEARCH_TAIL: &str = "REVIEWED_LOCAL_SEARCH_READY";
+
+    // Only launched by the parent test with exact argv and a synthetic cwd.
+    // Ordinary cargo test --ignored cannot write anything via this test.
+    #[test]
+    #[ignore = "child-only harmless PTY fixture; no user shell or startup files"]
+    fn reviewed_local_fixture_child() {
+        use std::io::Write;
+        if !std::env::args_os()
+            .skip(1)
+            .eq(FIXTURE_CHILD_ARGS.iter().map(std::ffi::OsStr::new))
+        {
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            std::fs::read(cwd.join(FIXTURE_SENTINEL)).unwrap(),
+            b"synthetic fixture"
+        );
+        let mut marker = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(cwd.join(FIXTURE_MARKER))
+            .unwrap();
+        marker.write_all(b"exact argv and cwd").unwrap();
+        // Test-only direct stty configures just this synthetic slave PTY,
+        // not any user's terminal or shell. Noncanonical VMIN=VTIME=0 makes
+        // the final read detect arbitrary unexpected wire bytes, not only
+        // complete newline-terminated input.
+        #[cfg(unix)]
+        if cwd.join(FIXTURE_SEARCH_GATE).exists() {
+            use std::io::Read;
+            assert!(
+                std::process::Command::new("/bin/stty")
+                    .args(["-icanon", "-echo", "min", "0", "time", "0"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            println!("\n{FIXTURE_SEARCH_NEEDLE}");
+            for i in 0..40 {
+                println!("synthetic scrollback {i:02}");
+            }
+            println!("{FIXTURE_SEARCH_TAIL}");
+            std::io::stdout().flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !cwd.join(FIXTURE_SEARCH_RELEASE).exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "search fixture release timed out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut unexpected = [0; 64];
+            assert_eq!(
+                std::io::stdin().read(&mut unexpected).unwrap(),
+                0,
+                "local search wrote unexpected PTY input"
+            );
+        }
+        println!("\n{FIXTURE_OUTPUT}");
+    }
+
+    fn wait_reviewed_local_terminal(pane: &mut PaneSession, size: Viewport) {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            pane.poll(Some(size));
+            if pane.status().can_reconnect() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("reviewed local PTY fixture timed out: {:?}", pane.status());
+    }
+
+    #[test]
+    #[ignore = "explicit PTY/ConPTY-capable host test; executes only the synthetic Rust unit-test child"]
+    fn reviewed_local_pty_exact_fixture_argv_cwd_exit_no_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(FIXTURE_SENTINEL), b"synthetic fixture").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let review = crate::local_profiles::ShellReview::custom(
+            &executable,
+            FIXTURE_CHILD_ARGS.iter().map(|s| (*s).into()).collect(),
+            root,
+        )
+        .unwrap();
+        let size = Viewport::new(80, 24);
+        let mut pane = PaneSession::new_parked_reviewed_local();
+        let nonce = pane.pending_reviewed_local_review().unwrap();
+        assert!(!pane.poll(Some(size)));
+        assert!(!root.join(FIXTURE_MARKER).exists());
+        assert!(pane.admit_reviewed_local(0, nonce, Some(size), review.confirm()));
+        assert_eq!(pane.generation(), 1);
+        assert!(pane.pending_reviewed_local_review().is_none());
+        wait_reviewed_local_terminal(&mut pane, size);
+        assert_eq!(pane.status(), &PaneStatus::Closed(Some(0)));
+        assert_eq!(
+            std::fs::read(root.join(FIXTURE_MARKER)).unwrap(),
+            b"exact argv and cwd"
+        );
+        assert!(pane.frame().rows.iter().any(|row| {
+            row.iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+                .contains(FIXTURE_OUTPUT)
+        }));
+        assert!(!pane.reconnect());
+        assert!(!pane.poll(Some(size)));
+        assert!(pane.list(".").is_err());
+        assert!(!pane.is_ssh());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "explicit Unix PTY-capable host test; synthetic Rust child checks zero input bytes after local search"]
+    fn reviewed_local_pty_search_navigates_scrollback_without_wire_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(FIXTURE_SENTINEL), b"synthetic fixture").unwrap();
+        std::fs::write(root.join(FIXTURE_SEARCH_GATE), b"search").unwrap();
+        let review = crate::local_profiles::ShellReview::custom(
+            &std::env::current_exe().unwrap(),
+            FIXTURE_CHILD_ARGS.iter().map(|s| (*s).into()).collect(),
+            root,
+        )
+        .unwrap();
+        let size = Viewport::new(44, 6);
+        let mut pane = PaneSession::new_parked_reviewed_local();
+        let nonce = pane.pending_reviewed_local_review().unwrap();
+        assert!(pane.admit_reviewed_local(0, nonce, Some(size), review.confirm()));
+        let has = |pane: &PaneSession, text: &str| {
+            pane.frame().rows.iter().any(|row| {
+                row.iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>()
+                    .contains(text)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pane.poll(Some(size));
+            if pane.status() == &PaneStatus::Connected && has(&pane, FIXTURE_SEARCH_TAIL) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "search child did not produce fixture output"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!has(&pane, FIXTURE_SEARCH_NEEDLE));
+        assert_eq!(pane.frame().display_offset, 0);
+        let generation = pane.generation();
+        let query =
+            terminal_runtime::search::SearchQuery::new(FIXTURE_SEARCH_NEEDLE, true).unwrap();
+        let mut search = pane
+            .request_search(generation, pane.frame().grid_stamp().unwrap(), query)
+            .unwrap();
+        let plan = loop {
+            pane.poll(Some(size));
+            if let Some(result) = search.poll() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "search result timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(plan.count(), 1);
+        let mut navigation = pane.request_search_navigation(generation, plan, 0).unwrap();
+        let receipt = loop {
+            pane.poll(Some(size));
+            if let Some(result) = navigation.poll() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "search navigation timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(receipt.display_offset > 0);
+        loop {
+            pane.poll(Some(size));
+            if pane.frame().display_offset > 0 && has(&pane, FIXTURE_SEARCH_NEEDLE) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "navigated frame did not contain old needle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stamp = pane.frame().grid_stamp().unwrap();
+        let offset = pane.frame().display_offset;
+        let mut select_all = pane.request_select_all(generation, stamp).unwrap();
+        let selected = loop {
+            pane.poll(Some(size));
+            if let Some(result) = select_all.poll() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "select-all result timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            selected.completeness(),
+            terminal_runtime::CopyCompleteness::Complete
+        );
+        assert_eq!(selected.stamp(), stamp);
+        assert!(selected.as_str().contains(FIXTURE_SEARCH_NEEDLE));
+        assert!(selected.as_str().contains(FIXTURE_SEARCH_TAIL));
+        assert_eq!(pane.frame().display_offset, offset);
+        // No Input request was made. The child checks its noncanonical
+        // stdin for zero bytes before exiting; an accidental write fails it.
+        std::fs::write(root.join(FIXTURE_SEARCH_RELEASE), b"release").unwrap();
+        wait_reviewed_local_terminal(&mut pane, size);
+        assert_eq!(pane.status(), &PaneStatus::Closed(Some(0)));
+        assert!(!pane.reconnect());
+    }
+
+    #[test]
+    #[ignore = "explicit PTY/ConPTY-capable host test; stale synthetic files must not start any program"]
+    fn reviewed_local_pty_stale_executable_and_cwd_fail_without_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let first = inert_reviewed_local_fixture(root);
+        let name = if cfg!(windows) {
+            "fixture.exe"
+        } else {
+            "fixture"
+        };
+        std::fs::rename(root.join(name), root.join("retired")).unwrap();
+        let _ = inert_reviewed_local_fixture(root);
+        let size = Viewport::new(80, 24);
+        let mut pane = PaneSession::new_parked_reviewed_local();
+        let nonce = pane.pending_reviewed_local_review().unwrap();
+        assert!(pane.admit_reviewed_local(0, nonce, Some(size), first));
+        wait_reviewed_local_terminal(&mut pane, size);
+        assert!(
+            matches!(pane.status(), PaneStatus::Failed(reason) if reason.contains("审阅后的本地程序或工作目录已变化"))
+        );
+        assert!(!pane.reconnect() && !pane.poll(Some(size)));
+
+        let cwd = root.join("cwd");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join(FIXTURE_SENTINEL), b"synthetic fixture").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let review = crate::local_profiles::ShellReview::custom(
+            &executable,
+            FIXTURE_CHILD_ARGS.iter().map(|s| (*s).into()).collect(),
+            &cwd,
+        )
+        .unwrap();
+        let retired = root.join("old-cwd");
+        std::fs::rename(&cwd, &retired).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join(FIXTURE_SENTINEL), b"synthetic fixture").unwrap();
+        let mut pane = PaneSession::new_parked_reviewed_local();
+        let nonce = pane.pending_reviewed_local_review().unwrap();
+        assert!(pane.admit_reviewed_local(0, nonce, Some(size), review.confirm()));
+        wait_reviewed_local_terminal(&mut pane, size);
+        assert!(
+            matches!(pane.status(), PaneStatus::Failed(reason) if reason.contains("审阅后的本地程序或工作目录已变化"))
+        );
+        assert!(!cwd.join(FIXTURE_MARKER).exists());
+        assert!(!retired.join(FIXTURE_MARKER).exists());
+        assert!(!pane.reconnect() && !pane.poll(Some(size)));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

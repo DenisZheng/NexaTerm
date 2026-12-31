@@ -63,6 +63,7 @@ pub(crate) struct Workspace {
     macro_ui: macros_ui::MacroUi,
     ai_ui: ai_ui::AiUi,
     display_settings: terminal_display_ui::DisplayUi,
+    language_dialog: Option<crate::language_ui::LanguageDialog>,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
     #[cfg(target_os = "linux")]
     x11_setup: Option<x11_ui::X11Setup>,
@@ -523,6 +524,7 @@ impl Workspace {
             macro_ui: Default::default(),
             ai_ui: Default::default(),
             display_settings: Default::default(),
+            language_dialog: None,
             telnet_setup: None,
             #[cfg(target_os = "linux")]
             x11_setup: None,
@@ -576,6 +578,7 @@ impl Workspace {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.close_language_settings(window, cx);
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
                 this.retire_vault_window(window, cx);
@@ -606,6 +609,7 @@ impl Workspace {
                 if this
                     .update_in(cx, |this, window, cx| {
                         this.poll_pane_modal(window, cx);
+                        this.poll_language_settings(window, cx);
                         this.poll_files(window, cx);
                         this.poll_editors(window, cx);
                         this.poll_saved_ready(cx);
@@ -653,6 +657,7 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
+                    this.close_language_settings(window, cx);
                     if !this.guard_portable_backup_close(window, cx) {
                         return false;
                     }
@@ -947,6 +952,7 @@ impl Workspace {
     ) -> Option<PaneModalToken> {
         if !window.is_window_active()
             || window.has_active_dialog(cx)
+            || self.language_dialog.is_some()
             || self
                 .active()
                 .is_none_or(|tab| !tab.panes.iter().any(|pane| pane.entity_id() == owner))
@@ -965,6 +971,40 @@ impl Workspace {
         self.advance_files_context();
         cx.notify();
         Some(token)
+    }
+
+    fn open_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.language_dialog.is_some()
+            || self.pane_modal.active()
+            || !self.can_open_display_settings(window, cx)
+        {
+            return;
+        }
+        self.profiles.invalidate_organizer_drag();
+        self.advance_files_context();
+        self.cancel_pending_jump_reviews(cx);
+        self.cancel_pending_telnet_reviews(cx);
+        self.cancel_pending_x11_reviews(cx);
+        self.language_dialog = crate::language_ui::LanguageDialog::open(window, cx);
+        cx.notify();
+    }
+
+    fn poll_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .language_dialog
+            .as_ref()
+            .is_some_and(|d| d.should_close(window))
+        {
+            self.close_language_settings(window, cx);
+        }
+    }
+
+    fn close_language_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.language_dialog.take() {
+            dialog.close(window, cx);
+            self.advance_files_context();
+            cx.notify();
+        }
     }
 
     fn poll_pane_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1010,10 +1050,14 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
+            self.close_language_settings(window, cx);
             for pane in self.panes() {
-                pane.update(cx, |p, _| {
+                pane.update(cx, |p, cx| {
                     p.invalidate_special_review();
                     p.invalidate_display_review();
+                    if p.invalidate_live_search() {
+                        cx.notify();
+                    }
                 });
             }
             self.suspend_macro(window, cx);
@@ -1468,13 +1512,16 @@ impl Workspace {
     }
 
     fn guard_close(&mut self, target: Close, cx: &mut Context<Self>) -> bool {
-        if self.closing.is_some() {
+        if self.closing.is_some() || self.language_dialog.is_some() {
             return false;
         }
         for pane in self.panes() {
-            pane.update(cx, |p, _| {
+            pane.update(cx, |p, cx| {
                 p.invalidate_special_review();
                 p.invalidate_display_review();
+                if p.invalidate_live_search() {
+                    cx.notify();
+                }
             });
         }
         // Any close epoch change invalidates parked plaintext reviews.
@@ -1627,6 +1674,24 @@ impl Workspace {
             && self.snapshot_panel.is_none()
             && self.monitor_panel.is_none()
             && !self.forwarding.panel_open()
+    }
+
+    /// No read of the pane entity itself: the search listener owns it.
+    pub(crate) fn allows_live_terminal_search(&self, owner: EntityId) -> bool {
+        self.active_pane()
+            .is_some_and(|pane| pane.entity_id() == owner)
+            && self.allows_open_connection()
+            && !self.pane_modal.active()
+            && self.shown_editor.is_none()
+            && self.pending_editor.is_none()
+            && self.quick_search.is_none()
+            && self.close_notice.is_none()
+            && !self.choosing_transfer_path
+            && self.grow.is_none()
+            && self.moving.is_none()
+            && self.serial.is_none()
+            && !self.wsl_selecting()
+            && !self.group_connect.preview_open()
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
@@ -1792,6 +1857,8 @@ impl Render for Workspace {
         let display_available =
             !macro_open && !ai_open && self.can_open_display_settings(window, cx);
         let display_open = self.display_settings.panel_open();
+        let language_open = self.language_dialog.is_some();
+        let language_available = display_available && !self.pane_modal.active() && !language_open;
         let quick_search_available = !macro_open && self.can_open_global_search(window, cx);
         let multi_exec_available = !macro_open && self.can_open_multi_exec(window, cx);
         let snapshot_available = !macro_open
@@ -1864,7 +1931,10 @@ impl Render for Workspace {
                     .p_2()
                     .child(
                         Button::new("sessions")
-                            .label("会话")
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::Sessions,
+                            ))
                             .small()
                             .ghost()
                             .disabled(
@@ -1907,7 +1977,10 @@ impl Render for Workspace {
                     )
                     .child(
                         Button::new("files")
-                            .label("远程文件")
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::RemoteFiles,
+                            ))
                             .small()
                             .ghost()
                             .disabled(
@@ -2117,7 +2190,10 @@ impl Render for Workspace {
                         Button::new("workspace-macro")
                             .small()
                             .ghost()
-                            .label("宏录制/回放")
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::Macro,
+                            ))
                             .disabled(!macro_available)
                             .selected(macro_open)
                             .on_click(cx.listener(|this, _, w, cx| this.open_macro(w, cx))),
@@ -2126,7 +2202,10 @@ impl Render for Workspace {
                         Button::new("workspace-display-settings")
                             .small()
                             .ghost()
-                            .label("终端显示")
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::TerminalDisplay,
+                            ))
                             .disabled(!display_available)
                             .selected(display_open)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2134,10 +2213,27 @@ impl Render for Workspace {
                             })),
                     )
                     .child(
+                        Button::new("workspace-language")
+                            .small()
+                            .ghost()
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::Language,
+                            ))
+                            .disabled(!language_available)
+                            .selected(language_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_language_settings(window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("workspace-vault")
                             .small()
                             .ghost()
-                            .label("凭据库")
+                            .label(crate::localization::tr(
+                                cx,
+                                crate::localization::UiMessage::Vault,
+                            ))
                             .disabled(!vault_available)
                             .selected(vault_open)
                             .on_click(
@@ -2363,7 +2459,10 @@ impl Render for Workspace {
             .unwrap_or_else(|| {
                 div()
                     .p_6()
-                    .child("从左侧保存或打开 SSH 连接。")
+                    .child(crate::localization::tr(
+                        cx,
+                        crate::localization::UiMessage::EmptyWorkspace,
+                    ))
                     .into_any_element()
             });
         #[cfg(windows)]

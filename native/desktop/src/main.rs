@@ -7,6 +7,8 @@ use terminal_runtime::{FIXTURE, Frame, Run, replay};
 mod external_text_copy;
 mod file_compare;
 mod ime_state;
+mod language_ui;
+mod localization;
 mod split_view;
 mod ssh_history;
 #[cfg(windows)]
@@ -180,6 +182,7 @@ fn main() -> ExitCode {
         .run(move |cx| {
             cx.set_app_identity(APP_ID, "NexaTerm Native Preview");
             gpui_kit::init(cx);
+            localization::initialize(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -210,17 +213,26 @@ fn main() -> ExitCode {
             };
             let opening = gpui_kit::open_window(options, cx, move |window, cx| match launch {
                 launch @ (Launch::Workspace | Launch::Ssh(_) | Launch::Split(_)) => {
-                    window.set_window_title("NexaTerm Native · P6 预览");
+                    window.set_window_title(localization::tr(
+                        cx,
+                        localization::UiMessage::WorkspaceTitle,
+                    ));
                     cx.new(|cx| {
                         Root::Workspace(cx.new(|cx| workspace::Workspace::new(launch, window, cx)))
                     })
                 }
                 Launch::Error(error) => {
-                    window.set_window_title("NexaTerm Native · 参数错误");
+                    window.set_window_title(localization::tr(
+                        cx,
+                        localization::UiMessage::ErrorTitle,
+                    ));
                     cx.new(|_| Root::Error(error))
                 }
                 _ => {
-                    window.set_window_title("NexaTerm Native · P0 只读回放");
+                    window.set_window_title(localization::tr(
+                        cx,
+                        localization::UiMessage::ReplayTitle,
+                    ));
                     cx.new(|_| Root::Replay(replay(FIXTURE.as_bytes().chunks(7))))
                 }
             });

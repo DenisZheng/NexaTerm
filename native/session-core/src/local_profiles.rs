@@ -20,7 +20,8 @@ const MAX_ARG_TOTAL: usize = 16 * 1024;
 const MAX_PATH_DIRS: usize = 128;
 const MAX_CANDIDATES: usize = 32;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ShellKind {
     Login,
     PowerShell,
@@ -84,7 +85,7 @@ impl std::fmt::Display for ProfileError {
 
 impl std::error::Error for ProfileError {}
 
-fn path_ok(path: &Path, resolved: bool) -> bool {
+pub(crate) fn path_ok(path: &Path, resolved: bool) -> bool {
     if !path.is_absolute()
         || path.to_str().is_none_or(|s| {
             s.is_empty() || s.len() > MAX_PATH_BYTES || s.chars().any(char::is_control)
@@ -159,7 +160,7 @@ fn executable_name(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()
 }
 
-fn known_name(kind: ShellKind, path: &Path) -> bool {
+pub(crate) fn known_name(kind: ShellKind, path: &Path) -> bool {
     let Some(name) = executable_name(path) else {
         return false;
     };
@@ -517,7 +518,7 @@ pub fn discover() -> Vec<DetectedShell> {
     Vec::new()
 }
 
-fn args_ok(args: &[String]) -> bool {
+pub(crate) fn args_ok(args: &[String]) -> bool {
     args.len() <= MAX_ARGS
         && args
             .iter()
@@ -563,6 +564,35 @@ impl ShellReview {
         Self::new(ShellKind::Custom, executable, args, cwd)
     }
 
+    pub(crate) fn prepare_template(
+        kind: ShellKind,
+        path: &Path,
+        custom_args: Option<Vec<String>>,
+        cwd: &Path,
+    ) -> Result<Self, ProfileError> {
+        if kind == ShellKind::Custom {
+            return Self::custom(
+                path,
+                custom_args.ok_or(ProfileError::InvalidArguments)?,
+                cwd,
+            );
+        }
+        if custom_args.is_some() {
+            return Err(ProfileError::InvalidArguments);
+        }
+        let executable = inspect_shell(kind, path)?;
+        Self::new(
+            kind,
+            executable,
+            kind.fixed_args().iter().map(|s| (*s).into()).collect(),
+            cwd,
+        )
+    }
+
+    pub(crate) fn cwd_source(&self) -> &Path {
+        &self.cwd.original
+    }
+
     pub fn kind(&self) -> ShellKind {
         self.kind
     }
@@ -590,6 +620,16 @@ pub struct ReviewedShell(ShellReview);
 
 impl ReviewedShell {
     pub fn command(self) -> Result<CommandBuilder, ProfileError> {
+        self.with_command(|command| command)
+    }
+
+    // The actual worker consumes the review here and invokes only its owned
+    // PTY spawn closure, with reviewed handles still live. The OS launch
+    // API remains path-based; this narrows but cannot eliminate its race.
+    pub(crate) fn with_command<T>(
+        self,
+        launch: impl FnOnce(CommandBuilder) -> T,
+    ) -> Result<T, ProfileError> {
         let review = self.0;
         review.executable.revalidate(false)?;
         review.cwd.revalidate(true)?;
@@ -603,7 +643,9 @@ impl ReviewedShell {
         // .CMD or other file types; the exact reviewed .EXE is mandatory.
         #[cfg(windows)]
         command.env("PATHEXT", ".EXE");
-        Ok(command)
+        let result = launch(command);
+        drop(review);
+        Ok(result)
     }
 }
 
@@ -674,6 +716,21 @@ mod tests {
             review.confirm().command(),
             Err(ProfileError::Changed)
         ));
+    }
+
+    #[test]
+    fn stale_review_never_invokes_worker_spawn_closure() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = fixture(root.path(), name());
+        let review = ShellReview::custom(&executable, vec![], root.path())
+            .unwrap()
+            .confirm();
+        fs::rename(&executable, root.path().join("retired")).unwrap();
+        fixture(root.path(), name());
+        let called = std::cell::Cell::new(false);
+        let result = review.with_command(|_| called.set(true));
+        assert!(matches!(result, Err(ProfileError::Changed)));
+        assert!(!called.get());
     }
 
     #[test]

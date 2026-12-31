@@ -1,11 +1,11 @@
-//! Bounded, same-owner local terminal jobs. Neither job can produce PTY input.
+//! Bounded, same-owner local terminal jobs. No job can produce PTY input.
 use crate::SendError;
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
 use terminal_runtime::{
-    Frame, Terminal, Viewport,
+    Frame, SelectAllError, SelectAllText, Terminal, Viewport,
     search::{GridStamp, SearchError, SearchPlan, SearchQuery},
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -19,6 +19,7 @@ pub enum Error {
     Stale,
     Closed,
     Search(SearchError),
+    SelectAll(SelectAllError),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NavigationReceipt {
@@ -28,6 +29,7 @@ pub struct NavigationReceipt {
 }
 pub type SearchTask = Task<Arc<SearchPlan>>;
 pub type NavigationTask = Task<NavigationReceipt>;
+pub type SelectAllTask = Task<SelectAllText>;
 
 /// Dropping a pending job cancels it. Once claimed, a local scroll can finish
 /// in the original terminal only; a late result must not be retargeted.
@@ -88,6 +90,10 @@ impl<T> Claim<T> {
 }
 pub(crate) enum Request {
     History(oneshot::Sender<Option<terminal_runtime::HistoryText>>),
+    SelectAll {
+        expected: GridStamp,
+        claim: Claim<SelectAllText>,
+    },
     Search {
         expected: GridStamp,
         query: SearchQuery,
@@ -122,6 +128,15 @@ pub(crate) fn search(
     )?;
     Ok(task)
 }
+pub(crate) fn select_all(
+    sender: &mpsc::Sender<Request>,
+    generation: u64,
+    expected: GridStamp,
+) -> Result<SelectAllTask, SendError> {
+    let (claim, task) = Claim::new(generation);
+    send(sender, Request::SelectAll { expected, claim })?;
+    Ok(task)
+}
 pub(crate) fn navigate(
     sender: &mpsc::Sender<Request>,
     generation: u64,
@@ -134,7 +149,7 @@ pub(crate) fn navigate(
 }
 impl Request {
     /// True only when navigation publishes a frame. History keeps its
-    /// existing behavior. Pending resize invalidates search/navigation.
+    /// existing behavior. Pending resize invalidates search, navigation, and select-all.
     pub(crate) fn apply(
         self,
         terminal: &mut Terminal,
@@ -147,6 +162,22 @@ impl Request {
                 if !reply.is_closed() {
                     let _ = reply.send(terminal.history_text());
                 }
+            }
+            Self::SelectAll { expected, claim } => {
+                if !claim.admit() {
+                    return false;
+                }
+                let result = if sizes.has_changed().unwrap_or(true) {
+                    Err(Error::Stale)
+                } else {
+                    terminal.select_all(expected).map_err(Error::SelectAll)
+                };
+                let result = if sizes.has_changed().unwrap_or(true) {
+                    Err(Error::Stale)
+                } else {
+                    result
+                };
+                let _ = claim.reply.send(result);
             }
             Self::Search {
                 expected,
@@ -316,5 +347,70 @@ mod tests {
         assert!(!Request::History(reply).apply(&mut terminal, &sizes, &frames, false));
         assert_eq!(receiver.try_recv().unwrap(), expected);
         assert_eq!(terminal.frame().display_offset, 0);
+    }
+    #[test]
+    fn select_all_uses_same_bounded_lane_cancellation_and_exact_stamp() {
+        use terminal_runtime::{BufferKind, CopyCompleteness};
+        let (mut terminal, size_tx, mut sizes, frames) = fixture();
+        let (tx, mut rx) = mpsc::channel(1);
+        let stamp = terminal.grid_stamp().unwrap();
+        let dropped = select_all(&tx, 7, stamp).unwrap();
+        let request = rx.try_recv().unwrap();
+        drop(dropped);
+        if let Request::SelectAll { claim, .. } = &request {
+            assert_eq!(claim.state.load(Ordering::Acquire), CANCELLED);
+        } else {
+            panic!("wrong local request");
+        }
+        assert!(!request.apply(&mut terminal, &sizes, &frames, false));
+        let mut task = select_all(&tx, 7, stamp).unwrap();
+        assert_eq!(task.generation(), 7);
+        assert!(matches!(
+            search(&tx, 7, stamp, SearchQuery::new("marker", true).unwrap()),
+            Err(SendError::Full)
+        ));
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        let selected = task.poll().unwrap().unwrap();
+        assert_eq!(selected.as_str(), "marker\nsecond\nmarker");
+        assert_eq!(selected.stamp(), stamp);
+        assert_eq!(selected.buffer(), BufferKind::Primary);
+        assert_eq!(selected.completeness(), CopyCompleteness::Complete);
+        assert_eq!(terminal.frame().display_offset, 0);
+        let mut task = select_all(&tx, 7, stamp).unwrap();
+        size_tx.send_replace(Viewport::new(13, 2));
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        assert!(matches!(task.poll().unwrap(), Err(Error::Stale)));
+        sizes.borrow_and_update();
+        terminal.feed(b"!");
+        let mut task = select_all(&tx, 7, stamp).unwrap();
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut terminal, &sizes, &frames, false)
+        );
+        assert!(matches!(
+            task.poll().unwrap(),
+            Err(Error::SelectAll(SelectAllError::Stale))
+        ));
+        let (mut other, _size_tx, other_sizes, other_frames) = fixture();
+        let mut task = select_all(&tx, 7, stamp).unwrap();
+        assert!(
+            !rx.try_recv()
+                .unwrap()
+                .apply(&mut other, &other_sizes, &other_frames, false)
+        );
+        assert!(matches!(
+            task.poll().unwrap(),
+            Err(Error::SelectAll(SelectAllError::Stale))
+        ));
+        assert_eq!(other.frame().display_offset, 0);
     }
 }

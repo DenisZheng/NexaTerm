@@ -57,6 +57,27 @@ impl LocalProgram {
     }
 }
 
+// Existing default/WSL paths are deliberately still reusable; a selected
+// reviewed profile never enters that Clone-able lane or generic reconnect.
+enum LocalLaunch {
+    Reusable(LocalProgram),
+    Reviewed(Box<crate::local_profiles::ReviewedShell>),
+}
+
+enum PreparedLaunch {
+    Command(CommandBuilder),
+    Reviewed(Box<crate::local_profiles::ReviewedShell>),
+}
+
+impl LocalLaunch {
+    fn prepare(self) -> Result<PreparedLaunch, String> {
+        match self {
+            Self::Reusable(program) => program.command().map(PreparedLaunch::Command),
+            Self::Reviewed(review) => Ok(PreparedLaunch::Reviewed(review)),
+        }
+    }
+}
+
 struct Worker {
     input: mpsc::Receiver<Input>,
     history: mpsc::Receiver<LocalTerminalRequest>,
@@ -70,6 +91,17 @@ struct Worker {
 
 impl Connection {
     pub(crate) fn start_local(viewport: Viewport, program: LocalProgram) -> io::Result<Self> {
+        Self::start_local_launch(viewport, LocalLaunch::Reusable(program))
+    }
+
+    pub(crate) fn start_reviewed_local(
+        viewport: Viewport,
+        review: crate::local_profiles::ReviewedShell,
+    ) -> io::Result<Self> {
+        Self::start_local_launch(viewport, LocalLaunch::Reviewed(Box::new(review)))
+    }
+
+    fn start_local_launch(viewport: Viewport, program: LocalLaunch) -> io::Result<Self> {
         let (input, keys) = mpsc::channel(64);
         let (history, history_requests) = mpsc::channel(1);
         let (sizes, size) = watch::channel(viewport);
@@ -94,7 +126,7 @@ impl Connection {
                     cancel: cancelled,
                     output_log: worker_output,
                 };
-                let result = worker.run(&program);
+                let result = worker.run(program);
                 drop(capture_scope);
                 worker.status.send_replace(match result {
                     Ok(code) => Status::Closed(code),
@@ -296,11 +328,11 @@ impl Worker {
         )
     }
 
-    fn run(&mut self, program: &LocalProgram) -> Result<Option<u32>, String> {
+    fn run(&mut self, program: LocalLaunch) -> Result<Option<u32>, String> {
         if self.cancelled() {
             return Ok(None);
         }
-        let command = program.command()?;
+        let prepared = program.prepare()?;
         let size = *self.sizes.borrow_and_update();
         let pair = native_pty_system()
             .openpty(pty_size(size))
@@ -325,10 +357,28 @@ impl Worker {
         let child = if self.cancelled() {
             Ok(None)
         } else {
-            pair.slave
-                .spawn_command(command)
-                .map(Some)
-                .map_err(|_| "无法启动本地 Shell。")
+            let mut spawn = |command| {
+                // Cancellation can arrive while reviewed path metadata is
+                // being checked. A post-admission race is handled by the
+                // ordinary worker's exact-child cancellation/teardown.
+                if self.cancelled() {
+                    return Ok(None);
+                }
+                pair.slave
+                    .spawn_command(command)
+                    .map(Some)
+                    .map_err(|_| "无法启动本地 Shell。".to_owned())
+            };
+            match prepared {
+                PreparedLaunch::Command(command) => spawn(command),
+                PreparedLaunch::Reviewed(review) => {
+                    // Do not use '?' here: the existing child-error branch
+                    // below must stop and join both I/O threads.
+                    review
+                        .with_command(spawn)
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                }
+            }
         };
         drop(pair.slave);
 
@@ -348,7 +398,7 @@ impl Worker {
                 (result, Some(child))
             }
             Ok(None) => (Ok(None), None),
-            Err(error) => (Err(error.into()), None),
+            Err(error) => (Err(error), None),
         };
 
         stopped.store(true, Ordering::Release);
