@@ -360,6 +360,17 @@ async fn wait_count(counter: &AtomicUsize, value: usize) {
 }
 
 async fn read_closed(stream: &mut TcpStream) -> Vec<u8> {
+    read_closed_after_traffic(stream, false).await
+}
+
+fn windows_late_write_disconnected(raw_os_error: Option<i32>, after_late_write: bool) -> bool {
+    // Winsock recv on a previously connected TCP socket may report an
+    // aborted (WSAECONNABORTED) or now-disconnected (WSAENOTCONN) connection.
+    // Only the slow-deadline fixture deliberately writes after peer closure.
+    cfg!(windows) && after_late_write && matches!(raw_os_error, Some(10053 | 10057))
+}
+
+async fn read_closed_after_traffic(stream: &mut TcpStream, after_late_write: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let result = time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut out))
         .await
@@ -367,12 +378,41 @@ async fn read_closed(stream: &mut TcpStream) -> Vec<u8> {
     // Rejected requests may leave unread bytes in the kernel receive queue.
     // Some platforms deliver reset rather than orderly EOF when closing.
     if let Err(e) = result {
-        assert!(matches!(
+        let late_write_disconnected =
+            windows_late_write_disconnected(e.raw_os_error(), after_late_write);
+        assert!(
+            matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe)
+                || late_write_disconnected,
+            "unexpected TCP close: kind={:?}, raw_os_error={:?}, buffered_bytes={}",
             e.kind(),
-            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
-        ));
+            e.raw_os_error(),
+            out.len()
+        );
+        if late_write_disconnected {
+            eprintln!(
+                "Windows late-write TCP disconnect: kind={:?}, raw_os_error={:?}, buffered_bytes={}",
+                e.kind(),
+                e.raw_os_error(),
+                out.len()
+            );
+        }
     }
     out
+}
+
+#[test]
+fn windows_late_write_disconnect_allowlist_is_narrow() {
+    for raw in [10053, 10057] {
+        assert_eq!(
+            windows_late_write_disconnected(Some(raw), true),
+            cfg!(windows)
+        );
+        assert!(!windows_late_write_disconnected(Some(raw), false));
+    }
+    for raw in [None, Some(10035), Some(10058), Some(10060), Some(10061)] {
+        assert!(!windows_late_write_disconnected(raw, true));
+        assert!(!windows_late_write_disconnected(raw, false));
+    }
 }
 
 fn response(bytes: &[u8]) -> (&str, &[u8]) {
@@ -502,7 +542,11 @@ async fn actual_tcp_absolute_slow_head_and_slow_body_deadlines() {
             break;
         }
     }
-    assert!(read_closed(&mut slow_head).await.is_empty());
+    assert!(
+        read_closed_after_traffic(&mut slow_head, true)
+            .await
+            .is_empty()
+    );
     assert_eq!(f.seen.body_admitted.load(Ordering::Acquire), 0);
     let head = f.head(
         "POST",
@@ -522,10 +566,13 @@ async fn actual_tcp_absolute_slow_head_and_slow_body_deadlines() {
         }
     }
     assert!(
-        time::timeout(Duration::from_secs(5), read_closed(&mut slow_body))
-            .await
-            .unwrap()
-            .is_empty()
+        time::timeout(
+            Duration::from_secs(5),
+            read_closed_after_traffic(&mut slow_body, true),
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(body_started.elapsed() < Duration::from_secs(5));
     assert_eq!(f.seen.body_complete.load(Ordering::Acquire), 0);
