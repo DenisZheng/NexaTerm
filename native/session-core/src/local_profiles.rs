@@ -572,6 +572,12 @@ impl ShellReview {
         Self::new(ShellKind::Custom, executable, args, cwd)
     }
 
+    /// Explicitly selected known shell path. Arguments remain fixed for
+    /// this kind; custom argv must use the separate custom review.
+    pub fn known_preset(kind: ShellKind, path: &Path, cwd: &Path) -> Result<Self, ProfileError> {
+        Self::prepare_template(kind, path, None, cwd)
+    }
+
     pub(crate) fn prepare_template(
         kind: ShellKind,
         path: &Path,

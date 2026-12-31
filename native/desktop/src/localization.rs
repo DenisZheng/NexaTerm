@@ -94,6 +94,75 @@ macro_rules! messages {
     };
 }
 messages! {
+    EditorActionCancelled => ("Action cancelled; the draft remains.", "操作已取消，草稿仍保留。"),
+    EditorActionStale => ("Draft, connection or IME state changed. The old action was not performed; confirm again.", "草稿、连接或输入法状态已变化，未执行旧操作；请重新确认。"),
+    EditorAlreadyFormatted => ("JSON is already formatted; no change needed.", "JSON 已符合格式，无需修改。"),
+    EditorAriaLabel => ("Remote text editor", "远程文本编辑器"),
+    EditorBaselineUnavailable => ("Remote baseline unavailable; compare or use Save As.", "远端基线不可用，可比较或另存为。"),
+    EditorCancelPending => ("Checking cancellation status…", "正在确认取消状态…"),
+    EditorCancelReload => ("Cancel reload", "取消重新加载"),
+    EditorCancelSave => ("Cancel save", "取消保存"),
+    EditorCannotCheckBaseline => ("Cannot verify baseline for the next save; use Save As.", "无法核验下一次保存的基线，请另存为。"),
+    EditorCapturedDraft => ("Draft at the start of comparison (read-only)", "发起对比时的草稿（只读）"),
+    EditorCheckingBaseline => ("Checking remote baseline for the next save.", "正在核对下一次保存的远端基线。"),
+    EditorConfirmDiscard => ("Confirm discard", "确认丢弃"),
+    EditorConfirmFormat => ("Confirm formatting local draft", "确认格式化本地草稿"),
+    EditorConfirmReload => ("Confirm reload", "确认重新加载"),
+    EditorConfirmReplace => ("Confirm replacement", "确认替换"),
+    EditorCreateNewFile => ("Create new file", "创建新文件"),
+    EditorCreatedFile => ("New file created.", "已创建新文件。"),
+    EditorDiscard => ("Discard local changes…", "丢弃本地修改…"),
+    EditorDiscardConfirmWarning => ("Discard current unsaved local changes and restore the last saved content. No remote access, and any save conflict remains unresolved.", "丢弃当前未保存的本地修改，恢复上次保存的内容；不会访问远端，也不会解除保存冲突。"),
+    EditorDiscardedLocal => ("Local changes discarded and last saved content restored; no remote access.", "已丢弃本地修改，恢复上次保存的内容；未访问远端。"),
+    EditorDraftOrConnectionChanged => ("Draft or connection changed; the old action is invalid. Confirm again.", "草稿或连接已变化，旧操作已失效；请重新确认。"),
+    EditorDraftRetained => ("The draft remains.", "草稿仍保留。"),
+    EditorDraftTooLarge => ("Draft exceeds 1 MiB; shorten it before Save As or comparison.", "草稿超过 1 MiB，请缩短后再另存为或比较。"),
+    EditorDraftTooLargeFormat => ("Draft exceeds 1 MiB; formatting not performed.", "草稿超过 1 MiB，未格式化。"),
+    EditorEncodedSizeLimit => ("Saving with the original newline format exceeds 1 MiB.", "按原换行格式保存后超过 1 MiB。"),
+    EditorFailureDraftRetained => ("Draft kept; compare with the remote file or use Save As first.", "草稿已保留，可先与远端比较或另存为。"),
+    EditorFind => ("Find", "查找"),
+    EditorFinishIme => ("Finish IME composition first; the draft is unchanged.", "请先结束输入法组合，草稿未改变。"),
+    EditorFormatConfirmWarning => ("Adjust only structural whitespace in strict JSON. Preserve field order, duplicate keys, original number/escape spelling, BOM/newlines and trailing content. Undo is available. No remote access or save.", "仅调整严格 JSON 的结构空白；保留字段顺序、重复键、原始数字/转义、BOM/换行与尾部。可撤销，不访问远端、不保存。"),
+    EditorFormatJson => ("Format JSON…", "格式化 JSON…"),
+    EditorFormatLimit => ("JSON formatting exceeded length/depth limit; original draft unchanged.", "JSON 格式化超出长度/深度限制，原草稿未改变。"),
+    EditorFormatPlanStale => ("The old formatting plan is invalid; the draft is unchanged.", "旧格式化计划已失效，草稿未改变。"),
+    EditorFormatWireLimit => ("Formatted draft exceeds original file encoding limits; the draft is unchanged.", "格式化稿件超出原文件编码限制，草稿未改变。"),
+    EditorFormattedDraft => ("Local JSON draft formatted; undo is available, and nothing was saved remotely.", "已格式化本地 JSON 草稿；可撤销，未保存到远端。"),
+    EditorInvalidJson => ("Invalid JSON syntax or string escape; original draft unchanged.", "JSON 语法或字符串转义无效，原草稿未改变。"),
+    EditorInvalidSibling => ("Enter a new filename in the same directory. Do not use the original name, separators or control characters.", "请输入同目录的新文件名，不能使用原文件名、分隔符或控制字符。"),
+    EditorNewFilename => ("New filename", "新文件名"),
+    EditorNewlinesUnsupported => ("Mixed newlines or standalone CR are not currently supported.", "暂不支持混合换行或单独的 CR。"),
+    EditorNextBaselineUnavailable => ("Remote baseline for the next save is unavailable; compare or use Save As.", "下一次保存的远端基线不可用，请比较或另存为。"),
+    EditorNoReconnectSave => ("Original connection ended; cannot save to a new connection.", "原连接已结束，无法保存到新连接。"),
+    EditorNoVerifiableBaseline => ("No verifiable remote baseline; use Save As.", "缺少可验证的远端基线，请另存为。"),
+    EditorNul => ("Only UTF-8 text without NUL is supported.", "仅支持不含 NUL 的 UTF-8 文本。"),
+    EditorOriginalDraftRetained => ("The original draft remains.", "原草稿仍保留。"),
+    EditorOriginalEnded => ("Original connection ended; the draft remains.", "原连接已结束，草稿仍保留。"),
+    EditorPresentationChanged => ("Editor display target changed; the draft remains.", "编辑器显示目标已变化，草稿仍保留。"),
+    EditorPublishing => ("Publishing to destination directory; awaiting remote confirmation.", "正在发布到目标目录，等待远端确认。"),
+    EditorReadingRemoteVersion => ("Reading remote version…", "正在读取远端版本…"),
+    EditorReload => ("Reload remote…", "重新加载远端…"),
+    EditorReloadConfirmWarning => ("Re-read the remote file. Unsaved changes are discarded only if the read succeeds and the draft is unchanged. Nothing is written remotely.", "重新读取远端文件。读取成功且草稿未变化时，才会丢弃当前未保存修改。此操作不会写入远端。"),
+    EditorReloadStale => ("Draft, connection or IME state changed; reload result not applied.", "草稿、连接或输入法状态已变化，未应用重新加载结果。"),
+    EditorReloaded => ("Remote version reloaded.", "已重新加载远端版本。"),
+    EditorReloadedNoBaseline => ("Remote text reloaded, but the remote baseline is unavailable; only Save As is allowed.", "已重新加载远端文本，但远端基线不可用，只能另存为。"),
+    EditorReloading => ("Re-reading the remote version; editing remains possible.", "正在重新读取远端版本；此时可继续编辑。"),
+    EditorRemoteEndedBeforeReload => ("Original connection ended; remote file was not read and the draft remains.", "原连接已结束，未读取远端；草稿仍保留。"),
+    EditorRemoteSnapshot => ("Remote snapshot (read-only)", "远端快照（只读）"),
+    EditorReplace => ("Replace", "替换"),
+    EditorReplaceConfirmed => ("Remote replacement confirmed.", "远端已确认替换。"),
+    EditorReplaceWarning => ("Replace the original file. Only ordinary permissions and owner/group are checked; ACLs, extended attributes and hard links are not guaranteed to be preserved. External changes may still occur between check and replacement.", "替换原文件。只核对普通权限和所有者/组；不保证保留 ACL、扩展属性或硬链接。核对与替换之间仍可能发生外部修改。"),
+    EditorReturnEditing => ("Return to editing", "返回编辑"),
+    EditorSave => ("Save…", "保存…"),
+    EditorSaveAs => ("Save As…", "另存为…"),
+    EditorSaveCancelled => ("Save cancelled; the draft remains.", "已取消保存，草稿仍保留。"),
+    EditorSaveQueued => ("Save queued.", "保存已排队。"),
+    EditorSnapshotsIdentical => ("The two text snapshots are identical (ignoring BOM and CRLF/LF differences).", "两个文本快照内容相同（忽略 BOM 和 CRLF/LF 差异）。"),
+    EditorStrictJsonOnly => ("Only strict .json file formatting is supported.", "仅支持严格 .json 文件的格式化。"),
+    EditorSubsequentChanges => ("Changes made after submission have not been saved.", "提交后的修改尚未保存。"),
+    EditorTransferring => ("Transferring save content…", "正在传输保存内容…"),
+    EditorUnsavedChanges => ("Unsaved changes", "有未保存修改"),
+    EditorUnsupportedText => ("Only UTF-8 text up to 1 MiB is supported; the draft contains unsupported characters or newlines.", "仅支持 1 MiB 以内的 UTF-8 文本；稿件包含不支持的字符或换行。"),
     RegularFile => ("Regular file", "普通文件"),
     SymlinkSelf => ("Symbolic link (link itself)", "符号链接（链接自身）"),
     BlockDevice => ("Block device", "块设备"),
@@ -655,6 +724,38 @@ impl FileText<'_> {
     }
 }
 pub(crate) fn file_text(cx: &App, message: FileText<'_>) -> String {
+    message.text(active(cx).effective)
+}
+pub(crate) enum EditorText<'a> {
+    OldGenerationWrite { path: &'a str },
+    FirstDifference { line: usize },
+    DraftBytes { before: usize, after: usize },
+}
+impl EditorText<'_> {
+    fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::OldGenerationWrite { path }, Locale::English) => format!(
+                "Previous connection confirmed a write to {path}; the current draft has not been rebound."
+            ),
+            (Self::OldGenerationWrite { path }, Locale::SimplifiedChinese) => {
+                format!("旧连接确认写入 {path}；当前草稿未改绑。")
+            }
+            (Self::FirstDifference { line }, Locale::English) => {
+                format!("First difference at line {line}.")
+            }
+            (Self::FirstDifference { line }, Locale::SimplifiedChinese) => {
+                format!("第一个不同处位于第 {line} 行。")
+            }
+            (Self::DraftBytes { before, after }, Locale::English) => {
+                format!("Draft {before} B → {after} B.")
+            }
+            (Self::DraftBytes { before, after }, Locale::SimplifiedChinese) => {
+                format!("草稿 {before} B → {after} B。")
+            }
+        }
+    }
+}
+pub(crate) fn editor_text(cx: &App, message: EditorText<'_>) -> String {
     message.text(active(cx).effective)
 }
 pub(crate) fn tr(cx: &App, message: UiMessage) -> &'static str {

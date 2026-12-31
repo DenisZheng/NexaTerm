@@ -32,6 +32,7 @@ pub mod session_log;
 pub mod sftp;
 pub mod telnet;
 pub mod telnet_protocol;
+pub mod terminal_encoding;
 pub mod terminal_local;
 #[cfg(test)]
 mod tls_fixture;

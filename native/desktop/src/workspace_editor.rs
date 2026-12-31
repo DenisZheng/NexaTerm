@@ -13,7 +13,11 @@ use session_core::sftp::{
     TEXT_MAX_BYTES, TextBaseline, TextSnapshot, TextTask, UploadState, UploadTask,
 };
 
-use crate::{ssh_view::SshView, workspace::Workspace};
+use crate::{
+    localization::{EditorText, UiMessage as M, editor_text, tr},
+    ssh_view::SshView,
+    workspace::Workspace,
+};
 
 #[derive(Clone, Copy)]
 struct Format {
@@ -21,19 +25,48 @@ struct Format {
     crlf: bool,
 }
 
+/// Typed local validation error. A translated label is presentation only,
+/// never used for action identity, validation, or remote error classification.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum EditorValidationError {
+    Nul,
+    Newlines,
+    UnsupportedText,
+    EncodedLimit,
+    StrictJson,
+    FormatSize,
+    InvalidJson,
+    FormatLimit,
+    DraftSize,
+}
+impl EditorValidationError {
+    fn message(self) -> M {
+        match self {
+            Self::Nul => M::EditorNul,
+            Self::Newlines => M::EditorNewlinesUnsupported,
+            Self::UnsupportedText => M::EditorUnsupportedText,
+            Self::EncodedLimit => M::EditorEncodedSizeLimit,
+            Self::StrictJson => M::EditorStrictJsonOnly,
+            Self::FormatSize => M::EditorDraftTooLargeFormat,
+            Self::InvalidJson => M::EditorInvalidJson,
+            Self::FormatLimit => M::EditorFormatLimit,
+            Self::DraftSize => M::EditorDraftTooLarge,
+        }
+    }
+}
 impl Format {
-    fn decode(bytes: String) -> Result<(Self, String), &'static str> {
+    fn decode(bytes: String) -> Result<(Self, String), EditorValidationError> {
         let body = bytes.strip_prefix('\u{feff}').unwrap_or(&bytes);
         let crlf = body.contains("\r\n");
         let normalized = body.replace("\r\n", "\n");
         if normalized.contains('\0') {
-            return Err("仅支持不含 NUL 的 UTF-8 文本。");
+            return Err(EditorValidationError::Nul);
         }
         if normalized.contains('\r')
             || (crlf
                 && body.bytes().filter(|b| *b == b'\n').count() != body.matches("\r\n").count())
         {
-            return Err("暂不支持混合换行或单独的 CR。");
+            return Err(EditorValidationError::Newlines);
         }
         Ok((
             Self {
@@ -44,9 +77,9 @@ impl Format {
         ))
     }
 
-    fn encode(self, text: &str) -> Result<String, &'static str> {
+    fn encode(self, text: &str) -> Result<String, EditorValidationError> {
         if text.len() > TEXT_MAX_BYTES || text.contains(['\r', '\0']) {
-            return Err("仅支持 1 MiB 以内的 UTF-8 文本；稿件包含不支持的字符或换行。");
+            return Err(EditorValidationError::UnsupportedText);
         }
         let length = text.len()
             + usize::from(self.bom) * 3
@@ -56,7 +89,7 @@ impl Format {
                 0
             };
         if length > TEXT_MAX_BYTES {
-            return Err("按原换行格式保存后超过 1 MiB。");
+            return Err(EditorValidationError::EncodedLimit);
         }
         let mut output = String::with_capacity(length);
         if self.bom {
@@ -86,17 +119,17 @@ fn prepare_json_format(
     path: &str,
     format: Format,
     text: &Rope,
-) -> Result<Option<String>, &'static str> {
+) -> Result<Option<String>, EditorValidationError> {
     if !strict_json_path(path) {
-        return Err("仅支持严格 .json 文件的格式化。");
+        return Err(EditorValidationError::StrictJson);
     }
     if text.len() > TEXT_MAX_BYTES {
-        return Err("草稿超过 1 MiB，未格式化。");
+        return Err(EditorValidationError::FormatSize);
     }
     let draft = text.to_string();
     let formatted = format_json(&draft).map_err(|error| match error {
-        FormatError::InvalidJson => "JSON 语法或字符串转义无效，原草稿未改变。",
-        FormatError::Limit => "JSON 格式化超出长度/深度限制，原草稿未改变。",
+        FormatError::InvalidJson => EditorValidationError::InvalidJson,
+        FormatError::Limit => EditorValidationError::FormatLimit,
     })?;
     if let Some(text) = &formatted {
         // Verify the original on-wire BOM/newline convention fits before
@@ -210,8 +243,8 @@ struct Reloaded {
 }
 
 impl Reloaded {
-    fn decode(snapshot: TextSnapshot) -> Result<Self, String> {
-        let (format, saved) = Format::decode(snapshot.text).map_err(str::to_owned)?;
+    fn decode(snapshot: TextSnapshot) -> Result<Self, EditorValidationError> {
+        let (format, saved) = Format::decode(snapshot.text)?;
         Ok(Self {
             format,
             saved,
@@ -273,7 +306,8 @@ impl Document {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Entity<Self>, &'static str> {
-        let (format, saved) = Format::decode(snapshot.text)?;
+        let (format, saved) =
+            Format::decode(snapshot.text).map_err(|error| tr(cx, error.message()))?;
         Ok(cx.new(|cx| {
             let editor = cx.new(|cx| EditorState::new(window, cx).default_value(saved.as_str()));
             let changes = cx.subscribe(&editor, Self::on_editor_change);
@@ -318,10 +352,10 @@ impl Document {
         self.editor.read(cx).value()
     }
 
-    fn capture_draft(&self, cx: &App) -> Result<SharedString, &'static str> {
+    fn capture_draft(&self, cx: &App) -> Result<SharedString, EditorValidationError> {
         let editor = self.editor.read(cx);
         if editor.text().len() > TEXT_MAX_BYTES {
-            return Err("草稿超过 1 MiB，请缩短后再另存为或比较。");
+            return Err(EditorValidationError::DraftSize);
         }
         Ok(editor.value())
     }
@@ -375,7 +409,7 @@ impl Document {
     fn set_presentation(&mut self, current: Option<u64>, cx: &mut Context<Self>) {
         if self.presentation != current {
             self.presentation = current;
-            self.invalidate_draft_action("编辑器显示目标已变化，草稿仍保留。", cx);
+            self.invalidate_draft_action(tr(cx, M::EditorPresentationChanged), cx);
         }
     }
 
@@ -436,7 +470,7 @@ impl Document {
                 .as_ref()
                 .is_some_and(|pending| !self.ticket_is_current(&pending.ticket, cx))
         {
-            self.invalidate_draft_action("草稿或连接已变化，旧操作已失效；请重新确认。", cx);
+            self.invalidate_draft_action(tr(cx, M::EditorDraftOrConnectionChanged), cx);
         }
     }
 
@@ -482,7 +516,7 @@ impl Document {
             return;
         }
         if self.composing(window, cx) {
-            self.notice = "请先结束输入法组合，草稿未改变。".into();
+            self.notice = tr(cx, M::EditorFinishIme).into();
             cx.notify();
             return;
         }
@@ -511,8 +545,8 @@ impl Document {
                     });
                     self.notice.clear();
                 }
-                Ok(None) => self.notice = "JSON 已符合格式，无需修改。".into(),
-                Err(reason) => self.notice = reason.into(),
+                Ok(None) => self.notice = tr(cx, M::EditorAlreadyFormatted).into(),
+                Err(reason) => self.notice = tr(cx, reason.message()).into(),
             }
             cx.notify();
             return;
@@ -564,7 +598,7 @@ impl Document {
                 .as_ref()
                 .is_some_and(|pending| pending.ticket.nonce == nonce)
         {
-            self.invalidate_draft_action("操作已取消，草稿仍保留。", cx);
+            self.invalidate_draft_action(tr(cx, M::EditorActionCancelled), cx);
             if self.focus.contains_focused(window, cx) {
                 self.focus(window, cx);
             }
@@ -584,7 +618,7 @@ impl Document {
             || !self.idle()
             || self.composing(window, cx)
         {
-            self.notice = "草稿、连接或输入法状态已变化，未执行旧操作；请重新确认。".into();
+            self.notice = tr(cx, M::EditorActionStale).into();
             cx.notify();
             return;
         }
@@ -592,12 +626,12 @@ impl Document {
             DraftAction::FormatJson => {
                 let Some(formatted) = formatted.filter(|_| strict_json_path(&self.version.path))
                 else {
-                    self.notice = "旧格式化计划已失效，草稿未改变。".into();
+                    self.notice = tr(cx, M::EditorFormatPlanStale).into();
                     cx.notify();
                     return;
                 };
                 if self.format.encode(&formatted).is_err() {
-                    self.notice = "格式化稿件超出原文件编码限制，草稿未改变。".into();
+                    self.notice = tr(cx, M::EditorFormatWireLimit).into();
                     cx.notify();
                     return;
                 }
@@ -607,7 +641,7 @@ impl Document {
                 self.draft_nonce += 1;
                 self.editor
                     .update(cx, |state, cx| state.replace_all(formatted, window, cx));
-                self.notice = "已格式化本地 JSON 草稿；可撤销，未保存到远端。".into();
+                self.notice = tr(cx, M::EditorFormattedDraft).into();
                 cx.notify();
             }
             DraftAction::Discard => {
@@ -615,20 +649,22 @@ impl Document {
                 // the remote baseline, or make an unavailable baseline valid.
                 let saved = self.version.saved.clone();
                 self.install_draft(saved, window, cx);
-                self.notice = "已丢弃本地修改，恢复上次保存的内容；未访问远端。".into();
+                self.notice = tr(cx, M::EditorDiscardedLocal).into();
             }
             DraftAction::Reload => {
                 let Some(owner) = self.current_owner(cx) else {
-                    self.notice = "原连接已结束，未读取远端；草稿仍保留。".into();
+                    self.notice = tr(cx, M::EditorRemoteEndedBeforeReload).into();
                     cx.notify();
                     return;
                 };
                 match owner.read(cx).read_text(&ticket.binding.path) {
                     Ok(work) => {
                         self.reloading = Some(Reload { ticket, work });
-                        self.notice = "正在重新读取远端版本；此时可继续编辑。".into();
+                        self.notice = tr(cx, M::EditorReloading).into();
                     }
-                    Err(error) => self.notice = format!("{error} 草稿仍保留。"),
+                    Err(error) => {
+                        self.notice = format!("{error} {}", tr(cx, M::EditorDraftRetained))
+                    }
                 }
             }
         }
@@ -663,23 +699,27 @@ impl Document {
             || self.current_owner(cx).is_none()
             || self.composing(window, cx)
         {
-            self.notice = "草稿、连接或输入法状态已变化，未应用重新加载结果。".into();
+            self.notice = tr(cx, M::EditorReloadStale).into();
             cx.notify();
             return;
         }
-        match result.and_then(Reloaded::decode) {
+        match result.and_then(|snapshot| {
+            Reloaded::decode(snapshot).map_err(|error| tr(cx, error.message()).to_owned())
+        }) {
             Ok(reloaded) => {
                 self.format = reloaded.format;
                 self.version.saved = reloaded.saved.clone();
                 self.baseline = reloaded.baseline;
                 self.install_draft(reloaded.saved, window, cx);
                 self.notice = if self.baseline.is_some() {
-                    "已重新加载远端版本。".into()
+                    tr(cx, M::EditorReloaded).into()
                 } else {
-                    "已重新加载远端文本，但远端基线不可用，只能另存为。".into()
+                    tr(cx, M::EditorReloadedNoBaseline).into()
                 };
             }
-            Err(error) => self.notice = format!("{error} 原草稿仍保留。"),
+            Err(error) => {
+                self.notice = format!("{error} {}", tr(cx, M::EditorOriginalDraftRetained))
+            }
         }
         cx.notify();
     }
@@ -709,7 +749,8 @@ impl Document {
         if !self.idle() || self.current_owner(cx).is_none() {
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新文件名"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::EditorNewFilename)));
         input.update(cx, |state, cx| state.focus(window, cx));
         self.naming = Some(input);
         self.notice.clear();
@@ -719,7 +760,7 @@ impl Document {
     fn submit_as(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = &self.naming else { return };
         let Some(path) = sibling(&self.version.path, &input.read(cx).value()) else {
-            self.notice = "请输入同目录的新文件名，不能使用原文件名、分隔符或控制字符。".into();
+            self.notice = tr(cx, M::EditorInvalidSibling).into();
             cx.notify();
             return;
         };
@@ -749,7 +790,7 @@ impl Document {
         let submitted = match self.capture_draft(cx) {
             Ok(text) => text,
             Err(error) => {
-                self.notice = error.into();
+                self.notice = tr(cx, error.message()).into();
                 cx.notify();
                 return;
             }
@@ -758,7 +799,7 @@ impl Document {
         let wire = match self.format.encode(&text) {
             Ok(wire) => wire,
             Err(error) => {
-                self.notice = error.into();
+                self.notice = tr(cx, error.message()).into();
                 cx.notify();
                 return;
             }
@@ -768,7 +809,7 @@ impl Document {
             SaveKind::Replace => self
                 .baseline
                 .as_ref()
-                .ok_or_else(|| "缺少可验证的远端基线，请另存为。".to_owned())
+                .ok_or_else(|| tr(cx, M::EditorNoVerifiableBaseline).to_owned())
                 .and_then(|baseline| owner.read(cx).save_text(&path, baseline, wire.clone())),
         };
         match result {
@@ -783,7 +824,7 @@ impl Document {
                     work,
                     observed: UploadState::Queued,
                 });
-                self.notice = "保存已排队。".into();
+                self.notice = tr(cx, M::EditorSaveQueued).into();
                 self.focus(window, cx);
             }
             Err(error) => {
@@ -797,7 +838,7 @@ impl Document {
     fn cancel_save(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(save) = &self.saving {
             save.work.cancel();
-            self.notice = "正在确认取消状态…".into();
+            self.notice = tr(cx, M::EditorCancelPending).into();
             cx.notify();
         }
     }
@@ -812,7 +853,7 @@ impl Document {
         let draft = match self.capture_draft(cx) {
             Ok(text) => text,
             Err(error) => {
-                self.notice = error.into();
+                self.notice = tr(cx, error.message()).into();
                 cx.notify();
                 return;
             }
@@ -820,7 +861,7 @@ impl Document {
         match owner.read(cx).read_text(&self.version.path) {
             Ok(work) => {
                 self.compare_read = Some((draft.to_string(), work));
-                self.notice = "正在读取远端版本…".into();
+                self.notice = tr(cx, M::EditorReadingRemoteVersion).into();
             }
             Err(error) => self.notice = error,
         }
@@ -846,9 +887,9 @@ impl Document {
             let state = save.work.state();
             if state != save.observed && !state.is_finished() {
                 self.notice = match state {
-                    UploadState::Publishing => "正在发布到目标目录，等待远端确认。".into(),
-                    UploadState::Running { .. } => "正在传输保存内容…".into(),
-                    _ => "保存已排队。".into(),
+                    UploadState::Publishing => tr(cx, M::EditorPublishing).into(),
+                    UploadState::Running { .. } => tr(cx, M::EditorTransferring).into(),
+                    _ => tr(cx, M::EditorSaveQueued).into(),
                 };
                 save.observed = state;
                 cx.notify();
@@ -867,37 +908,39 @@ impl Document {
                         self.baseline = None;
                         published = Some(save.path.clone());
                         let label = if save.kind == SaveKind::Copy {
-                            "已创建新文件。"
+                            tr(cx, M::EditorCreatedFile)
                         } else {
-                            "远端已确认替换。"
+                            tr(cx, M::EditorReplaceConfirmed)
                         };
                         self.notice = if self.dirty(cx) {
-                            format!("{label}提交后的修改尚未保存。")
+                            format!("{label} {}", tr(cx, M::EditorSubsequentChanges))
                         } else {
                             label.into()
                         };
                         if let Some(owner) = self.current_owner(cx) {
                             match owner.read(cx).read_text(&save.path) {
                                 Ok(read) => self.recheck = Some((save.wire, read)),
-                                Err(_) => self
-                                    .notice
-                                    .push_str(" 无法核验下一次保存的基线，请另存为。"),
+                                Err(_) => {
+                                    self.notice.push(' ');
+                                    self.notice.push_str(tr(cx, M::EditorCannotCheckBaseline));
+                                }
                             }
                         }
                     } else {
-                        self.notice = format!("旧连接确认写入 {}；当前草稿未改绑。", save.path);
+                        self.notice =
+                            editor_text(cx, EditorText::OldGenerationWrite { path: &save.path });
                     }
                 }
                 UploadState::Failed(error) => {
                     if save.kind == SaveKind::Replace {
                         // 所有替换失败均锁住旧基线，特别是请求已提交但应答丢失。
                         self.baseline = None;
-                        self.notice = format!("{error} 草稿已保留，可先与远端比较或另存为。");
+                        self.notice = format!("{error} {}", tr(cx, M::EditorFailureDraftRetained));
                     } else {
                         self.notice = error;
                     }
                 }
-                _ => self.notice = "已取消保存，草稿仍保留。".into(),
+                _ => self.notice = tr(cx, M::EditorSaveCancelled).into(),
             }
             cx.notify();
         }
@@ -907,7 +950,7 @@ impl Document {
                 | std::mem::take(&mut self.confirm_replace)
                 | self.recheck.take().is_some();
             if interrupted {
-                self.notice = "原连接已结束，草稿仍保留。".into();
+                self.notice = tr(cx, M::EditorOriginalEnded).into();
                 cx.notify();
             }
         } else if let Some(result) = self
@@ -918,13 +961,16 @@ impl Document {
             let (expected, _) = self.recheck.take().unwrap();
             self.baseline = matching_baseline(&expected, result.ok());
             if self.baseline.is_none() {
+                self.notice.push(' ');
                 self.notice
-                    .push_str(" 下一次保存的远端基线不可用，请比较或另存为。");
+                    .push_str(tr(cx, M::EditorNextBaselineUnavailable));
             }
             cx.notify();
         } else if let Some(result) = self.compare_read.as_mut().and_then(|(_, work)| work.poll()) {
             let (draft, _) = self.compare_read.take().unwrap();
-            match result.and_then(|text| Format::decode(text).map_err(str::to_owned)) {
+            match result.and_then(|text| {
+                Format::decode(text).map_err(|error| tr(cx, error.message()).to_owned())
+            }) {
                 Ok((_, remote)) => {
                     let draft = draft.replace("\r\n", "\n");
                     let first_difference = first_difference(&remote, &draft);
@@ -985,21 +1031,21 @@ impl Render for Document {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(if !connected {
-                        "原连接已结束，无法保存到新连接。"
+                        tr(cx, M::EditorNoReconnectSave)
                     } else if self.recheck.is_some() {
-                        "正在核对下一次保存的远端基线。"
+                        tr(cx, M::EditorCheckingBaseline)
                     } else if self.baseline.is_none() {
-                        "远端基线不可用，可比较或另存为。"
+                        tr(cx, M::EditorBaselineUnavailable)
                     } else if dirty {
-                        "有未保存修改"
+                        tr(cx, M::EditorUnsavedChanges)
                     } else {
                         "UTF-8"
                     }),
             );
         if let Some(comparison) = &self.compared {
             let summary = comparison.first_difference.map_or_else(
-                || "两个文本快照内容相同（忽略 BOM 和 CRLF/LF 差异）。".to_owned(),
-                |line| format!("第一个不同处位于第 {line} 行。"),
+                || tr(cx, M::EditorSnapshotsIdentical).to_owned(),
+                |line| editor_text(cx, EditorText::FirstDifference { line }),
             );
             return frame
                 .child(div().text_sm().child(summary))
@@ -1007,7 +1053,7 @@ impl Render for Document {
                     div().child(
                         Button::new("compare-back")
                             .small()
-                            .label("返回编辑")
+                            .label(tr(cx, M::EditorReturnEditing))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.compared = None;
                                 this.focus(window, cx);
@@ -1024,12 +1070,12 @@ impl Render for Document {
                         .child(wrap(
                             "compare-remote",
                             &comparison.remote,
-                            "远端快照（只读）",
+                            tr(cx, M::EditorRemoteSnapshot),
                         ))
                         .child(wrap(
                             "compare-draft",
                             &comparison.draft,
-                            "发起对比时的草稿（只读）",
+                            tr(cx, M::EditorCapturedDraft),
                         )),
                 );
         }
@@ -1053,7 +1099,7 @@ impl Render for Document {
                         Button::new("editor-find")
                             .small()
                             .ghost()
-                            .label("查找")
+                            .label(tr(cx, M::EditorFind))
                             .on_click(move |_, _, cx| {
                                 editor.update(cx, |state, cx| state.open_search(false, cx));
                             }),
@@ -1062,27 +1108,40 @@ impl Render for Document {
                         Button::new("editor-replace")
                             .small()
                             .ghost()
-                            .label("替换")
+                            .label(tr(cx, M::EditorReplace))
                             .on_click(move |_, _, cx| {
                                 replace_editor.update(cx, |state, cx| state.open_search(true, cx));
                             }),
                     )
                     .child(
-                        Button::new("editor-format-json").small().ghost().label("格式化 JSON…")
-                            .disabled(busy || presentation.is_none() || !strict_json_path(&self.version.path))
+                        Button::new("editor-format-json")
+                            .small()
+                            .ghost()
+                            .label(tr(cx, M::EditorFormatJson))
+                            .disabled(
+                                busy || presentation.is_none()
+                                    || !strict_json_path(&self.version.path),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_draft_action(DraftAction::FormatJson, presentation, window, cx);
+                                this.begin_draft_action(
+                                    DraftAction::FormatJson,
+                                    presentation,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
-                        Button::new("editor-save").small().label("保存…")
+                        Button::new("editor-save")
+                            .small()
+                            .label(tr(cx, M::EditorSave))
                             .disabled(!connected || busy || !dirty || self.baseline.is_none())
                             .on_click(cx.listener(Self::prepare_replace)),
                     )
                     .child(
                         Button::new("editor-save-as")
                             .small()
-                            .label("另存为…")
+                            .label(tr(cx, M::EditorSaveAs))
                             .disabled(!connected || busy)
                             .on_click(cx.listener(Self::begin_save_as)),
                     )
@@ -1091,7 +1150,7 @@ impl Render for Document {
                             Button::new("editor-copy-cancel")
                                 .small()
                                 .ghost()
-                                .label("取消保存")
+                                .label(tr(cx, M::EditorCancelSave))
                                 .on_click(cx.listener(Self::cancel_save)),
                         )
                     })
@@ -1099,27 +1158,37 @@ impl Render for Document {
                         Button::new("editor-reload")
                             .small()
                             .ghost()
-                            .label("重新加载远端…")
+                            .label(tr(cx, M::EditorReload))
                             .disabled(!connected || busy || presentation.is_none())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_draft_action(DraftAction::Reload, presentation, window, cx);
+                                this.begin_draft_action(
+                                    DraftAction::Reload,
+                                    presentation,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
                         Button::new("editor-discard")
                             .small()
                             .ghost()
-                            .label("丢弃本地修改…")
+                            .label(tr(cx, M::EditorDiscard))
                             .disabled(!dirty || busy || presentation.is_none())
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_draft_action(DraftAction::Discard, presentation, window, cx);
+                                this.begin_draft_action(
+                                    DraftAction::Discard,
+                                    presentation,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
                         Button::new("editor-compare")
                             .small()
                             .ghost()
-                            .label("与远端比较")
+                            .label(tr(cx, M::CompareRemote))
                             .disabled(!connected || busy)
                             .on_click(cx.listener(Self::begin_compare)),
                     ),
@@ -1128,50 +1197,96 @@ impl Render for Document {
                 let nonce = pending.ticket.nonce;
                 let (hint, label) = match pending.action {
                     DraftAction::Reload => (
-                        "重新读取远端文件。读取成功且草稿未变化时，才会丢弃当前未保存修改。此操作不会写入远端。",
-                        "确认重新加载",
+                        tr(cx, M::EditorReloadConfirmWarning),
+                        tr(cx, M::EditorConfirmReload),
                     ),
                     DraftAction::Discard => (
-                        "丢弃当前未保存的本地修改，恢复上次保存的内容；不会访问远端，也不会解除保存冲突。",
-                        "确认丢弃",
+                        tr(cx, M::EditorDiscardConfirmWarning),
+                        tr(cx, M::EditorConfirmDiscard),
                     ),
                     DraftAction::FormatJson => (
-                        "仅调整严格 JSON 的结构空白；保留字段顺序、重复键、原始数字/转义、BOM/换行与尾部。可撤销，不访问远端、不保存。",
-                        "确认格式化本地草稿",
+                        tr(cx, M::EditorFormatConfirmWarning),
+                        tr(cx, M::EditorConfirmFormat),
                     ),
                 };
-                div().flex().flex_col().gap_1()
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .child(div().text_sm().child(hint))
-                    .children(pending.formatted.as_ref().map(|formatted| div().text_xs().child(format!("草稿 {} B → {} B。",pending.ticket.text.len(),formatted.len()))))
-                    .child(div().flex().gap_2()
-                        .child(Button::new("editor-draft-confirm").small().label(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_draft_action(nonce, window, cx);
-                            })))
-                        .child(Button::new("editor-draft-cancel").small().ghost().label("取消")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.cancel_draft_action(nonce, window, cx);
-                            }))))
+                    .children(pending.formatted.as_ref().map(|formatted| {
+                        div().text_xs().child(editor_text(
+                            cx,
+                            EditorText::DraftBytes {
+                                before: pending.ticket.text.len(),
+                                after: formatted.len(),
+                            },
+                        ))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("editor-draft-confirm")
+                                    .small()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_draft_action(nonce, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("editor-draft-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label(tr(cx, M::Cancel))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cancel_draft_action(nonce, window, cx);
+                                    })),
+                            ),
+                    )
             }))
             .children(self.reloading.as_ref().map(|pending| {
                 let nonce = pending.ticket.nonce;
-                Button::new("editor-reload-cancel").small().ghost().label("取消重新加载")
+                Button::new("editor-reload-cancel")
+                    .small()
+                    .ghost()
+                    .label(tr(cx, M::EditorCancelReload))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.cancel_draft_action(nonce, window, cx);
                     }))
             }))
             .when(self.confirm_replace && connected, |frame| {
-                frame.child(div().flex().flex_col().gap_1()
-                    .child(div().text_sm().child("替换原文件。只核对普通权限和所有者/组；不保证保留 ACL、扩展属性或硬链接。核对与替换之间仍可能发生外部修改。"))
-                    .child(div().flex().flex_wrap().gap_2()
-                        .child(Button::new("editor-commit-save").small().label("确认替换")
-                            .on_click(cx.listener(Self::submit_replace)))
-                        .child(Button::new("editor-cancel-save").small().ghost().label("返回")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_replace = false;
-                                this.focus(window, cx);
-                                cx.notify();
-                            })))))
+                frame.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().child(tr(cx, M::EditorReplaceWarning)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("editor-commit-save")
+                                        .small()
+                                        .label(tr(cx, M::EditorConfirmReplace))
+                                        .on_click(cx.listener(Self::submit_replace)),
+                                )
+                                .child(
+                                    Button::new("editor-cancel-save")
+                                        .small()
+                                        .ghost()
+                                        .label(tr(cx, M::Back))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_replace = false;
+                                            this.focus(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
             })
             .children(self.naming.as_ref().filter(|_| connected).map(|input| {
                 div()
@@ -1187,14 +1302,14 @@ impl Render for Document {
                     .child(
                         Button::new("editor-as-confirm")
                             .small()
-                            .label("创建新文件")
+                            .label(tr(cx, M::EditorCreateNewFile))
                             .on_click(cx.listener(Self::submit_as)),
                     )
                     .child(
                         Button::new("editor-as-cancel")
                             .small()
                             .ghost()
-                            .label("取消")
+                            .label(tr(cx, M::Cancel))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.naming = None;
                                 this.notice.clear();
@@ -1209,7 +1324,7 @@ impl Render for Document {
             .child(
                 div().flex_1().min_h(px(0.)).child(
                     Editor::new(&self.editor)
-                        .aria_label("远程文本编辑器")
+                        .aria_label(tr(cx, M::EditorAriaLabel))
                         .h_full(),
                 ),
             )
@@ -1245,6 +1360,28 @@ mod tests {
         assert!(format.encode("a\0b").is_err());
     }
 
+    #[test]
+    fn editor_validation_errors_are_typed_and_localized_without_mutating_draft() {
+        use super::EditorValidationError;
+        use session_core::profiles::ui_preferences::Locale;
+        let Err(error) = Format::decode("a\0b".into()) else {
+            panic!("NUL accepted")
+        };
+        assert_eq!(error, EditorValidationError::Nul);
+        let message = error.message();
+        assert!(message.text(Locale::English).contains("NUL"));
+        assert!(message.text(Locale::SimplifiedChinese).contains("NUL"));
+        let text = Rope::from("{bad}");
+        let format = Format {
+            bom: false,
+            crlf: false,
+        };
+        assert_eq!(
+            prepare_json_format("/fixture.json", format, &text),
+            Err(EditorValidationError::InvalidJson)
+        );
+        assert_eq!(text.to_string(), "{bad}");
+    }
     #[test]
     fn compare_marks_first_text_or_final_newline_difference() {
         assert_eq!(first_difference("甲\n乙\n", "甲\n乙\n"), None);

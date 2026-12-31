@@ -4,9 +4,11 @@
 mod auth_proxy;
 use auth_proxy::{AuthProxyReply, authenticated_proxy_fixture, synthetic_proxy_credential};
 use std::{
+    collections::HashSet,
+    io,
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -34,6 +36,45 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(8);
 const PASSWORD: &str = "synthetic reverse fixture";
+
+// A released ephemeral listen address is intentionally not bound until the
+// real SSH global-request handler runs (the collision/denial tests depend on
+// this). Keep test-owned address reservations for this process and make every
+// other ephemeral fixture listener skip them. Otherwise parallel fixtures,
+// including a fixture's own echo/SSH listener, can reuse a reserved port and
+// make a denied request appear reachable. This is a test-only coordination
+// registry, not a production port reservation or a network probe.
+fn reserved_listen_addresses() -> &'static Mutex<HashSet<SocketAddr>> {
+    static RESERVED: OnceLock<Mutex<HashSet<SocketAddr>>> = OnceLock::new();
+    RESERVED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+async fn fixture_listener(ip: std::net::IpAddr) -> io::Result<TcpListener> {
+    for _ in 0..64 {
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await?;
+        let addr = listener.local_addr()?;
+        if !reserved_listen_addresses().lock().unwrap().contains(&addr) {
+            return Ok(listener);
+        }
+    }
+    Err(io::Error::other(
+        "unable to allocate distinct fixture listener",
+    ))
+}
+
+async fn fixture_listen_address(ip: std::net::IpAddr) -> io::Result<SocketAddr> {
+    for _ in 0..64 {
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await?;
+        let addr = listener.local_addr()?;
+        if reserved_listen_addresses().lock().unwrap().insert(addr) {
+            // The reservation remains recorded after this actual socket drops.
+            return Ok(addr);
+        }
+    }
+    Err(io::Error::other(
+        "unable to allocate distinct fixture listen address",
+    ))
+}
 
 #[derive(Default)]
 struct Counts {
@@ -236,13 +277,11 @@ impl Fixture {
 
     async fn with_addr(behavior: Behavior, loopback: &str) -> Self {
         let ip: std::net::IpAddr = loopback.parse().unwrap();
-        let reserve = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
-        let listen = reserve.local_addr().unwrap();
-        drop(reserve);
+        let listen = fixture_listen_address(ip).await.unwrap();
         let counts = Arc::new(Counts::default());
         let server_counts = counts.clone();
         let dest_counts = counts.clone();
-        let echo_listener = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+        let echo_listener = fixture_listener(ip).await.unwrap();
         let destination = echo_listener.local_addr().unwrap();
         let echo_task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
@@ -269,7 +308,7 @@ impl Fixture {
                 }
             }
         });
-        let ssh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssh_listener = fixture_listener(Ipv4Addr::LOCALHOST.into()).await.unwrap();
         let ssh = ssh_listener.local_addr().unwrap();
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let pin = key.public_key().fingerprint(HashAlg::Sha256);
@@ -776,7 +815,7 @@ async fn remote_after_cancel_started_closes_late_channels_without_local_dial() {
 async fn remote_ipv6_numeric_loopback_and_fixed_registration() {
     // Some platforms disable IPv6 loopback in the runtime; do not pretend a
     // real IPv6 test ran if fixture setup is impossible.
-    let probe = TcpListener::bind("[::1]:0").await;
+    let probe = fixture_listener(std::net::Ipv6Addr::LOCALHOST.into()).await;
     assert!(
         probe.is_ok(),
         "IPv6 loopback unavailable in fixture environment"
@@ -911,7 +950,7 @@ async fn authenticated_proxy_remote_forward_requires_credentials_then_real_regis
     };
     let fixture = Fixture::new(Behavior::default()).await;
     let (mut store, row) = fixture.profile(fixture.pin);
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_listener = fixture_listener(Ipv4Addr::LOCALHOST.into()).await.unwrap();
     let mut profile = row.profile.clone();
     profile.proxy = Some(Box::new(ProxyRoute {
         kind: ProxyKind::HttpConnect,

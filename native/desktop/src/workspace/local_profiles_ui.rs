@@ -1,6 +1,5 @@
-//! Explicit local profile discovery and review. This first UI starts detected,
-//! custom and already-saved device templates; it never writes a template or
-//! automatically persists arguments.
+//! Explicit local profile discovery and review, plus separate device-local
+//! saved template management. No implicit persistence or launch.
 use super::*;
 use crate::ssh_view::{LocalReviewPlan, local_review_preview};
 use gpui_kit::component::input::{Input, InputEvent};
@@ -17,6 +16,10 @@ use std::{
     },
     thread,
 };
+
+mod template_editor;
+pub(super) use template_editor::TemplateCommit;
+use template_editor::TemplateEditor;
 
 const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 4096;
@@ -86,7 +89,7 @@ struct ArgField {
     input: Entity<InputState>,
     _subscription: Subscription,
 }
-type Discovery = (Vec<DetectedShell>, Result<Vec<Template>, String>);
+type Discovery = (Vec<DetectedShell>, Result<TemplateStore, String>);
 struct Preparing {
     raw: Raw,
     result: Receiver<Result<LocalReviewPlan, String>>,
@@ -144,6 +147,8 @@ pub(super) struct LocalProfilesSetup {
     selected: Option<Choice>,
     detected: Vec<DetectedShell>,
     templates: Vec<Template>,
+    template_store: Option<TemplateStore>,
+    editor: Option<TemplateEditor>,
     scan: Option<Receiver<Discovery>>,
     preparing: Option<Preparing>,
     review: Option<Review>,
@@ -183,7 +188,10 @@ impl LocalProfilesSetup {
         }
     }
     fn composing(&self, cx: &App) -> bool {
-        self.executable.read(cx).is_composing()
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| editor.composing(cx))
+            || self.executable.read(cx).is_composing()
             || self.cwd.read(cx).is_composing()
             || self
                 .arguments
@@ -223,6 +231,7 @@ impl Workspace {
     }
     pub(super) fn can_open_local_profiles(&self, w: &mut Window, cx: &mut App) -> bool {
         !self.launcher_panel_open()
+            && self.local_template_commit.is_none()
             && self.local_profiles_surface_clear(cx)
             && w.is_window_active()
             && !w.has_active_dialog(cx)
@@ -266,7 +275,6 @@ impl Workspace {
         let scan = background_job(|| {
             let detected = discover();
             let templates = TemplateStore::open()
-                .map(|store| store.templates().to_vec())
                 .map_err(|_| "无法读取本机保存模板；仍可选择已检测或自选程序。".to_owned());
             (detected, templates)
         });
@@ -284,6 +292,8 @@ impl Workspace {
             selected: None,
             detected: Vec::new(),
             templates: Vec::new(),
+            template_store: None,
+            editor: None,
             scan,
             preparing: None,
             review: None,
@@ -311,6 +321,7 @@ impl Workspace {
     fn local_profiles_live(&self, ticket: &Rc<()>, w: &mut Window, cx: &mut App) -> bool {
         self.local_profiles_setup.as_ref().is_some_and(|p| {
             Rc::ptr_eq(&p.ticket, ticket)
+                && self.local_template_commit.is_none()
                 && p.owner == self.local_profiles_owner(w, cx)
                 && p.scope.contains_focused(w, cx)
                 && !p.composing(cx)
@@ -321,6 +332,7 @@ impl Workspace {
         })
     }
     fn invalidate_local_profiles_review(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_template_editor_review(cx);
         if let Some(p) = self.local_profiles_setup.as_mut() {
             let prepared = p.review.take().is_some();
             let preparing = p.preparing.take().is_some();
@@ -356,7 +368,10 @@ impl Workspace {
                     p.scan = None;
                     p.detected = detected;
                     match templates {
-                        Ok(rows) => p.templates = rows,
+                        Ok(store) => {
+                            p.templates = store.templates().to_vec();
+                            p.template_store = Some(store);
+                        }
                         Err(error) => p.template_notice = Some(error),
                     }
                     cx.notify();
@@ -368,6 +383,10 @@ impl Workspace {
                 }
                 Err(TryRecvError::Empty) => {}
             }
+        }
+        if p.editor.is_some() {
+            self.poll_template_editor(w, cx);
+            return;
         }
         let Some(preparing) = p.preparing.as_ref() else {
             return;
@@ -403,6 +422,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .local_profiles_setup
+            .as_ref()
+            .is_some_and(|p| p.editor.is_some())
+        {
+            return;
+        }
         if !self.local_profiles_live(panel, w, cx) {
             return;
         }
@@ -421,6 +447,13 @@ impl Workspace {
         cx.notify();
     }
     fn add_local_arg(&mut self, ticket: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .local_profiles_setup
+            .as_ref()
+            .is_some_and(|p| p.editor.is_some())
+        {
+            return;
+        }
         if !self.local_profiles_live(ticket, w, cx) {
             return;
         }
@@ -460,6 +493,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .local_profiles_setup
+            .as_ref()
+            .is_some_and(|p| p.editor.is_some())
+        {
+            return;
+        }
         if !self.local_profiles_live(panel, w, cx) {
             return;
         }
@@ -471,6 +511,13 @@ impl Workspace {
         }
     }
     fn prepare_local_profile(&mut self, panel: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .local_profiles_setup
+            .as_ref()
+            .is_some_and(|p| p.editor.is_some())
+        {
+            return;
+        }
         if !self.local_profiles_live(panel, w, cx) {
             return;
         }
@@ -502,6 +549,13 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .local_profiles_setup
+            .as_ref()
+            .is_some_and(|p| p.editor.is_some())
+        {
+            return;
+        }
         if !self.local_profiles_matches(panel) {
             return;
         }
@@ -543,6 +597,9 @@ impl Workspace {
 
     pub(super) fn render_local_profiles_setup(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = self.local_profiles_setup.as_ref()?;
+        if p.editor.is_some() {
+            return self.render_template_editor(p, cx);
+        }
         let ticket = p.ticket.clone();
         let close = ticket.clone();
         let mut body = div()
@@ -685,6 +742,7 @@ impl Workspace {
                     .child(Button::new("local-arg-add").small().label("添加一项参数").disabled(p.arguments.len()>=MAX_ARGS)
                         .on_click({let token=ticket.clone();cx.listener(move |this,_,w,cx|this.add_local_arg(&token,w,cx))}));
             }
+            body = body.child(self.template_management_controls(p, cx));
             if p.selected.is_some() {
                 let token = ticket.clone();
                 body = body.child(

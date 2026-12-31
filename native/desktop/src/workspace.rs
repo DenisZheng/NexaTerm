@@ -67,6 +67,7 @@ pub(crate) struct Workspace {
     language_dialog: Option<crate::language_ui::LanguageDialog>,
     telnet_setup: Option<telnet_ui::TelnetSetup>,
     local_profiles_setup: Option<local_profiles_ui::LocalProfilesSetup>,
+    local_template_commit: Option<local_profiles_ui::TemplateCommit>,
     #[cfg(target_os = "linux")]
     x11_setup: Option<x11_ui::X11Setup>,
     external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
@@ -529,6 +530,7 @@ impl Workspace {
             language_dialog: None,
             telnet_setup: None,
             local_profiles_setup: None,
+            local_template_commit: None,
             #[cfg(target_os = "linux")]
             x11_setup: None,
             external_desktop: None,
@@ -637,6 +639,7 @@ impl Workspace {
                         this.poll_macro(window, cx);
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
+                        this.poll_local_template_commit(window, cx);
                         this.poll_local_profiles_setup(window, cx);
                         this.poll_x11_setup(window, cx);
                         this.poll_external_desktop(window, cx);
@@ -662,6 +665,9 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
+                    if !this.guard_local_template_commit_close(cx) {
+                        return false;
+                    }
                     this.close_language_settings(window, cx);
                     if !this.guard_portable_backup_close(window, cx) {
                         return false;
@@ -2303,6 +2309,7 @@ impl Render for Workspace {
                     .as_ref()
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
+            .children(self.render_local_template_commit(cx))
             .children(self.render_group_connect_run(cx))
             .child(if let Some(panel) = self.render_macro(cx) {
                 panel
