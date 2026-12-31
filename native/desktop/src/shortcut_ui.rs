@@ -1,5 +1,5 @@
 //! Independent shortcut settings dialog. Workspace owns modal exclusivity.
-//! Only real first-slice routes are editable; no global keymap mutation.
+//! Only actual routed actions are editable; no global keymap mutation.
 use crate::{
     localization,
     shortcut_runtime::{self, ROUTED},
@@ -51,8 +51,8 @@ impl Label {
         let (en, zh) = match self {
             Self::Title => ("Keyboard shortcuts", "快捷键"),
             Self::Policy => (
-                "Only quick-open and live-terminal search routes are available in this slice. Edit one chord or explicitly disable/reset it; changes take effect after Apply. No global toolkit rebind, no restart.",
-                "本阶段仅快捷打开及实时终端搜索已接入。编辑一个组合键或明确禁用/重置；应用后生效，不重绑全局组件键表，不重启。",
+                "Quick-open, live terminal search, new/close current instance, command sender toggle and local AI review are available. Open Settings is unavailable. Edit one chord or explicitly disable/reset it; changes take effect after Apply. No global toolkit rebind, no restart.",
+                "快捷打开、实时终端搜索、新建/关闭当前实例、命令发送器切换、AI 本地审核已接入；打开设置尚未接入。编辑一个组合键或明确禁用/重置；应用后生效，不重绑全局组件键表，不重启。",
             ),
             Self::StartupUnreadable => (
                 "Startup preferences unreadable; native defaults are active.",
@@ -120,12 +120,18 @@ fn action_label(id: ActionId, cx: &App) -> &'static str {
     let (en, zh) = match id {
         ActionId::QuickOpen => ("Quick open connection", "快速打开连接"),
         ActionId::OpenSettings => ("Open settings", "打开设置"),
-        ActionId::NewTab => ("New terminal tab", "新建终端标签"),
-        ActionId::CloseTab => ("Close terminal tab", "关闭终端标签"),
+        ActionId::NewTab => (
+            "New terminal (same saved SSH/default local)",
+            "新建终端（相同已保存 SSH / 默认本地）",
+        ),
+        ActionId::CloseTab => ("Close current terminal instance", "关闭当前终端实例"),
         ActionId::Find => ("Open/focus live terminal search", "打开/聚焦实时终端搜索"),
         ActionId::FindNext => ("Live search: next match", "实时搜索：下一个"),
         ActionId::FindPrevious => ("Live search: previous match", "实时搜索：上一个"),
-        ActionId::AiLocal => ("AI local input action", "AI 本地输入动作"),
+        ActionId::AiLocal => (
+            "AI: review question locally (never send)",
+            "AI：本地审核问题（不发送）",
+        ),
         ActionId::CommandSender => ("Command sender", "命令发送器"),
     };
     match localization::active(cx).effective {
@@ -564,7 +570,7 @@ mod tests {
         settings
             .shortcuts
             .edit(
-                ActionId::NewTab,
+                ActionId::OpenSettings,
                 Some(Chord::parse("Ctrl+Shift+Y").unwrap()),
                 &ACTIONS,
             )
@@ -572,7 +578,7 @@ mod tests {
         store.save(settings.clone()).unwrap();
         let mut draft = Draft::new(Some(open()), &Overrides::default());
         assert!(draft.update(ActionId::Find, None));
-        assert!(!draft.update(ActionId::NewTab, None));
+        assert!(!draft.update(ActionId::OpenSettings, None));
         assert!(draft.save().is_some());
         assert_eq!(
             open().settings().locale,
@@ -580,8 +586,11 @@ mod tests {
         );
         assert_eq!(open().settings().shortcuts.effective(ActionId::Find), None);
         assert_eq!(
-            open().settings().shortcuts.effective(ActionId::NewTab),
-            settings.shortcuts.effective(ActionId::NewTab)
+            open()
+                .settings()
+                .shortcuts
+                .effective(ActionId::OpenSettings),
+            settings.shortcuts.effective(ActionId::OpenSettings)
         );
         let mut stale = Draft::new(Some(open()), &Overrides::default());
         let mut writer = open();
@@ -596,8 +605,11 @@ mod tests {
         assert!(stale.save().is_some());
         assert_eq!(open().settings().locale, LocalePreference::English);
         assert_eq!(
-            open().settings().shortcuts.effective(ActionId::NewTab),
-            settings.shortcuts.effective(ActionId::NewTab)
+            open()
+                .settings()
+                .shortcuts
+                .effective(ActionId::OpenSettings),
+            settings.shortcuts.effective(ActionId::OpenSettings)
         );
     }
 }

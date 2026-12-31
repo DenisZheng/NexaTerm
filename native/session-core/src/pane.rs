@@ -659,6 +659,19 @@ impl PaneSession {
             || self.is_saved_x11()
     }
 
+    /// Ordinary platform-default local launch only. Never infer a local shell
+    /// from "not SSH": serial, Telnet, WSL and reviewed custom executables
+    /// must retain their separate identity/admission routes.
+    pub fn is_default_local(&self) -> bool {
+        !self.is_ssh()
+            && self.telnet.is_none()
+            && self.serial.is_none()
+            && self.reviewed_local.is_none()
+            && !self.restore_controlled
+            && self.batch.is_none()
+            && matches!(&self.local_program, crate::local::LocalProgram::Default)
+    }
+
     fn with_target(target: Option<Target>) -> Self {
         Self {
             target,
@@ -2257,6 +2270,36 @@ mod tests {
         assert!(pane.connection.is_none());
     }
 
+    #[test]
+    fn default_local_identity_does_not_reclassify_other_launches() {
+        use crate::telnet_protocol::{BackspaceMode, EnterMode};
+        let default = PaneSession::new_local();
+        assert!(default.is_default_local());
+        assert!(!PaneSession::new_parked_reviewed_local().is_default_local());
+        assert!(
+            !PaneSession::new_serial(crate::serial::SerialConfig::default()).is_default_local()
+        );
+        let config =
+            crate::telnet::Config::new("127.0.0.1", 2323, EnterMode::CrLf, BackspaceMode::CtrlH)
+                .unwrap();
+        assert!(!PaneSession::new_parked_telnet(config).is_default_local());
+        let target = Target {
+            address: "never-used.invalid:22".into(),
+            user: "fixture".into(),
+            auth: TargetAuth::Password,
+            host_key: Fingerprint::Sha256([0; 32]),
+            proxy: None,
+        };
+        assert!(!PaneSession::new(target.clone()).is_default_local());
+        assert!(!PaneSession::new_parked_ssh(target).is_default_local());
+        #[cfg(unix)]
+        {
+            let mut fixture = PaneSession::new_local();
+            fixture.local_program =
+                crate::local::LocalProgram::Fixture(portable_pty::CommandBuilder::new("/bin/sh"));
+            assert!(!fixture.is_default_local());
+        }
+    }
     #[test]
     fn reviewed_ssh_write_refuses_inert_local_proxy_and_restore_paths() {
         use crate::multi_exec::CommandText;

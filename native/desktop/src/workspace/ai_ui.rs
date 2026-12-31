@@ -1,6 +1,8 @@
 //! Explicit, one-shot AI request. Workspace-local drafts, review, credential
 //! and result are different lifetimes. No terminal capture/command execution.
 use super::*;
+use crate::shortcut_runtime;
+use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 #[path = "ai_catalog_ui.rs"]
 mod catalog_ui;
 use catalog_ui::{SaveOrigin, Selection, same_recipient};
@@ -484,6 +486,58 @@ impl Workspace {
         if changed {
             cx.notify();
         }
+    }
+    pub(super) fn ai_local_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(p) = self.ai_ui.panel.as_ref() else {
+            return false;
+        };
+        if !p.question.read(cx).focus_handle(cx).is_focused(window)
+            || p.composing(cx)
+            || p.review.is_some()
+            || p.editing.is_some()
+            || p.delete.is_some()
+            || p.history_preview.is_some()
+            || self.ai_ui.run.is_some()
+            || self.ai_ui.worker.task().is_some()
+            || self.pane_modal.active()
+        {
+            return false;
+        }
+        let ticket = p.ticket.clone();
+        if !self.ai_live(&ticket, window, cx) {
+            return false;
+        }
+        let invocation =
+            shortcut_runtime::decide(cx, event, false, Focus::AiInput, &[ActionId::AiLocal]);
+        if !matches!(
+            invocation,
+            Some(Invocation::Run(ActionId::AiLocal) | Invocation::Held(ActionId::AiLocal))
+        ) {
+            return false;
+        }
+        // Preparing is bounded, local, and side-effect free. Nothing is sent:
+        // existing ai_review performs the exact review, then the separate
+        // explicit auth selection and outbound confirmation remain necessary.
+        let owner = self.ai_owner(cx);
+        let Some(p) = self.ai_ui.panel.as_ref() else {
+            return false;
+        };
+        if p.selection.included.is_some() && p.include_owner != Some(owner)
+            || p.raw(cx)
+                .prepare_selected(&p.selection, p.catalog.as_ref())
+                .is_none()
+        {
+            return false;
+        }
+        if matches!(invocation, Some(Invocation::Run(_))) {
+            self.ai_review(&ticket, window, cx);
+        }
+        true
     }
     fn ai_review(&mut self, ticket: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ai_live(ticket, window, cx)

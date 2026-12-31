@@ -2,11 +2,13 @@
 //! The reviewed target set is actual pane entities + connection generations,
 //! never saved-profile IDs, title strings or the currently focused target.
 use super::*;
+use crate::shortcut_runtime;
 use gpui_kit::component::{
     WindowExt,
     dialog::{DialogEntrance, DialogId},
     input::{InputEvent, Textarea, TextareaState},
 };
+use session_core::profiles::ui_preferences::shortcuts::{ActionId, Focus, Invocation};
 use session_core::{
     multi_exec::{CommandText, MAX_COMMAND_BYTES, MAX_TARGETS, QueueReceipt},
     profiles::{
@@ -590,6 +592,51 @@ impl SenderView {
             })
     }
 
+    fn toggle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.retired.get()
+            || self.input.read(cx).is_composing()
+            || !self.scope.contains_focused(window, cx)
+        {
+            return;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        // Same exact current dialog token and origin as the actual modal.
+        // Closing a draft retires review; accepted queue receipts belong to
+        // Workspace and are retained independently.
+        if owner
+            .read(cx)
+            .multi_exec_live(&self.token, window, cx)
+            .is_none()
+        {
+            return;
+        }
+        let invocation = shortcut_runtime::decide(
+            cx,
+            event,
+            false,
+            Focus::Workspace,
+            &[ActionId::CommandSender],
+        );
+        match invocation {
+            Some(Invocation::Run(ActionId::CommandSender)) => {
+                cx.stop_propagation();
+                let token = self.token.clone();
+                owner.update(cx, |workspace, cx| {
+                    workspace.close_multi_exec(&token, window, cx)
+                });
+            }
+            Some(Invocation::Held(ActionId::CommandSender)) => cx.stop_propagation(),
+            _ => {}
+        }
+    }
+
     fn toggle(
         &mut self,
         row: &TargetRow,
@@ -705,7 +752,7 @@ impl Render for SenderView {
         let snapshot = self.snapshot(cx);
         let ready = draft_live && !self.input.read(cx).is_composing() && snapshot.reviewable(false);
         let revision = self.revision;
-        let mut content = div().id("multi-exec-sender").size_full().flex().flex_col().gap_2().track_focus(&self.scope)
+        let mut content = div().id("multi-exec-sender").size_full().flex().flex_col().gap_2().track_focus(&self.scope).capture_key_down(cx.listener(Self::toggle_shortcut))
             .child(div().text_xs().child("仅向明确选中的已连接 SSH 窗格发送一次。文本是原始终端输入；没有 shell 探针、括号粘贴包装或实时广播。"))
             .child(div().text_xs().child("请确认实际终端当前状态，勿输入密码。即使不添加回车，远端程序也可能立即处理输入。"));
         if let Some(receipt) = receipt {

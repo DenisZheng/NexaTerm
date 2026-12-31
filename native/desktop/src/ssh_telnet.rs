@@ -3,6 +3,7 @@
 use super::*;
 use crate::workspace::{RestoreScope, Workspace};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::protocol_templates::{PreparedProtocolTemplate, ProtocolDraft};
 use session_core::telnet_protocol::{BackspaceMode, EnterMode};
 use ssh_jump::JumpLayout;
 use ssh_restore::{LayoutStamp, RestoreProof};
@@ -11,6 +12,8 @@ pub(super) struct TelnetLink {
     workspace: WeakEntity<Workspace>,
     window: WindowId,
     layout: JumpLayout,
+    template_bound: bool,
+    template: Option<PreparedProtocolTemplate>,
 }
 impl TelnetLink {
     pub(super) fn new(workspace: WeakEntity<Workspace>, window: &Window) -> Self {
@@ -18,6 +21,8 @@ impl TelnetLink {
             workspace,
             window: window.window_handle().window_id(),
             layout: Default::default(),
+            template_bound: false,
+            template: None,
         }
     }
 }
@@ -35,6 +40,12 @@ pub(super) fn backspace_label(mode: BackspaceMode) -> &'static str {
     }
 }
 impl SshView {
+    pub(crate) fn bind_telnet_template(&mut self, prepared: Option<PreparedProtocolTemplate>) {
+        if let Some(link) = self.telnet.as_mut() {
+            link.template_bound = prepared.is_some();
+            link.template = prepared;
+        }
+    }
     pub(crate) fn bind_telnet_scope(
         &mut self,
         scope: Option<RestoreScope>,
@@ -52,6 +63,7 @@ impl SshView {
         if self.session.cancel_pending_telnet() {
             if let Some(link) = self.telnet.as_mut() {
                 link.layout.retire();
+                link.template = None;
             }
             self.notice = Some("Telnet 审核已取消或布局失效；未连接。");
             cx.notify();
@@ -120,6 +132,19 @@ impl SshView {
             return;
         }
         if let Some(link) = self.telnet.as_mut() {
+            if link.template_bound {
+                let current = link
+                    .template
+                    .take()
+                    .and_then(|guard| guard.confirm_current().ok());
+                if !matches!(current,Some(ProtocolDraft::Telnet(ref config)) if Some(config)==self.session.telnet_config())
+                {
+                    self.cancel_pending_telnet(cx);
+                    self.notice = Some("本机模板已变化或审核已失效；请从目录重新选择，未连接。");
+                    cx.notify();
+                    return;
+                }
+            }
             link.layout.retire();
         }
         // The sole explicit plaintext confirmation action. Core review
@@ -145,6 +170,11 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.telnet.as_ref().is_some_and(|link| link.template_bound) {
+            self.notice = Some("模板连接，请重新从本机目录选择；未自动重连。");
+            cx.notify();
+            return;
+        }
         let Some(scope) = self.current_telnet_scope(window, cx) else {
             return;
         };

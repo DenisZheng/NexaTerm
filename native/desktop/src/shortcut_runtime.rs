@@ -10,6 +10,10 @@ use session_core::profiles::ui_preferences::{
 
 pub(crate) const ROUTED: &[ActionId] = &[
     ActionId::QuickOpen,
+    ActionId::NewTab,
+    ActionId::CloseTab,
+    ActionId::CommandSender,
+    ActionId::AiLocal,
     ActionId::Find,
     ActionId::FindNext,
     ActionId::FindPrevious,
@@ -196,6 +200,82 @@ mod tests {
         );
     }
     #[test]
+    fn new_close_sender_and_ai_review_are_scoped_actual_routes() {
+        let bindings = Overrides::default();
+        for (id, key, focus) in [
+            (ActionId::NewTab, "t", Focus::Terminal),
+            (ActionId::CloseTab, "w", Focus::Terminal),
+            (ActionId::CommandSender, "k", Focus::Workspace),
+        ] {
+            assert_eq!(
+                decide_for(
+                    &bindings,
+                    &event(key, true, true),
+                    false,
+                    context(focus),
+                    &[id]
+                ),
+                Some(Invocation::Run(id))
+            );
+            assert_eq!(
+                decide_for(
+                    &bindings,
+                    &event(key, true, true),
+                    false,
+                    context(Focus::Other),
+                    &[id]
+                ),
+                None
+            );
+            assert_eq!(
+                decide_for(
+                    &bindings,
+                    &event(key, true, true),
+                    false,
+                    context(focus),
+                    &[]
+                ),
+                None
+            );
+        }
+        let enter = event("enter", false, false);
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &enter,
+                false,
+                context(Focus::AiInput),
+                &[ActionId::AiLocal]
+            ),
+            Some(Invocation::Run(ActionId::AiLocal))
+        );
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &enter,
+                false,
+                context(Focus::Terminal),
+                &[ActionId::AiLocal]
+            ),
+            None
+        );
+        assert_eq!(
+            decide_for(
+                &bindings,
+                &enter,
+                true,
+                context(Focus::AiInput),
+                &[ActionId::AiLocal]
+            ),
+            None
+        );
+        assert_eq!(
+            decide_for(&bindings, &enter, false, context(Focus::AiInput), &[]),
+            None
+        );
+    }
+
+    #[test]
     fn physical_ctrl_letters_clipboard_and_unimplemented_actions_remain_unclaimed() {
         let bindings = Overrides::default();
         for key in ["a", "c", "d", "v", "z"] {
@@ -225,10 +305,10 @@ mod tests {
         assert_eq!(
             decide_for(
                 &bindings,
-                &event("t", true, true),
+                &event(",", true, false),
                 false,
                 context(Focus::Terminal),
-                &[ActionId::NewTab]
+                &[ActionId::OpenSettings]
             ),
             None
         );

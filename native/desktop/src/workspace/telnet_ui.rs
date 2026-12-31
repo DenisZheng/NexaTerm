@@ -5,11 +5,14 @@ use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent},
 };
+use session_core::profiles::protocol_templates::PreparedProtocolTemplate;
 use session_core::{
     telnet::Config,
     telnet_protocol::{BackspaceMode, EnterMode},
 };
 use std::rc::Rc;
+mod catalog;
+pub(super) use catalog::ProtocolCommit;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Owner {
@@ -58,11 +61,21 @@ pub(super) struct TelnetSetup {
     enter: EnterMode,
     backspace: BackspaceMode,
     review: Option<Review>,
+    catalog: Option<catalog::Catalog>,
+    saved: Option<(String, Config, PreparedProtocolTemplate)>,
     notice: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 impl TelnetSetup {
     fn raw(&self, cx: &App) -> Raw {
+        if let Some((_, config, _)) = &self.saved {
+            return Raw {
+                host: config.host().into(),
+                port: config.port().to_string(),
+                enter: config.enter(),
+                backspace: config.backspace(),
+            };
+        }
         Raw {
             host: self.host.read(cx).value().to_string(),
             port: self.port.read(cx).value().to_string(),
@@ -166,6 +179,7 @@ impl Workspace {
         subscriptions.push(cx.on_focus_out(&scope, w, move |this, _, _, cx| {
             if this.telnet_setup_matches(&focus_token) {
                 this.invalidate_telnet_setup_review(cx);
+                this.invalidate_catalog_review(cx);
             }
         }));
         self.telnet_setup = Some(TelnetSetup {
@@ -177,6 +191,8 @@ impl Workspace {
             enter: EnterMode::CrLf,
             backspace: BackspaceMode::Del,
             review: None,
+            catalog: None,
+            saved: None,
             notice: None,
             _subscriptions: subscriptions,
         });
@@ -235,14 +251,16 @@ impl Workspace {
         }
         if p.composing(cx) || !p.scope.contains_focused(w, cx) {
             self.invalidate_telnet_setup_review(cx);
+            self.invalidate_catalog_review(cx);
         }
+        self.poll_catalog(cx);
     }
     fn prepare_telnet_setup(&mut self, ticket: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.telnet_setup_live(ticket, w, cx) {
+        if !self.telnet_setup_live(ticket, w, cx) || self.protocol_template_commit.is_some() {
             return;
         }
         let p = self.telnet_setup.as_mut().unwrap();
-        if p.review.is_some() {
+        if p.review.is_some() || p.catalog.is_some() || self.protocol_template_commit.is_some() {
             return;
         }
         let raw = p.raw(cx);
@@ -298,7 +316,12 @@ impl Workspace {
         // gate to validate the newly registered owner.
         let title = format!("Telnet · {}", review.config.authority());
         let workspace = cx.weak_entity();
-        let pane = cx.new(|cx| SshView::new_parked_telnet(review.config, workspace, w, cx));
+        let saved = panel.saved.take().map(|(_, _, prepared)| prepared);
+        let pane = cx.new(|cx| {
+            let mut pane = SshView::new_parked_telnet(review.config, workspace, w, cx);
+            pane.bind_telnet_template(saved);
+            pane
+        });
         self.add(title, TerminalTab::One(pane.clone()), None, w, cx);
         let scope = self.jump_scope(pane.entity_id());
         pane.update(cx, |pane, cx| pane.bind_telnet_scope(scope, cx));
@@ -361,9 +384,47 @@ impl Workspace {
                             }
                         })),
                 );
+        } else if p.catalog.is_some() {
+            d = d.child(self.render_catalog(p, cx));
+        } else if let Some((label, config, _)) = &p.saved {
+            let detach = ticket.clone();
+            let confirm = ticket.clone();
+            d = d
+                .child(div().text_xs().child(format!(
+                    "已选本机模板：{label} · {} · Enter {} · Backspace {}",
+                    config.authority(),
+                    enter_label(config.enter()),
+                    backspace_label(config.backspace())
+                )))
+                .child("实际连接前再次核对目录；修改，请先脱离模板。")
+                .child(
+                    Button::new("telnet-template-detach")
+                        .small()
+                        .label("脱离模板，返回手工配置")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.telnet_setup_live(&detach, w, cx)
+                                && let Some(p) = this.telnet_setup.as_mut()
+                                && p.review.is_none()
+                            {
+                                p.saved = None;
+                                p.notice = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("telnet-template-review")
+                        .small()
+                        .primary()
+                        .label("审核连接参数")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.prepare_telnet_setup(&confirm, w, cx)
+                        })),
+                );
         } else {
             let confirm = ticket.clone();
             d = d
+                .child(self.render_catalog(p, cx))
                 .child(div().text_xs().child("主机 / 端口"))
                 .child(Input::new(&p.host))
                 .child(Input::new(&p.port))
@@ -383,6 +444,8 @@ impl Workspace {
                                         if this.telnet_setup_live(&ticket, w, cx)
                                             && let Some(p) = this.telnet_setup.as_mut()
                                             && p.review.is_none()
+                                            && p.saved.is_none()
+                                            && p.catalog.is_none()
                                         {
                                             p.enter = mode;
                                             p.notice = None;
@@ -408,6 +471,8 @@ impl Workspace {
                                         if this.telnet_setup_live(&ticket, w, cx)
                                             && let Some(p) = this.telnet_setup.as_mut()
                                             && p.review.is_none()
+                                            && p.saved.is_none()
+                                            && p.catalog.is_none()
                                         {
                                             p.backspace = mode;
                                             p.notice = None;

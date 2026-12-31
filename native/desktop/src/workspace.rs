@@ -28,6 +28,7 @@ mod external_desktop_ui;
 mod global_search;
 mod group_connect;
 mod grow_split;
+mod hotkeys;
 mod jump_ui;
 mod local_forward_ui;
 mod local_profiles_ui;
@@ -95,6 +96,7 @@ pub(crate) struct Workspace {
     telnet_setup: Option<telnet_ui::TelnetSetup>,
     local_profiles_setup: Option<local_profiles_ui::LocalProfilesSetup>,
     local_template_commit: Option<local_profiles_ui::TemplateCommit>,
+    protocol_template_commit: Option<telnet_ui::ProtocolCommit>,
     #[cfg(target_os = "linux")]
     x11_setup: Option<x11_ui::X11Setup>,
     external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
@@ -558,6 +560,7 @@ impl Workspace {
             telnet_setup: None,
             local_profiles_setup: None,
             local_template_commit: None,
+            protocol_template_commit: None,
             #[cfg(target_os = "linux")]
             x11_setup: None,
             external_desktop: None,
@@ -667,6 +670,7 @@ impl Workspace {
                         this.poll_ai(window, cx);
                         this.poll_telnet_setup(window, cx);
                         this.poll_local_template_commit(window, cx);
+                        this.poll_protocol_commit(window, cx);
                         this.poll_local_profiles_setup(window, cx);
                         this.poll_x11_setup(window, cx);
                         this.poll_external_desktop(window, cx);
@@ -692,6 +696,9 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
+                    if !this.guard_protocol_commit_close(cx) {
+                        return false;
+                    }
                     if !this.guard_local_template_commit_close(cx) {
                         return false;
                     }
@@ -2363,6 +2370,7 @@ impl Render for Workspace {
                     .map(|s| div().p_2().text_sm().child(s.clone())),
             )
             .children(self.render_local_template_commit(cx))
+            .children(self.render_protocol_commit(cx))
             .children(self.render_group_connect_run(cx))
             .child(if let Some(panel) = self.render_macro(cx) {
                 panel
@@ -2571,7 +2579,7 @@ impl Render for Workspace {
             .flex_col()
             .capture_key_down(
                 cx.listener(|this, event, window, cx| {
-                    this.global_search_shortcut(event, window, cx)
+                    this.workspace_shortcut(event, window, cx)
                 }),
             )
             .bg(cx.theme().background)

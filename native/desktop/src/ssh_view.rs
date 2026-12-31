@@ -504,6 +504,10 @@ impl SshView {
     pub(crate) fn is_ssh(&self) -> bool {
         self.session.is_ssh()
     }
+    /// Exact read-only launch identity for the new-terminal shortcut.
+    pub(crate) fn is_default_local(&self) -> bool {
+        self.session.is_default_local()
+    }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn pending_saved_x11(&self) -> bool {
