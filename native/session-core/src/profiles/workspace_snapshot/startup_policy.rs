@@ -385,7 +385,19 @@ mod tests {
     use std::fs;
 
     fn root(dir: &tempfile::TempDir) -> PathBuf {
-        dir.path().canonicalize().unwrap()
+        // Windows canonicalize returns a verbatim path, intentionally refused
+        // by ordinary private-key path validation. Use the existing ordinary
+        // absolute temp directory there; retain canonical Unix paths.
+        #[cfg(windows)]
+        {
+            let path = dir.path().to_path_buf();
+            assert!(path.is_absolute());
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            dir.path().canonicalize().unwrap()
+        }
     }
     fn profile(label: &str, port: u16) -> Profile {
         Profile {
