@@ -11,6 +11,8 @@ mod local;
 pub mod local_profiles;
 pub mod macro_protocol;
 pub mod mcp_head_experiment;
+#[cfg(test)]
+mod mcp_loopback_experiment;
 pub mod mcp_managed;
 pub mod mcp_protocol;
 pub mod migration;

@@ -135,6 +135,58 @@ impl Connection {
         Self::spawn_serial(viewport, move |worker| worker.run(config))
     }
 
+    /// Test-only real worker/pump using an in-memory byte source and sink.
+    /// It invokes neither OS enumeration nor serialport::open.
+    #[cfg(test)]
+    pub(crate) fn start_serial_synthetic_fixture(
+        viewport: Viewport,
+        config: SerialConfig,
+        wire: std::sync::mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<Self> {
+        struct Fixture {
+            first: bool,
+            wire: std::sync::mpsc::Sender<Vec<u8>>,
+        }
+        impl Read for Fixture {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.first {
+                    self.first = false;
+                    let marker = b"\x1b[6nserial-reviewed";
+                    buf[..marker.len()].copy_from_slice(marker);
+                    return Ok(marker.len());
+                }
+                thread::sleep(Duration::from_millis(5));
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        impl Write for Fixture {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.wire
+                    .send(buf.to_vec())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("serial fixture must not flush")
+            }
+        }
+        config
+            .validate()
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+        Self::spawn_serial(viewport, move |worker| {
+            if worker.cancelled() {
+                return Ok(());
+            }
+            let mut port = Fixture { first: true, wire };
+            let mut terminal = Terminal::new(*worker.sizes.borrow_and_update());
+            worker.status.send_replace(Status::Connected);
+            let result = worker.pump(&mut port, &mut terminal, config.backspace);
+            drop(port);
+            worker.publish_frame(&terminal);
+            result
+        })
+    }
+
     fn spawn_serial(
         viewport: Viewport,
         run: impl FnOnce(&mut Worker) -> Result<(), String> + Send + 'static,

@@ -86,6 +86,14 @@ struct ReviewedLocalPane {
     pending: bool,
 }
 
+// A saved/explicitly reviewed serial pane is never an ordinary polling
+// lane. The immutable config is held by pane.serial; one random runtime
+// nonce grants at most one initial start, even after failure/cancellation.
+struct ReviewedSerialPane {
+    review_id: u128,
+    pending: bool,
+}
+
 struct TelnetPane {
     config: crate::telnet::Config,
     review_id: u64,
@@ -102,6 +110,7 @@ pub struct PaneSession {
     local_program: crate::local::LocalProgram,
     reviewed_local: Option<ReviewedLocalPane>,
     serial: Option<crate::serial::SerialConfig>,
+    reviewed_serial: Option<ReviewedSerialPane>,
     state: PaneStatus,
     connection: Option<Connection>,
     frame: Arc<Frame>,
@@ -520,6 +529,128 @@ impl PaneSession {
         pane
     }
 
+    /// Inert serial pane. This does not enumerate or open a device. The
+    /// caller must explicitly select the current device name and review
+    /// its exact settings, then supply a measured viewport on admission.
+    pub fn new_parked_reviewed_serial(config: crate::serial::SerialConfig) -> Result<Self, String> {
+        config.validate()?;
+        let mut pane = Self::new_serial(config);
+        pane.reviewed_serial = Some(ReviewedSerialPane {
+            review_id: rand::random::<u128>(),
+            pending: true,
+        });
+        pane.state = PaneStatus::Closed(None);
+        Ok(pane)
+    }
+
+    pub fn is_reviewed_serial(&self) -> bool {
+        self.reviewed_serial.is_some()
+    }
+
+    pub fn reviewed_serial_config(&self) -> Option<&crate::serial::SerialConfig> {
+        self.reviewed_serial.as_ref()?;
+        self.serial.as_ref()
+    }
+
+    pub fn pending_reviewed_serial_review(&self) -> Option<u128> {
+        self.reviewed_serial
+            .as_ref()
+            .filter(|review| review.pending)
+            .map(|review| review.review_id)
+    }
+
+    pub fn cancel_pending_reviewed_serial(&mut self) -> bool {
+        let Some(review) = self
+            .reviewed_serial
+            .as_mut()
+            .filter(|review| review.pending)
+        else {
+            return false;
+        };
+        review.pending = false;
+        self.state = PaneStatus::Closed(None);
+        true
+    }
+
+    /// Sole initial admission for reviewed Serial. The device identity here
+    /// is an enumerated OS name, not a hardware attestation. The real worker
+    /// also checks a freshly enumerated current list before opening that
+    /// exact name. The UI must verify its selected name, final review and
+    /// any saved catalog guard before calling this with the actual viewport.
+    /// Matching but failed confirmation is consumed; stale other IDs are inert.
+    pub fn admit_reviewed_serial(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        viewport: Option<Viewport>,
+        selected: &crate::serial::SerialConfig,
+        device_open_acknowledged: bool,
+    ) -> bool {
+        self.admit_reviewed_serial_with(
+            generation,
+            review_id,
+            viewport,
+            selected,
+            device_open_acknowledged,
+            Connection::start_serial,
+        )
+    }
+
+    // Private constructor seam: tests exercise the same gate and existing
+    // serial worker/pump with an isolated fake port, never physical hardware.
+    fn admit_reviewed_serial_with(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        viewport: Option<Viewport>,
+        selected: &crate::serial::SerialConfig,
+        device_open_acknowledged: bool,
+        start: impl FnOnce(Viewport, crate::serial::SerialConfig) -> std::io::Result<Connection>,
+    ) -> bool {
+        if self.generation != generation || self.pending_reviewed_serial_review() != Some(review_id)
+        {
+            return false;
+        }
+        let Some(review) = self.reviewed_serial.as_mut() else {
+            return false;
+        };
+        review.pending = false;
+        let valid = self.state == PaneStatus::Closed(None)
+            && self.connection.is_none()
+            && !self.is_ssh()
+            && !self.is_telnet()
+            && !self.is_reviewed_local()
+            && self.serial.as_ref() == Some(selected)
+            && selected.validate().is_ok()
+            && self.batch.is_none()
+            && !self.restore_controlled
+            && device_open_acknowledged;
+        let Some(size) = viewport.filter(|_| valid) else {
+            self.state =
+                PaneStatus::Failed("串口审核、设备选择或实际布局已失效；请重新选择。".into());
+            return false;
+        };
+        let Some(next) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("串口连接代次已耗尽。".into());
+            return false;
+        };
+        match start(size, selected.clone()) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = next;
+                self.stop_error = None;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(_) => {
+                self.state = PaneStatus::Failed("无法启动串口后台任务；请重新选择。".into());
+                false
+            }
+        }
+    }
+
     /// An inert, non-SSH pane. Neither polling nor generic reconnect may
     /// start its TCP connection; a current actual viewport and explicit
     /// plaintext review are required for each attempt.
@@ -683,6 +814,7 @@ impl PaneSession {
             local_program: crate::local::LocalProgram::default(),
             reviewed_local: None,
             serial: None,
+            reviewed_serial: None,
             state: PaneStatus::WaitingForLayout,
             connection: None,
             frame: blank(Viewport::new(2, 2)),
@@ -1268,6 +1400,7 @@ impl PaneSession {
             || self.cancel_pending_saved_x11()
             || self.cancel_pending_telnet()
             || self.cancel_pending_reviewed_local()
+            || self.cancel_pending_reviewed_serial()
         {
             return true;
         }
@@ -1568,6 +1701,12 @@ impl PaneSession {
 
     fn poll_impl(&mut self, viewport: Option<Viewport>, restore_authorized: bool) -> bool {
         if self.state == PaneStatus::WaitingForLayout {
+            if self.is_reviewed_serial() {
+                self.cancel_pending_reviewed_serial();
+                self.state =
+                    PaneStatus::Failed("须在当前可见窗格明确审核串口；不自动打开设备。".into());
+                return true;
+            }
             if self.is_reviewed_local() {
                 self.cancel_pending_reviewed_local();
                 self.state = PaneStatus::Failed(
@@ -1756,7 +1895,10 @@ impl PaneSession {
 
 impl Drop for PaneSession {
     fn drop(&mut self) {
-        if (self.is_telnet() || self.is_saved_x11() || self.is_reviewed_local())
+        if (self.is_telnet()
+            || self.is_saved_x11()
+            || self.is_reviewed_local()
+            || self.is_reviewed_serial())
             && let Some(connection) = self.connection.as_mut()
         {
             connection.cancel();
@@ -2462,6 +2604,140 @@ mod tests {
             PaneSession::new_local().queue_ssh_command(0, &command),
             QueueReceipt::NotConnected
         );
+    }
+
+    fn serial_review_fixture_config() -> crate::serial::SerialConfig {
+        crate::serial::SerialConfig {
+            port: if cfg!(windows) {
+                "COM42"
+            } else {
+                "/dev/ttyNexaSynthetic42"
+            }
+            .into(),
+            baud_rate: 115200,
+            backspace: crate::serial::SerialBackspace::Backspace,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reviewed_serial_exact_owner_nonce_config_and_layout_no_auto_open() {
+        let config = serial_review_fixture_config();
+        let size = Viewport::new(24, 10);
+        let mut invalid = config.clone();
+        invalid.baud_rate = 0;
+        assert!(PaneSession::new_parked_reviewed_serial(invalid).is_err());
+        let mut a = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        let mut b = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        let a_id = a.pending_reviewed_serial_review().unwrap();
+        let b_id = b.pending_reviewed_serial_review().unwrap();
+        assert_ne!(a_id, b_id);
+        assert!(a.is_serial() && a.is_reviewed_serial() && !a.is_ssh() && !a.is_default_local());
+        assert_eq!(a.reviewed_serial_config(), Some(&config));
+        assert!(!a.poll(Some(size)) && !a.reconnect() && a.connection.is_none());
+        let no_start = |_, _| panic!("stale reviewed serial must not invoke opener");
+        assert!(!a.admit_reviewed_serial_with(0, b_id, Some(size), &config, true, no_start));
+        assert!(!a.admit_reviewed_serial_with(1, a_id, Some(size), &config, true, no_start));
+        assert_eq!(a.pending_reviewed_serial_review(), Some(a_id));
+        let mut changed = config.clone();
+        changed.baud_rate = 9600;
+        assert!(!a.admit_reviewed_serial_with(0, a_id, Some(size), &changed, true, no_start));
+        assert!(a.pending_reviewed_serial_review().is_none());
+        assert!(!a.admit_reviewed_serial_with(0, a_id, Some(size), &config, true, no_start));
+        assert!(!a.poll(Some(size)) && !a.reconnect() && a.connection.is_none());
+        assert!(b.disconnect());
+        assert!(!b.admit_reviewed_serial_with(0, b_id, Some(size), &config, true, no_start));
+        assert!(!b.poll(Some(size)) && !b.reconnect());
+        let mut c = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        let nonce = c.pending_reviewed_serial_review().unwrap();
+        assert!(!c.admit_reviewed_serial_with(0, nonce, None, &config, true, no_start));
+        assert!(!c.poll(Some(size)) && !c.reconnect());
+        let mut d = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        let nonce = d.pending_reviewed_serial_review().unwrap();
+        assert!(!d.admit_reviewed_serial_with(0, nonce, Some(size), &config, false, no_start));
+        assert!(!d.poll(Some(size)) && !d.reconnect());
+        let mut e = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        e.state = PaneStatus::WaitingForLayout;
+        assert!(e.poll(Some(size)) && e.connection.is_none());
+        assert!(matches!(e.status(), PaneStatus::Failed(_)));
+        assert!(!e.reconnect());
+        let mut f = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        let nonce = f.pending_reviewed_serial_review().unwrap();
+        assert!(
+            !f.admit_reviewed_serial_with(0, nonce, Some(size), &config, true, |_, _| Err(
+                std::io::Error::other("fixture start failure")
+            ))
+        );
+        assert!(matches!(f.status(), PaneStatus::Failed(_)));
+        assert!(!f.admit_reviewed_serial_with(0, nonce, Some(size), &config, true, no_start));
+        assert!(!f.poll(Some(size)) && !f.reconnect());
+    }
+
+    #[test]
+    fn reviewed_serial_admission_exact_one_fake_worker_and_close_no_replay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let config = serial_review_fixture_config();
+        let size = Viewport::new(24, 10);
+        let mut pane = PaneSession::new_parked_reviewed_serial(config.clone()).unwrap();
+        let nonce = pane.pending_reviewed_serial_review().unwrap();
+        let count = AtomicUsize::new(0);
+        let (wire_tx, wire_rx) = std::sync::mpsc::channel();
+        assert!(pane.admit_reviewed_serial_with(
+            0,
+            nonce,
+            Some(size),
+            &config,
+            true,
+            |measured, exact| {
+                assert_eq!(measured, size);
+                assert_eq!(exact, config);
+                count.fetch_add(1, Ordering::SeqCst);
+                Connection::start_serial_synthetic_fixture(measured, exact, wire_tx)
+            }
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(pane.generation(), 1);
+        assert!(pane.pending_reviewed_serial_review().is_none());
+        let no_start = |_, _| panic!("consumed review must not replay");
+        assert!(!pane.admit_reviewed_serial_with(1, nonce, Some(size), &config, true, no_start));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pane.poll(Some(size));
+            if pane.status() == &PaneStatus::Connected
+                && pane.frame().rows.iter().any(|row| {
+                    row.iter()
+                        .map(|run| run.text.as_str())
+                        .collect::<String>()
+                        .contains("serial-reviewed")
+                })
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "synthetic serial receive timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wire_rx.try_recv().is_err(), "received DSR must never write");
+        assert!(pane.input(Input::Bytes(vec![0x7f])));
+        assert_eq!(
+            wire_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![0x08]
+        );
+        assert!(pane.disconnect());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pane.status().can_reconnect() {
+            pane.poll(Some(size));
+            assert!(
+                Instant::now() < deadline,
+                "synthetic serial close timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.connection.is_none());
+        assert!(!pane.reconnect() && !pane.poll(Some(size)));
+        assert!(!pane.admit_reviewed_serial_with(1, nonce, Some(size), &config, true, no_start));
     }
 
     #[test]

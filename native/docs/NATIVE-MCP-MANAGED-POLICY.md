@@ -63,3 +63,46 @@ no SSE, and synthetic TCP lifecycle tests. Cannot claim to detect bytes that
 arrive after a completed first request; only never dispatch a second request
 on that connection. Current code creates no listener, reads no data, discloses
 no real token, and leaves live MCP disabled.
+
+## Test-only actual synthetic loopback transport experiment
+
+`mcp_loopback_experiment` is compiled only with `cfg(test)`. It uses
+the existing Tokio TCP stack and the pure mature request-head adapter above;
+it introduces **no production listener API, feature, dependency or activation**.
+Synthetic fixtures alone obtain an OS-assigned 127.0.0.1 port, then create the
+exact nonzero reviewed endpoint and frozen synthetic metadata grant. Only after
+that test bind succeeds is the one-shot synthetic bearer revealed. No real
+catalog, credential, client or SSH/remote tool is involved; production health
+continues to report `transport_bound:false`.
+
+The test listener owns at most eight accepted socket tasks (excess peers are
+closed rather than queued by the adapter). It captures the actual peer and
+policy generation before reading one head octet at a time, with a 2-second total
+synthetic header deadline. Any parse/admission failure closes the socket
+without draining or replying with sensitive data. Only an existing Gateway
+permit authorizes an exact bounded body read, with that permit's 3-second
+absolute deadline and cancellation; premature EOF or rotation discards it.
+An authorized reply retains its permit during actual bounded response
+header/body write, flush and write-side shutdown (3-second total synthetic
+deadline). Static HTTP status/framing, Content-Length, Connection: close,
+Cache-Control: no-store and only policy-generated session IDs are emitted.
+The adapter never parses the next request; TCP may already contain tail bytes
+and previously written response bytes cannot be recalled. It does not retry
+or infer acknowledgement from a partial write. As a deterministic test seam,
+one fixture pauses immediately after actual response-header IO to prove the
+permit remains held and revocation prevents writing the body; this is not a
+claim to reproduce OS socket backpressure.
+
+The listener checks the actual lease deadline and uses a 20 ms policy status
+poll for listener-lifetime retirement in this isolated experiment (existing
+generation cancellation independently stops accepted workers). On retirement
+it drops the listener, cancels and joins all its own tasks; rotation leaves the
+same synthetic listener but retires prior-generation sockets. Real TCP
+fixtures exercise auth-before-body, strict headers and one-request closure,
+exact JSON-RPC session/selected metadata, slow header/body deadlines, old
+accepted socket rotation, incomplete and rotating bodies, capacity, idle
+stop/join, and partial writer stop. A future production listener still needs
+independent architecture/authorization, bound readiness and event-driven
+lifetime review, actual platform/GUI acceptance, and no production descriptor
+or disclosure before explicit local approval. This does not implement SSE,
+external clients, remote MCP tools or a production health attestation.
