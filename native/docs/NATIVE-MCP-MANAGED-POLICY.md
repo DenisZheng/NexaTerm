@@ -20,3 +20,46 @@ Header budget: 32 values/8192 bytes + URI ≤128; future actual Hyper parser mus
 Pinned hyper 1.13.1 currently client/http1 only. Cached source Cargo.toml server feature requires optional httpdate ^1.0, absent native Cargo.lock and configured offline crate cache/index. Actual isolated cargo metadata --offline enabling exact pinned hyper http1/server failed exit101: "no matching package named httpdate found". No network fetch, lock changes or unsupported fallback. No ad-hoc HTTP framing on httparse. Need approved standard registry acquisition/review exact mature httpdate version/checksum/license and lock feature/dependency diff before actual Hyper server; if unavailable leave listener disabled.
 
 Future actual transport: hyper::server::conn::http1::Builder (server/conn/http1.rs max_headers/max_header_size/max_buf_size/header_read_timeout/timer/keep_alive) with TokioTimer, 32 headers/8192 wire cap, short header timeout, half_close false, no keep-alive or pipeline, no invalid-header relaxation; numeric TcpListener exact reviewed nonzero port, actual bind/peer verification and readiness nonce, accepted sockets ≤8 try-acquire before spawn, one policy pending writer. Use http-body-util bounded collect only after RequestPermit with exact content length and timeout; reject trailers; whole connection/write deadline and per-generation cancellation, explicit stop/drop/rotate join, no automatic restart. No token/headers logged. Two actual synthetic localhost clients; port conflict, wrong Host/Origin/auth, duplicate framing/oversize/slow headers/body, stop exactly before auth/admission/writer, old accepted socket/new token, session delete/rate/rotation, late response cancellation. Real UI from already-open ProfileStore only exact selected row metadata with fresh CAS and explicit endpoint/client/lease review, no default sidecar repository/vault. Actual SSH/SFTP tools individually reviewed and synthetic-tested in separate slices; no production claim.
+
+## Independently reviewed request-head parser experiment (no transport)
+
+The production gate above is unchanged: no socket/listener, no ad-hoc full HTTP
+server or alternative live activation. This isolated source experiment adds a
+direct edge to the **already locked/cached** mature parser `httparse 1.10.1`
+(MIT OR Apache-2.0, license texts bundled); no Hyper server feature,
+httpdate, new version, download, or external transport. Unlike the fixed Tauri
+parser (mxterm_mcp.rs:818–891), it preserves multiplicity before conversion to
+the existing Hyper request type, rejects malformed framing, and cannot read
+body or socket itself. It is not a general HTTP/1 implementation or complete
+MCP transport. No production path calls it.
+
+`mcp_head_experiment::HeadCollector` accepts exactly one byte at a time,
+maximum 8192 wire bytes including CRLFCRLF, and never intentionally reads past
+the head. The caller must stop on Complete; providing any later byte poisons the
+collector. EOF/incomplete/over-limit/invalid requests cannot be reused. The
+strict wire subset rejects bare LF/CR, leading empty lines, obsolete folded
+headers, tabs/non-visible bytes, malformed request line, HTTP/1.0, extra header
+values and any duplicate header (case-insensitive), and paths other than exact
+origin-form /health or /mcp (no query/fragment/authority/encoding aliases).
+`httparse` default config is not relaxed and its consumed length must equal
+the complete head. Exactly one numeric Host matching the explicit nonzero
+127.0.0.1 endpoint is mandatory. Browser/proxy/forwarded/alternate token,
+transfer/content encoding, TE/trailer, Expect/Upgrade headers fail closed;
+decimal Content-Length (if supplied) is bounded to 64KiB and non-POST must be
+bodyless. Ordinary space OWS trimming by httparse is allowed. The collector
+zeroizes its bounded raw storage and marks converted headers sensitive; the
+HTTP library's internal allocations are not promised zeroized.
+
+The result is only a parsed `Request<()>` for existing `Gateway::admit`.
+Raw syntax/framing rejection is before admission, not an authentication or
+permission check; validly parsed requests still require Gateway's exact
+generation/peer/bearer/rate/route/session/media/body permit and the existing
+RPC codec. No body length permission comes from this experiment. The separate
+pure bridge fixture checks unauthenticated denial and authenticated policy-only
+health (`transport_bound:false`). Future listener design, if independently
+approved, still requires actual bind/ready-before-disclosure, timeout/cancel,
+concurrency, exact body and bounded writer receipts, no keep-alive/pipeline,
+no SSE, and synthetic TCP lifecycle tests. Cannot claim to detect bytes that
+arrive after a completed first request; only never dispatch a second request
+on that connection. Current code creates no listener, reads no data, discloses
+no real token, and leaves live MCP disabled.

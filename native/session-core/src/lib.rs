@@ -10,6 +10,7 @@ pub mod live_display;
 mod local;
 pub mod local_profiles;
 pub mod macro_protocol;
+pub mod mcp_head_experiment;
 pub mod mcp_managed;
 pub mod mcp_protocol;
 pub mod migration;

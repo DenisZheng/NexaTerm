@@ -12,7 +12,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunnerKind {
     WindowsMstsc,
     MacWindowsApp,
@@ -40,7 +41,7 @@ impl RunnerKind {
         matches!(self, Self::MacWindowsApp | Self::MacMicrosoftRemoteDesktop)
     }
 
-    fn supported_here(self) -> bool {
+    pub(crate) fn supported_here(self) -> bool {
         match self {
             Self::WindowsMstsc => cfg!(windows),
             Self::MacWindowsApp | Self::MacMicrosoftRemoteDesktop => cfg!(target_os = "macos"),
@@ -141,6 +142,21 @@ impl Endpoint {
             Host::Name(name) => Ok(format!("{name}::{}", self.port)),
         }
     }
+}
+
+/// Pure endpoint validation for device-local external desktop templates.
+/// Reuse the actual launcher grammar, including the current VNC IPv6
+/// limitation. No runner probing, process/network or filesystem access.
+pub(crate) fn template_endpoint(
+    protocol: Protocol,
+    host: &str,
+    port: u16,
+) -> Result<String, LaunchError> {
+    let endpoint = Endpoint::new(host, port)?;
+    if protocol == Protocol::Vnc {
+        endpoint.vnc_address()?;
+    }
+    Ok(endpoint.host_arg())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

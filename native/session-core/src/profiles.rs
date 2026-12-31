@@ -269,6 +269,7 @@ pub mod forward_rules;
 pub mod local_shell_templates;
 pub mod mcp_export;
 pub mod portable;
+pub mod protocol_templates;
 pub mod terminal_display;
 pub mod ui_preferences;
 pub mod workspace_snapshot;
