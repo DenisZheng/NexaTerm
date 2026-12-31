@@ -50,6 +50,8 @@ mod ssh_live_display;
 mod ssh_live_search;
 #[path = "ssh_reviewed_local.rs"]
 mod ssh_reviewed_local;
+#[path = "ssh_select_all.rs"]
+mod ssh_select_all;
 use ssh_reviewed_local::LocalReviewLink;
 pub(crate) use ssh_reviewed_local::{LocalReviewPlan, local_review_preview};
 #[path = "ssh_output_log.rs"]
@@ -189,6 +191,7 @@ pub struct SshView {
     pending_display: Option<ssh_live_display::Pending>,
     display_notice: Option<&'static str>,
     live_search: Option<ssh_live_search::LiveSearch>,
+    full_selection: Option<ssh_select_all::FullSelection>,
     search_scope: FocusHandle,
     focus: FocusHandle,
 }
@@ -372,15 +375,19 @@ impl SshView {
     ) -> Self {
         let focus = cx.focus_handle();
         let search_scope = cx.focus_handle();
-        cx.on_focus_out(&search_scope, window, |pane, _, _, cx| {
-            if pane.invalidate_live_search() {
+        cx.on_focus_out(&search_scope, window, |pane, _, window, cx| {
+            let changed = pane.invalidate_live_search();
+            if pane.invalidate_select_all_on_focus_exit(window, cx) || changed {
                 cx.notify();
             }
         })
         .detach();
         cx.observe_window_activation(window, |pane, window, cx| {
-            if !window.is_window_active() && pane.invalidate_live_search() {
-                cx.notify();
+            if !window.is_window_active() {
+                let changed = pane.invalidate_live_search();
+                if pane.invalidate_select_all() || changed {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -431,6 +438,7 @@ impl SshView {
             pending_display: None,
             display_notice: None,
             live_search: None,
+            full_selection: None,
             search_scope,
             focus,
         };
@@ -450,6 +458,7 @@ impl SshView {
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
+        self.invalidate_select_all();
         self.label = "窗格 A · ";
         cx.notify();
     }
@@ -458,6 +467,7 @@ impl SshView {
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
+        self.invalidate_select_all();
         self.abandon_ime();
         self.ime.borrow_mut().retire_pane(self.pane_id);
         self.ime = shared;
@@ -469,6 +479,7 @@ impl SshView {
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
+        self.invalidate_select_all();
         self.label = "";
         cx.notify();
     }
@@ -477,6 +488,7 @@ impl SshView {
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
+        self.invalidate_select_all();
         self.cancel_pending_jump(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
@@ -543,6 +555,7 @@ impl SshView {
         let result = self.session.reviewed_ssh_input(generation, command);
         if result.is_ok() {
             self.selection = None;
+            self.invalidate_select_all();
             self.notice = None;
             cx.notify();
         }
@@ -564,6 +577,7 @@ impl SshView {
         let result = self.session.queue_ssh_command(generation, command);
         if result == QueueReceipt::Queued {
             self.selection = None;
+            self.invalidate_select_all();
             self.notice = None;
             cx.notify();
         }
@@ -856,6 +870,7 @@ impl SshView {
             self.abandon_ime();
             self.reset_pointer();
             self.selection = None;
+            self.invalidate_select_all();
             self.notice = None;
             cx.notify();
         }
@@ -939,6 +954,7 @@ impl SshView {
                 self.invalidate_special_review();
                 self.invalidate_display_review();
                 self.invalidate_live_search();
+                self.invalidate_select_all();
                 self.abandon_ime();
                 self.reset_pointer();
             }
@@ -953,6 +969,7 @@ impl SshView {
         self.poll_special_key(cx);
         self.poll_live_display(cx);
         self.poll_live_search(window, cx);
+        self.poll_select_all(window, cx);
         let log = self.log_status();
         if log != self.last_output_log {
             self.last_output_log = log;
@@ -970,11 +987,13 @@ impl SshView {
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
+        self.invalidate_select_all();
         self.clear_auth_prompt(window, cx);
         if self.session.reconnect() {
             self.display_notice = None;
             self.keywords = None;
             self.selection = None;
+            self.invalidate_select_all();
             self.notice = None;
             self.reset_pointer();
             self.focus.focus(window, cx);
@@ -987,12 +1006,14 @@ impl SshView {
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
+        self.invalidate_select_all();
         self.clear_auth_prompt(window, cx);
         if self.session.disconnect() {
             self.keywords = None;
             self.abandon_ime();
             self.reset_pointer();
             self.selection = None;
+            self.invalidate_select_all();
             self.notice = None;
             cx.notify();
         }
@@ -1042,6 +1063,7 @@ impl SshView {
         }
         self.ime.borrow_mut().mark(ticket, text, selected);
         self.selection = None;
+        self.invalidate_select_all();
         window.invalidate_character_coordinates();
         cx.notify();
     }
@@ -1061,6 +1083,7 @@ impl SshView {
         let accepted = self.ime.borrow_mut().finish(ticket);
         if accepted && let Some(bytes) = committed_bytes(text) {
             self.selection = None;
+            self.invalidate_select_all();
             self.notice = None;
             self.session.input(Input::Bytes(bytes));
         }
@@ -1119,6 +1142,7 @@ impl SshView {
             return;
         }
         self.selection = None;
+        self.invalidate_select_all();
         self.notice = None;
         match paste {
             Ok(Some(paste)) => {
@@ -1152,7 +1176,13 @@ impl SshView {
             let generation = self.session.generation();
             match key.key.as_str() {
                 "c" => {
-                    self.copy(generation, cx);
+                    if self.full_selection.is_some() {
+                        if !event.is_held && !event.prefer_character_input {
+                            self.copy_select_all_from_key(window, cx);
+                        }
+                    } else {
+                        self.copy(generation, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -1164,7 +1194,7 @@ impl SshView {
                 _ => {}
             }
         }
-        if key.key == "escape" && self.selection.take().is_some() {
+        if key.key == "escape" && (self.selection.take().is_some() | self.invalidate_select_all()) {
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1178,7 +1208,7 @@ impl SshView {
             return;
         }
         if let Some(input) = encode(key) {
-            let cleared = self.selection.take().is_some();
+            let cleared = self.selection.take().is_some() | self.invalidate_select_all();
             if self.session.input(input) {
                 if self.notice.take().is_some()
                     || self.session.status() == &PaneStatus::Disconnecting
@@ -1501,6 +1531,8 @@ impl Render for SshView {
                     .on_click(cx.listener(|pane, _, window, cx| pane.open_output_log(window, cx)))
             });
         let live_search_panel = self.render_live_search(window, cx);
+        let all_selection_panel = self.render_select_all_panel(window, cx);
+        let all_selection_overlay = self.select_all_overlay(window, cx);
         let grid_bounds = self.grid_bounds.clone();
         let selection = self.selection.clone();
         let shown = self
@@ -1645,6 +1677,15 @@ impl Render for SshView {
                                         );
                                         if let Some(selection) = selection {
                                             selection.paint(bounds, window);
+                                        } else if let Some(all) = all_selection_overlay
+                                            && grid_size(bounds.size).is_some_and(|size| {
+                                                (
+                                                    usize::from(size.columns()),
+                                                    usize::from(size.rows()),
+                                                ) == all.frame.grid_dimensions()
+                                            })
+                                        {
+                                            all.paint(bounds, window);
                                         }
                                     },
                                 )
@@ -1653,16 +1694,26 @@ impl Render for SshView {
                                 .left_0()
                                 .size_full(),
                             )
-                            .context_menu(move |menu, _, cx| {
+                            .context_menu(move |menu, window, cx| {
                                 let Some(view) = pane.upgrade() else {
                                     return menu;
                                 };
                                 let model = view.read(cx);
                                 let generation = model.session.generation();
-                                let has_selection = model.selection.is_some();
+                                let all_mode = model.full_selection.is_some();
+                                let popup_focus = menu.focus_handle(cx);
+                                let all_menu =
+                                    model.register_select_all_menu(popup_focus.clone(), window, cx);
+                                let has_selection = if all_mode {
+                                    all_menu.is_some() && model.select_all_copy_ready()
+                                } else {
+                                    model.selection.is_some()
+                                };
+                                let expected_stamp = model.session.frame().grid_stamp();
                                 let connected = model.session.status() == &PaneStatus::Connected;
                                 let copy = pane.clone();
                                 let paste = pane.clone();
+                                let select_all = pane.clone();
                                 let history = pane.clone();
                                 let find = pane.clone();
                                 let keyword = pane.clone();
@@ -1678,10 +1729,35 @@ impl Render for SshView {
                                     .item(
                                         PopupMenuItem::new("复制")
                                             .disabled(!has_selection)
-                                            .on_click(move |_, _, app| {
+                                            .on_click(move |_, window, app| {
                                                 let _ = copy.update(app, |pane, cx| {
-                                                    pane.copy(generation, cx)
+                                                    if let Some(proof) = &all_menu {
+                                                        pane.copy_select_all_from_menu(
+                                                            proof, window, cx,
+                                                        );
+                                                    } else if !all_mode
+                                                        && pane.full_selection.is_none()
+                                                    {
+                                                        pane.copy(generation, cx);
+                                                    }
                                                 });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("全选当前终端")
+                                            .disabled(!connected || expected_stamp.is_none())
+                                            .on_click(move |_, window, app| {
+                                                if let Some(stamp) = expected_stamp {
+                                                    let _ = select_all.update(app, |pane, cx| {
+                                                        pane.open_select_all_from_menu(
+                                                            generation,
+                                                            stamp,
+                                                            &popup_focus,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }
                                             }),
                                     )
                                     .item(PopupMenuItem::new("粘贴").disabled(!connected).on_click(
@@ -1772,7 +1848,8 @@ impl Render for SshView {
                             })
                             .occlude(true),
                     )
-                    .children(live_search_panel),
+                    .children(live_search_panel)
+                    .children(all_selection_panel),
             )
     }
 }

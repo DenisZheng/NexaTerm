@@ -1,4 +1,6 @@
+use crate::localization::{self as i18n, FileText, UiMessage as M, file_text, tr};
 use gpui_kit::prelude::FluentBuilder;
+use session_core::profiles::ui_preferences::Locale;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -196,15 +198,45 @@ fn terminal_change_receipt(
     let (notice, refresh) = match state {
         ChangeState::Queued | ChangeState::Publishing => return None,
         ChangeState::Complete => (
-            ChangeNotice::Message(format!("{prefix}远端操作在 {location} 确认完成。")),
+            ChangeNotice::Localized {
+                zh: format!("{prefix}远端操作在 {location} 确认完成。"),
+                en: format!(
+                    "{}Remote operation at {location} confirmed complete.",
+                    if old {
+                        "Previous connection generation: "
+                    } else {
+                        ""
+                    }
+                ),
+            },
             !old,
         ),
         ChangeState::Cancelled => (
-            ChangeNotice::Message(format!("{prefix}远端操作在 {location} 发布前已取消。")),
+            ChangeNotice::Localized {
+                zh: format!("{prefix}远端操作在 {location} 发布前已取消。"),
+                en: format!(
+                    "{}Remote operation at {location} cancelled before publication.",
+                    if old {
+                        "Previous connection generation: "
+                    } else {
+                        ""
+                    }
+                ),
+            },
             false,
         ),
         ChangeState::Rejected(error) => (
-            ChangeNotice::Message(format!("{prefix}远端操作在 {location} 被拒绝：{error}")),
+            ChangeNotice::Localized {
+                zh: format!("{prefix}远端操作在 {location} 被拒绝：{error}"),
+                en: format!(
+                    "{}Remote operation at {location} rejected: {error}",
+                    if old {
+                        "Previous connection generation: "
+                    } else {
+                        ""
+                    }
+                ),
+            },
             false,
         ),
         ChangeState::Unknown => (
@@ -229,6 +261,10 @@ pub(crate) enum RemoteChangeBarrier {
 
 enum ChangeNotice {
     Message(String),
+    Localized {
+        en: String,
+        zh: String,
+    },
     Unknown {
         id: u64,
         directory: String,
@@ -237,23 +273,46 @@ enum ChangeNotice {
 }
 
 impl ChangeNotice {
+    #[cfg(test)]
     fn text(&self) -> String {
+        self.localized_text(Locale::SimplifiedChinese)
+    }
+    fn localized_text(&self, locale: Locale) -> String {
         match self {
             Self::Message(message) => message.clone(),
+            Self::Localized { en, zh } => match locale {
+                Locale::English => en.clone(),
+                Locale::SimplifiedChinese => zh.clone(),
+            },
             Self::Unknown {
                 directory, target, ..
             } => {
-                let action = match target {
-                    Some(ChangeTarget::Delete(path)) => format!("删除{}", delete_path_label(path)),
-                    Some(ChangeTarget::CreateFile(path)) => {
+                let action = match (target, locale) {
+                    (Some(ChangeTarget::Delete(path)), Locale::English) => {
+                        format!("deletion of {}", delete_path_label(path))
+                    }
+                    (Some(ChangeTarget::Delete(path)), Locale::SimplifiedChinese) => {
+                        format!("删除{}", delete_path_label(path))
+                    }
+                    (Some(ChangeTarget::CreateFile(path)), Locale::English) => {
+                        format!("creation of {}", delete_path_label(path))
+                    }
+                    (Some(ChangeTarget::CreateFile(path)), Locale::SimplifiedChinese) => {
                         format!("创建{}", delete_path_label(path))
                     }
-                    None => "远端操作".into(),
+                    (None, Locale::English) => "remote operation".into(),
+                    (None, Locale::SimplifiedChinese) => "远端操作".into(),
                 };
-                format!(
-                    "先前未收到{action}确认，请刷新 {} 核对；不会自动重试。",
-                    delete_path_label(directory)
-                )
+                match locale {
+                    Locale::English => format!(
+                        "Previous {action} was not confirmed. Refresh {} to verify; no automatic retry.",
+                        delete_path_label(directory)
+                    ),
+                    Locale::SimplifiedChinese => format!(
+                        "先前未收到{action}确认，请刷新 {} 核对；不会自动重试。",
+                        delete_path_label(directory)
+                    ),
+                }
             }
         }
     }
@@ -887,38 +946,61 @@ fn drain_transfer_rows(
     changed
 }
 
+#[cfg(test)]
 fn transfer_caption(state: &UploadState, download: bool) -> String {
+    transfer_caption_for(state, download, Locale::SimplifiedChinese)
+}
+fn transfer_caption_for(state: &UploadState, download: bool, locale: Locale) -> String {
     match state {
-        UploadState::Queued => "排队".into(),
-        UploadState::TreeScanning => {
-            if download {
-                "正在核对远端目录清单…".into()
-            } else {
-                "正在核对本地目录清单…".into()
-            }
+        UploadState::Queued => M::Queued.text(locale).into(),
+        UploadState::TreeScanning => if download {
+            M::RemoteTreeScanning.text(locale)
+        } else {
+            M::LocalTreeScanning.text(locale)
         }
-        UploadState::Running { bytes, total } => format!(
-            "{}中 {bytes}/{total} B",
-            if download { "下载" } else { "上传" }
-        ),
+        .into(),
+        UploadState::Running { bytes, total } => match (download, locale) {
+            (true, Locale::English) => format!("Downloading {bytes}/{total} B"),
+            (false, Locale::English) => format!("Uploading {bytes}/{total} B"),
+            (true, Locale::SimplifiedChinese) => format!("下载中 {bytes}/{total} B"),
+            (false, Locale::SimplifiedChinese) => format!("上传中 {bytes}/{total} B"),
+        },
         UploadState::TreeRunning {
             bytes,
             total,
             files,
             file_count,
-        } => {
-            format!(
-                "{}目录中 {files}/{file_count} 个文件，{bytes}/{total} B",
-                if download { "下载" } else { "上传" }
-            )
-        }
-        UploadState::Publishing => "提交到目标目录".into(),
-        UploadState::Complete => "已完成".into(),
-        UploadState::Cancelled => "已取消".into(),
-        UploadState::Failed(error) => format!("失败：{error}"),
-        UploadState::FailedBeforeWrite(reason) => {
-            format!("写入前 SFTP 开通失败：{}", reason.message())
-        }
+        } => match (download, locale) {
+            (true, Locale::English) => {
+                format!("Downloading directory: {files}/{file_count} files, {bytes}/{total} B")
+            }
+            (false, Locale::English) => {
+                format!("Uploading directory: {files}/{file_count} files, {bytes}/{total} B")
+            }
+            (true, Locale::SimplifiedChinese) => {
+                format!("下载目录中 {files}/{file_count} 个文件，{bytes}/{total} B")
+            }
+            (false, Locale::SimplifiedChinese) => {
+                format!("上传目录中 {files}/{file_count} 个文件，{bytes}/{total} B")
+            }
+        },
+        UploadState::Publishing => M::PublishingTarget.text(locale).into(),
+        UploadState::Complete => M::TransferComplete.text(locale).into(),
+        UploadState::Cancelled => M::TransferCancelled.text(locale).into(),
+        UploadState::Failed(error) => format!(
+            "{}{sep}{error}",
+            M::Failure.text(locale),
+            sep = if locale == Locale::English {
+                ": "
+            } else {
+                "："
+            }
+        ),
+        UploadState::FailedBeforeWrite(reason) => format!(
+            "{}: {}",
+            M::BeforeWriteSftpFailed.text(locale),
+            reason.message()
+        ),
     }
 }
 
@@ -1643,9 +1725,13 @@ impl Workspace {
             });
         }
         self.files.get_mut(&ticket.owner).unwrap().drop_notice = first_error.map(|error| {
-            format!(
-                "已入队 {accepted} 项，未入队 {} 项。首个失败：{error}",
-                selection.requested - accepted
+            file_text(
+                cx,
+                FileText::PartialAdmission {
+                    accepted,
+                    not_queued: selection.requested - accepted,
+                    error: &error,
+                },
             )
         });
         cx.notify();
@@ -1670,9 +1756,9 @@ impl Workspace {
             multiple: true,
             prompt: Some(
                 if tree {
-                    "选择文件夹；分别新建同名远端目录，不覆盖，失败或取消可能保留部分内容"
+                    tr(cx, M::ChooseUploadFolder)
                 } else {
-                    "选择要上传的普通文件（不覆盖远端现有文件）"
+                    tr(cx, M::ChooseUploadFiles)
                 }
                 .into(),
             ),
@@ -1817,9 +1903,9 @@ impl Workspace {
             .filter(|draft| draft.ticket == ticket)?;
         let identity = draft.input.entity_id();
         let label = match &draft.intent {
-            ChangeIntent::Rename(name) => format!("重命名：{name}"),
-            ChangeIntent::NewFolder => "新建文件夹".into(),
-            ChangeIntent::NewFile => "新建空文件".into(),
+            ChangeIntent::Rename(name) => format!("{}: {name}", tr(cx, M::RenameField)),
+            ChangeIntent::NewFolder => tr(cx, M::NewFolder).into(),
+            ChangeIntent::NewFile => tr(cx, M::NewEmptyFile).into(),
         };
         Some(
             div()
@@ -1834,7 +1920,7 @@ impl Workspace {
                         .gap_1()
                         .child(
                             Button::new("remote-confirm-change")
-                                .label("确定")
+                                .label(tr(cx, M::Confirm))
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.submit_change(ticket, identity, window, cx)
@@ -1842,7 +1928,7 @@ impl Workspace {
                         )
                         .child(
                             Button::new("remote-cancel-change")
-                                .label("取消")
+                                .label(tr(cx, M::Cancel))
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(files) = this.files.get_mut(&ticket.owner)
@@ -1993,10 +2079,7 @@ impl Workspace {
             return;
         }
         if !self.batch_delete_can_start(ticket) {
-            self.editor_notice(
-                ticket.owner,
-                "请先关闭当前编辑器或比较、等待目录刷新和本窗格传输结束，并核对上一批回执；草稿不会自动丢弃。",
-            );
+            self.editor_notice(ticket.owner, tr(cx, M::BatchDeleteBlocked));
             cx.notify();
             return;
         }
@@ -2011,7 +2094,7 @@ impl Workspace {
         };
         let Some(prompt) = BatchPrompt::new(ticket, files.next_delete_id, listing, entries) else {
             files.change_notice = Some(ChangeNotice::Message(
-                "选中项有不确定的类型、属性或重复路径；整批未发送。".into(),
+                tr(cx, M::BatchDeleteUncertain).into(),
             ));
             cx.notify();
             return;
@@ -2080,23 +2163,62 @@ impl Workspace {
             .as_ref()
             .filter(|prompt| prompt.ticket == ticket)?;
         let id = prompt.id;
-        Some(div().flex().flex_col().gap_1()
-            .child(div().text_xs().child(format!("确认删除 {} 项（文件和空目录）；不可撤销；遇失败、未确认或上下文变化即停止余项。", prompt.entries.len())))
-            .child(div().id("batch-delete-paths").max_h(px(120.)).overflow_y_scroll().overflow_x_scroll()
-                .children(prompt.entries.iter().map(|entry| div().text_xs().whitespace_nowrap().child(delete_path_label(&entry.path)))))
-            .child(div().flex().gap_1()
-                .child(Button::new("batch-delete-confirm").label("确认逐项删除").danger().xsmall()
-                    .disabled(!self.batch_delete_can_start(ticket))
-                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_batch_delete(ticket, id, window, cx))))
-                .child(Button::new("batch-delete-cancel").label("取消").xsmall().on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(files) = this.files.get_mut(&ticket.owner)
-                        && files.batch_delete_prompt.as_ref().is_some_and(|prompt| prompt.ticket == ticket && prompt.id == id)
-                    {
-                        files.batch_delete_prompt = None;
-                        cx.notify();
-                    }
-                }))))
-            .into_any_element())
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().child(file_text(
+                    cx,
+                    FileText::BatchDeleteReview {
+                        count: prompt.entries.len(),
+                    },
+                )))
+                .child(
+                    div()
+                        .id("batch-delete-paths")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .children(prompt.entries.iter().map(|entry| {
+                            div()
+                                .text_xs()
+                                .whitespace_nowrap()
+                                .child(delete_path_label(&entry.path))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new("batch-delete-confirm")
+                                .label(tr(cx, M::ConfirmItemDelete))
+                                .danger()
+                                .xsmall()
+                                .disabled(!self.batch_delete_can_start(ticket))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_batch_delete(ticket, id, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("batch-delete-cancel")
+                                .label(tr(cx, M::Cancel))
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(files) = this.files.get_mut(&ticket.owner)
+                                        && files.batch_delete_prompt.as_ref().is_some_and(
+                                            |prompt| prompt.ticket == ticket && prompt.id == id,
+                                        )
+                                    {
+                                        files.batch_delete_prompt = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_single_change_ack(&self, owner: EntityId, cx: &Context<Self>) -> Option<AnyElement> {
@@ -2104,7 +2226,7 @@ impl Workspace {
         let context = self.files_context;
         Some(
             Button::new("remote-acknowledge-exact-change")
-                .label("已核对此操作未确认回执")
+                .label(tr(cx, M::AcknowledgeUnknownOperation))
                 .xsmall()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !receipt_action_live(
@@ -2151,9 +2273,9 @@ impl Workspace {
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .child(div().text_xs().child(if running {
-                    "批量删除执行记录（逐项确认）"
+                    tr(cx, M::BatchDeleteInProgress)
                 } else {
-                    "批量删除回执（请核对原目录）"
+                    tr(cx, M::BatchDeleteReceipt)
                 }))
                 .child(
                     div()
@@ -2171,7 +2293,7 @@ impl Workspace {
                                     div().text_xs().whitespace_nowrap().child(format!(
                                         "{}：{}",
                                         delete_path_label(&entry.path),
-                                        receipt_label(receipt)
+                                        receipt_label(receipt, i18n::active(cx).effective)
                                     ))
                                 }),
                         ),
@@ -2179,9 +2301,9 @@ impl Workspace {
                 .child(
                     Button::new("batch-delete-receipt-action")
                         .label(if running {
-                            "停止余项（已派发项等待结果）"
+                            tr(cx, M::StopRemainingPending)
                         } else {
-                            "已核对，清除回执"
+                            tr(cx, M::ClearReviewedReceipt)
                         })
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2205,7 +2327,7 @@ impl Workspace {
                                 if let Some(batch) = &mut files.delete_batch
                                     && batch.id == id
                                 {
-                                    batch.state.stop_tail("用户停止剩余未派发项。");
+                                    batch.state.stop_tail(tr(cx, M::StopRemainingUser));
                                 }
                             } else if files
                                 .batch_delete_report
@@ -2239,9 +2361,9 @@ impl Workspace {
                 .flex_col()
                 .gap_1()
                 .child(div().text_xs().child(if prompt.entry.is_dir {
-                    "仅删除空文件夹，不会删除任何子项。应用不提供撤销："
+                    tr(cx, M::DeleteEmptyDirWarning)
                 } else {
-                    "删除此远端文件。应用不提供撤销："
+                    tr(cx, M::DeleteRemoteFileWarning)
                 }))
                 .child(
                     div()
@@ -2251,18 +2373,14 @@ impl Workspace {
                         .overflow_x_scroll()
                         .child(div().flex_none().whitespace_nowrap().text_xs().child(path)),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .child("不可见格式字符和名称边缘空格会转义显示。"),
-                )
+                .child(div().text_xs().child(tr(cx, M::EscapedPathExplanation)))
                 .child(
                     div()
                         .flex()
                         .gap_1()
                         .child(
                             Button::new("remote-delete-confirm")
-                                .label("确认删除")
+                                .label(tr(cx, M::ConfirmDelete))
                                 .danger()
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2271,7 +2389,7 @@ impl Workspace {
                         )
                         .child(
                             Button::new("remote-delete-cancel")
-                                .label("取消")
+                                .label(tr(cx, M::Cancel))
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(files) = this.files.get_mut(&ticket.owner)
@@ -2336,7 +2454,7 @@ impl Workspace {
                 files: false,
                 directories: true,
                 multiple: false,
-                prompt: Some("选择父目录；下载会创建一个新的同名文件夹".into()),
+                prompt: Some(tr(cx, M::ChooseDownloadParent).into()),
             })
         });
         let executor = cx.background_executor().clone();
@@ -2508,7 +2626,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("为选中的普通文件和文件夹选择本地父目录（分别下载，不覆盖或合并）".into()),
+            prompt: Some(tr(cx, M::ChooseBatchDownloadParent).into()),
         });
         let executor = cx.background_executor().clone();
         self.choosing_transfer_path = true;
@@ -2691,7 +2809,11 @@ impl Workspace {
                 row.child(
                     Checkbox::new(("native-file-batch-check", index))
                         .small()
-                        .accessibility_label(format!("选择 {}", delete_path_label(&entry.name)))
+                        .accessibility_label(format!(
+                            "{} {}",
+                            tr(cx, M::SelectFile),
+                            delete_path_label(&entry.name)
+                        ))
                         .checked(checked)
                         .disabled(
                             self.choosing_transfer_path
@@ -2721,30 +2843,56 @@ impl Workspace {
                 let menu = {
                     let external_owner = owner.clone();
                     let external_path = menu_path.clone();
-                    menu.submenu("本地文本副本", _window, _cx, move |menu, _, _| {
-                        use crate::external_text_copy::CopyApp;
-                        [
-                            ("保存并用记事本打开…", CopyApp::Notepad),
-                            ("保存并用默认应用打开…", CopyApp::Associated),
-                            ("保存并选择打开方式…", CopyApp::Choose),
-                        ]
-                        .into_iter()
-                        .fold(menu, |menu, (label, app)| {
-                            let owner = external_owner.clone();
-                            let path = external_path.clone();
-                            menu.item(
-                                PopupMenuItem::new(label)
-                                    .disabled(!can_external_copy)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.start_external_copy(
-                                                ticket, &path, app, window, cx,
-                                            );
-                                        });
-                                    }),
-                            )
-                        })
-                    })
+                    menu.submenu(
+                        match i18n::active(_cx).effective {
+                            Locale::English => "Local text copy",
+                            Locale::SimplifiedChinese => "本地文本副本",
+                        },
+                        _window,
+                        _cx,
+                        move |menu, _, cx| {
+                            use crate::external_text_copy::CopyApp;
+                            [
+                                (
+                                    match i18n::active(cx).effective {
+                                        Locale::English => "Save and open in Notepad…",
+                                        Locale::SimplifiedChinese => "保存并用记事本打开…",
+                                    },
+                                    CopyApp::Notepad,
+                                ),
+                                (
+                                    match i18n::active(cx).effective {
+                                        Locale::English => "Save and open with default app…",
+                                        Locale::SimplifiedChinese => "保存并用默认应用打开…",
+                                    },
+                                    CopyApp::Associated,
+                                ),
+                                (
+                                    match i18n::active(cx).effective {
+                                        Locale::English => "Save and choose an app…",
+                                        Locale::SimplifiedChinese => "保存并选择打开方式…",
+                                    },
+                                    CopyApp::Choose,
+                                ),
+                            ]
+                            .into_iter()
+                            .fold(menu, |menu, (label, app)| {
+                                let owner = external_owner.clone();
+                                let path = external_path.clone();
+                                menu.item(
+                                    PopupMenuItem::new(label)
+                                        .disabled(!can_external_copy)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.start_external_copy(
+                                                    ticket, &path, app, window, cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                        },
+                    )
                 };
                 let insert_owner = owner.clone();
                 let insert_path = menu_path.clone();
@@ -2775,17 +2923,20 @@ impl Workspace {
                 let copy_path = menu_path.clone();
                 let open_owner = owner.clone();
                 let open_path = menu_path.clone();
-                menu.item(PopupMenuItem::new("打开文件夹").disabled(!is_dir).on_click(
-                    move |_, window, cx| {
-                        let _ = open_owner
-                            .update(cx, |this, cx| this.navigate(ticket, &open_path, window, cx));
-                    },
-                ))
+                menu.item(
+                    PopupMenuItem::new(tr(_cx, M::OpenFolder))
+                        .disabled(!is_dir)
+                        .on_click(move |_, window, cx| {
+                            let _ = open_owner.update(cx, |this, cx| {
+                                this.navigate(ticket, &open_path, window, cx)
+                            });
+                        }),
+                )
                 .item(
                     PopupMenuItem::new(if is_dir {
-                        "上传文件到此目录…"
+                        tr(_cx, M::UploadFileHere)
                     } else {
-                        "上传文件到所在目录…"
+                        tr(_cx, M::UploadFileParent)
                     })
                     .disabled(upload_busy)
                     .on_click(move |_, window, cx| {
@@ -2795,7 +2946,7 @@ impl Workspace {
                     }),
                 )
                 .item(
-                    PopupMenuItem::new("上传文件夹到此目录…")
+                    PopupMenuItem::new(tr(_cx, M::UploadFolderHere))
                         .disabled(upload_busy || !is_dir)
                         .on_click(move |_, window, cx| {
                             let _ = tree_upload_owner.update(cx, |this, cx| {
@@ -2811,9 +2962,9 @@ impl Workspace {
                 )
                 .item(
                     PopupMenuItem::new(if is_dir {
-                        "下载文件夹到本地…"
+                        tr(_cx, M::DownloadFolder)
                     } else {
-                        "下载到本地…"
+                        tr(_cx, M::DownloadLocal)
                     })
                     .disabled(!can_download)
                     .on_click(move |_, window, cx| {
@@ -2830,7 +2981,7 @@ impl Workspace {
                     }),
                 )
                 .item(
-                    PopupMenuItem::new("重命名…")
+                    PopupMenuItem::new(tr(_cx, M::Rename))
                         .disabled(change_blocked)
                         .on_click(move |_, window, cx| {
                             let _ = rename_owner.update(cx, |this, cx| {
@@ -2844,7 +2995,7 @@ impl Workspace {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("编辑 UTF-8 文本…")
+                    PopupMenuItem::new(tr(_cx, M::EditUtf8))
                         .disabled(is_dir || protected_delete)
                         .on_click(move |_, window, cx| {
                             let _ = edit_owner.update(cx, |this, cx| {
@@ -2853,7 +3004,7 @@ impl Workspace {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("文件比较…")
+                    PopupMenuItem::new(tr(_cx, M::FileComparison))
                         .disabled(!can_compare)
                         .on_click(move |_, window, cx| {
                             let _ = compare_owner.update(cx, |this, cx| {
@@ -2861,17 +3012,17 @@ impl Workspace {
                             });
                         }),
                 )
-                .item(
-                    PopupMenuItem::new("复制远端路径").on_click(move |_, window, cx| {
+                .item(PopupMenuItem::new(tr(_cx, M::CopyRemotePath)).on_click(
+                    move |_, window, cx| {
                         let _ = copy_owner.update(cx, |this, cx| {
                             if this.ticket_pane(ticket, window, cx).is_some() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
                             }
                         });
-                    }),
-                )
+                    },
+                ))
                 .item(
-                    PopupMenuItem::new("插入路径到终端")
+                    PopupMenuItem::new(tr(_cx, M::InsertTerminalPath))
                         .disabled(!terminal_visible || shell_path(&menu_path).is_none())
                         .on_click(move |_, window, cx| {
                             let _ = insert_owner.update(cx, |this, cx| {
@@ -2879,13 +3030,15 @@ impl Workspace {
                             });
                         }),
                 )
-                .item(PopupMenuItem::new("属性…").on_click(move |_, window, cx| {
-                    let _ = properties_owner.update(cx, |this, cx| {
-                        this.open_file_properties(ticket, &properties_path, window, cx);
-                    });
-                }))
                 .item(
-                    PopupMenuItem::new("检查目录并递归删除…")
+                    PopupMenuItem::new(tr(_cx, M::Properties)).on_click(move |_, window, cx| {
+                        let _ = properties_owner.update(cx, |this, cx| {
+                            this.open_file_properties(ticket, &properties_path, window, cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(tr(_cx, M::InspectRecursiveDelete))
                         .disabled(!can_tree_delete)
                         .on_click(move |_, window, cx| {
                             let _ = tree_owner.update(cx, |this, cx| {
@@ -2894,7 +3047,7 @@ impl Workspace {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("删除…")
+                    PopupMenuItem::new(tr(_cx, M::DeleteEllipsis))
                         .disabled(change_blocked || !can_delete)
                         .on_click(move |_, window, cx| {
                             let _ = delete_owner.update(cx, |this, cx| {
@@ -2904,12 +3057,11 @@ impl Workspace {
                 )
             })
             .occlude(true)
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .child(if is_dir { "目录" } else { "文件" }),
-            )
+            .child(div().flex_none().text_xs().child(if is_dir {
+                tr(cx, M::Directory)
+            } else {
+                tr(cx, M::File)
+            }))
             .child(
                 div()
                     .text_sm()
@@ -2936,16 +3088,16 @@ impl Workspace {
                     .justify_between()
                     .px_1()
                     .child(div().text_xs().child(if self.transfer_paused {
-                        "传输队列（已暂停启动新任务）"
+                        tr(cx, M::TransferQueuePaused)
                     } else {
-                        "传输队列（全部会话）"
+                        tr(cx, M::TransferQueueAll)
                     }))
                     .child(
                         Button::new("native-transfer-pause")
                             .label(if self.transfer_paused {
-                                "继续队列"
+                                tr(cx, M::ResumeQueue)
                             } else {
-                                "暂停队列"
+                                tr(cx, M::PauseQueue)
                             })
                             .xsmall()
                             .ghost()
@@ -2965,8 +3117,12 @@ impl Workspace {
                 let description = format!("#{id} {from} → {to} ({})", transfer.owner_name);
                 let retry_link = transfer
                     .retried_as
-                    .map(|id| format!("此回执已发起新尝试 #{id}"))
-                    .or_else(|| transfer.retry_of.map(|id| format!("原回执 #{id}")));
+                    .map(|id| format!("{} #{id}", tr(cx, M::NewAttemptReceipt)))
+                    .or_else(|| {
+                        transfer
+                            .retry_of
+                            .map(|id| format!("{} #{id}", tr(cx, M::OriginalReceipt)))
+                    });
                 div()
                     .flex()
                     .items_center()
@@ -2981,9 +3137,13 @@ impl Workspace {
                                 if matches!(transfer.work, TransferWork::Waiting(_))
                                     && self.transfer_paused
                                 {
-                                    "等待（已暂停）".into()
+                                    tr(cx, M::WaitingPaused).into()
                                 } else {
-                                    transfer_caption(&transfer.state, transfer.download)
+                                    transfer_caption_for(
+                                        &transfer.state,
+                                        transfer.download,
+                                        i18n::active(cx).effective,
+                                    )
                                 },
                             ))
                             .children(retry_link.map(|link| div().text_xs().child(link)))
@@ -2999,9 +3159,9 @@ impl Workspace {
                         row.child(
                             Button::new(("native-retry-transfer", id))
                                 .label(if ready {
-                                    "核对后重试…"
+                                    tr(cx, M::ReviewRetry)
                                 } else {
-                                    "原目录刷新后重试"
+                                    tr(cx, M::RefreshBeforeRetry)
                                 })
                                 .xsmall()
                                 .ghost()
@@ -3022,7 +3182,7 @@ impl Workspace {
                         |row| {
                             row.child(
                                 Button::new(("native-cancel-transfer", id))
-                                    .label("取消")
+                                    .label(tr(cx, M::Cancel))
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3041,7 +3201,7 @@ impl Workspace {
                     .when(transfer.remove_allowed(), |row| {
                         row.child(
                             Button::new(("native-remove-transfer", id))
-                                .label("移除记录")
+                                .label(tr(cx, M::RemoveRecord))
                                 .xsmall()
                                 .ghost()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3098,7 +3258,7 @@ impl Workspace {
                         .gap_1()
                         .child(
                             Button::new("remote-up")
-                                .label("上级")
+                                .label(tr(cx, M::ParentDirectory))
                                 .xsmall()
                                 .disabled(
                                     path.is_none_or(|path| path == "/") || files.pending.is_some(),
@@ -3111,7 +3271,7 @@ impl Workspace {
                         )
                         .child(
                             Button::new("remote-home")
-                                .label("用户目录")
+                                .label(tr(cx, M::UserDirectory))
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.navigate(ticket, ".", window, cx)
@@ -3119,7 +3279,7 @@ impl Workspace {
                         )
                         .child(
                             Button::new("remote-refresh")
-                                .label("刷新")
+                                .label(tr(cx, M::Refresh))
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.navigate(ticket, &refresh, window, cx)
@@ -3137,18 +3297,21 @@ impl Workspace {
                                 .flex_1()
                                 .child(Input::new(&files.jump).small()),
                         )
-                        .child(Button::new("remote-jump").label("访问").xsmall().on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                let path = jump.read(cx).value().to_string();
-                                if !path.is_empty() {
-                                    this.navigate(ticket, &path, window, cx);
-                                }
-                            }),
-                        )),
+                        .child(
+                            Button::new("remote-jump")
+                                .label(tr(cx, M::Visit))
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let path = jump.read(cx).value().to_string();
+                                    if !path.is_empty() {
+                                        this.navigate(ticket, &path, window, cx);
+                                    }
+                                })),
+                        ),
                 )
                 .child(
                     Button::new("remote-locate-cwd")
-                        .label("定位到终端报告的目录")
+                        .label(tr(cx, M::LocateReportedCwd))
                         .xsmall()
                         .disabled(
                             files.cwd_report.is_none()
@@ -3164,9 +3327,9 @@ impl Workspace {
                 .child(
                     Button::new("remote-toggle-cwd-follow")
                         .label(if files.follow.enabled(ticket.generation) {
-                            "持续跟随终端目录：开"
+                            tr(cx, M::FollowCwdOn)
                         } else {
-                            "持续跟随终端目录：关"
+                            tr(cx, M::FollowCwdOff)
                         })
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3174,11 +3337,11 @@ impl Workspace {
                         })),
                 )
                 .when(files.cwd_probe.is_some(), |frame| {
-                    frame.child(div().text_xs().child("正在核对终端报告目录…"))
+                    frame.child(div().text_xs().child(tr(cx, M::CheckingReportedCwd)))
                 })
                 .child(
                     Button::new("remote-upload-files")
-                        .label("上传文件…")
+                        .label(tr(cx, M::UploadFiles))
                         .xsmall()
                         .disabled(
                             path.is_none()
@@ -3194,7 +3357,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new("remote-upload-directory")
-                        .label("上传文件夹…")
+                        .label(tr(cx, M::UploadFolders))
                         .xsmall()
                         .disabled(
                             path.is_none()
@@ -3210,7 +3373,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new("remote-new-folder")
-                        .label("新建文件夹…")
+                        .label(tr(cx, M::NewFolderEllipsis))
                         .xsmall()
                         .disabled(
                             path.is_none() || files.pending.is_some() || files.destructive_busy(),
@@ -3221,7 +3384,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new("remote-new-empty-file")
-                        .label("新建空文件…")
+                        .label(tr(cx, M::NewEmptyFileEllipsis))
                         .xsmall()
                         .disabled(
                             path.is_none() || files.pending.is_some() || files.destructive_busy(),
@@ -3235,7 +3398,7 @@ impl Workspace {
                 .children(self.render_batch_delete_prompt(ticket, files, cx))
                 .children(self.render_file_properties(ticket, files, cx))
                 .when(files.change.is_some(), |frame| {
-                    frame.child(div().text_xs().child("正在处理远端操作…"))
+                    frame.child(div().text_xs().child(tr(cx, M::ProcessingRemoteOperation)))
                 })
                 .children(path.map(|path| div().truncate().text_xs().py_1().child(path.to_owned())))
                 .children(
@@ -3246,11 +3409,16 @@ impl Workspace {
                         .chain(files.drop_notice.iter())
                         .chain(files.editor_notice.iter())
                         .cloned()
-                        .chain(files.change_notice.iter().map(ChangeNotice::text))
+                        .chain(
+                            files
+                                .change_notice
+                                .iter()
+                                .map(|notice| notice.localized_text(i18n::active(cx).effective)),
+                        )
                         .map(|error| div().text_xs().child(error)),
                 );
             if files.pending.is_some() {
-                frame = frame.child(div().text_xs().child("正在读取目录…"));
+                frame = frame.child(div().text_xs().child(tr(cx, M::ReadingDirectory)));
             } else if let Some(listing) = &files.listing {
                 let directory = listing.path.clone();
                 let style = cx.theme().muted;
@@ -3260,7 +3428,7 @@ impl Workspace {
                     .min_h(px(48.))
                     .p_2()
                     .text_xs()
-                    .child("点击上传文件或文件夹，或混合拖入空白区／目录行（最多 32 项）。")
+                    .child(tr(cx, M::UploadDropHelp))
                     .drag_over::<ExternalPaths>(move |region, _, _, _| region.bg(style))
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                         this.files_drop(ticket, &directory, paths.paths(), window, cx)
@@ -3277,9 +3445,9 @@ impl Workspace {
                             .child(
                                 Button::new("files-batch-mode")
                                     .label(if batch.is_none() {
-                                        "多选"
+                                        tr(cx, M::MultiSelect)
                                     } else {
-                                        "退出多选"
+                                        tr(cx, M::ExitMultiSelect)
                                     })
                                     .xsmall()
                                     .disabled(
@@ -3294,7 +3462,11 @@ impl Workspace {
                             .when_some(batch, |row, batch| {
                                 row.child(
                                     Button::new("files-batch-download")
-                                        .label(format!("下载所选 ({})", batch.paths.len()))
+                                        .label(format!(
+                                            "{} ({})",
+                                            tr(cx, M::DownloadSelected),
+                                            batch.paths.len()
+                                        ))
                                         .xsmall()
                                         .disabled(
                                             self.choosing_transfer_path
@@ -3307,7 +3479,11 @@ impl Workspace {
                                 )
                                 .child(
                                     Button::new("files-batch-delete")
-                                        .label(format!("删除所选 ({})…", batch.paths.len()))
+                                        .label(format!(
+                                            "{} ({})…",
+                                            tr(cx, M::DeleteSelected),
+                                            batch.paths.len()
+                                        ))
                                         .danger()
                                         .xsmall()
                                         .disabled(
@@ -3329,7 +3505,7 @@ impl Workspace {
                                 .text_xs()
                                 .child(
                                     Button::new("files-prev-page")
-                                        .label("上一页")
+                                        .label(tr(cx, M::PreviousPage))
                                         .xsmall()
                                         .disabled(page == 0)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3344,7 +3520,7 @@ impl Workspace {
                                 .child(format!("{} / {total_pages}", page + 1))
                                 .child(
                                     Button::new("files-next-page")
-                                        .label("下一页")
+                                        .label(tr(cx, M::NextPage))
                                         .xsmall()
                                         .disabled(page + 1 >= total_pages)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -3354,11 +3530,12 @@ impl Workspace {
                         )
                     })
                     .when(listing.skipped > 0, |frame| {
-                        frame.child(
-                            div()
-                                .text_xs()
-                                .child(format!("已跳过 {} 个无法显示的名称。", listing.skipped)),
-                        )
+                        frame.child(div().text_xs().child(file_text(
+                            cx,
+                            FileText::SkippedNames {
+                                count: listing.skipped,
+                            },
+                        )))
                     })
                     .child(
                         div()
@@ -3390,15 +3567,19 @@ impl Workspace {
                 .active_pane()
                 .and_then(|pane| self.files.get(&pane.entity_id()));
             frame
-                .child(div().text_sm().child("连接 SSH 后可查看远程文件。"))
+                .child(div().text_sm().child(tr(cx, M::FilesConnectSsh)))
                 .when(
                     old_files.is_some_and(|files| files.change.is_some()),
-                    |frame| frame.child(div().text_xs().child("等待已派发远端操作的真实回执…")),
+                    |frame| frame.child(div().text_xs().child(tr(cx, M::WaitTrueRemoteReceipt))),
                 )
                 .children(
                     old_files
                         .and_then(|files| files.change_notice.as_ref())
-                        .map(|notice| div().text_xs().child(notice.text())),
+                        .map(|notice| {
+                            div()
+                                .text_xs()
+                                .child(notice.localized_text(i18n::active(cx).effective))
+                        }),
                 )
         };
         let open_editor = self.active_pane().map(Entity::entity_id).filter(|owner| {
@@ -3409,7 +3590,7 @@ impl Workspace {
                 Button::new("resume-remote-editor")
                     .small()
                     .ghost()
-                    .label("返回远程编辑器")
+                    .label(tr(cx, M::ReturnRemoteEditor))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_editor(owner, window, cx);
                     })),
@@ -3878,6 +4059,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn english_receipts_do_not_conflate_partial_unknown_or_success() {
+        use super::{
+            ChangeNotice, ChangeTarget, Locale, terminal_change_receipt, transfer_caption_for,
+        };
+        let locale = Locale::English;
+        let outcome = transfer_caption_for(
+            &UploadState::TreeRunning {
+                bytes: 3,
+                total: 7,
+                files: 1,
+                file_count: 2,
+            },
+            true,
+            locale,
+        );
+        assert!(outcome.contains("1/2 files") && outcome.contains("3/7 B"));
+        assert_ne!(
+            outcome,
+            transfer_caption_for(&UploadState::Complete, true, locale)
+        );
+        let directory = "/root/雪";
+        let (unknown, refresh) = terminal_change_receipt(
+            super::ChangeState::Unknown,
+            9,
+            1,
+            Some(2),
+            directory,
+            &Some(ChangeTarget::Delete("/root/雪/file".into())),
+        )
+        .unwrap();
+        assert!(matches!(&unknown, ChangeNotice::Unknown { .. }) && !refresh);
+        let shown = unknown.localized_text(locale);
+        assert!(
+            shown.contains("not confirmed")
+                && shown.contains("no automatic retry")
+                && shown.contains(directory)
+        );
+        let (done, refresh) = terminal_change_receipt(
+            super::ChangeState::Complete,
+            9,
+            1,
+            Some(2),
+            directory,
+            &None,
+        )
+        .unwrap();
+        let shown = done.localized_text(locale);
+        assert!(
+            !refresh
+                && shown.contains("Previous connection generation")
+                && shown.contains("confirmed complete")
+        );
+    }
     #[test]
     fn large_directories_have_reachable_last_page() {
         assert_eq!(page_count(0), 1);

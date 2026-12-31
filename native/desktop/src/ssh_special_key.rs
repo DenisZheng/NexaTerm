@@ -130,6 +130,7 @@ impl SshView {
             task: Some(task),
         });
         self.selection = None;
+        self.invalidate_select_all();
         cx.notify();
         Ok(())
     }

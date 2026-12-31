@@ -1,4 +1,6 @@
 use super::{FileTicket, delete_prompt::DeletePrompt};
+use crate::localization::UiMessage as M;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::sftp::{
     ChangeTask, Entry, Listing,
     delete_batch::{Batch, Outcome, Receipt},
@@ -95,15 +97,15 @@ impl DeleteBatch {
     }
 }
 
-pub(super) fn receipt_label(receipt: &Receipt) -> String {
+pub(super) fn receipt_label(receipt: &Receipt, locale: Locale) -> String {
     match receipt {
-        Receipt::Waiting => "未派发".into(),
-        Receipt::Accepted => "已派发，等待确认".into(),
-        Receipt::Complete => "确认成功".into(),
-        Receipt::Cancelled => "发布前取消".into(),
-        Receipt::Rejected(error) => format!("拒绝：{error}"),
-        Receipt::Unknown => "未确认：请核对，禁止自动重试".into(),
-        Receipt::NotSent(reason) => format!("未发送：{reason}"),
+        Receipt::Waiting => M::BatchWaiting.text(locale).into(),
+        Receipt::Accepted => M::BatchAccepted.text(locale).into(),
+        Receipt::Complete => M::ConfirmedSuccess.text(locale).into(),
+        Receipt::Cancelled => M::CancelledBeforePublish.text(locale).into(),
+        Receipt::Rejected(error) => format!("{}: {error}", M::Rejected.text(locale)),
+        Receipt::Unknown => M::BatchUnknown.text(locale).into(),
+        Receipt::NotSent(reason) => format!("{}: {reason}", M::NotSent.text(locale)),
     }
 }
 

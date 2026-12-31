@@ -2,6 +2,7 @@
 //! receipt remains settled. Confirmation creates a new independently queued
 //! attempt on the original live pane/generation; never reroutes or recaptures.
 use super::{FileTicket, delete_path_label, remote_parent};
+use crate::localization::{FileText, UiMessage as M, file_text, tr};
 use crate::{ssh_view::SshView, workspace::Workspace};
 use gpui_kit::{
     component::{ActiveTheme, Disableable, Sizable, button::Button},
@@ -314,23 +315,92 @@ impl Workspace {
         } else {
             (local, delete_path_label(&remote))
         };
-        Some(div().flex().flex_col().flex_none().gap_1().px_1().border_t_1().border_color(cx.theme().border)
-            .child(div().text_xs().child(format!("核对失败回执 #{id} 的新尝试（{}）", row.owner_name)))
-            .child(div().text_xs().child(format!("原 SSH 连接代次：{}；未创建暂存或发送文件写入请求。", ticket.generation)))
-            .child(div().id(("retry-paths", nonce)).max_h(px(90.)).overflow_x_scroll().overflow_y_scroll()
-                .child(div().whitespace_nowrap().text_xs().child(format!("来源：{from}")))
-                .child(div().whitespace_nowrap().text_xs().child(format!("目标：{to}")))
-                .children(spec.remote_stamp.as_ref().map(|stamp| {
-                    let entry = stamp.entry();
-                    div().whitespace_nowrap().text_xs().child(format!("原远端观测：普通文件，{} B，mtime={}", entry.size.unwrap_or_default(), entry.modified.unwrap_or_default()))
-                })))
-            .child(div().text_xs().child("仅核对原连接、目录及原选择的对象身份。远端路径／属性不能证明唯一对象；新任务不覆盖，原失败回执保留。"))
-            .children(prompt.message.as_ref().map(|message| div().text_xs().child(message.clone())))
-            .child(div().flex().gap_1()
-                .child(Button::new(("retry-confirm", nonce)).label(if prompt.checking { "正在核对…" } else { "确认新尝试入队" }).xsmall()
-                    .disabled(prompt.checking).on_click(cx.listener(move |this, _, window, cx| this.confirm_transfer_retry(id, ticket, nonce, window, cx))))
-                .child(Button::new(("retry-cancel", nonce)).label("取消").xsmall().on_click(cx.listener(move |this, _, window, cx| this.cancel_transfer_retry(id, ticket, nonce, window, cx)))))
-            .into_any_element())
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .px_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(div().text_xs().child(file_text(
+                    cx,
+                    FileText::RetryAttempt {
+                        id,
+                        owner: &row.owner_name,
+                    },
+                )))
+                .child(div().text_xs().child(file_text(
+                    cx,
+                    FileText::RetryOriginalGeneration {
+                        generation: ticket.generation,
+                    },
+                )))
+                .child(
+                    div()
+                        .id(("retry-paths", nonce))
+                        .max_h(px(90.))
+                        .overflow_x_scroll()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .child(format!("{}: {from}", tr(cx, M::Source))),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .child(format!("{}: {to}", tr(cx, M::Target))),
+                        )
+                        .children(spec.remote_stamp.as_ref().map(|stamp| {
+                            let entry = stamp.entry();
+                            div().whitespace_nowrap().text_xs().child(file_text(
+                                cx,
+                                FileText::RetryRemoteMetadata {
+                                    size: entry.size.unwrap_or_default(),
+                                    mtime: entry.modified.unwrap_or_default(),
+                                },
+                            ))
+                        })),
+                )
+                .child(div().text_xs().child(tr(cx, M::RetryReviewPolicy)))
+                .children(
+                    prompt
+                        .message
+                        .as_ref()
+                        .map(|message| div().text_xs().child(message.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("retry-confirm", nonce))
+                                .label(if prompt.checking {
+                                    tr(cx, M::Checking)
+                                } else {
+                                    tr(cx, M::ConfirmEnqueueRetry)
+                                })
+                                .xsmall()
+                                .disabled(prompt.checking)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.confirm_transfer_retry(id, ticket, nonce, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("retry-cancel", nonce))
+                                .label(tr(cx, M::Cancel))
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel_transfer_retry(id, ticket, nonce, window, cx)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 

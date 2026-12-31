@@ -45,6 +45,9 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
+        if self.invalidate_select_all() {
+            cx.notify();
+        }
         self.last_motion = None;
         if self.ime.borrow().marked(self.ticket()).is_some() {
             return;
@@ -169,6 +172,9 @@ impl SshView {
         if steps != 0 {
             self.wheel_remainder -= f32::from(steps);
             self.selection = None;
+            if !local {
+                self.invalidate_select_all();
+            }
             if self.send_mouse(at, MouseKind::Wheel(steps), event.modifiers, local) {
                 cx.stop_propagation();
             }

@@ -1,4 +1,5 @@
 use super::{FileState, FileTicket, delete_path_label};
+use crate::localization::{self as i18n, UiMessage as M, tr};
 use crate::{ssh_view::SshView, workspace::Workspace};
 use gpui_kit::{
     component::{
@@ -7,6 +8,7 @@ use gpui_kit::{
     },
     *,
 };
+use session_core::profiles::ui_preferences::Locale;
 use session_core::sftp::{FileKind, FileProperties, PropertiesTask};
 
 enum PropertyState<Work> {
@@ -69,53 +71,75 @@ impl<Ticket: Copy + Eq, Work> PropertiesPrompt<Ticket, Work> {
     }
 }
 
-fn display_kind(kind: Option<FileKind>) -> &'static str {
+fn display_kind(kind: Option<FileKind>, locale: Locale) -> &'static str {
     match kind {
-        Some(FileKind::Regular) => "普通文件",
-        Some(FileKind::Directory) => "目录",
-        Some(FileKind::Symlink) => "符号链接（链接自身）",
-        Some(FileKind::BlockDevice) => "块设备",
-        Some(FileKind::CharacterDevice) => "字符设备",
+        Some(FileKind::Regular) => M::RegularFile.text(locale),
+        Some(FileKind::Directory) => M::Directory.text(locale),
+        Some(FileKind::Symlink) => M::SymlinkSelf.text(locale),
+        Some(FileKind::BlockDevice) => M::BlockDevice.text(locale),
+        Some(FileKind::CharacterDevice) => M::CharacterDevice.text(locale),
         Some(FileKind::Fifo) => "FIFO",
         Some(FileKind::Socket) => "Socket",
-        Some(FileKind::Other) => "其他",
-        None => "未知",
+        Some(FileKind::Other) => M::Other.text(locale),
+        None => M::Unknown.text(locale),
     }
 }
-
-fn display_number<T: ToString>(value: Option<T>) -> String {
-    value.map_or_else(|| "未知".into(), |value| value.to_string())
+fn display_number<T: ToString>(value: Option<T>, locale: Locale) -> String {
+    value.map_or_else(|| M::Unknown.text(locale).into(), |value| value.to_string())
 }
-
-fn display_time(seconds: Option<u32>) -> String {
+fn display_time(seconds: Option<u32>, locale: Locale) -> String {
     seconds
         .and_then(|seconds| chrono::DateTime::from_timestamp(i64::from(seconds), 0))
         .map_or_else(
-            || "未知".into(),
+            || M::Unknown.text(locale).into(),
             |time| time.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         )
 }
-
+#[cfg(test)]
 fn property_lines(properties: &FileProperties) -> Vec<String> {
+    property_lines_for(properties, Locale::SimplifiedChinese)
+}
+fn property_lines_for(properties: &FileProperties, locale: Locale) -> Vec<String> {
+    let colon = match locale {
+        Locale::English => ": ",
+        Locale::SimplifiedChinese => "：",
+    };
     vec![
-        format!("类型：{}", display_kind(properties.kind)),
-        format!("大小（字节）：{}", display_number(properties.size)),
         format!(
-            "权限（八进制）：{}",
-            properties
-                .permissions
-                .map_or_else(|| "未知".into(), |mode| format!("{mode:04o}"))
+            "{}{colon}{}",
+            M::Type.text(locale),
+            display_kind(properties.kind, locale)
         ),
         format!(
-            "UID：{}  GID：{}",
-            display_number(properties.uid),
-            display_number(properties.gid)
+            "{}{colon}{}",
+            M::SizeBytes.text(locale),
+            display_number(properties.size, locale)
         ),
-        format!("修改时间：{}", display_time(properties.modified)),
-        format!("访问时间：{}", display_time(properties.accessed)),
+        format!(
+            "{}{colon}{}",
+            M::PermissionsOctal.text(locale),
+            properties.permissions.map_or_else(
+                || M::Unknown.text(locale).into(),
+                |mode| format!("{mode:04o}")
+            )
+        ),
+        format!(
+            "UID{colon}{}  GID{colon}{}",
+            display_number(properties.uid, locale),
+            display_number(properties.gid, locale)
+        ),
+        format!(
+            "{}{colon}{}",
+            M::ModifiedTime.text(locale),
+            display_time(properties.modified, locale)
+        ),
+        format!(
+            "{}{colon}{}",
+            M::AccessedTime.text(locale),
+            display_time(properties.accessed, locale)
+        ),
     ]
 }
-
 impl Workspace {
     pub(super) fn open_file_properties(
         &mut self,
@@ -204,10 +228,10 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().text_sm().child("远端属性（只读）"))
+                    .child(div().flex_1().text_sm().child(tr(cx, M::RemoteProperties)))
                     .child(
                         Button::new("remote-properties-close")
-                            .label("关闭")
+                            .label(tr(cx, M::CloseDialog))
                             .xsmall()
                             .ghost()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -234,9 +258,11 @@ impl Workspace {
                     ),
             );
         panel = match &prompt.state {
-            PropertyState::Reading(_) => panel.child(div().text_xs().child("正在读取远端属性…")),
+            PropertyState::Reading(_) => {
+                panel.child(div().text_xs().child(tr(cx, M::ReadingProperties)))
+            }
             PropertyState::Ready(properties) => panel.children(
-                property_lines(properties)
+                property_lines_for(properties, i18n::active(cx).effective)
                     .into_iter()
                     .map(|line| div().text_xs().child(line)),
             ),

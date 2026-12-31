@@ -118,7 +118,7 @@ impl SshView {
     pub(crate) fn invalidate_live_search(&mut self) -> bool {
         self.live_search.take().is_some()
     }
-    fn live_search_scope(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn live_search_scope(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !window.is_window_active()
             || !self.focus.is_rendered(window)
             || window.has_active_dialog(cx)
@@ -170,6 +170,7 @@ impl SshView {
             search.input.read(cx).focus_handle(cx).focus(window, cx);
             return true;
         }
+        self.invalidate_select_all();
         self.abandon_ime();
         self.selection = None;
         self.reset_pointer();

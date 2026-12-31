@@ -94,6 +94,137 @@ macro_rules! messages {
     };
 }
 messages! {
+    RegularFile => ("Regular file", "普通文件"),
+    SymlinkSelf => ("Symbolic link (link itself)", "符号链接（链接自身）"),
+    BlockDevice => ("Block device", "块设备"),
+    CharacterDevice => ("Character device", "字符设备"),
+    Other => ("Other", "其他"),
+    Unknown => ("Unknown", "未知"),
+    Type => ("Type", "类型"),
+    SizeBytes => ("Size (bytes)", "大小（字节）"),
+    PermissionsOctal => ("Permissions (octal)", "权限（八进制）"),
+    ModifiedTime => ("Modified time", "修改时间"),
+    AccessedTime => ("Accessed time", "访问时间"),
+    RecursiveDelete => ("Recursive deletion", "递归删除"),
+    OriginalDirectory => ("Original directory", "原目录"),
+    ChooseUploadFolder => ("Select folders. New remote directories with matching names are created individually, without overwriting. Failure or cancellation may leave partial content.", "选择文件夹；分别新建同名远端目录，不覆盖，失败或取消可能保留部分内容"),
+    ChooseUploadFiles => ("Select ordinary files to upload (existing remote files are not overwritten).", "选择要上传的普通文件（不覆盖远端现有文件）"),
+    ChooseDownloadParent => ("Select parent directory. Download creates a new folder with matching name.", "选择父目录；下载会创建一个新的同名文件夹"),
+    ChooseBatchDownloadParent => ("Select local parent directory for the selected ordinary files and folders (download individually, without overwriting or merging).", "为选中的普通文件和文件夹选择本地父目录（分别下载，不覆盖或合并）"),
+    BatchDeleteBlocked => ("First close the current editor or comparison, wait for directory refresh and this pane’s transfers, and review the previous batch receipts. Drafts are never discarded automatically.", "请先关闭当前编辑器或比较、等待目录刷新和本窗格传输结束，并核对上一批回执；草稿不会自动丢弃。"),
+    BatchDeleteUncertain => ("Selection includes uncertain types/attributes or duplicate paths; the entire batch was not sent.", "选中项有不确定的类型、属性或重复路径；整批未发送。"),
+    AcknowledgeUnknownOperation => ("I reviewed the unconfirmed operation receipt", "已核对此操作未确认回执"),
+    BatchAccepted => ("Submitted; awaiting confirmation", "已派发，等待确认"),
+    BatchDeleteInProgress => ("Batch deletion in progress (individual confirmations)", "批量删除执行记录（逐项确认）"),
+    BatchDeleteReceipt => ("Batch deletion receipts (verify the original directory)", "批量删除回执（请核对原目录）"),
+    BatchUnknown => ("Unconfirmed: verify; no automatic retry", "未确认：请核对，禁止自动重试"),
+    BatchWaiting => ("Not submitted", "未派发"),
+    BeforeWriteSftpFailed => ("SFTP setup failed before writing", "写入前 SFTP 开通失败"),
+    CancelInspectionBack => ("Cancel inspection and return to list", "取消检查，返回列表"),
+    CancelInspectionRefresh => ("Cancel inspection and refresh directory", "取消检查并刷新目录"),
+    CancelledBeforePublish => ("Cancelled before publication", "发布前取消"),
+    Checking => ("Checking…", "正在核对…"),
+    CheckingReportedCwd => ("Checking directory reported by terminal…", "正在核对终端报告目录…"),
+    ClearAllReviewed => ("Reviewed all receipts; clear", "已核对全部回执，清除"),
+    ClearReviewedReceipt => ("Reviewed; clear receipts", "已核对，清除回执"),
+    CloseDialog => ("Close", "关闭"),
+    CompareDifferent => ("Contents differ. Line comparison may align complex changes approximately.", "内容不同；按行比较，复杂差异的行对齐可能近似。"),
+    CompareIdentical => ("The original UTF-8 contents of the two files are identical.", "两个文件原始 UTF-8 内容完全一致。"),
+    CompareLocal => ("Select local file and compare…", "选择本地文件并比较…"),
+    CompareRemote => ("Compare with remote file", "与远端比较"),
+    Confirm => ("OK", "确定"),
+    ConfirmEnqueueRetry => ("Confirm new attempt in queue", "确认新尝试入队"),
+    ConfirmItemDelete => ("Confirm sequential deletion", "确认逐项删除"),
+    ConfirmRecursiveDelete => ("Confirm recursive deletion (irreversible)", "确认递归删除（不可撤销）"),
+    ConfirmedSuccess => ("Confirmed success", "确认成功"),
+    CopyRemotePath => ("Copy remote path", "复制远端路径"),
+    DeleteEllipsis => ("Delete…", "删除…"),
+    DeleteEmptyDirWarning => ("Only delete the empty folder; no children will be deleted. The application cannot undo this:", "仅删除空文件夹，不会删除任何子项。应用不提供撤销："),
+    DeleteRemoteFileWarning => ("Delete this remote file. The application cannot undo this:", "删除此远端文件。应用不提供撤销："),
+    DeleteSelected => ("Delete selected", "删除所选"),
+    Directory => ("Directory", "目录"),
+    DownloadFolder => ("Download folder locally…", "下载文件夹到本地…"),
+    DownloadLocal => ("Download locally…", "下载到本地…"),
+    DownloadSelected => ("Download selected", "下载所选"),
+    EditUtf8 => ("Edit UTF-8 text…", "编辑 UTF-8 文本…"),
+    EscapedPathExplanation => ("Invisible formatting characters and spaces at name boundaries are shown escaped.", "不可见格式字符和名称边缘空格会转义显示。"),
+    ExitMultiSelect => ("Exit multi-select", "退出多选"),
+    Failure => ("Failed", "失败"),
+    File => ("File", "文件"),
+    FileComparison => ("Compare files…", "文件比较…"),
+    FileSizeUnknown => ("File (size unknown)", "文件（长度未知）"),
+    FilesConnectSsh => ("Connect to SSH to browse remote files.", "连接 SSH 后可查看远程文件。"),
+    FinalReceipt => ("Final receipt", "最终回执"),
+    FollowCwdOff => ("Follow terminal directory: off", "持续跟随终端目录：关"),
+    FollowCwdOn => ("Follow terminal directory: on", "持续跟随终端目录：开"),
+    InsertTerminalPath => ("Insert path into terminal", "插入路径到终端"),
+    InspectRecursiveDelete => ("Inspect directory and delete recursively…", "检查目录并递归删除…"),
+    Left => ("Left", "左侧"),
+    LocalTreeScanning => ("Checking local directory manifest…", "正在核对本地目录清单…"),
+    LocateReportedCwd => ("Go to directory reported by terminal", "定位到终端报告的目录"),
+    MultiSelect => ("Multi-select", "多选"),
+    NewAttemptReceipt => ("This receipt has a new attempt", "此回执已发起新尝试"),
+    NewEmptyFile => ("New empty file", "新建空文件"),
+    NewEmptyFileEllipsis => ("New empty file…", "新建空文件…"),
+    NewFolder => ("New folder", "新建文件夹"),
+    NewFolderEllipsis => ("New folder…", "新建文件夹…"),
+    NotSent => ("Not sent", "未发送"),
+    OpenFolder => ("Open folder", "打开文件夹"),
+    OriginalReceipt => ("Original receipt", "原回执"),
+    ParentDirectory => ("Parent", "上级"),
+    PauseQueue => ("Pause queue", "暂停队列"),
+    ProcessingRemoteOperation => ("Processing remote operation…", "正在处理远端操作…"),
+    Properties => ("Properties…", "属性…"),
+    PublishingTarget => ("Publishing to destination directory", "提交到目标目录"),
+    Queued => ("Queued", "排队"),
+    Reading => ("Reading…", "正在读取…"),
+    ReadingDirectory => ("Reading directory…", "正在读取目录…"),
+    ReadingProperties => ("Reading remote properties…", "正在读取远端属性…"),
+    Refresh => ("Refresh", "刷新"),
+    RefreshBeforeRetry => ("Retry after refreshing original directory", "原目录刷新后重试"),
+    Rejected => ("Rejected", "拒绝"),
+    RemoteComparison => ("Remote file comparison (read-only)", "远端文件比较（只读）"),
+    RemoteProperties => ("Remote properties (read-only)", "远端属性（只读）"),
+    RemoteTreeScanning => ("Checking remote directory manifest…", "正在核对远端目录清单…"),
+    RemoveRecord => ("Remove record", "移除记录"),
+    Rename => ("Rename…", "重命名…"),
+    RenameField => ("Rename", "重命名"),
+    ResumeQueue => ("Resume queue", "继续队列"),
+    RetryReviewPolicy => ("Verify only the original connection, directory and selected object's identity. Remote path/attributes do not prove a unique object. The new task does not overwrite and the original failure receipt is retained.", "仅核对原连接、目录及原选择的对象身份。远端路径／属性不能证明唯一对象；新任务不覆盖，原失败回执保留。"),
+    ReturnRemoteEditor => ("Return to remote editor", "返回远程编辑器"),
+    ReturnTerminal => ("Return to terminal", "返回终端"),
+    ReviewRetry => ("Review and retry…", "核对后重试…"),
+    Right => ("Right", "右侧"),
+    SelectFile => ("Select", "选择"),
+    Source => ("Source", "来源"),
+    StopRemainingPending => ("Stop remaining items (await submitted results)", "停止余项（已派发项等待结果）"),
+    StopRemainingUser => ("User stopped remaining undispatched items.", "用户停止剩余未派发项。"),
+    StopRemainingWait => ("Stop remaining items (await submitted results)", "停止余项（等待已发结果）"),
+    TransferCancelled => ("Cancelled", "已取消"),
+    TransferComplete => ("Completed", "已完成"),
+    TransferQueueAll => ("Transfer queue (all sessions)", "传输队列（全部会话）"),
+    TransferQueuePaused => ("Transfer queue (new tasks paused)", "传输队列（已暂停启动新任务）"),
+    TreeInspectOnly => ("Inspecting directory contents only; no deletion request has been sent.", "仅检查目录内容；尚未发送任何删除请求。"),
+    TreeProcessing => ("Processing individually", "逐项处理"),
+    TreePublishing => ("Publication started; awaiting actual result", "已开始发布，等待真实结果"),
+    TreeRechecking => ("Rechecking entire directory manifest", "重新核对整个目录清单"),
+    TreeReviewPolicy => ("The manifest is valid for 120 seconds. Review every path page by page. After confirmation, the directory is rechecked before individual deletions; changes or failure stop the rest. Submitted requests cannot be recalled and will not be retried automatically.", "清单有效期 120 秒；先逐页核对所有路径。确认后重新检查目录，再逐项删除；发现变化或失败即停止。已发请求不能撤回，不会自动重试。"),
+    TreeStopPending => ("Stop requested for remaining items; awaiting actual results for started requests.", "已请求停止余项；等待已开始的请求的真实结果。"),
+    TreeUnknown => ("Result unconfirmed; verify; no automatic retry", "结果未确认，请核对；不会自动重试"),
+    TreeUnknownReview => ("Some deletions remain unconfirmed. Verify the original remote paths; no automatic retry.", "存在未确认的删除。请核对原远端路径；不会自动重试。"),
+    UploadDropHelp => ("Select files or folders to upload, or drag a mixture into the blank area or a directory row (up to 32 items).", "点击上传文件或文件夹，或混合拖入空白区／目录行（最多 32 项）。"),
+    UploadFileHere => ("Upload files to this directory…", "上传文件到此目录…"),
+    UploadFileParent => ("Upload files to its directory…", "上传文件到所在目录…"),
+    UploadFiles => ("Upload files…", "上传文件…"),
+    UploadFolderHere => ("Upload a folder to this directory…", "上传文件夹到此目录…"),
+    UploadFolders => ("Upload folders…", "上传文件夹…"),
+    UserDirectory => ("Home", "用户目录"),
+    VerifyingLocalFile => ("Verifying local file…", "正在验证本地文件…"),
+    Visit => ("Go", "访问"),
+    WaitTrueRemoteReceipt => ("Waiting for the actual receipt of the submitted remote operation…", "等待已派发远端操作的真实回执…"),
+    WaitingFilePicker => ("Waiting for system file picker…", "等待系统文件选择器…"),
+    WaitingFinalReceipt => ("Waiting to record final result", "等待记录最终结果"),
+    WaitingPaused => ("Waiting (paused)", "等待（已暂停）"),
     AttemptProxyUsername => ("Proxy username for this attempt", "本次代理用户名"),
     AttemptProxyPassword => ("Proxy password for this attempt", "本次代理密码"),
     AttemptSshPassword => ("SSH login password for this attempt", "本次 SSH 登录密码"),
@@ -408,6 +539,122 @@ impl ConnectionText<'_> {
     }
 }
 pub(crate) fn connection_text(cx: &App, message: ConnectionText<'_>) -> String {
+    message.text(active(cx).effective)
+}
+pub(crate) enum FileText<'a> {
+    PartialAdmission {
+        accepted: usize,
+        not_queued: usize,
+        error: &'a str,
+    },
+    BatchDeleteReview {
+        count: usize,
+    },
+    TreeDeleteReview {
+        files: usize,
+        dirs: usize,
+        bytes: u64,
+    },
+    TreeDeleteProgress {
+        complete: usize,
+        total: usize,
+        generation: u64,
+    },
+    RetryAttempt {
+        id: usize,
+        owner: &'a str,
+    },
+    RetryOriginalGeneration {
+        generation: u64,
+    },
+    RetryRemoteMetadata {
+        size: u64,
+        mtime: u32,
+    },
+    SkippedNames {
+        count: usize,
+    },
+}
+impl FileText<'_> {
+    fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (
+                Self::PartialAdmission {
+                    accepted,
+                    not_queued,
+                    error,
+                },
+                Locale::English,
+            ) => {
+                format!("Queued {accepted} items; {not_queued} not queued. First failure: {error}")
+            }
+            (
+                Self::PartialAdmission {
+                    accepted,
+                    not_queued,
+                    error,
+                },
+                Locale::SimplifiedChinese,
+            ) => format!("已入队 {accepted} 项，未入队 {not_queued} 项。首个失败：{error}"),
+
+            (Self::BatchDeleteReview { count }, Locale::English) => format!(
+                "Confirm deletion of {count} items (files and empty directories). Irreversible. Failure, unconfirmed result or changed context stops remaining items."
+            ),
+            (Self::BatchDeleteReview { count }, Locale::SimplifiedChinese) => format!(
+                "确认删除 {count} 项（文件和空目录）；不可撤销；遇失败、未确认或上下文变化即停止余项。"
+            ),
+            (Self::TreeDeleteReview { files, dirs, bytes }, Locale::English) => format!(
+                "Will delete {files} files and {dirs} directories (including root), {bytes} B in total. Irreversible."
+            ),
+            (Self::TreeDeleteReview { files, dirs, bytes }, Locale::SimplifiedChinese) => format!(
+                "将删除 {files} 个文件、{dirs} 个目录（含根目录），共 {bytes} B。不可撤销。"
+            ),
+            (
+                Self::TreeDeleteProgress {
+                    complete,
+                    total,
+                    generation,
+                },
+                Locale::English,
+            ) => format!(
+                "Confirmed success {complete}/{total} items; original connection generation {generation}"
+            ),
+            (
+                Self::TreeDeleteProgress {
+                    complete,
+                    total,
+                    generation,
+                },
+                Locale::SimplifiedChinese,
+            ) => format!("确认成功 {complete}/{total} 项；原连接代次 {generation}"),
+            (Self::RetryAttempt { id, owner }, Locale::English) => {
+                format!("Review new attempt for failed receipt #{id} ({owner})")
+            }
+            (Self::RetryAttempt { id, owner }, Locale::SimplifiedChinese) => {
+                format!("核对失败回执 #{id} 的新尝试（{owner}）")
+            }
+            (Self::RetryOriginalGeneration { generation }, Locale::English) => format!(
+                "Original SSH generation: {generation}; no temporary file created or write request submitted."
+            ),
+            (Self::RetryOriginalGeneration { generation }, Locale::SimplifiedChinese) => {
+                format!("原 SSH 连接代次：{generation}；未创建暂存或发送文件写入请求。")
+            }
+            (Self::RetryRemoteMetadata { size, mtime }, Locale::English) => {
+                format!("Original remote observation: regular file, {size} B, mtime={mtime}")
+            }
+            (Self::RetryRemoteMetadata { size, mtime }, Locale::SimplifiedChinese) => {
+                format!("原远端观测：普通文件，{size} B，mtime={mtime}")
+            }
+            (Self::SkippedNames { count }, Locale::English) => {
+                format!("Skipped {count} names that cannot be displayed.")
+            }
+            (Self::SkippedNames { count }, Locale::SimplifiedChinese) => {
+                format!("已跳过 {count} 个无法显示的名称。")
+            }
+        }
+    }
+}
+pub(crate) fn file_text(cx: &App, message: FileText<'_>) -> String {
     message.text(active(cx).effective)
 }
 pub(crate) fn tr(cx: &App, message: UiMessage) -> &'static str {

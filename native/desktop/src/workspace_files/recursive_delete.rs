@@ -3,7 +3,10 @@
 use super::{
     FileState, FileTicket, delete_path_label, delete_prompt::DeletePrompt, receipt_action_live,
 };
-use crate::workspace::Workspace;
+use crate::{
+    localization::{self as i18n, FileText, UiMessage as M, file_text, tr},
+    workspace::Workspace,
+};
 use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable,
@@ -12,6 +15,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use session_core::profiles::ui_preferences::Locale;
 use session_core::sftp::{
     Entry, Listing, TreeDeleteItem, TreeDeletePhase, TreeDeletePlan, TreeDeletePlanTask,
     TreeDeleteReceipt, TreeDeleteStatus, TreeDeleteTask,
@@ -279,14 +283,14 @@ impl FileState {
     }
 }
 
-fn receipt_label(receipt: &TreeDeleteReceipt) -> String {
+fn receipt_label(receipt: &TreeDeleteReceipt, locale: Locale) -> String {
     match receipt {
-        TreeDeleteReceipt::Waiting => "未发送".into(),
-        TreeDeleteReceipt::Publishing => "已开始发布，等待真实结果".into(),
-        TreeDeleteReceipt::Complete => "确认成功".into(),
-        TreeDeleteReceipt::Rejected(error) => format!("拒绝：{error}"),
-        TreeDeleteReceipt::Unknown => "结果未确认，请核对；不会自动重试".into(),
-        TreeDeleteReceipt::NotSent(reason) => format!("未发送：{reason}"),
+        TreeDeleteReceipt::Waiting => M::NotSent.text(locale).into(),
+        TreeDeleteReceipt::Publishing => M::TreePublishing.text(locale).into(),
+        TreeDeleteReceipt::Complete => M::ConfirmedSuccess.text(locale).into(),
+        TreeDeleteReceipt::Rejected(error) => format!("{}: {error}", M::Rejected.text(locale)),
+        TreeDeleteReceipt::Unknown => M::TreeUnknown.text(locale).into(),
+        TreeDeleteReceipt::NotSent(reason) => format!("{}: {reason}", M::NotSent.text(locale)),
     }
 }
 
@@ -575,7 +579,8 @@ impl Workspace {
         }
         let id = state.request().id;
         let title = format!(
-            "递归删除：{}",
+            "{}: {}",
+            tr(cx, M::RecursiveDelete),
             delete_path_label(&state.request().root.path)
         );
         let directory = state.request().directory.clone();
@@ -588,11 +593,7 @@ impl Workspace {
             .child(div().text_xs().truncate().child(title));
         match state {
             TreeDeleteUi::Planning(_, _) => {
-                panel = panel.child(
-                    div()
-                        .text_xs()
-                        .child("仅检查目录内容；尚未发送任何删除请求。"),
-                );
+                panel = panel.child(div().text_xs().child(tr(cx, M::TreeInspectOnly)));
             }
             TreeDeleteUi::Review(review) => {
                 let items = review.plan.items();
@@ -600,23 +601,83 @@ impl Workspace {
                 let page = review.pages.current;
                 let total = ReviewPages::count(items.len());
                 panel = panel
-                    .child(div().text_xs().child(format!("将删除 {} 个文件、{} 个目录（含根目录），共 {} B。不可撤销。", items.len() - dirs, dirs, review.plan.total_bytes())))
-                    .child(div().text_xs().child("清单有效期 120 秒；先逐页核对所有路径。确认后重新检查目录，再逐项删除；发现变化或失败即停止。已发请求不能撤回，不会自动重试。"))
-                    .child(div().id(("tree-review-paths", page)).flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_scroll()
-                        .children(review.pages.rows(items).map(|i| {
-                            let item = &items[i];
-                            let kind = if item.is_dir { "目录".into() } else { item.size.map_or_else(|| "文件（长度未知）".into(), |size| format!("文件 {size} B")) };
-                            div().text_xs().whitespace_nowrap().child(format!("{} {kind} {}", i + 1, delete_path_label(&item.path)))
-                        })))
-                    .child(div().flex().items_center().gap_1()
-                        .child(Button::new("tree-review-prev").label("上一页").xsmall().disabled(page == 0)
-                            .on_click(cx.listener(move |this, _, window, cx| this.review_action(ticket, id, page, page.saturating_sub(1), window, cx))))
-                        .child(div().text_xs().child(format!("{}/{}", page + 1, total)))
-                        .child(Button::new("tree-review-next").label("下一页").xsmall().disabled(page + 1 >= total)
-                            .on_click(cx.listener(move |this, _, window, cx| this.review_action(ticket, id, page, page + 1, window, cx)))))
-                    .child(Button::new("tree-delete-confirm").label("确认递归删除（不可撤销）").danger().xsmall()
-                        .disabled(review.plan.expired() || !review.pages.reviewed(page, items.len()))
-                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_tree_delete(ticket, id, page, window, cx))));
+                    .child(div().text_xs().child(file_text(
+                        cx,
+                        FileText::TreeDeleteReview {
+                            files: items.len() - dirs,
+                            dirs,
+                            bytes: review.plan.total_bytes(),
+                        },
+                    )))
+                    .child(div().text_xs().child(tr(cx, M::TreeReviewPolicy)))
+                    .child(
+                        div()
+                            .id(("tree-review-paths", page))
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .overflow_x_scroll()
+                            .children(review.pages.rows(items).map(|i| {
+                                let item = &items[i];
+                                let kind = if item.is_dir {
+                                    tr(cx, M::Directory).into()
+                                } else {
+                                    item.size.map_or_else(
+                                        || tr(cx, M::FileSizeUnknown).into(),
+                                        |size| format!("{} {size} B", tr(cx, M::File)),
+                                    )
+                                };
+                                div().text_xs().whitespace_nowrap().child(format!(
+                                    "{} {kind} {}",
+                                    i + 1,
+                                    delete_path_label(&item.path)
+                                ))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("tree-review-prev")
+                                    .label(tr(cx, M::PreviousPage))
+                                    .xsmall()
+                                    .disabled(page == 0)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.review_action(
+                                            ticket,
+                                            id,
+                                            page,
+                                            page.saturating_sub(1),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(div().text_xs().child(format!("{}/{}", page + 1, total)))
+                            .child(
+                                Button::new("tree-review-next")
+                                    .label(tr(cx, M::NextPage))
+                                    .xsmall()
+                                    .disabled(page + 1 >= total)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.review_action(ticket, id, page, page + 1, window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Button::new("tree-delete-confirm")
+                            .label(tr(cx, M::ConfirmRecursiveDelete))
+                            .danger()
+                            .xsmall()
+                            .disabled(
+                                review.plan.expired() || !review.pages.reviewed(page, items.len()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.confirm_tree_delete(ticket, id, page, window, cx)
+                            })),
+                    );
             }
             _ => return None,
         }
@@ -624,7 +685,7 @@ impl Workspace {
             panel
                 .child(
                     Button::new("tree-review-cancel")
-                        .label("取消检查，返回列表")
+                        .label(tr(cx, M::CancelInspectionBack))
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.cancel_tree_review(ticket, id, window, cx)
@@ -632,7 +693,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new("tree-review-refresh")
-                        .label("取消检查并刷新目录")
+                        .label(tr(cx, M::CancelInspectionRefresh))
                         .xsmall()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             // Exact ticket and nonce before retiring read-only state;
@@ -697,11 +758,11 @@ impl Workspace {
             .count();
         let unknown = status.receipts.contains(&TreeDeleteReceipt::Unknown);
         let label = match status.phase {
-            TreeDeletePhase::Queued => "排队",
-            TreeDeletePhase::Rechecking => "重新核对整个目录清单",
-            TreeDeletePhase::Running => "逐项处理",
-            TreeDeletePhase::Finished if terminal => "最终回执",
-            TreeDeletePhase::Finished => "等待记录最终结果",
+            TreeDeletePhase::Queued => tr(cx, M::Queued),
+            TreeDeletePhase::Rechecking => tr(cx, M::TreeRechecking),
+            TreeDeletePhase::Running => tr(cx, M::TreeProcessing),
+            TreeDeletePhase::Finished if terminal => tr(cx, M::FinalReceipt),
+            TreeDeletePhase::Finished => tr(cx, M::WaitingFinalReceipt),
         };
         Some(
             div()
@@ -712,13 +773,17 @@ impl Workspace {
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .child(div().text_xs().truncate().child(format!(
-                    "递归删除{label}：{}",
+                    "{} {label}: {}",
+                    tr(cx, M::RecursiveDelete),
                     delete_path_label(&request.root.path)
                 )))
-                .child(div().text_xs().child(format!(
-                    "确认成功 {complete}/{} 项；原连接代次 {}",
-                    items.len(),
-                    request.ticket.generation
+                .child(div().text_xs().child(file_text(
+                    cx,
+                    FileText::TreeDeleteProgress {
+                        complete,
+                        total: items.len(),
+                        generation: request.ticket.generation,
+                    },
                 )))
                 .child(
                     div()
@@ -726,21 +791,17 @@ impl Workspace {
                         .overflow_x_scroll()
                         .text_xs()
                         .whitespace_nowrap()
-                        .child(format!("原目录 {}", delete_path_label(&request.directory))),
+                        .child(format!(
+                            "{} {}",
+                            tr(cx, M::OriginalDirectory),
+                            delete_path_label(&request.directory)
+                        )),
                 )
                 .when(stop_requested, |panel| {
-                    panel.child(
-                        div()
-                            .text_xs()
-                            .child("已请求停止余项；等待已开始的请求的真实结果。"),
-                    )
+                    panel.child(div().text_xs().child(tr(cx, M::TreeStopPending)))
                 })
                 .when(unknown, |panel| {
-                    panel.child(
-                        div()
-                            .text_xs()
-                            .child("存在未确认的删除。请核对原远端路径；不会自动重试。"),
-                    )
+                    panel.child(div().text_xs().child(tr(cx, M::TreeUnknownReview)))
                 })
                 .children(
                     status
@@ -759,7 +820,7 @@ impl Workspace {
                                 "{} {}：{}",
                                 i + 1,
                                 delete_path_label(&items[i].path),
-                                receipt_label(&status.receipts[i])
+                                receipt_label(&status.receipts[i], i18n::active(cx).effective)
                             ))
                         })),
                 )
@@ -770,7 +831,7 @@ impl Workspace {
                         .gap_1()
                         .child(
                             Button::new("tree-receipt-prev")
-                                .label("上一页")
+                                .label(tr(cx, M::PreviousPage))
                                 .xsmall()
                                 .disabled(page == 0)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -780,7 +841,7 @@ impl Workspace {
                         .child(div().text_xs().child(format!("{}/{}", page + 1, total)))
                         .child(
                             Button::new("tree-receipt-next")
-                                .label("下一页")
+                                .label(tr(cx, M::NextPage))
                                 .xsmall()
                                 .disabled(page + 1 >= total)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -791,9 +852,9 @@ impl Workspace {
                 .child(
                     Button::new("tree-receipt-action")
                         .label(if terminal {
-                            "已核对全部回执，清除"
+                            tr(cx, M::ClearAllReviewed)
                         } else {
-                            "停止余项（等待已发结果）"
+                            tr(cx, M::StopRemainingWait)
                         })
                         .xsmall()
                         .disabled(if terminal {

@@ -1,4 +1,5 @@
 use super::{FileTicket, Workspace, delete_path_label};
+use crate::localization::{UiMessage as M, tr};
 use crate::{file_compare, ssh_view::SshView};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -430,10 +431,10 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child("远端文件比较（只读）"))
+                    .child(div().flex_1().child(tr(cx, M::RemoteComparison)))
                     .child(
                         Button::new(("close-file-comparison", id))
-                            .label("返回终端")
+                            .label(tr(cx, M::ReturnTerminal))
                             .small()
                             .ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -449,17 +450,17 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .child(format!("左侧：{}", delete_path_label(&prompt.left))),
-            );
+            .child(div().text_sm().child(format!(
+                "{}: {}",
+                tr(cx, M::Left),
+                delete_path_label(&prompt.left)
+            )));
         panel = match &prompt.state {
             CompareState::Choosing | CompareState::Failed(_) => panel
                 .child(Input::new(&prompt.path))
                 .child(
                     Button::new(("start-file-comparison", id))
-                        .label("与远端比较")
+                        .label(tr(cx, M::CompareRemote))
                         .small()
                         .disabled(self.choosing_transfer_path)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -468,7 +469,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new(("local-file-comparison", id))
-                        .label("选择本地文件并比较…")
+                        .label(tr(cx, M::CompareLocal))
                         .small()
                         .disabled(self.choosing_transfer_path)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -482,27 +483,30 @@ impl Workspace {
                     },
                     |el, error| el.child(div().text_sm().child(error)),
                 ),
-            CompareState::PickingLocal => panel.child("等待系统文件选择器…"),
-            CompareState::CheckingLocal { .. } => panel.child("正在验证本地文件…"),
-            CompareState::Reading { right, .. } => {
-                panel.child(format!("右侧：{}（正在读取…）", delete_path_label(right)))
-            }
+            CompareState::PickingLocal => panel.child(tr(cx, M::WaitingFilePicker)),
+            CompareState::CheckingLocal { .. } => panel.child(tr(cx, M::VerifyingLocalFile)),
+            CompareState::Reading { right, .. } => panel.child(format!(
+                "{}: {} ({})",
+                tr(cx, M::Right),
+                delete_path_label(right),
+                tr(cx, M::Reading)
+            )),
             CompareState::Ready {
                 right, equal, diff, ..
             } => panel
-                .child(
-                    div()
-                        .text_sm()
-                        .child(format!("右侧：{}", delete_path_label(right))),
-                )
+                .child(div().text_sm().child(format!(
+                    "{}: {}",
+                    tr(cx, M::Right),
+                    delete_path_label(right)
+                )))
                 .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(if *equal {
-                            "两个文件原始 UTF-8 内容完全一致。"
+                            tr(cx, M::CompareIdentical)
                         } else {
-                            "内容不同；按行比较，复杂差异的行对齐可能近似。"
+                            tr(cx, M::CompareDifferent)
                         }),
                 )
                 .child(

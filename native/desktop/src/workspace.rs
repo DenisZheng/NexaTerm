@@ -1063,7 +1063,7 @@ impl Workspace {
                 pane.update(cx, |p, cx| {
                     p.invalidate_special_review();
                     p.invalidate_display_review();
-                    if p.invalidate_live_search() {
+                    if p.invalidate_live_search() | p.invalidate_select_all() {
                         cx.notify();
                     }
                 });
@@ -1528,7 +1528,7 @@ impl Workspace {
             pane.update(cx, |p, cx| {
                 p.invalidate_special_review();
                 p.invalidate_display_review();
-                if p.invalidate_live_search() {
+                if p.invalidate_live_search() | p.invalidate_select_all() {
                     cx.notify();
                 }
             });
