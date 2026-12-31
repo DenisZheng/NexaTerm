@@ -1,10 +1,12 @@
 //! Independent per-window local tunnel panel. Review exact saved SSH profile
 //! and loopback/destination endpoints before each explicit one-shot attempt.
 use super::*;
+use crate::localization::{self as i18n, TunnelText, UiMessage as M, tr};
 use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent},
 };
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     AttemptInputs, KeyPassphrase, SshPassword,
     local_forward::{
@@ -38,11 +40,11 @@ enum Mode {
     Remote,
 }
 impl Mode {
-    fn label(self) -> &'static str {
+    fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Local => "本地固定",
+            Self::Local => M::ForwardLocal.text(locale),
             Self::Dynamic => "SOCKS5",
-            Self::Remote => "远端反向",
+            Self::Remote => M::ForwardRemote.text(locale),
         }
     }
 }
@@ -344,11 +346,13 @@ impl Workspace {
         self.advance_files_context();
         self.profiles.invalidate_organizer_drag();
         let ticket = Rc::new(());
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索已保存 SSH"));
-        let label = cx.new(|cx| InputState::new(window, cx).placeholder("本机规则名称"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::ForwardSearch)));
+        let label =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::ForwardRuleName)));
         let listen_port = cx.new(|cx| InputState::new(window, cx).default_value("8080"));
         let remote_host = cx.new(|cx| InputState::new(window, cx).default_value("127.0.0.1"));
-        let remote_port = cx.new(|cx| InputState::new(window, cx).placeholder("远端端口"));
+        let remote_port =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::ForwardRemotePort)));
         for input in [&search, &label, &listen_port, &remote_host, &remote_port] {
             let ticket = ticket.clone();
             cx.subscribe_in(
@@ -436,12 +440,12 @@ impl Workspace {
             return;
         };
         if !self.verify_rule_source() {
-            self.forwarding.notice = Some("规则已变化，请重新读取或脱离后审核。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardRuleChanged).into());
             cx.notify();
             return;
         }
         let Some(reviewed) = d.current(cx) else {
-            self.forwarding.notice = Some("请选择已保存 SSH，填写回环和有效远端端口。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardChooseValid).into());
             cx.notify();
             return;
         };
@@ -449,7 +453,8 @@ impl Workspace {
             .profiles
             .verify_profile_selection(std::slice::from_ref(&reviewed.profile))
         {
-            self.forwarding.notice = Some(format!("连接配置已变化，请重新选择：{e}"));
+            self.forwarding.notice =
+                Some(format!("{}: {e}", tr(cx, M::ForwardConfigurationChanged)));
             cx.notify();
             return;
         }
@@ -480,7 +485,7 @@ impl Workspace {
             return;
         }
         if !self.verify_rule_source() {
-            self.forwarding.notice = Some("原规则已变化，请重新读取后审核。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardOriginalRuleChanged).into());
             cx.notify();
             return;
         }
@@ -508,13 +513,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.verify_forward_source(&reviewed, rule_source.as_ref()) {
-            self.forwarding.notice = Some("原连接或规则已变化，请重新审核。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardReviewChanged).into());
             cx.notify();
             return false;
         }
         if !self.forwarding.room() {
-            self.forwarding.notice =
-                Some("最多 8 个在途转发、32 条回执；先停止或清理结束的回执。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardLimits).into());
             cx.notify();
             return false;
         }
@@ -571,14 +575,13 @@ impl Workspace {
                     stopping: false,
                     retried: false,
                 });
-                self.forwarding.notice = Some(format!(
-                    "已创建独立转发尝试 #{id}，等待实际认证及监听确认。"
-                ));
+                self.forwarding.notice =
+                    Some(TunnelText::Started { id }.text(i18n::active(cx).effective));
                 cx.notify();
                 true
             }
             Err(e) => {
-                self.forwarding.notice = Some(format!("未能启动转发：{e}"));
+                self.forwarding.notice = Some(format!("{}: {e}", tr(cx, M::ForwardStartFailed)));
                 cx.notify();
                 false
             }
@@ -637,7 +640,7 @@ impl Workspace {
         };
         let rule_source = run.rule_source.clone();
         if !self.verify_forward_source(reviewed, rule_source.as_ref()) {
-            self.forwarding.notice = Some("原连接或规则已变化，请重新审核。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardReviewChanged).into());
             cx.notify();
             return;
         }
@@ -650,7 +653,7 @@ impl Workspace {
                 InputState::new(window, cx)
                     .masked(true)
                     .context_menu(false)
-                    .placeholder("本次代理用户名")
+                    .placeholder(tr(cx, M::AttemptProxyUsername))
             })
         });
         let proxy_password = plan.proxy.then(|| {
@@ -658,7 +661,7 @@ impl Workspace {
                 InputState::new(window, cx)
                     .masked(true)
                     .context_menu(false)
-                    .placeholder("本次代理密码")
+                    .placeholder(tr(cx, M::AttemptProxyPassword))
             })
         });
         let ssh = plan.ssh.map(|kind| {
@@ -667,9 +670,9 @@ impl Workspace {
                     .masked(true)
                     .context_menu(false)
                     .placeholder(if kind == PromptKind::Password {
-                        "本次 SSH 密码"
+                        tr(cx, M::ForwardAttemptSshPassword)
                     } else {
-                        "本次私钥口令"
+                        tr(cx, M::ForwardAttemptKeyPassphrase)
                     })
             })
         });
@@ -811,7 +814,7 @@ impl Workspace {
             })
         {
             self.clear_forward_secret(window, cx);
-            self.forwarding.notice = Some("凭据来源失效，请重新审核。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardCredentialExpired).into());
             cx.notify();
             return;
         }
@@ -838,8 +841,7 @@ impl Workspace {
         })();
         self.clear_forward_secret(window, cx);
         let Some(inputs) = inputs else {
-            self.forwarding.notice =
-                Some("请输入有效本次凭据（代理各1–255字节；SSH 1–4096字节）。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardCredentialInvalid).into());
             cx.notify();
             return;
         };
@@ -855,7 +857,7 @@ impl Workspace {
 
     pub(super) fn stop_all_forwarding(&mut self, expected: &[u64], cx: &mut Context<Self>) {
         if self.forwarding.active_ids() != expected {
-            self.forwarding.notice = Some("转发任务列表已变化，请重新核对后停止。".into());
+            self.forwarding.notice = Some(tr(cx, M::ForwardStopChanged).into());
             cx.notify();
             return;
         }
@@ -920,18 +922,19 @@ impl Workspace {
                 .flex_col()
                 .gap_2()
                 .p_2()
-                .child(div().text_sm().child("SSH 隧道 · 独立连接"))
-                .child(
-                    div()
-                        .text_xs()
-                        .child("仅请求回环地址，不受远程终端窗格切换影响。每次启动须审核。"),
-                )
+                .child(div().text_sm().child(tr(cx, M::ForwardTitle)))
+                .child(div().text_xs().child(tr(cx, M::ForwardScopePolicy)))
                 .child(self.render_saved_rules(draft, cx))
                 .child(Input::new(&draft.search).small())
-                .child(div().text_xs().child(format!(
-                    "{} 个匹配，最多显示前 {MAX_PICK_ROWS} 个",
-                    profile_rows.len()
-                )))
+                .child(
+                    div().text_xs().child(
+                        TunnelText::Matches {
+                            count: profile_rows.len(),
+                            limit: MAX_PICK_ROWS,
+                        }
+                        .text(i18n::active(cx).effective),
+                    ),
+                )
                 .children(
                     profile_rows
                         .into_iter()
@@ -968,7 +971,7 @@ impl Workspace {
                                     "✓ 127.0.0.1"
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_forward_secret(window,cx);
+                                    this.clear_forward_secret(window, cx);
                                     if let Some(d) = this
                                         .forwarding
                                         .draft
@@ -986,7 +989,7 @@ impl Workspace {
                                 .small()
                                 .label(if draft.ipv6 { "✓ ::1" } else { "::1" })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_forward_secret(window,cx);
+                                    this.clear_forward_secret(window, cx);
                                     if let Some(d) = this
                                         .forwarding
                                         .draft
@@ -1001,57 +1004,71 @@ impl Workspace {
                         ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .children([Mode::Local, Mode::Dynamic, Mode::Remote].into_iter().enumerate().map(|(i, mode)| {
-                            let token = ticket.clone();
-                            Button::new(("forward-mode", i))
-                                .small()
-                                .label(format!(
-                                    "{}{}",
-                                    if draft.mode == mode { "✓ " } else { "" },
-                                    mode.label()
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_forward_secret(window,cx);
-                                    if let Some(d) = this
-                                        .forwarding
-                                        .draft
-                                        .as_mut()
-                                        .filter(|d| Rc::ptr_eq(&d.ticket, &token))
-                                    {
-                                        d.mode = mode;
-                                        d.review = None;
-                                        cx.notify();
-                                    }
-                                }))
-                        })),
+                    div().flex().gap_1().children(
+                        [Mode::Local, Mode::Dynamic, Mode::Remote]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, mode)| {
+                                let token = ticket.clone();
+                                Button::new(("forward-mode", i))
+                                    .small()
+                                    .label(format!(
+                                        "{}{}",
+                                        if draft.mode == mode { "✓ " } else { "" },
+                                        mode.label(i18n::active(cx).effective)
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.clear_forward_secret(window, cx);
+                                        if let Some(d) = this
+                                            .forwarding
+                                            .draft
+                                            .as_mut()
+                                            .filter(|d| Rc::ptr_eq(&d.ticket, &token))
+                                        {
+                                            d.mode = mode;
+                                            d.review = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
                 )
-                .children((draft.mode == Mode::Dynamic).then(|| {
-                    div()
-                        .text_xs()
-                        .child("动态 SOCKS5 不要求本地认证；仅回环，但本机其它进程可以使用。")
+                .children(
+                    (draft.mode == Mode::Dynamic)
+                        .then(|| div().text_xs().child(tr(cx, M::ForwardSocksPolicy))),
+                )
+                .children(
+                    (draft.mode == Mode::Remote)
+                        .then(|| div().text_xs().child(tr(cx, M::ForwardReversePolicy))),
+                )
+                .child(div().text_xs().child(if draft.mode == Mode::Remote {
+                    tr(cx, M::ForwardRequestedPort)
+                } else {
+                    tr(cx, M::ForwardLocalPort)
                 }))
-                .children((draft.mode == Mode::Remote).then(|| {
-                    div().text_xs().child("反向：远端进程可访问本机指定服务。服务器 ACK 不证明实际回环绑定范围；请核对 GatewayPorts 等服务端配置。")
-                }))
-                .child(div().text_xs().child(if draft.mode == Mode::Remote { "请求远端监听端口" } else { "本地监听端口" }))
                 .child(Input::new(&draft.listen_port).small())
                 .children((draft.mode != Mode::Dynamic).then(|| {
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_xs().child(if draft.mode == Mode::Remote { "本机目标回环 IP（127.0.0.1 或 ::1）" } else { "远端目标主机" }))
+                        .child(div().text_xs().child(if draft.mode == Mode::Remote {
+                            tr(cx, M::ForwardLocalTargetIp)
+                        } else {
+                            tr(cx, M::ForwardRemoteHost)
+                        }))
                         .child(Input::new(&draft.remote_host).small())
-                        .child(div().text_xs().child(if draft.mode == Mode::Remote { "本机目标端口" } else { "远端目标端口" }))
+                        .child(div().text_xs().child(if draft.mode == Mode::Remote {
+                            tr(cx, M::ForwardLocalTargetPort)
+                        } else {
+                            tr(cx, M::ForwardRemoteTargetPort)
+                        }))
                         .child(Input::new(&draft.remote_port).small())
                 }))
                 .child(
                     Button::new("forward-review")
                         .small()
-                        .label("审核转发规则")
+                        .label(tr(cx, M::ForwardReview))
                         .disabled(current.is_none() || self.close_notice.is_some())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.review_forward(&review, window, cx)
@@ -1067,12 +1084,16 @@ impl Workspace {
                         .border_1()
                         .border_color(cx.theme().border)
                         .p_1()
-                        .child(div().text_xs().child(rule_description(r)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(rule_description_for(r, i18n::active(cx).effective)),
+                        )
                         .child(
                             Button::new("forward-start")
                                 .small()
                                 .primary()
-                                .label("确认启动独立转发")
+                                .label(tr(cx, M::ForwardConfirmStart))
                                 .disabled(
                                     current.as_ref() != Some(r)
                                         || !self.forwarding.room()
@@ -1090,8 +1111,10 @@ impl Workspace {
                         .map(|s| div().text_xs().child(s.clone())),
                 )
                 .child(div().text_sm().child(format!(
-                    "任务与回执 · {} 个在途",
-                    self.forwarding.active_count()
+                    "{} · {} {}",
+                    tr(cx, M::ForwardTasksReceipts),
+                    self.forwarding.active_count(),
+                    tr(cx, M::ForwardActive)
                 )))
                 .children(self.forwarding.runs.iter().map(|r| {
                     let id = r.id;
@@ -1104,27 +1127,27 @@ impl Workspace {
                         .border_1()
                         .border_color(cx.theme().border)
                         .p_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .child(format!("#{id} · {}", rule_description(&r.reviewed))),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .child(state_description(&r.state, r.stopping, matches!(r.reviewed.spec, ForwardRuleSpec::Remote { .. }))),
-                        )
+                        .child(div().text_xs().child(format!(
+                            "#{id} · {}",
+                            rule_description_for(&r.reviewed, i18n::active(cx).effective)
+                        )))
+                        .child(div().text_xs().child(state_description_for(
+                            &r.state,
+                            r.stopping,
+                            matches!(r.reviewed.spec, ForwardRuleSpec::Remote { .. }),
+                            i18n::active(cx).effective,
+                        )))
                         .children((!terminal).then(|| {
                             Button::new(("forward-stop", id))
                                 .small()
                                 .label(if r.stopping {
-                                    "正在停止…"
+                                    tr(cx, M::ForwardStopping)
                                 } else {
-                                    "停止"
+                                    tr(cx, M::ForwardStop)
                                 })
                                 .disabled(r.stopping)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_forward_secret(window,cx);
+                                    this.clear_forward_secret(window, cx);
                                     if let Some(run) =
                                         this.forwarding.runs.iter_mut().find(|run| {
                                             run.id == id && !run.task.snapshot().terminal()
@@ -1141,7 +1164,17 @@ impl Workspace {
                                 .then(|| {
                                     Button::new(("forward-auth", id))
                                         .small()
-                                        .label(if PromptKind::from_state(&r.state)==Some(PromptKind::Proxy){"输入本次代理凭据"}else if needs_proxy(&r.reviewed.profile){"重新输入代理及 SSH 凭据"}else{"输入本次 SSH 凭据"})
+                                        .label(
+                                            if PromptKind::from_state(&r.state)
+                                                == Some(PromptKind::Proxy)
+                                            {
+                                                tr(cx, M::ForwardEnterProxy)
+                                            } else if needs_proxy(&r.reviewed.profile) {
+                                                tr(cx, M::ForwardReenterBoth)
+                                            } else {
+                                                tr(cx, M::ForwardEnterSsh)
+                                            },
+                                        )
                                         .disabled(self.close_notice.is_some())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.begin_forward_secret(id, &reviewed, window, cx)
@@ -1152,7 +1185,16 @@ impl Workspace {
                             Button::new(("forward-dismiss", id))
                                 .small()
                                 .ghost()
-                                .label(if matches!(r.state, LocalForwardState::RemoteCancelUnconfirmed(_)) { "已知悉远端撤销未确认" } else { "清除回执" })
+                                .label(
+                                    if matches!(
+                                        r.state,
+                                        LocalForwardState::RemoteCancelUnconfirmed(_)
+                                    ) {
+                                        tr(cx, M::ForwardAcknowledgeUnknown)
+                                    } else {
+                                        tr(cx, M::ForwardClearReceipt)
+                                    },
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.clear_forward_secret(window, cx);
                                     this.forwarding.runs.retain(|run| {
@@ -1179,18 +1221,28 @@ impl Workspace {
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(div().text_xs().child(format!(
-                            "新建独立尝试（来源 #{}）\n{}",
+                            "{} #{}\n{}",
+                            tr(cx, M::ForwardNewAttemptFrom),
                             p.source,
-                            rule_description(&p.reviewed)
+                            rule_description_for(&p.reviewed, i18n::active(cx).effective)
                         )))
-                        .children(p.plan.proxy.then(||div().text_xs().child("HTTP Basic/SOCKS5 用户名密码在可信代理链路上是明文等价凭据；仅用于本次，不保存。")))
-                        .children(p.plan.ssh.is_some().then(||div().text_xs().child("来源任务已核对 SSH 主机指纹；新尝试仍会重新核对。请重新输入所需凭据。")))
-                        .children(p.fields().map(|f|Input::new(f).small()))
+                        .children(
+                            p.plan
+                                .proxy
+                                .then(|| div().text_xs().child(tr(cx, M::ForwardProxyPlaintext))),
+                        )
+                        .children(
+                            p.plan
+                                .ssh
+                                .is_some()
+                                .then(|| div().text_xs().child(tr(cx, M::ForwardRecheckPin))),
+                        )
+                        .children(p.fields().map(|f| Input::new(f).small()))
                         .child(
                             Button::new("forward-secret-submit")
                                 .small()
                                 .primary()
-                                .label("确认本次凭据并连接")
+                                .label(tr(cx, M::ForwardConfirmSecret))
                                 .disabled(p.composing(cx))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.submit_forward_secret(&submit, window, cx)
@@ -1200,7 +1252,7 @@ impl Workspace {
                             Button::new("forward-secret-cancel")
                                 .small()
                                 .ghost()
-                                .label("取消输入")
+                                .label(tr(cx, M::ForwardCancelInput))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if this
                                         .forwarding
@@ -1217,9 +1269,9 @@ impl Workspace {
                     let expected = self.forwarding.active_ids();
                     Button::new("forward-stop-all")
                         .small()
-                        .label("停止所有 SSH 转发")
+                        .label(tr(cx, M::ForwardStopAll))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.clear_forward_secret(window,cx);
+                            this.clear_forward_secret(window, cx);
                             this.stop_all_forwarding(&expected, cx)
                         }))
                 }))
@@ -1227,7 +1279,7 @@ impl Workspace {
                     Button::new("forward-close-panel")
                         .small()
                         .ghost()
-                        .label("关闭面板（转发继续）")
+                        .label(tr(cx, M::ForwardClose))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if this
                                 .forwarding
@@ -1245,6 +1297,9 @@ impl Workspace {
 }
 
 fn rule_description(r: &Reviewed) -> String {
+    rule_description_for(r, Locale::SimplifiedChinese)
+}
+fn rule_description_for(r: &Reviewed, locale: Locale) -> String {
     let endpoint = format!(
         "{} · {}@{}{}",
         r.profile.profile.label.escape_debug(),
@@ -1252,73 +1307,110 @@ fn rule_description(r: &Reviewed) -> String {
         r.profile.profile.address.escape_debug(),
         crate::workspace_profiles::profile_route_suffix(&r.profile.profile)
     );
-    match &r.spec {
-        ForwardRuleSpec::Local {
-            listen,
-            remote_host,
-            remote_port,
-        } => format!(
+    match (&r.spec, locale) {
+        (
+            ForwardRuleSpec::Local {
+                listen,
+                remote_host,
+                remote_port,
+            },
+            Locale::English,
+        ) => format!(
+            "{endpoint} · {listen} → remote {}:{remote_port}",
+            remote_host.escape_debug()
+        ),
+        (
+            ForwardRuleSpec::Local {
+                listen,
+                remote_host,
+                remote_port,
+            },
+            Locale::SimplifiedChinese,
+        ) => format!(
             "{endpoint} · {listen} → 远端 {}:{remote_port}",
             remote_host.escape_debug()
         ),
-        ForwardRuleSpec::Dynamic { listen } => format!(
+        (ForwardRuleSpec::Dynamic { listen }, Locale::English) => format!(
+            "{endpoint} · {listen} SOCKS5, no local authentication; local processes can access destinations allowed by this SSH server"
+        ),
+        (ForwardRuleSpec::Dynamic { listen }, Locale::SimplifiedChinese) => format!(
             "{endpoint} · {listen} SOCKS5，无本地认证；本机进程可访问该 SSH 服务器允许的目标"
         ),
-        ForwardRuleSpec::Remote {
-            listen,
-            destination,
-        } => format!(
+        (
+            ForwardRuleSpec::Remote {
+                listen,
+                destination,
+            },
+            Locale::English,
+        ) => format!(
+            "{endpoint} · requested remote {listen} → local {destination}; independently verify actual server binding scope"
+        ),
+        (
+            ForwardRuleSpec::Remote {
+                listen,
+                destination,
+            },
+            Locale::SimplifiedChinese,
+        ) => format!(
             "{endpoint} · 请求远端 {listen} → 本机 {destination}；服务器实际监听范围须另行核对"
         ),
     }
 }
+#[cfg(test)]
 fn state_description(state: &LocalForwardState, stopping: bool, remote: bool) -> String {
+    state_description_for(state, stopping, remote, Locale::SimplifiedChinese)
+}
+fn state_description_for(
+    state: &LocalForwardState,
+    stopping: bool,
+    remote: bool,
+    locale: Locale,
+) -> String {
     if stopping && !state.terminal() {
         return if remote {
-            "停止已请求，等待远端撤销确认…"
+            M::ForwardStopWaitingRemote.text(locale)
         } else {
-            "停止已请求，等待本地收尾…"
+            M::ForwardStopWaitingLocal.text(locale)
         }
         .into();
     }
     match state {
-        LocalForwardState::Starting => "正在启动并校验指纹…".into(),
+        LocalForwardState::Starting => M::ForwardStarting.text(locale).into(),
         LocalForwardState::Running {
             bound,
             active_relays,
             completed_relays,
             failed_relays,
         } => format!(
-            "{} {bound} · 在途 {active_relays} · 完成 {completed_relays} · 失败 {failed_relays}",
+            "{} {bound} · {} {active_relays} · {} {completed_relays} · {} {failed_relays}",
             if remote {
-                "服务器已确认监听请求"
+                M::ForwardServerAck.text(locale)
             } else {
-                "监听"
-            }
+                M::ForwardListening.text(locale)
+            },
+            M::ForwardActive.text(locale),
+            M::ForwardCompleted.text(locale),
+            M::Failure.text(locale)
         ),
-        LocalForwardState::PassphraseRequired => "需要单次私钥口令；原尝试已结束。".into(),
-        LocalForwardState::PassphraseRejected => "口令未通过；原尝试已结束。".into(),
-        LocalForwardState::PasswordRequired => {
-            "主机指纹已核对；需要单次密码，新尝试前重新核对。".into()
-        }
-        LocalForwardState::PasswordRejected => "密码未通过；原尝试已结束。".into(),
-        LocalForwardState::ProxyCredentialRequired => {
-            "需要本次代理用户名和密码；原尝试已结束，未打开代理连接或建立直连。".into()
-        }
-        LocalForwardState::ProxyCredentialRejected => {
-            "代理认证被拒；原尝试已结束，可明确输入新的单次代理凭据；未尝试直连。".into()
-        }
+        LocalForwardState::PassphraseRequired => M::ForwardPassphraseRequired.text(locale).into(),
+        LocalForwardState::PassphraseRejected => M::ForwardPassphraseRejected.text(locale).into(),
+        LocalForwardState::PasswordRequired => M::ForwardPasswordRequired.text(locale).into(),
+        LocalForwardState::PasswordRejected => M::ForwardPasswordRejected.text(locale).into(),
+        LocalForwardState::ProxyCredentialRequired => M::ForwardProxyRequired.text(locale).into(),
+        LocalForwardState::ProxyCredentialRejected => M::ForwardProxyRejected.text(locale).into(),
         LocalForwardState::Stopped => if remote {
-            "反向任务已停止；若已注册，远端撤销已确认。"
+            M::ForwardRemoteStopped.text(locale)
         } else {
-            "本地监听及转发任务已停止。"
+            M::ForwardLocalStopped.text(locale)
         }
         .into(),
-        LocalForwardState::Failed(e) => format!("失败：{}", e.escape_debug()),
-        LocalForwardState::RemoteCancelUnconfirmed(e) => format!(
-            "远端撤销未确认：{}；请核对服务器监听状态。",
-            e.escape_debug()
-        ),
+        LocalForwardState::Failed(e) => {
+            format!("{}: {}", M::Failure.text(locale), e.escape_debug())
+        }
+        LocalForwardState::RemoteCancelUnconfirmed(e) => TunnelText::CancelUnknown {
+            detail: &e.escape_debug().to_string(),
+        }
+        .text(locale),
     }
 }
 
@@ -1335,12 +1427,13 @@ impl Workspace {
             Ok(doc) => {
                 self.forwarding.rules = doc;
                 self.forwarding.rules_readable = true;
-                self.forwarding.notice = Some("已读取保存规则；不会自动启动。".into());
+                self.forwarding.notice = Some(tr(cx, M::ForwardRulesReloaded).into());
             }
             Err(e) => {
                 self.forwarding.rules = None;
                 self.forwarding.rules_readable = false;
-                self.forwarding.notice = Some(format!("无法读取保存规则，保留原文件：{e}"));
+                self.forwarding.notice =
+                    Some(format!("{}: {e}", tr(cx, M::ForwardRulesReadFailed)));
             }
         }
         if let Some(d) = self.forwarding.draft.as_mut() {
@@ -1403,8 +1496,7 @@ impl Workspace {
                 ]
                 .contains(&spec.listen().ip())
                 {
-                    self.forwarding.notice =
-                        Some("此规则的回环地址超出当前界面可选范围，未替换为其他地址。".into());
+                    self.forwarding.notice = Some(tr(cx, M::ForwardLoopbackUnsupported).into());
                     cx.notify();
                     return;
                 }
@@ -1444,9 +1536,11 @@ impl Workspace {
                 d.selected_rule = Some(expected.id().into());
                 d.review = None;
                 self.forwarding.confirm_remove = None;
-                self.forwarding.notice = Some("已选保存规则，请审核后启动。".into());
+                self.forwarding.notice = Some(tr(cx, M::ForwardSavedRuleSelected).into());
             }
-            Err(e) => self.forwarding.notice = Some(format!("规则无法使用：{e}")),
+            Err(e) => {
+                self.forwarding.notice = Some(format!("{}: {e}", tr(cx, M::ForwardRuleUnavailable)))
+            }
         }
         cx.notify();
     }
@@ -1496,10 +1590,12 @@ impl Workspace {
                 self.forwarding.rules = Some(doc);
                 self.forwarding.draft.as_mut().unwrap().selected_rule = Some(id);
                 self.forwarding.confirm_remove = None;
-                self.forwarding.notice =
-                    Some("已保存本机规则；没有自动启动或改变运行任务。".into());
+                self.forwarding.notice = Some(tr(cx, M::ForwardRuleSaved).into());
             }
-            Err(e) => self.forwarding.notice = Some(format!("无法确认保存，请重新读取：{e}")),
+            Err(e) => {
+                self.forwarding.notice =
+                    Some(format!("{}: {e}", tr(cx, M::ForwardRuleSaveUnconfirmed)))
+            }
         }
         cx.notify();
     }
@@ -1546,9 +1642,12 @@ impl Workspace {
                     d.selected_rule = None;
                     d.review = None;
                 }
-                self.forwarding.notice = Some("已删除保存规则；已运行任务不受影响。".into());
+                self.forwarding.notice = Some(tr(cx, M::ForwardRuleDeleted).into());
             }
-            Err(e) => self.forwarding.notice = Some(format!("无法确认删除，请重新读取：{e}")),
+            Err(e) => {
+                self.forwarding.notice =
+                    Some(format!("{}: {e}", tr(cx, M::ForwardRuleDeleteUnconfirmed)))
+            }
         }
         cx.notify();
     }
@@ -1562,12 +1661,12 @@ impl Workspace {
             .border_1()
             .border_color(cx.theme().border)
             .p_1()
-            .child(div().text_sm().child("本机保存规则"))
+            .child(div().text_sm().child(tr(cx, M::ForwardLocalRules)))
             .child(
                 Button::new("forward-rules-reload")
                     .small()
                     .ghost()
-                    .label("重新读取")
+                    .label(tr(cx, M::CommandReload))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this
                             .forwarding
@@ -1613,7 +1712,7 @@ impl Workspace {
                                 Button::new(("forward-rule-remove", i))
                                     .xsmall()
                                     .ghost()
-                                    .label("删除规则")
+                                    .label(tr(cx, M::ForwardDeleteRule))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this
                                             .forwarding
@@ -1641,14 +1740,18 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_xs().child(format!(
-                        "仅删除「{}」规则，运行中的任务不受影响。",
-                        r.label().escape_debug()
-                    )))
+                    .child(
+                        div().text_xs().child(
+                            TunnelText::DeleteRule {
+                                label: &r.label().escape_debug().to_string(),
+                            }
+                            .text(i18n::active(cx).effective),
+                        ),
+                    )
                     .child(
                         Button::new("forward-rule-delete-confirm")
                             .small()
-                            .label("确认删除")
+                            .label(tr(cx, M::ConfirmDelete))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.delete_rule(&a, &expected, window, cx)
                             })),
@@ -1657,7 +1760,7 @@ impl Workspace {
                         Button::new("forward-rule-delete-cancel")
                             .small()
                             .ghost()
-                            .label("取消")
+                            .label(tr(cx, M::Cancel))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this
                                     .forwarding
@@ -1676,7 +1779,7 @@ impl Workspace {
                 Button::new("forward-rule-detach")
                     .small()
                     .ghost()
-                    .label("脱离旧规则（新规则）")
+                    .label(tr(cx, M::ForwardDetachRule))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.clear_forward_secret(window, cx);
                         if let Some(d) = this
@@ -1704,7 +1807,7 @@ impl Workspace {
                     .child(
                         Button::new("forward-rule-save-new")
                             .small()
-                            .label("另存审核后的规则")
+                            .label(tr(cx, M::ForwardSaveReviewed))
                             .disabled(
                                 !self.forwarding.rules_readable
                                     || draft.current(cx).as_ref() != Some(reviewed)
@@ -1717,7 +1820,7 @@ impl Workspace {
                     .children(draft.selected_rule.as_ref().map(|_| {
                         Button::new("forward-rule-update")
                             .small()
-                            .label("确认更新所选规则")
+                            .label(tr(cx, M::ForwardUpdateSelected))
                             .disabled(
                                 !self.forwarding.rules_readable
                                     || draft.current(cx).as_ref() != Some(reviewed)
@@ -1871,5 +1974,9 @@ mod tests {
         assert!(state.terminal());
         assert!(PromptKind::from_state(&state).is_none());
         assert!(super::state_description(&state, false, true).contains("撤销未确认"));
+        let english = super::state_description_for(&state, false, true, Locale::English);
+        assert!(english.contains("Remote cancellation unconfirmed"));
+        assert!(english.contains("fixture") && english.contains("verify server listener state"));
+        assert!(!english.contains("stopped"));
     }
 }

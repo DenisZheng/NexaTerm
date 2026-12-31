@@ -157,6 +157,21 @@ impl TemplateEditor {
     pub(super) fn composing(&self, cx: &App) -> bool {
         matches!(self, Self::Form(form) if form.composing(cx))
     }
+    pub(super) fn picker_field(
+        &self,
+        ticket: &Rc<()>,
+        executable: bool,
+    ) -> Option<Entity<InputState>> {
+        let Self::Form(form) = self else { return None };
+        if !Rc::ptr_eq(&form.ticket, ticket) {
+            return None;
+        }
+        Some(if executable {
+            form.source.clone()
+        } else {
+            form.cwd.clone()
+        })
+    }
     fn ticket(&self) -> &Rc<()> {
         match self {
             Self::Form(form) => &form.ticket,
@@ -1032,8 +1047,20 @@ impl Workspace {
                         .child(Input::new(&form.label))
                         .child("程序绝对路径")
                         .child(Input::new(&form.source))
+                        .child(self.path_picker_button(
+                            &panel,
+                            PickerTarget::EditorExecutable(ticket.clone()),
+                            "选择程序文件…",
+                            cx,
+                        ))
                         .child("工作目录绝对路径")
-                        .child(Input::new(&form.cwd));
+                        .child(Input::new(&form.cwd))
+                        .child(self.path_picker_button(
+                            &panel,
+                            PickerTarget::EditorCwd(ticket.clone()),
+                            "选择工作目录…",
+                            cx,
+                        ));
                     if form.kind == ShellKind::Custom {
                         if form.mode.prior().and_then(Template::stored_args).is_some()
                             && !form.loaded_prior

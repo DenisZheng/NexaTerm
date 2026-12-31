@@ -17,6 +17,8 @@ use std::{
     thread,
 };
 
+mod path_picker;
+use path_picker::{Picker, Target as PickerTarget};
 mod environment_ui;
 use environment_ui::{EnvironmentDraft, environment_review_ready};
 mod template_editor;
@@ -72,6 +74,7 @@ struct Raw {
     choice: Option<Choice>,
     executable: String,
     cwd: String,
+    saved_cwd_override: bool,
     argv: Vec<String>,
 }
 impl Raw {
@@ -129,7 +132,11 @@ impl Work {
             Self::Saved(row) => TemplateStore::open()
                 .and_then(|store| {
                     let args = row.requires_one_time_args().then_some(raw.argv);
-                    store.prepare(&row, args)
+                    store.prepare_with_cwd(
+                        &row,
+                        args,
+                        raw.saved_cwd_override.then_some(Path::new(&raw.cwd)),
+                    )
                 })
                 .map(LocalReviewPlan::Saved)
                 .map_err(|error| error.to_string()),
@@ -150,6 +157,8 @@ pub(super) struct LocalProfilesSetup {
     cwd: Entity<InputState>,
     arguments: Vec<ArgField>,
     environment: EnvironmentDraft,
+    picker: Option<Picker>,
+    saved_cwd_override: bool,
     next_arg: u64,
     selected: Option<Choice>,
     detected: Vec<DetectedShell>,
@@ -182,11 +191,14 @@ impl LocalProfilesSetup {
             } else {
                 String::new()
             },
-            cwd: if matches!(self.selected, Some(Choice::Custom | Choice::Detected(_))) {
+            cwd: if matches!(self.selected, Some(Choice::Custom | Choice::Detected(_)))
+                || matches!(self.selected, Some(Choice::Saved(_))) && self.saved_cwd_override
+            {
                 self.cwd.read(cx).value().to_string()
             } else {
                 String::new()
             },
+            saved_cwd_override: self.saved_cwd_override,
             argv: self
                 .arguments
                 .iter()
@@ -299,6 +311,8 @@ impl Workspace {
             cwd,
             arguments: Vec::new(),
             environment: EnvironmentDraft::default(),
+            picker: None,
+            saved_cwd_override: false,
             next_arg: 0,
             selected: None,
             detected: Vec::new(),
@@ -333,6 +347,7 @@ impl Workspace {
         self.local_profiles_setup.as_ref().is_some_and(|p| {
             Rc::ptr_eq(&p.ticket, ticket)
                 && self.local_template_commit.is_none()
+                && p.picker.is_none()
                 && p.owner == self.local_profiles_owner(w, cx)
                 && p.scope.contains_focused(w, cx)
                 && !p.composing(cx)
@@ -357,6 +372,10 @@ impl Workspace {
         let Some(p) = self.local_profiles_setup.as_ref() else {
             return;
         };
+        if p.picker.is_some() {
+            self.poll_local_path_picker(w, cx);
+            return;
+        }
         if p.owner != self.local_profiles_owner(w, cx)
             || !self.local_profiles_surface_clear(cx)
             || !w.is_window_active()
@@ -466,9 +485,39 @@ impl Workspace {
             return;
         }
         p.selected = Some(choice);
+        p.saved_cwd_override = false;
         p.arguments.clear(); // no arguments silently carried between programs/templates
         p.scope.focus(w, cx);
         p.environment.clear(w, cx);
+        self.invalidate_local_profiles_review(cx);
+        cx.notify();
+    }
+    fn toggle_saved_cwd_override(
+        &mut self,
+        panel: &Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.local_profiles_live(panel, w, cx) {
+            return;
+        }
+        let Some(p) = self.local_profiles_setup.as_mut() else {
+            return;
+        };
+        if p.editor.is_some() || p.review.is_some() {
+            return;
+        }
+        let Some(Choice::Saved(i)) = p.selected else {
+            return;
+        };
+        let Some(row) = p.templates.get(i) else {
+            return;
+        };
+        p.saved_cwd_override = !p.saved_cwd_override;
+        if p.saved_cwd_override {
+            let cwd = row.cwd_source().to_string_lossy().into_owned();
+            p.cwd.update(cx, |input, cx| input.set_value(cwd, w, cx));
+        }
         self.invalidate_local_profiles_review(cx);
         cx.notify();
     }
@@ -647,6 +696,31 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let p = self.local_profiles_setup.as_ref()?;
+        if p.picker.is_some() {
+            let ticket = p.ticket.clone();
+            return Some(
+                div()
+                    .id("local-path-picker-wait")
+                    .track_focus(&p.scope)
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child("等待系统选择路径；旧审核已撤销。")
+                    .child(
+                        Button::new("local-picker-retire")
+                            .small()
+                            .label("关闭选择器（未启动）")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if this.local_profiles_matches(&ticket) {
+                                    this.retire_local_profiles_setup(w, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         if p.editor.is_some() {
             return self.render_template_editor(p, cx);
         }
@@ -780,7 +854,19 @@ impl Workspace {
                 Some(Choice::Custom) => {
                     body = body
                         .child(Input::new(&p.executable))
-                        .child(Input::new(&p.cwd));
+                        .child(self.path_picker_button(
+                            &ticket,
+                            PickerTarget::SelectorExecutable,
+                            "选择程序文件…",
+                            cx,
+                        ))
+                        .child(Input::new(&p.cwd))
+                        .child(self.path_picker_button(
+                            &ticket,
+                            PickerTarget::SelectorCwd,
+                            "选择工作目录…",
+                            cx,
+                        ));
                 }
                 Some(Choice::Detected(i)) => {
                     if let Some(row) = p.detected.get(i) {
@@ -790,7 +876,13 @@ impl Workspace {
                                     .text_xs()
                                     .child(format!("实际程序：{}", row.executable().display())),
                             )
-                            .child(Input::new(&p.cwd));
+                            .child(Input::new(&p.cwd))
+                            .child(self.path_picker_button(
+                                &ticket,
+                                PickerTarget::SelectorCwd,
+                                "选择工作目录…",
+                                cx,
+                            ));
                     }
                 }
                 Some(Choice::Saved(i)) => {
@@ -800,6 +892,31 @@ impl Workspace {
                             row.executable_expected().display(),
                             row.cwd_expected().display()
                         )));
+                        let panel = ticket.clone();
+                        body = body.child(
+                            Button::new("local-saved-cwd-override")
+                                .small()
+                                .selected(p.saved_cwd_override)
+                                .label(if p.saved_cwd_override {
+                                    "恢复使用模板目录"
+                                } else {
+                                    "仅本次覆盖工作目录"
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.toggle_saved_cwd_override(&panel, w, cx)
+                                })),
+                        );
+                        if p.saved_cwd_override {
+                            body = body
+                                .child(div().text_xs().child("仅用于本次启动，不保存到模板。"))
+                                .child(Input::new(&p.cwd))
+                                .child(self.path_picker_button(
+                                    &ticket,
+                                    PickerTarget::SelectorCwd,
+                                    "选择本次工作目录…",
+                                    cx,
+                                ));
+                        }
                     }
                 }
                 None => {}
@@ -863,6 +980,7 @@ mod tests {
             choice: Some(Choice::Custom),
             executable: "synthetic".into(),
             cwd: "cwd".into(),
+            saved_cwd_override: false,
             argv: vec!["one word".into(), "".into()],
         }
     }
@@ -900,6 +1018,11 @@ mod tests {
         ));
         let mut changed = original.clone();
         changed.choice = Some(Choice::Detected(0));
+        assert!(!review_matches(
+            &ticket, &ticket, &original, &changed, false
+        ));
+        let mut changed = original.clone();
+        changed.saved_cwd_override = true;
         assert!(!review_matches(
             &ticket, &ticket, &original, &changed, false
         ));

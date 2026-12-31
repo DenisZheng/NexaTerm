@@ -12,15 +12,13 @@ enum Review {
 pub(super) struct HistoryPanel {
     store: Option<HistoryStore>,
     review: Option<Review>,
-    notice: Option<&'static str>,
+    notice: Option<M>,
     presentation: Rc<()>,
 }
 impl HistoryPanel {
     pub(super) fn open() -> Self {
         let store = HistoryStore::open().ok();
-        let notice = store
-            .is_none()
-            .then_some("历史读取失败；原文件保留，绝不自动修复。");
+        let notice = store.is_none().then_some(M::HistoryReadFailed);
         Self {
             store,
             review: None,
@@ -46,7 +44,7 @@ impl HistoryPanel {
         };
         if store.reload().is_err() {
             self.review = None;
-            self.notice = Some("历史已变化或不可读，请重新读取。");
+            self.notice = Some(M::HistoryChanged);
             return;
         }
         let current = match &review {
@@ -57,7 +55,7 @@ impl HistoryPanel {
                 .is_some_and(|s| &s.review_clear() == plan),
         };
         self.review = current.then_some(review);
-        self.notice = (!current).then_some("记录已变化，请重新选择。");
+        self.notice = (!current).then_some(M::HistoryRecordChanged);
     }
     fn confirm(&mut self, expected: &Review) {
         if self.review.as_ref() != Some(expected) {
@@ -77,44 +75,77 @@ impl HistoryPanel {
             Review::Reveal(_) => unreachable!(),
         };
         self.notice = Some(if result.is_ok() {
-            "已删除所审核的本地历史记录。"
+            M::HistoryDeleted
         } else {
-            "删除未完成，数据未自动覆盖；请重新读取。"
+            M::HistoryDeleteIncomplete
         });
         if result.is_ok() && store.reload().is_err() {
             self.store = None;
-            self.notice = Some("删除完成，但重新读取失败。");
+            self.notice = Some(M::HistoryDeletedReloadFailed);
         }
     }
     pub(super) fn render(&self, cx: &mut Context<LibraryView>) -> Div {
         let refresh_token = self.presentation.clone();
-        let mut view=div().flex_1().min_h(px(0.)).flex().flex_col().gap_2()
-            .child(div().text_xs().child("独立的本地明文记录。仅明确选择保存且实际入队时写入；仅代表入队，不代表远端执行。不会重发。最近最多显示200条，完整清空覆盖全部记录。"))
-            .children(self.notice.map(|m|div().text_xs().child(m)))
-            .child(Button::new("history-refresh").small().label("重新读取历史").on_click(cx.listener(move |this,_,w,cx|{
-                if this.live(w,cx)&&this.history.as_ref().is_some_and(|p|p.current_presentation(&refresh_token)){this.history=Some(Self::open());cx.notify();}
-            })));
+        let mut view = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().child(tr(cx, M::HistoryPolicy)))
+            .children(self.notice.map(|m| div().text_xs().child(tr(cx, m))))
+            .child(
+                Button::new("history-refresh")
+                    .small()
+                    .label(tr(cx, M::HistoryReload))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if this.live(w, cx)
+                            && this
+                                .history
+                                .as_ref()
+                                .is_some_and(|p| p.current_presentation(&refresh_token))
+                        {
+                            this.history = Some(Self::open());
+                            cx.notify();
+                        }
+                    })),
+            );
         if let Some(review) = self.review.clone() {
             let confirm_token = self.presentation.clone();
             let back_token = self.presentation.clone();
             let description = match &review {
                 Review::Reveal(e) => format!(
-                    "原文（转义）：{:?}\n{}\n实际入队 {} 个身份（远端结果未知）",
+                    "{}: {:?}\n{}\n{} {} {}",
+                    tr(cx, M::HistoryEscaped),
                     e.command,
                     if e.append_enter {
-                        "末尾追加 CR"
+                        tr(cx, M::CommandAppendCr)
                     } else {
-                        "不追加 CR"
+                        tr(cx, M::CommandNoCr)
                     },
-                    e.admitted.len()
+                    tr(cx, M::HistoryAdmitted),
+                    e.admitted.len(),
+                    tr(cx, M::HistoryRemoteUnknown)
                 ),
-                Review::Delete(e) => {
-                    format!("删除历史 #{}（不影响命令库、不会发送命令）？", e.order())
-                }
-                Review::Clear(p) => format!(
-                    "明确清空全部 {} 条历史记录？此操作不影响命令库与终端。",
-                    p.count()
-                ),
+                Review::Delete(e) => match i18n::active(cx).effective {
+                    Locale::English => format!(
+                        "Delete history #{} (does not affect command library or send commands)?",
+                        e.order()
+                    ),
+                    Locale::SimplifiedChinese => {
+                        format!("删除历史 #{}（不影响命令库、不会发送命令）？", e.order())
+                    }
+                },
+                Review::Clear(p) => match i18n::active(cx).effective {
+                    Locale::English => format!(
+                        "Explicitly clear all {} history records? This does not affect the command library or terminals.",
+                        p.count()
+                    ),
+                    Locale::SimplifiedChinese => format!(
+                        "明确清空全部 {} 条历史记录？此操作不影响命令库与终端。",
+                        p.count()
+                    ),
+                },
             };
             let destructive = !matches!(review, Review::Reveal(_));
             return view
@@ -130,7 +161,7 @@ impl HistoryPanel {
                     d.child(
                         Button::new("history-confirm")
                             .small()
-                            .label("确认删除本地历史")
+                            .label(tr(cx, M::HistoryConfirmDelete))
                             .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                                 if !event.is_keyboard()
                                     && this.live(w, cx)
@@ -146,7 +177,7 @@ impl HistoryPanel {
                 .child(
                     Button::new("history-back")
                         .small()
-                        .label("返回记录")
+                        .label(tr(cx, M::HistoryBack))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if this.live(w, cx)
                                 && let Some(panel) = this.history.as_mut()
@@ -168,7 +199,11 @@ impl HistoryPanel {
         view = view.child(
             Button::new("history-clear")
                 .small()
-                .label(format!("清空全部 {count} 条…"))
+                .label(format!(
+                    "{} {count} {}…",
+                    tr(cx, M::HistoryClearAll),
+                    tr(cx, M::CommandGroupRecords)
+                ))
                 .disabled(count == 0)
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if this.live(w, cx)
@@ -189,7 +224,7 @@ impl HistoryPanel {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .when(count == 0, |d| d.child("还没有主动保存的入队历史。"))
+                .when(count == 0, |d| d.child(tr(cx, M::HistoryEmpty)))
                 .children(store.recent(200).map(|e| {
                     let reveal = e.clone();
                     let deletion = e.clone();
@@ -197,23 +232,25 @@ impl HistoryPanel {
                     let deletion_token = self.presentation.clone();
                     let kind = match e.source {
                         Source::ExplicitSender => "MultiExec",
-                        Source::LibrarySnippet => "命令库",
+                        Source::LibrarySnippet => tr(cx, M::HistoryLibrary),
                     };
                     div()
                         .flex()
                         .gap_2()
                         .items_center()
                         .child(div().flex_1().text_xs().child(format!(
-                            "#{} · {} · {} 字节 · {} 实际入队",
+                            "#{} · {} · {} {} · {} {}",
                             e.order(),
                             kind,
                             e.command.len() + usize::from(e.append_enter),
-                            e.admitted.len()
+                            tr(cx, M::CommandBytes),
+                            e.admitted.len(),
+                            tr(cx, M::HistoryAdmitted)
                         )))
                         .child(
                             Button::new(SharedString::from(format!("history-reveal-{}", e.id())))
                                 .small()
-                                .label("查看明文…")
+                                .label(tr(cx, M::HistoryReveal))
                                 .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                                     if !event.is_keyboard()
                                         && this.live(w, cx)
@@ -228,7 +265,7 @@ impl HistoryPanel {
                         .child(
                             Button::new(SharedString::from(format!("history-delete-{}", e.id())))
                                 .small()
-                                .label("删除…")
+                                .label(tr(cx, M::DeleteEllipsis))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.live(w, cx)
                                         && let Some(panel) = this.history.as_mut()

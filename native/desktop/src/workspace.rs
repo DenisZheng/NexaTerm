@@ -594,7 +594,7 @@ impl Workspace {
                 this.cancel_pending_x11_reviews(cx);
                 this.retire_x11_on_deactivate(cx);
                 this.telnet_setup = None;
-                this.retire_local_profiles_setup(window, cx);
+                this.retire_local_profiles_on_deactivate(window, cx);
                 this.retire_external_setup(cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);

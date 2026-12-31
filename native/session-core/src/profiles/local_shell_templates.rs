@@ -134,7 +134,11 @@ impl Spec {
         Ok(spec)
     }
 
-    fn prepare(&self, one_time_args: Option<Vec<String>>) -> io::Result<ShellReview> {
+    fn prepare(
+        &self,
+        one_time_args: Option<Vec<String>>,
+        cwd_override: Option<&Path>,
+    ) -> io::Result<ShellReview> {
         self.validate()?;
         let args = match (&self.arguments, one_time_args) {
             (ArgumentPolicy::Fixed, None) => None,
@@ -148,11 +152,11 @@ impl Spec {
             self.kind,
             Path::new(&self.executable_source),
             args,
-            Path::new(&self.cwd_source),
+            cwd_override.unwrap_or(Path::new(&self.cwd_source)),
         )
         .map_err(|error| Error::other(error.to_string()))?;
         if reviewed.executable() != Path::new(&self.executable_expected)
-            || reviewed.cwd() != Path::new(&self.cwd_expected)
+            || (cwd_override.is_none() && reviewed.cwd() != Path::new(&self.cwd_expected))
         {
             return Err(target_changed());
         }
@@ -388,11 +392,23 @@ impl TemplateStore {
         expected: &Template,
         one_time_args: Option<Vec<String>>,
     ) -> io::Result<TemplateReview> {
+        self.prepare_with_cwd(expected, one_time_args, None)
+    }
+
+    /// Explicit caller-selected working directory for this launch only. No
+    /// template modification; the executable and exact catalog are still
+    /// bound, and the fresh directory is validated and shown in review.
+    pub fn prepare_with_cwd(
+        &self,
+        expected: &Template,
+        one_time_args: Option<Vec<String>>,
+        cwd_override: Option<&Path>,
+    ) -> io::Result<TemplateReview> {
         self.verify()?;
         if !self.templates().contains(expected) {
             return Err(stale());
         }
-        let review = expected.spec.prepare(one_time_args)?;
+        let review = expected.spec.prepare(one_time_args, cwd_override)?;
         self.verify()?;
         let doc = self.doc.clone().ok_or_else(stale)?;
         Ok(TemplateReview {
@@ -490,6 +506,62 @@ mod tests {
         let builder = prepared.confirm().unwrap().command().unwrap();
         assert_eq!(builder.get_argv()[1], OsStr::new("fresh literal"));
         assert_eq!(builder.get_argv()[2], OsStr::new(""));
+    }
+
+    #[test]
+    fn explicit_cwd_override_is_fresh_and_never_changes_saved_directory_or_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("saved-cwd");
+        let alternate = dir.path().join("fresh-cwd");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&alternate).unwrap();
+        let name = if cfg!(windows) {
+            "fixture.exe"
+        } else {
+            "fixture"
+        };
+        let file = fixture(dir.path(), name);
+        let reviewed = ShellReview::custom(&file, vec![], &original).unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = TemplateStore::at(path.clone()).unwrap();
+        let row = store
+            .create(
+                TemplateInput::from_review("cwd", &reviewed, ArgumentPersistence::OneTimeOnly)
+                    .unwrap(),
+            )
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let normal = store.prepare(&row, Some(vec![])).unwrap();
+        assert_eq!(normal.review().cwd(), original.canonicalize().unwrap());
+        drop(normal);
+        let overridden = store
+            .prepare_with_cwd(&row, Some(vec![]), Some(&alternate))
+            .unwrap();
+        assert_eq!(overridden.review().cwd(), alternate.canonicalize().unwrap());
+        assert_eq!(
+            overridden.confirm().unwrap().command().unwrap().get_cwd(),
+            Some(&alternate.canonicalize().unwrap().into_os_string())
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(
+            store
+                .prepare_with_cwd(&row, Some(vec![]), Some(Path::new("relative")))
+                .is_err()
+        );
+        // A missing saved directory may only be bypassed by an explicit,
+        // separately validated override, never an inferred default.
+        drop(reviewed);
+        fs::remove_dir(&original).unwrap();
+        assert!(store.prepare(&row, Some(vec![])).is_err());
+        let pending = store
+            .prepare_with_cwd(&row, Some(vec![]), Some(&alternate))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.remove(&row).unwrap();
+        assert_eq!(
+            pending.confirm().err().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
     }
 
     #[test]

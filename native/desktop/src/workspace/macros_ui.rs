@@ -1,9 +1,11 @@
 //! Explicit in-memory one-terminal macro sender. No keyboard/output capture.
 use super::*;
+use crate::localization::{self as i18n, UiMessage as M, tr};
 use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent},
 };
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     macro_protocol::{
         self as protocol, DispatchId, DraftEdit, DraftOrigin, DraftPlan, DraftStep, Next, Playback,
@@ -86,22 +88,26 @@ impl Pending {
 fn accepted(retired: bool, key: ReceiptKey, r: &Receipt) -> bool {
     !retired && key.matches(r) && r.outcome == WriteOutcome::ChannelAccepted
 }
+#[cfg(test)]
 fn receipt_notice(retired: bool, key: ReceiptKey, r: &Receipt) -> (&'static str, bool) {
+    receipt_notice_for(retired, key, r, Locale::SimplifiedChinese)
+}
+fn receipt_notice_for(
+    retired: bool,
+    key: ReceiptKey,
+    r: &Receipt,
+    locale: Locale,
+) -> (&'static str, bool) {
     if !key.matches(r) {
-        return ("回执身份不符，可能已写入；已停止，不重试。", true);
+        return (M::MacroReceiptMismatch.text(locale), true);
     }
     match (retired, r.outcome) {
-        (true, WriteOutcome::ChannelAccepted) => {
-            ("停止后的旧写入已获通道接受；不录入、不继续回放。", true)
+        (true, WriteOutcome::ChannelAccepted) => (M::MacroRetiredAccepted.text(locale), true),
+        (_, WriteOutcome::PotentiallyWritten | WriteOutcome::QueuedOnly) => {
+            (M::MacroWriteUnknown.text(locale), true)
         }
-        (_, WriteOutcome::PotentiallyWritten | WriteOutcome::QueuedOnly) => (
-            "写入未确认，可能已写入部分或全部字节；已停止，不重试。",
-            true,
-        ),
-        (_, WriteOutcome::NotAdmitted) => ("此次未进入通道写入；已停止。", retired),
-        (false, WriteOutcome::ChannelAccepted) => {
-            ("SSH 通道接受本次字节（未确认远端执行）。", false)
-        }
+        (_, WriteOutcome::NotAdmitted) => (M::MacroNotAdmitted.text(locale), retired),
+        (false, WriteOutcome::ChannelAccepted) => (M::MacroChannelAccepted.text(locale), false),
     }
 }
 struct Panel {
@@ -256,8 +262,8 @@ impl Workspace {
         }
         let scope = cx.focus_handle();
         let ticket = Rc::new(());
-        let command = cx.new(|cx| InputState::new(w, cx).placeholder("单行普通命令（不输入秘密）"));
-        let delay = cx.new(|cx| InputState::new(w, cx).placeholder("步骤延迟 ms（0–60000）"));
+        let command = cx.new(|cx| InputState::new(w, cx).placeholder(tr(cx, M::MacroCommand)));
+        let delay = cx.new(|cx| InputState::new(w, cx).placeholder(tr(cx, M::MacroDelayField)));
         let token = ticket.clone();
         let mut subscriptions = vec![cx.on_focus_out(&scope, w, move |this, _, w, cx| {
             if this.macro_matches(&token) {
@@ -274,13 +280,13 @@ impl Workspace {
                         if let Some(p) = &mut this.macro_ui.panel {
                             p.review = None;
                             if p.busy() {
-                                p.stop(RecordStop::User, "输入变化，停止后续派发。");
+                                p.stop(RecordStop::User, tr(cx, M::MacroInputChanged));
                             }
                             if p.command.read(cx).text().len()
                                 > session_core::multi_exec::MAX_COMMAND_BYTES
                                 || p.delay.read(cx).text().len() > 8
                             {
-                                p.stop(RecordStop::Invalid, "输入超过限制，已清除；未派发新命令。");
+                                p.stop(RecordStop::Invalid, tr(cx, M::MacroInputLimit));
                                 p.clear_draft(w, cx);
                             }
                         }
@@ -353,10 +359,7 @@ impl Workspace {
                 || !p.command.read(cx).value().is_empty()
                 || !p.delay.read(cx).value().is_empty();
             if active {
-                p.stop(
-                    RecordStop::StaleOwner,
-                    "焦点或连接范围变化，已停止；不会自动恢复。",
-                );
+                p.stop(RecordStop::StaleOwner, tr(cx, M::MacroScopeChanged));
                 p.clear_draft(w, cx);
                 cx.notify();
             }
@@ -371,7 +374,7 @@ impl Workspace {
             p.recorder.clear();
             if p.recorder.start(p.owner.identity.clone()).is_ok() {
                 p.start = Instant::now();
-                p.notice = "录制已开始；仅记录此处明确发送并获通道接受的命令。".into();
+                p.notice = tr(cx, M::MacroRecordingStarted).into();
             }
             cx.notify();
         }
@@ -379,7 +382,7 @@ impl Workspace {
     fn stop_macro(&mut self, t: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
         if self.macro_matches(t) {
             let p = self.macro_ui.panel.as_mut().unwrap();
-            p.stop(RecordStop::User, "已停止；在途写入可能已经发生，等待回执。");
+            p.stop(RecordStop::User, tr(cx, M::MacroStoppedWait));
             p.clear_draft(w, cx);
             cx.notify();
         }
@@ -400,7 +403,7 @@ impl Workspace {
                 } else {
                     RecordStop::Invalid
                 },
-                "命令不符合单行/长度/隐私规则；未发送，已停止录制。",
+                tr(cx, M::MacroInvalidCommand),
             );
             p.clear_draft(w, cx);
         } else {
@@ -457,7 +460,7 @@ impl Workspace {
                 if let Ok(plan) = ReviewedPlan::new(p.owner.identity.clone(), steps) {
                     p.start = Instant::now();
                     p.playback = Some(Playback::start(plan, Duration::ZERO));
-                    p.notice = "回放已开始；只在确切回执及延迟之后派发下一步。".into();
+                    p.notice = tr(cx, M::MacroPlaybackStarted).into();
                 }
             }
             Review::Send(_, text) => {
@@ -469,13 +472,13 @@ impl Workspace {
                     p.recorder
                         .begin(&owner.identity, &text, true, p.start.elapsed())
                 else {
-                    p.notice = "录制边界拒绝该命令（长度、隐私、步数或间隔），未发送。".into();
+                    p.notice = tr(cx, M::MacroRecordBoundary).into();
                     p.clear_draft(w, cx);
                     cx.notify();
                     return;
                 };
                 let Some(command) = CommandText::new(&text, true) else {
-                    p.stop(RecordStop::Invalid, "命令无效，未发送。");
+                    p.stop(RecordStop::Invalid, tr(cx, M::MacroCommandInvalid));
                     p.clear_draft(w, cx);
                     cx.notify();
                     return;
@@ -487,9 +490,9 @@ impl Workspace {
                 let p = self.macro_ui.panel.as_mut().unwrap();
                 if let Some(task) = task {
                     p.pending = Some(Pending::new(task, Purpose::Record(record)));
-                    p.notice = "等待真实 SSH 通道写入回执…".into();
+                    p.notice = tr(cx, M::MacroWaitingReceipt).into();
                 } else {
-                    p.stop(RecordStop::WriteUnconfirmed, "本次未进入写入，已停止。");
+                    p.stop(RecordStop::WriteUnconfirmed, tr(cx, M::MacroNotEntered));
                 }
             }
         }
@@ -536,16 +539,16 @@ impl Workspace {
             EditIntent::Remove(index, expected) => Some(DraftEdit::Remove { index, expected }),
         };
         let Some(action) = action else {
-            p.notice = "步骤无效（单行普通命令、延迟 0–60000 ms），未加入或发送。".into();
+            p.notice = tr(cx, M::MacroInvalidStep).into();
             p.clear_draft(w, cx);
             cx.notify();
             return;
         };
         if p.draft.edit(&p.owner.identity, action).is_ok() {
             p.clear_draft(w, cx);
-            p.notice = "已编辑内存计划；此操作不发送命令，回放必须重新审核。".into();
+            p.notice = tr(cx, M::MacroEdited).into();
         } else {
-            p.notice = "编辑被拒绝（步骤、计划总限制或状态变化），未发送。".into();
+            p.notice = tr(cx, M::MacroEditRejected).into();
         }
         cx.notify();
     }
@@ -565,7 +568,12 @@ impl Workspace {
         let p = self.macro_ui.panel.as_mut().unwrap();
         if let Some(receipt) = p.pending.as_mut().and_then(|p| p.task.poll()) {
             let pending = p.pending.take().unwrap();
-            let (notice, ack) = receipt_notice(pending.retired, pending.key, &receipt);
+            let (notice, ack) = receipt_notice_for(
+                pending.retired,
+                pending.key,
+                &receipt,
+                i18n::active(cx).effective,
+            );
             p.notice = notice.into();
             p.acknowledge |= ack;
             if pending.accepted(&receipt) && live && owner_current {
@@ -581,7 +589,7 @@ impl Workspace {
                         {
                             p.stop(
                                 RecordStop::WriteUnconfirmed,
-                                "记录票据已失效；通道接受的旧写入不录入。",
+                                tr(cx, M::MacroRecordTicketExpired),
                             );
                             p.acknowledge = true;
                         }
@@ -595,7 +603,10 @@ impl Workspace {
                                 p.start.elapsed(),
                             )
                         }) {
-                            p.stop(RecordStop::WriteUnconfirmed, "回放票据已失效；已停止。");
+                            p.stop(
+                                RecordStop::WriteUnconfirmed,
+                                tr(cx, M::MacroReplayTicketExpired),
+                            );
                             p.acknowledge = true;
                         }
                     }
@@ -615,7 +626,11 @@ impl Workspace {
             Next::Wait(_) | Next::AwaitReceipt => {}
             Next::Done(done) => {
                 p.playback = None;
-                p.notice = format!("回放停止：{done:?}。通道接受不代表远端命令执行成功。");
+                p.notice = format!(
+                    "{}: {done:?}. {}",
+                    tr(cx, M::MacroReplayStopped),
+                    tr(cx, M::MacroChannelNotExecution)
+                );
                 cx.notify();
             }
             Next::Dispatch(d) => {
@@ -624,12 +639,9 @@ impl Workspace {
                 let p = self.macro_ui.panel.as_mut().unwrap();
                 if let Some(task) = task {
                     p.pending = Some(Pending::new(task, Purpose::Replay(d.id)));
-                    p.notice = "等待真实 SSH 通道写入回执…".into();
+                    p.notice = tr(cx, M::MacroWaitingReceipt).into();
                 } else {
-                    p.stop(
-                        RecordStop::WriteUnconfirmed,
-                        "本步未进入写入；停止回放，不重试。",
-                    );
+                    p.stop(RecordStop::WriteUnconfirmed, tr(cx, M::MacroStepNotEntered));
                 }
                 cx.notify();
             }
@@ -662,58 +674,235 @@ impl Workspace {
         let running = p.recorder.recording();
         let busy = p.busy();
         let blocked = busy || p.acknowledge || p.review.is_some();
-        Some(div().id("macro-panel").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
-            .child(div().text_sm().child("宏 · 单窗格 · 仅内存"))
-            .child(div().text_xs().child(p.owner.label.clone()))
-            .child(div().text_xs().child("仅用于已登录的普通命令 shell。请确认当前不是密码/交互输入提示。不要输入秘密；隐私匹配仅是启发式。不会捕获终端键盘、输出或认证，不保证远端执行。失焦立即停止。"))
-            .child(div().text_xs().child(p.notice.clone()))
-            .child(div().text_xs().child("可以直接创建手工计划；录制与手工编辑互斥，新增/编辑均不发送。"))
-            .child(Button::new("macro-start").small().label("开始录制").disabled(blocked||running||!p.draft.rows().is_empty())
-                .on_click(cx.listener(move|this,_,w,cx|this.start_record(&start,w,cx))))
-            .child(Button::new("macro-stop").small().label("停止录制/回放").disabled(!running&&!busy&&p.review.is_none())
-                .on_click(cx.listener(move|this,_,w,cx|this.stop_macro(&stop,w,cx))))
-            .children((!blocked).then(||div().flex().flex_col().gap_1()
-                .child(Input::new(&p.command)).child(Input::new(&p.delay))
-                .child(Button::new("macro-review-send").small().label("审核一次发送（追加 CR）").disabled(!running)
-                    .on_click(cx.listener(move|this,_,w,cx|this.review_record(&review,w,cx))))
-                .child(Button::new("macro-append").small().label("添加手工步骤（不发送）").disabled(!p.editable())
-                    .on_click(cx.listener(move|this,_,w,cx|this.edit_macro(&append,EditIntent::Append,w,cx))))))
-            .children(p.draft.rows().iter().enumerate().map(|(index,row)|{
-                let replace=t.clone(); let remove=t.clone(); let update_delay=t.clone();
-                let replace_row=row.clone(); let remove_row=row.clone(); let delay_row=row.clone();
-                let step=row.step();
-                let origin=match row.origin(){DraftOrigin::Recorded=>"录制 · 通道已接受",DraftOrigin::Authored=>"手工/已编辑 · 不代表已发送"};
-                div().flex().flex_col().gap_1().border_1().border_color(cx.theme().border).p_1()
-                    .child(div().text_xs().child(format!("{} · 延迟 {} ms · 追加 CR · {}",index+1,step.delay().as_millis(),origin)))
-                    .child(div().text_xs().child(step.command().escape_debug().to_string()))
-                    .child(Button::new(("macro-replace",index)).small().label("用上方输入替换本步").disabled(!p.editable())
-                        .on_click(cx.listener(move|this,_,w,cx|this.edit_macro(&replace,EditIntent::Replace(index,replace_row.clone()),w,cx))))
-                    .child(Button::new(("macro-delay",index)).small().label("仅替换本步延迟").disabled(!p.editable())
-                        .on_click(cx.listener(move|this,_,w,cx|this.edit_macro(&update_delay,EditIntent::Delay(index,delay_row.clone()),w,cx))))
-                    .child(Button::new(("macro-remove",index)).small().label("删除本步").disabled(!p.editable())
-                        .on_click(cx.listener(move|this,_,w,cx|this.edit_macro(&remove,EditIntent::Remove(index,remove_row.clone()),w,cx))))
-            }))
-            .child(Button::new("macro-clear").small().label("清空内存计划").disabled(!p.editable())
-                .on_click(cx.listener(move|this,_,w,cx|{
-                    if this.macro_current(&clear,w,cx){let p=this.macro_ui.panel.as_mut().unwrap();if p.editable(){p.recorder.clear();p.draft.clear();p.clear_draft(w,cx);cx.notify();}}
-                })))
-            .child(Button::new("macro-review-playback").small().label("审核整个回放计划").disabled(!p.editable()||p.draft.rows().is_empty())
-                .on_click(cx.listener(move|this,_,w,cx|this.review_replay(&replay,w,cx))))
-            .children(p.review.as_ref().map(|r|{
-                let confirm=t.clone();let token=r.ticket().clone();
-                let mut preview=div().flex().flex_col().gap_1().border_1().border_color(cx.theme().border).p_1().child(div().text_xs().child(p.owner.label.clone()));
-                match r{
-                    Review::Send(_,text)=>{preview=preview.child(div().text_xs().child(format!("一次发送，追加 CR：{}",text.escape_debug())));}
-                    Review::Replay(_,steps)=>{for (i,s) in steps.iter().enumerate(){preview=preview.child(div().text_xs().child(format!("{} · 等待 {} ms · {} + CR",i+1,s.delay().as_millis(),s.command().escape_debug())));}}
-                }
-                preview.child(Button::new("macro-confirm").small().primary().label("确认执行此审核（单窗格）")
-                    .on_click(cx.listener(move|this,_,w,cx|this.confirm_macro(&confirm,&token,w,cx))))
-            }))
-            .children(p.acknowledge.then(||Button::new("macro-ack").small().label("知悉旧回执/写入不确定（不重试）").disabled(p.pending.is_some())
-                .on_click(cx.listener(move|this,_,_,cx|{if this.macro_matches(&ack){let p=this.macro_ui.panel.as_mut().unwrap();if p.pending.is_none(){p.acknowledge=false;cx.notify();}}}))))
-            .child(Button::new("macro-close").small().ghost().label("关闭并丢弃内存计划").disabled(p.pending.is_some()||p.acknowledge)
-                .on_click(cx.listener(move|this,_,w,cx|{if this.macro_matches(&close)&&this.guard_macro_close(w,cx){cx.notify();}})))
-            .into_any_element())
+        Some(
+            div()
+                .id("macro-panel")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .track_focus(&p.scope)
+                .child(div().text_sm().child(tr(cx, M::MacroTitle)))
+                .child(div().text_xs().child(p.owner.label.clone()))
+                .child(div().text_xs().child(tr(cx, M::MacroPolicy)))
+                .child(div().text_xs().child(p.notice.clone()))
+                .child(div().text_xs().child(tr(cx, M::MacroManualPolicy)))
+                .child(
+                    Button::new("macro-start")
+                        .small()
+                        .label(tr(cx, M::MacroStart))
+                        .disabled(blocked || running || !p.draft.rows().is_empty())
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.start_record(&start, w, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("macro-stop")
+                        .small()
+                        .label(tr(cx, M::MacroStop))
+                        .disabled(!running && !busy && p.review.is_none())
+                        .on_click(cx.listener(move |this, _, w, cx| this.stop_macro(&stop, w, cx))),
+                )
+                .children((!blocked).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(Input::new(&p.command))
+                        .child(Input::new(&p.delay))
+                        .child(
+                            Button::new("macro-review-send")
+                                .small()
+                                .label(tr(cx, M::MacroReviewSend))
+                                .disabled(!running)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.review_record(&review, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("macro-append")
+                                .small()
+                                .label(tr(cx, M::MacroAppend))
+                                .disabled(!p.editable())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.edit_macro(&append, EditIntent::Append, w, cx)
+                                })),
+                        )
+                }))
+                .children(p.draft.rows().iter().enumerate().map(|(index, row)| {
+                    let replace = t.clone();
+                    let remove = t.clone();
+                    let update_delay = t.clone();
+                    let replace_row = row.clone();
+                    let remove_row = row.clone();
+                    let delay_row = row.clone();
+                    let step = row.step();
+                    let origin = match row.origin() {
+                        DraftOrigin::Recorded => tr(cx, M::MacroRecorded),
+                        DraftOrigin::Authored => tr(cx, M::MacroAuthored),
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_1()
+                        .child(div().text_xs().child(format!(
+                            "{} · {} {} ms · {} · {}",
+                            index + 1,
+                            tr(cx, M::MacroDelay),
+                            step.delay().as_millis(),
+                            tr(cx, M::CommandAppendCr),
+                            origin
+                        )))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(step.command().escape_debug().to_string()),
+                        )
+                        .child(
+                            Button::new(("macro-replace", index))
+                                .small()
+                                .label(tr(cx, M::MacroReplaceStep))
+                                .disabled(!p.editable())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.edit_macro(
+                                        &replace,
+                                        EditIntent::Replace(index, replace_row.clone()),
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new(("macro-delay", index))
+                                .small()
+                                .label(tr(cx, M::MacroReplaceDelay))
+                                .disabled(!p.editable())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.edit_macro(
+                                        &update_delay,
+                                        EditIntent::Delay(index, delay_row.clone()),
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new(("macro-remove", index))
+                                .small()
+                                .label(tr(cx, M::MacroRemoveStep))
+                                .disabled(!p.editable())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.edit_macro(
+                                        &remove,
+                                        EditIntent::Remove(index, remove_row.clone()),
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        )
+                }))
+                .child(
+                    Button::new("macro-clear")
+                        .small()
+                        .label(tr(cx, M::MacroClear))
+                        .disabled(!p.editable())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.macro_current(&clear, w, cx) {
+                                let p = this.macro_ui.panel.as_mut().unwrap();
+                                if p.editable() {
+                                    p.recorder.clear();
+                                    p.draft.clear();
+                                    p.clear_draft(w, cx);
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("macro-review-playback")
+                        .small()
+                        .label(tr(cx, M::MacroReviewPlayback))
+                        .disabled(!p.editable() || p.draft.rows().is_empty())
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.review_replay(&replay, w, cx)),
+                        ),
+                )
+                .children(p.review.as_ref().map(|r| {
+                    let confirm = t.clone();
+                    let token = r.ticket().clone();
+                    let mut preview = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_1()
+                        .child(div().text_xs().child(p.owner.label.clone()));
+                    match r {
+                        Review::Send(_, text) => {
+                            preview = preview.child(div().text_xs().child(format!(
+                                "{}: {}",
+                                tr(cx, M::MacroSendOnce),
+                                text.escape_debug()
+                            )));
+                        }
+                        Review::Replay(_, steps) => {
+                            for (i, s) in steps.iter().enumerate() {
+                                preview = preview.child(div().text_xs().child(format!(
+                                    "{} · {} {} ms · {} + CR",
+                                    i + 1,
+                                    tr(cx, M::MacroWait),
+                                    s.delay().as_millis(),
+                                    s.command().escape_debug()
+                                )));
+                            }
+                        }
+                    }
+                    preview.child(
+                        Button::new("macro-confirm")
+                            .small()
+                            .primary()
+                            .label(tr(cx, M::MacroConfirm))
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.confirm_macro(&confirm, &token, w, cx)
+                            })),
+                    )
+                }))
+                .children(p.acknowledge.then(|| {
+                    Button::new("macro-ack")
+                        .small()
+                        .label(tr(cx, M::MacroAck))
+                        .disabled(p.pending.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.macro_matches(&ack) {
+                                let p = this.macro_ui.panel.as_mut().unwrap();
+                                if p.pending.is_none() {
+                                    p.acknowledge = false;
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                }))
+                .child(
+                    Button::new("macro-close")
+                        .small()
+                        .ghost()
+                        .label(tr(cx, M::MacroClose))
+                        .disabled(p.pending.is_some() || p.acknowledge)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.macro_matches(&close) && this.guard_macro_close(w, cx) {
+                                cx.notify();
+                            }
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -734,7 +923,12 @@ mod tests {
             outcome: WriteOutcome::ChannelAccepted,
         };
         assert!(accepted(false, key, &r));
+        let (english, ack) = receipt_notice_for(false, key, &r, Locale::English);
+        assert!(!ack && english.contains("remote execution not confirmed"));
         assert!(!accepted(true, key, &r));
+        let (english, ack) = receipt_notice_for(true, key, &r, Locale::English);
+        assert!(ack && english.contains("playback does not continue"));
+
         assert!(receipt_notice(true, key, &r).1);
         r.lane = 124;
         assert!(!accepted(false, key, &r));
@@ -745,6 +939,9 @@ mod tests {
         assert!(receipt_notice(false, key, &r).1);
         r.outcome = WriteOutcome::PotentiallyWritten;
         assert!(receipt_notice(false, key, &r).1);
+        let (english, ack) = receipt_notice_for(false, key, &r, Locale::English);
+        assert!(ack && english.contains("Write unconfirmed") && english.contains("no retry"));
+
         r.outcome = WriteOutcome::NotAdmitted;
         assert!(!accepted(false, key, &r));
     }

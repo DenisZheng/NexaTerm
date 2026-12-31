@@ -1,7 +1,9 @@
 //! Process-wide terminal appearance preferences; explicitly saved for the next
 //! launch. Existing panes, selecting/IME and PTY geometry are not mutated.
 use super::*;
+use crate::localization::{self as i18n, UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::terminal_display::{CursorSetting, DisplaySettings, DisplayStore, SchemeSetting};
 use std::rc::Rc;
 
@@ -29,28 +31,29 @@ impl DisplayUi {
         self.panel.is_some()
     }
 }
-fn cursor_label(cursor: CursorSetting) -> &'static str {
+fn cursor_label(cursor: CursorSetting, locale: Locale) -> &'static str {
     match cursor {
-        CursorSetting::Block => "方块",
-        CursorSetting::Bar => "竖线",
-        CursorSetting::Underline => "下划线",
+        CursorSetting::Block => M::DisplayBlock.text(locale),
+        CursorSetting::Bar => M::DisplayBar.text(locale),
+        CursorSetting::Underline => M::DisplayUnderline.text(locale),
     }
 }
-fn scheme_label(scheme: SchemeSetting) -> &'static str {
+fn scheme_label(scheme: SchemeSetting, locale: Locale) -> &'static str {
     match scheme {
-        SchemeSetting::Native => "原生预览默认",
-        SchemeSetting::NexaTerm => "NexaTerm Default（Tauri）",
+        SchemeSetting::Native => M::DisplayNative.text(locale),
+        SchemeSetting::NexaTerm => M::DisplayTauri.text(locale),
     }
 }
-fn summary(s: DisplaySettings) -> String {
+fn summary(s: DisplaySettings, locale: Locale) -> String {
     let metrics = s.runtime().expect("valid settings").metrics();
     format!(
-        "{}px · {}×{} 网格 · {} · {}",
+        "{}px · {}×{} {} · {} · {}",
         s.font_size,
         metrics.width,
         metrics.height,
-        cursor_label(s.cursor),
-        scheme_label(s.scheme)
+        M::DisplayGrid.text(locale),
+        cursor_label(s.cursor, locale),
+        scheme_label(s.scheme, locale)
     )
 }
 fn active_settings() -> DisplaySettings {
@@ -130,8 +133,7 @@ impl Workspace {
             store,
             readable,
             draft,
-            notice: (!readable)
-                .then_some("本地显示设置无法读取或损坏，保留原文件。请修复后重新读取。"),
+            notice: (!readable).then_some(tr(cx, M::DisplayUnreadable)),
         });
         let weak = cx.weak_entity();
         window.defer(cx, move |window, cx| {
@@ -171,8 +173,8 @@ impl Workspace {
             return;
         };
         p.notice = Some(match store.save(p.draft) {
-            Ok(()) => "已保存。新的设置将在下次启动生效；当前终端不变。",
-            Err(_) => "无法确认保存（设置可能已经变化）；草稿保留，请重新读取并核对。",
+            Ok(()) => tr(cx, M::DisplaySavedNextLaunch),
+            Err(_) => tr(cx, M::DisplaySaveUnconfirmed),
         });
         cx.notify();
     }
@@ -191,9 +193,9 @@ impl Workspace {
             p.draft = p.store.as_ref().unwrap().settings();
         }
         p.notice = Some(if p.readable {
-            "已重新读取。已有草稿保留；保存前请核对当前磁盘设置。"
+            tr(cx, M::DisplayReloadedDraft)
         } else {
-            "读取失败，保留原文件和草稿；无法保存。"
+            tr(cx, M::DisplayReloadFailed)
         });
         cx.notify();
     }
@@ -212,7 +214,7 @@ impl Workspace {
         if let Some(p) = self.display_settings.panel.as_mut()
             && p.dirty()
         {
-            p.notice = Some("存在未保存的显示设置。请保存或明确取消后关闭窗口。");
+            p.notice = Some(tr(cx, M::DisplayDirtyClose));
             cx.notify();
             false
         } else {
@@ -225,55 +227,171 @@ impl Workspace {
         let reload = p.ticket.clone();
         let cancel = p.ticket.clone();
         let reset = p.ticket.clone();
-        Some(div().id("terminal-display-settings").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
-            .child(div().text_sm().child("终端显示 · 下次启动生效"))
-            .child(div().text_xs().child(format!("当前运行：{}",summary(active_settings()))))
-            .child(div().text_xs().child(p.store.as_ref().map_or_else(||"磁盘设置：读取失败".into(),|s|format!("已保存：{}",summary(s.settings())))))
-            .child(div().text_xs().child("本页仅修改下次启动的全局终端显示。不会断开、重排或清除当前连接。字体族保持现有 Consolas/系统 fallback。"))
-            .child(div().text_xs().child("字号（px）"))
-            .child(div().flex().flex_wrap().gap_1().children((12u8..=16).map(|size|{
-                let ticket=p.ticket.clone();
-                Button::new(("display-font-size",size as usize)).small().selected(p.draft.font_size==size).label(size.to_string()).disabled(!p.readable)
-                    .on_click(cx.listener(move|this,_,w,cx|{
-                        if this.display_live(&ticket,w,cx)&&let Some(p)=this.display_settings.panel.as_mut()&&p.readable{
-                            p.draft.font_size=size;p.notice=None;cx.notify();
-                        }
-                    }))
-            })))
-            .child(div().text_xs().child("默认光标形状（静态；远端控制仍可改变形状或隐藏）"))
-            .child(div().flex().flex_wrap().gap_1().children([CursorSetting::Block,CursorSetting::Bar,CursorSetting::Underline].into_iter().enumerate().map(|(i,cursor)|{
-                let ticket=p.ticket.clone();
-                Button::new(("display-cursor",i)).small().selected(p.draft.cursor==cursor).label(cursor_label(cursor)).disabled(!p.readable)
-                    .on_click(cx.listener(move|this,_,w,cx|{
-                        if this.display_live(&ticket,w,cx)&&let Some(p)=this.display_settings.panel.as_mut()&&p.readable{
-                            p.draft.cursor=cursor;p.notice=None;cx.notify();
-                        }
-                    }))
-            })))
-            .child(div().text_xs().child("终端配色"))
-            .child(div().flex().flex_col().gap_1().children([SchemeSetting::Native,SchemeSetting::NexaTerm].into_iter().enumerate().map(|(i,scheme)|{
-                let ticket=p.ticket.clone();
-                Button::new(("display-scheme",i)).small().selected(p.draft.scheme==scheme).label(scheme_label(scheme)).disabled(!p.readable)
-                    .on_click(cx.listener(move|this,_,w,cx|{
-                        if this.display_live(&ticket,w,cx)&&let Some(p)=this.display_settings.panel.as_mut()&&p.readable{
-                            p.draft.scheme=scheme;p.notice=None;cx.notify();
-                        }
-                    }))
-            })))
-            .child(div().text_xs().child(format!("待保存：{}{}",summary(p.draft),if p.dirty(){" · 有未保存修改"}else{""})))
-            .children(p.notice.map(|notice|div().text_xs().child(notice)))
-            .child(Button::new("display-save").small().primary().label("保存（下次启动生效）").disabled(!p.readable)
-                .on_click(cx.listener(move|this,_,w,cx|this.save_display(&save,w,cx))))
-            .child(Button::new("display-reset").small().label("恢复原生默认（尚未保存）").disabled(!p.readable)
-                .on_click(cx.listener(move|this,_,w,cx|{
-                    if this.display_live(&reset,w,cx)&&let Some(p)=this.display_settings.panel.as_mut()&&p.readable{
-                        p.draft=DisplaySettings::default();p.notice=Some("已恢复默认草稿；保存后下次启动生效。");cx.notify();
+        Some(
+            div()
+                .id("terminal-display-settings")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .track_focus(&p.scope)
+                .child(div().text_sm().child(tr(cx, M::DisplayTitle)))
+                .child(div().text_xs().child(format!(
+                    "{}: {}",
+                    tr(cx, M::Running),
+                    summary(active_settings(), i18n::active(cx).effective)
+                )))
+                .child(div().text_xs().child(p.store.as_ref().map_or_else(
+                    || tr(cx, M::DisplayDiskReadFailed).into(),
+                    |s| {
+                        format!(
+                            "{}: {}",
+                            tr(cx, M::DisplaySaved),
+                            summary(s.settings(), i18n::active(cx).effective)
+                        )
+                    },
+                )))
+                .child(div().text_xs().child(tr(cx, M::DisplayPolicy)))
+                .child(div().text_xs().child(tr(cx, M::DisplayFontSize)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children((12u8..=16).map(|size| {
+                            let ticket = p.ticket.clone();
+                            Button::new(("display-font-size", size as usize))
+                                .small()
+                                .selected(p.draft.font_size == size)
+                                .label(size.to_string())
+                                .disabled(!p.readable)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if this.display_live(&ticket, w, cx)
+                                        && let Some(p) = this.display_settings.panel.as_mut()
+                                        && p.readable
+                                    {
+                                        p.draft.font_size = size;
+                                        p.notice = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+                .child(div().text_xs().child(tr(cx, M::DisplayCursorPolicy)))
+                .child(
+                    div().flex().flex_wrap().gap_1().children(
+                        [
+                            CursorSetting::Block,
+                            CursorSetting::Bar,
+                            CursorSetting::Underline,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, cursor)| {
+                            let ticket = p.ticket.clone();
+                            Button::new(("display-cursor", i))
+                                .small()
+                                .selected(p.draft.cursor == cursor)
+                                .label(cursor_label(cursor, i18n::active(cx).effective))
+                                .disabled(!p.readable)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if this.display_live(&ticket, w, cx)
+                                        && let Some(p) = this.display_settings.panel.as_mut()
+                                        && p.readable
+                                    {
+                                        p.draft.cursor = cursor;
+                                        p.notice = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    ),
+                )
+                .child(div().text_xs().child(tr(cx, M::DisplayScheme)))
+                .child(
+                    div().flex().flex_col().gap_1().children(
+                        [SchemeSetting::Native, SchemeSetting::NexaTerm]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, scheme)| {
+                                let ticket = p.ticket.clone();
+                                Button::new(("display-scheme", i))
+                                    .small()
+                                    .selected(p.draft.scheme == scheme)
+                                    .label(scheme_label(scheme, i18n::active(cx).effective))
+                                    .disabled(!p.readable)
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if this.display_live(&ticket, w, cx)
+                                            && let Some(p) = this.display_settings.panel.as_mut()
+                                            && p.readable
+                                        {
+                                            p.draft.scheme = scheme;
+                                            p.notice = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
+                )
+                .child(div().text_xs().child(format!(
+                    "{}: {}{}",
+                    tr(cx, M::DisplayPending),
+                    summary(p.draft, i18n::active(cx).effective),
+                    if p.dirty() {
+                        tr(cx, M::DisplayDirtySuffix)
+                    } else {
+                        ""
                     }
-                })))
-            .child(Button::new("display-reload").small().ghost().label("重新读取（保留已有草稿）")
-                .on_click(cx.listener(move|this,_,w,cx|this.reload_display(&reload,w,cx))))
-            .child(Button::new("display-cancel").small().ghost().label("关闭（放弃未保存修改）")
-                .on_click(cx.listener(move|this,_,_,cx|this.close_display(&cancel,cx))))
-            .into_any_element())
+                )))
+                .children(p.notice.map(|notice| div().text_xs().child(notice)))
+                .child(
+                    Button::new("display-save")
+                        .small()
+                        .primary()
+                        .label(tr(cx, M::DisplaySave))
+                        .disabled(!p.readable)
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.save_display(&save, w, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("display-reset")
+                        .small()
+                        .label(tr(cx, M::DisplayReset))
+                        .disabled(!p.readable)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.display_live(&reset, w, cx)
+                                && let Some(p) = this.display_settings.panel.as_mut()
+                                && p.readable
+                            {
+                                p.draft = DisplaySettings::default();
+                                p.notice = Some(tr(cx, M::DisplayResetNotice));
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("display-reload")
+                        .small()
+                        .ghost()
+                        .label(tr(cx, M::DisplayReload))
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| this.reload_display(&reload, w, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("display-cancel")
+                        .small()
+                        .ghost()
+                        .label(tr(cx, M::DisplayDiscardClose))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.close_display(&cancel, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }

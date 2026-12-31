@@ -94,6 +94,168 @@ macro_rules! messages {
     };
 }
 messages! {
+    ForwardActive => ("Active", "在途"),
+    ForwardCompleted => ("Completed", "完成"),
+    ForwardTasksReceipts => ("Tasks and receipts", "任务与回执"),
+    ForwardNewAttemptFrom => ("New independent attempt (source)", "新建独立尝试（来源）"),
+    MacroReplayStopped => ("Playback stopped", "回放停止"),
+    MacroChannelNotExecution => ("Channel acceptance does not mean remote command execution succeeded.", "通道接受不代表远端命令执行成功。"),
+    MacroDelay => ("Delay", "延迟"),
+    MacroSendOnce => ("One send, append CR", "一次发送，追加 CR"),
+    MacroWait => ("Wait", "等待"),
+    DisplayGrid => ("grid", "网格"),
+    DisplaySaved => ("Saved", "已保存"),
+    DisplayPending => ("Pending save", "待保存"),
+    HistoryEscaped => ("Original text (escaped)", "原文（转义）"),
+    HistoryAdmitted => ("Actually queued", "实际入队"),
+    HistoryRemoteUnknown => ("recipients (remote result unknown)", "个身份（远端结果未知）"),
+    HistoryClearAll => ("Clear all", "清空全部"),
+    ForwardConfigurationChanged => ("Connection configuration changed; select again", "连接配置已变化，请重新选择"),
+    ForwardStartFailed => ("Forward start failed", "未能启动转发"),
+    ForwardRulesReadFailed => ("Could not read saved rules; original file retained", "无法读取保存规则，保留原文件"),
+    ForwardRuleUnavailable => ("Rule unusable", "规则无法使用"),
+    ForwardRuleSaveUnconfirmed => ("Save unconfirmed; reload", "无法确认保存，请重新读取"),
+    ForwardRuleDeleteUnconfirmed => ("Deletion unconfirmed; reload", "无法确认删除，请重新读取"),
+    DisplayBar => ("Bar", "竖线"),
+    DisplayBlock => ("Block", "方块"),
+    DisplayCursorPolicy => ("Default cursor shape (static; remote control may still change or hide it)", "默认光标形状（静态；远端控制仍可改变形状或隐藏）"),
+    DisplayDirtyClose => ("Unsaved display settings. Save or explicitly cancel before closing window.", "存在未保存的显示设置。请保存或明确取消后关闭窗口。"),
+    DisplayDirtySuffix => (" · Unsaved changes", " · 有未保存修改"),
+    DisplayDiscardClose => ("Close (discard unsaved changes)", "关闭（放弃未保存修改）"),
+    DisplayDiskReadFailed => ("Disk settings: read failed", "磁盘设置：读取失败"),
+    DisplayFontSize => ("Font size (px)", "字号（px）"),
+    DisplayNative => ("Native preview default", "原生预览默认"),
+    DisplayPolicy => ("This page changes global terminal display for next launch only. Current connections are not disconnected, rearranged or cleared. Font family remains Consolas/system fallback.", "本页仅修改下次启动的全局终端显示。不会断开、重排或清除当前连接。字体族保持现有 Consolas/系统 fallback。"),
+    DisplayReload => ("Reload (keep existing draft)", "重新读取（保留已有草稿）"),
+    DisplayReloadFailed => ("Read failed; original file and draft retained. Cannot save.", "读取失败，保留原文件和草稿；无法保存。"),
+    DisplayReloadedDraft => ("Reloaded. Existing draft retained; review current disk settings before saving.", "已重新读取。已有草稿保留；保存前请核对当前磁盘设置。"),
+    DisplayReset => ("Restore native defaults (not saved)", "恢复原生默认（尚未保存）"),
+    DisplayResetNotice => ("Default draft restored; applies on next launch after saving.", "已恢复默认草稿；保存后下次启动生效。"),
+    DisplaySave => ("Save (applies next launch)", "保存（下次启动生效）"),
+    DisplaySaveUnconfirmed => ("Save not confirmed (settings may have changed); draft retained. Reload and review.", "无法确认保存（设置可能已经变化）；草稿保留，请重新读取并核对。"),
+    DisplaySavedNextLaunch => ("Saved. New settings apply on next launch; current terminals are unchanged.", "已保存。新的设置将在下次启动生效；当前终端不变。"),
+    DisplayScheme => ("Terminal color scheme", "终端配色"),
+    DisplayTauri => ("NexaTerm Default (Tauri)", "NexaTerm Default（Tauri）"),
+    DisplayTitle => ("Terminal display · applies next launch", "终端显示 · 下次启动生效"),
+    DisplayUnderline => ("Underline", "下划线"),
+    DisplayUnreadable => ("Local display settings unreadable or corrupt; original file retained. Repair before reloading.", "本地显示设置无法读取或损坏，保留原文件。请修复后重新读取。"),
+    ForwardAcknowledgeUnknown => ("Acknowledge unconfirmed remote cancellation", "已知悉远端撤销未确认"),
+    ForwardAttemptKeyPassphrase => ("Private-key passphrase for this attempt", "本次私钥口令"),
+    ForwardAttemptSshPassword => ("SSH password for this attempt", "本次 SSH 密码"),
+    ForwardCancelInput => ("Cancel input", "取消输入"),
+    ForwardChooseValid => ("Select saved SSH and enter loopback address and valid remote port.", "请选择已保存 SSH，填写回环和有效远端端口。"),
+    ForwardClearReceipt => ("Clear receipt", "清除回执"),
+    ForwardClose => ("Close panel (forwarding continues)", "关闭面板（转发继续）"),
+    ForwardConfirmSecret => ("Confirm these credentials and connect", "确认本次凭据并连接"),
+    ForwardConfirmStart => ("Confirm independent forward start", "确认启动独立转发"),
+    ForwardCredentialExpired => ("Credential source expired; review again.", "凭据来源失效，请重新审核。"),
+    ForwardCredentialInvalid => ("Enter valid credentials for this attempt (proxy each 1–255 bytes; SSH 1–4096 bytes).", "请输入有效本次凭据（代理各1–255字节；SSH 1–4096字节）。"),
+    ForwardDeleteRule => ("Delete rule", "删除规则"),
+    ForwardDetachRule => ("Detach old rule (new rule)", "脱离旧规则（新规则）"),
+    ForwardEnterProxy => ("Enter proxy credentials for this attempt", "输入本次代理凭据"),
+    ForwardEnterSsh => ("Enter SSH credentials for this attempt", "输入本次 SSH 凭据"),
+    ForwardLimits => ("Up to 8 active forwards and 32 receipts; stop tasks or clear settled receipts first.", "最多 8 个在途转发、32 条回执；先停止或清理结束的回执。"),
+    ForwardListening => ("Listening", "监听"),
+    ForwardLocal => ("Local static", "本地固定"),
+    ForwardLocalPort => ("Local listener port", "本地监听端口"),
+    ForwardLocalRules => ("Local saved rules", "本机保存规则"),
+    ForwardLocalStopped => ("Local listener and forwarding task stopped.", "本地监听及转发任务已停止。"),
+    ForwardLocalTargetIp => ("Local target loopback IP (127.0.0.1 or ::1)", "本机目标回环 IP（127.0.0.1 或 ::1）"),
+    ForwardLocalTargetPort => ("Local target port", "本机目标端口"),
+    ForwardLoopbackUnsupported => ("Rule loopback address is outside the current UI choices; no substitution made.", "此规则的回环地址超出当前界面可选范围，未替换为其他地址。"),
+    ForwardOriginalRuleChanged => ("Original rule changed; reload before reviewing.", "原规则已变化，请重新读取后审核。"),
+    ForwardPassphraseRejected => ("Passphrase rejected; original attempt ended.", "口令未通过；原尝试已结束。"),
+    ForwardPassphraseRequired => ("One-time private-key passphrase required; original attempt ended.", "需要单次私钥口令；原尝试已结束。"),
+    ForwardPasswordRejected => ("Password rejected; original attempt ended.", "密码未通过；原尝试已结束。"),
+    ForwardPasswordRequired => ("Host fingerprint verified. One-time password required; rechecked before the new attempt.", "主机指纹已核对；需要单次密码，新尝试前重新核对。"),
+    ForwardProxyPlaintext => ("HTTP Basic/SOCKS5 username and password are plaintext-equivalent credentials on the trusted proxy path; used only for this attempt, not saved.", "HTTP Basic/SOCKS5 用户名密码在可信代理链路上是明文等价凭据；仅用于本次，不保存。"),
+    ForwardProxyRejected => ("Proxy authentication rejected; original attempt ended. Explicitly enter fresh one-time proxy credentials; no direct connection was attempted.", "代理认证被拒；原尝试已结束，可明确输入新的单次代理凭据；未尝试直连。"),
+    ForwardProxyRequired => ("Proxy username and password required for this attempt. Original attempt ended; no proxy connection or direct fallback opened.", "需要本次代理用户名和密码；原尝试已结束，未打开代理连接或建立直连。"),
+    ForwardRecheckPin => ("The source task verified the SSH host fingerprint. The new attempt will check it again. Re-enter required credentials.", "来源任务已核对 SSH 主机指纹；新尝试仍会重新核对。请重新输入所需凭据。"),
+    ForwardReenterBoth => ("Re-enter proxy and SSH credentials", "重新输入代理及 SSH 凭据"),
+    ForwardRemote => ("Remote reverse", "远端反向"),
+    ForwardRemoteHost => ("Remote target host", "远端目标主机"),
+    ForwardRemotePort => ("Remote port", "远端端口"),
+    ForwardRemoteStopped => ("Reverse task stopped; if registered, remote cancellation was confirmed.", "反向任务已停止；若已注册，远端撤销已确认。"),
+    ForwardRemoteTargetPort => ("Remote target port", "远端目标端口"),
+    ForwardRequestedPort => ("Requested remote listener port", "请求远端监听端口"),
+    ForwardReversePolicy => ("Reverse forwarding: remote processes may access the specified local service. Server ACK does not prove actual loopback binding scope; verify server settings such as GatewayPorts.", "反向：远端进程可访问本机指定服务。服务器 ACK 不证明实际回环绑定范围；请核对 GatewayPorts 等服务端配置。"),
+    ForwardReview => ("Review forwarding rule", "审核转发规则"),
+    ForwardReviewChanged => ("Original connection or rule changed; review again.", "原连接或规则已变化，请重新审核。"),
+    ForwardRuleChanged => ("Rule changed; reload or detach it before reviewing.", "规则已变化，请重新读取或脱离后审核。"),
+    ForwardRuleDeleted => ("Saved rule deleted; running tasks unaffected.", "已删除保存规则；已运行任务不受影响。"),
+    ForwardRuleName => ("Local rule name", "本机规则名称"),
+    ForwardRuleSaved => ("Local rule saved; no automatic start or changes to running tasks.", "已保存本机规则；没有自动启动或改变运行任务。"),
+    ForwardRulesReloaded => ("Saved rules loaded; no automatic start.", "已读取保存规则；不会自动启动。"),
+    ForwardSaveReviewed => ("Save reviewed rule as new", "另存审核后的规则"),
+    ForwardSavedRuleSelected => ("Saved rule selected; review before starting.", "已选保存规则，请审核后启动。"),
+    ForwardScopePolicy => ("Only request loopback addresses; remote terminal pane switches do not affect these tunnels. Each start requires review.", "仅请求回环地址，不受远程终端窗格切换影响。每次启动须审核。"),
+    ForwardSearch => ("Search saved SSH connections", "搜索已保存 SSH"),
+    ForwardServerAck => ("Server confirmed listener request", "服务器已确认监听请求"),
+    ForwardSocksPolicy => ("Dynamic SOCKS5 requires no local authentication. Loopback only, but other local processes may use it.", "动态 SOCKS5 不要求本地认证；仅回环，但本机其它进程可以使用。"),
+    ForwardStarting => ("Starting and checking fingerprint…", "正在启动并校验指纹…"),
+    ForwardStop => ("Stop", "停止"),
+    ForwardStopAll => ("Stop all SSH forwarding", "停止所有 SSH 转发"),
+    ForwardStopChanged => ("Forward task list changed; review again before stopping.", "转发任务列表已变化，请重新核对后停止。"),
+    ForwardStopWaitingLocal => ("Stop requested; awaiting local cleanup…", "停止已请求，等待本地收尾…"),
+    ForwardStopWaitingRemote => ("Stop requested; awaiting remote cancellation confirmation…", "停止已请求，等待远端撤销确认…"),
+    ForwardStopping => ("Stopping…", "正在停止…"),
+    ForwardTitle => ("SSH tunnels · independent connection", "SSH 隧道 · 独立连接"),
+    ForwardUpdateSelected => ("Confirm update to selected rule", "确认更新所选规则"),
+    HistoryBack => ("Return to records", "返回记录"),
+    HistoryChanged => ("History changed or unreadable; reload.", "历史已变化或不可读，请重新读取。"),
+    HistoryConfirmDelete => ("Confirm local history deletion", "确认删除本地历史"),
+    HistoryDeleteIncomplete => ("Deletion incomplete; data not overwritten automatically. Reload.", "删除未完成，数据未自动覆盖；请重新读取。"),
+    HistoryDeleted => ("Reviewed local history records deleted.", "已删除所审核的本地历史记录。"),
+    HistoryDeletedReloadFailed => ("Deletion complete, but reload failed.", "删除完成，但重新读取失败。"),
+    HistoryEmpty => ("No explicitly saved admission history yet.", "还没有主动保存的入队历史。"),
+    HistoryLibrary => ("Command library", "命令库"),
+    HistoryPolicy => ("Independent local plaintext records. Written only when explicitly selected and actually queued. Represents admission, not remote execution. Never resent. Up to 200 recent entries shown; clear all covers all records.", "独立的本地明文记录。仅明确选择保存且实际入队时写入；仅代表入队，不代表远端执行。不会重发。最近最多显示200条，完整清空覆盖全部记录。"),
+    HistoryReadFailed => ("History read failed; original file retained, no automatic repair.", "历史读取失败；原文件保留，绝不自动修复。"),
+    HistoryRecordChanged => ("Record changed; select again.", "记录已变化，请重新选择。"),
+    HistoryReload => ("Reload history", "重新读取历史"),
+    HistoryReveal => ("View plaintext…", "查看明文…"),
+    MacroAck => ("Acknowledge old receipt/write uncertainty (no retry)", "知悉旧回执/写入不确定（不重试）"),
+    MacroAppend => ("Add manual step (do not send)", "添加手工步骤（不发送）"),
+    MacroAuthored => ("Manual/edited · does not mean sent", "手工/已编辑 · 不代表已发送"),
+    MacroChannelAccepted => ("SSH channel accepted these bytes (remote execution not confirmed).", "SSH 通道接受本次字节（未确认远端执行）。"),
+    MacroClear => ("Clear in-memory plan", "清空内存计划"),
+    MacroClose => ("Close and discard in-memory plan", "关闭并丢弃内存计划"),
+    MacroCommand => ("Single-line ordinary command (no secrets)", "单行普通命令（不输入秘密）"),
+    MacroCommandInvalid => ("Invalid command; not sent.", "命令无效，未发送。"),
+    MacroConfirm => ("Confirm this reviewed action (single pane)", "确认执行此审核（单窗格）"),
+    MacroDelayField => ("Step delay ms (0–60000)", "步骤延迟 ms（0–60000）"),
+    MacroEditRejected => ("Edit rejected (step/plan limits or state changed); not sent.", "编辑被拒绝（步骤、计划总限制或状态变化），未发送。"),
+    MacroEdited => ("In-memory plan edited; nothing sent. Playback requires new review.", "已编辑内存计划；此操作不发送命令，回放必须重新审核。"),
+    MacroInputChanged => ("Input changed; subsequent dispatch stopped.", "输入变化，停止后续派发。"),
+    MacroInputLimit => ("Input exceeded limit and was cleared; no new command dispatched.", "输入超过限制，已清除；未派发新命令。"),
+    MacroInvalidCommand => ("Command does not meet single-line/length/privacy rules; not sent, recording stopped.", "命令不符合单行/长度/隐私规则；未发送，已停止录制。"),
+    MacroInvalidStep => ("Invalid step (single-line ordinary command, delay 0–60000 ms); not added or sent.", "步骤无效（单行普通命令、延迟 0–60000 ms），未加入或发送。"),
+    MacroManualPolicy => ("Manual plans can be created directly. Recording and manual editing are mutually exclusive. Adding/editing sends nothing.", "可以直接创建手工计划；录制与手工编辑互斥，新增/编辑均不发送。"),
+    MacroNotAdmitted => ("This attempt did not enter channel write; stopped.", "此次未进入通道写入；已停止。"),
+    MacroNotEntered => ("This attempt did not enter write; stopped.", "本次未进入写入，已停止。"),
+    MacroPlaybackStarted => ("Playback started; next step is dispatched only after exact receipt and delay.", "回放已开始；只在确切回执及延迟之后派发下一步。"),
+    MacroPolicy => ("Use only in an authenticated ordinary command shell. Verify that it is not a password or interactive input prompt. Do not enter secrets; privacy matching is heuristic only. Terminal keys, output and authentication are not captured. Remote execution is not guaranteed. Stops immediately on focus loss.", "仅用于已登录的普通命令 shell。请确认当前不是密码/交互输入提示。不要输入秘密；隐私匹配仅是启发式。不会捕获终端键盘、输出或认证，不保证远端执行。失焦立即停止。"),
+    MacroReceiptMismatch => ("Receipt identity mismatch; bytes may have been written. Stopped, no retry.", "回执身份不符，可能已写入；已停止，不重试。"),
+    MacroRecordBoundary => ("Recording boundary rejected this command (length, privacy, step or interval limits); not sent.", "录制边界拒绝该命令（长度、隐私、步数或间隔），未发送。"),
+    MacroRecordTicketExpired => ("Recording ticket expired; old channel-accepted write not recorded.", "记录票据已失效；通道接受的旧写入不录入。"),
+    MacroRecorded => ("Recorded · channel accepted", "录制 · 通道已接受"),
+    MacroRecordingStarted => ("Recording started; only commands explicitly sent here and accepted by channel are recorded.", "录制已开始；仅记录此处明确发送并获通道接受的命令。"),
+    MacroRemoveStep => ("Delete this step", "删除本步"),
+    MacroReplaceDelay => ("Replace only this step's delay", "仅替换本步延迟"),
+    MacroReplaceStep => ("Replace this step with input above", "用上方输入替换本步"),
+    MacroReplayTicketExpired => ("Playback ticket expired; stopped.", "回放票据已失效；已停止。"),
+    MacroRetiredAccepted => ("Old write accepted by channel after stop; not recorded, playback does not continue.", "停止后的旧写入已获通道接受；不录入、不继续回放。"),
+    MacroReviewPlayback => ("Review entire playback plan", "审核整个回放计划"),
+    MacroReviewSend => ("Review one send (append CR)", "审核一次发送（追加 CR）"),
+    MacroScopeChanged => ("Focus or connection scope changed; stopped, no automatic resume.", "焦点或连接范围变化，已停止；不会自动恢复。"),
+    MacroStart => ("Start recording", "开始录制"),
+    MacroStepNotEntered => ("This step did not enter write; playback stopped, no retry.", "本步未进入写入；停止回放，不重试。"),
+    MacroStop => ("Stop recording/playback", "停止录制/回放"),
+    MacroStoppedWait => ("Stopped; in-flight write may already have occurred; waiting for receipt.", "已停止；在途写入可能已经发生，等待回执。"),
+    MacroTitle => ("Macro · single pane · in memory only", "宏 · 单窗格 · 仅内存"),
+    MacroWaitingReceipt => ("Waiting for actual SSH channel write receipt…", "等待真实 SSH 通道写入回执…"),
+    MacroWriteUnknown => ("Write unconfirmed; some or all bytes may have been written. Stopped, no retry.", "写入未确认，可能已写入部分或全部字节；已停止，不重试。"),
     CommandGroupRecords => ("records", "条"),
     DockerNetworks => ("Networks", "网络"),
     DockerImageField => ("Image", "镜像"),
@@ -1126,6 +1288,42 @@ impl OpsText<'_> {
             }
             (Self::MonitorPartial { detail }, Locale::SimplifiedChinese) => {
                 format!("部分详细指标无法解析：{detail}；已停止自动采样。")
+            }
+        }
+    }
+}
+pub(crate) enum TunnelText<'a> {
+    CancelUnknown { detail: &'a str },
+    Started { id: u64 },
+    Matches { count: usize, limit: usize },
+    DeleteRule { label: &'a str },
+}
+impl TunnelText<'_> {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::CancelUnknown { detail }, Locale::English) => {
+                format!("Remote cancellation unconfirmed: {detail}; verify server listener state.")
+            }
+            (Self::CancelUnknown { detail }, Locale::SimplifiedChinese) => {
+                format!("远端撤销未确认：{detail}；请核对服务器监听状态。")
+            }
+            (Self::Started { id }, Locale::English) => format!(
+                "Independent forwarding attempt #{id} created; awaiting actual authentication and listener confirmation."
+            ),
+            (Self::Started { id }, Locale::SimplifiedChinese) => {
+                format!("已创建独立转发尝试 #{id}，等待实际认证及监听确认。")
+            }
+            (Self::Matches { count, limit }, Locale::English) => {
+                format!("{count} matches; showing at most first {limit}")
+            }
+            (Self::Matches { count, limit }, Locale::SimplifiedChinese) => {
+                format!("{count} 个匹配，最多显示前 {limit} 个")
+            }
+            (Self::DeleteRule { label }, Locale::English) => {
+                format!("Delete only rule “{label}”; running tasks are unaffected.")
+            }
+            (Self::DeleteRule { label }, Locale::SimplifiedChinese) => {
+                format!("仅删除「{label}」规则，运行中的任务不受影响。")
             }
         }
     }
