@@ -144,6 +144,7 @@ pub enum CodecError {
 /// Only explicit printable user text and text separators. Raw ESC, key
 /// controls, terminal-generated replies, mouse/CSI/OSC and transport bytes
 /// do not belong here. Move-only, non-Debug, releases held text with zeroize.
+#[derive(PartialEq, Eq)]
 pub struct TerminalText(Zeroizing<String>);
 impl TerminalText {
     pub fn new(text: String) -> Result<Self, CodecError> {

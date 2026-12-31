@@ -160,33 +160,80 @@ pub enum Status {
     Failed(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum Input {
+    /// Already-wire control bytes. Non-ASCII is rejected by legacy PTY routes.
     Bytes(Vec<u8>),
+    /// Explicit printable text, encoded atomically by the target worker.
+    Text(terminal_encoding::TerminalText),
     Cursor(u8),
     Paste(Paste),
     Mouse(MouseInput),
     FollowOutput,
 }
 
+// Never log the actual text, clipboard, raw input or terminal control payload.
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Bytes(_) => "Input::Bytes",
+            Self::Text(_) => "Input::Text",
+            Self::Cursor(_) => "Input::Cursor",
+            Self::Paste(_) => "Input::Paste",
+            Self::Mouse(_) => "Input::Mouse",
+            Self::FollowOutput => "Input::FollowOutput",
+        };
+        f.write_str(kind)
+    }
+}
 impl Input {
     fn apply(
         self,
         terminal: &mut terminal_runtime::Terminal,
         latest_size: Viewport,
     ) -> Result<(Vec<u8>, bool), PasteError> {
+        self.apply_with_encoding(
+            terminal,
+            latest_size,
+            terminal_encoding::TerminalEncoding::Utf8,
+        )
+    }
+
+    fn apply_with_encoding(
+        self,
+        terminal: &mut terminal_runtime::Terminal,
+        latest_size: Viewport,
+        encoding: terminal_encoding::TerminalEncoding,
+    ) -> Result<(Vec<u8>, bool), PasteError> {
+        use terminal_encoding::TerminalEncoding;
         let bytes = match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Cursor(key) => vec![
-                0x1b,
-                if terminal.application_cursor() {
-                    b'O'
-                } else {
-                    b'['
-                },
-                key,
-            ],
-            Self::Paste(paste) => paste.encode(terminal.bracketed_paste())?,
+            Self::Bytes(bytes) => {
+                if encoding != TerminalEncoding::Utf8 && !bytes.is_ascii() {
+                    return Err(PasteError::LegacyRawBytes);
+                }
+                bytes
+            }
+            Self::Text(text) => encoding
+                .encode_text(text)
+                .map_err(PasteError::from_codec)?
+                .into_bytes(),
+            Self::Cursor(key) => {
+                if encoding != TerminalEncoding::Utf8 && !key.is_ascii() {
+                    return Err(PasteError::LegacyRawBytes);
+                }
+                vec![
+                    0x1b,
+                    if terminal.application_cursor() {
+                        b'O'
+                    } else {
+                        b'['
+                    },
+                    key,
+                ]
+            }
+            Self::Paste(paste) => {
+                paste.encode_with_encoding(terminal.bracketed_paste(), encoding)?
+            }
             Self::Mouse(mouse) => {
                 if !mouse.local && mouse.kind != MouseKind::PrimaryUp && mouse.grid != latest_size {
                     return Ok((Vec::new(), false));
@@ -306,8 +353,8 @@ impl Connection {
     /// Explicit ordinary direct SSH with separate phase deadlines and
     /// keepalive. No saved/temporary profile change, proxy, reviewed jump,
     /// vault, X11, batch, restore, forward or test route is admitted here.
-    /// The first actual pathway remains UTF-8 until legacy input/output is
-    /// integrated end to end; all unsupported choices fail before a worker.
+    /// Supported legacy codecs are explicit, never inferred or retried in
+    /// UTF-8. Unsupported choices fail before a worker.
     pub fn start_direct_advanced(
         target: Target,
         viewport: Viewport,
@@ -317,7 +364,7 @@ impl Connection {
         if !transport::accepts_advanced_direct(&target, &inputs, options) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "高级连接仅支持明确的可信直连 SSH / UTF-8 和匹配凭据；未启动传输。",
+                "高级连接仅支持明确的可信直连 SSH、已支持的终端编码和匹配凭据；未启动传输。",
             ));
         }
         Self::start_route_inner(

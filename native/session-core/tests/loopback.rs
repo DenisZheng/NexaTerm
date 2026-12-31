@@ -51,6 +51,7 @@ enum ShellReply {
     Delayed,
     ImmediateClose,
     Reject,
+    LegacyGbk,
 }
 
 struct Peer {
@@ -331,6 +332,10 @@ MXEND	processes
         if self.reject_pty {
             session.channel_failure(id)
         } else {
+            if matches!(self.shell_reply, ShellReply::LegacyGbk) {
+                // First lead byte arrives before the PTY acknowledgement.
+                session.data(id, [0xc4].as_slice())?;
+            }
             session.channel_success(id)
         }
     }
@@ -353,6 +358,19 @@ MXEND	processes
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
             ShellReply::Normal => {}
+            ShellReply::LegacyGbk => {
+                // Same decoder must survive both acknowledgement phases.
+                session.data(id, [0xe3].as_slice())?;
+                session.channel_success(id)?;
+                session.data(id, b"\x1b[31m".as_slice())?;
+                session.data(id, [0xba].as_slice())?;
+                session.extended_data(id, 1, [0xc3].as_slice())?;
+                session.data(
+                    id,
+                    b"\x1b[0m\x1b]7;file:///legacy/%E9%9B%AA\x07\x1b[?2004h\x1b[6n".as_slice(),
+                )?;
+                return Ok(());
+            }
         }
         if self.cwd_reports.is_some() {
             session.data(id, b"\x1b]7;file:///before-shell\x07".as_slice())?;
@@ -419,6 +437,18 @@ MXEND	processes
         }
         if data == b"report-directory" && self.cwd_reports.is_some() {
             session.data(id, b"\x1b]7;file:///later\x07".as_slice())?;
+        }
+        if matches!(self.shell_reply, ShellReply::LegacyGbk) {
+            if data == b"truncate-output" {
+                session.data(id, [0xc4].as_slice())?;
+                session.eof(id)?;
+                return session.close(id);
+            }
+            if data == b"malformed-output" {
+                session.data(id, b"BAD-MARK\x81 ".as_slice())?;
+                session.eof(id)?;
+                return session.close(id);
+            }
         }
         if data == b"exit\r" {
             session.data(id, b"\r\nbye".as_slice())?;
@@ -920,6 +950,156 @@ async fn advanced_direct_success_uses_existing_exact_pin_pty_input_and_close() {
     fixture.done().await;
 }
 
+fn gbk_options() -> session_core::ssh_advanced::AdvancedOptions {
+    session_core::ssh_advanced::AdvancedOptions::new(
+        4000,
+        4000,
+        5000,
+        session_core::terminal_encoding::TerminalEncoding::Gbk,
+    )
+    .unwrap()
+}
+
+async fn legacy_frame(connection: &mut Connection) -> Arc<terminal_runtime::Frame> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(frame) = connection.take_update().1
+                && frame
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>()
+                    .contains("你好")
+            {
+                return frame;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn legacy_notice(connection: &mut Connection, expected: PasteError) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(notice) = connection.take_notice() {
+                assert_eq!(notice, expected);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn advanced_direct_gbk_exact_packets_typed_wire_and_eof_no_replay() {
+    use session_core::terminal_encoding::TerminalText;
+    let mut fixture =
+        Fixture::start_with_shell(false, 3, false, None, None, None, ShellReply::LegacyGbk).await;
+    for end in ["truncate-output", "malformed-output", "exit\r"] {
+        let mut connection = Connection::start_direct_advanced(
+            fixture.target.clone(),
+            Viewport::new(80, 24),
+            session_core::AttemptInputs::new(),
+            gbk_options(),
+        )
+        .unwrap();
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+        // DSR response is raw ASCII; two decoded wide characters occupy four cells.
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+        assert_eq!(
+            wait_status(&mut connection, |s| *s != Status::Connecting).await,
+            Status::Connected
+        );
+        let frame = legacy_frame(&mut connection).await;
+        assert_eq!(
+            connection.reported_directories().latest.as_deref(),
+            Some("/legacy/雪")
+        );
+        assert!(
+            frame
+                .rows
+                .iter()
+                .flatten()
+                .any(|r| r.text.contains('好') && r.foreground.is_some())
+        );
+
+        if end == "truncate-output" {
+            connection
+                .input(Input::Text(TerminalText::new("你好".into()).unwrap()))
+                .unwrap();
+            assert_eq!(
+                fixture.event().await,
+                Seen::Bytes(vec![0xc4, 0xe3, 0xba, 0xc3])
+            );
+            connection.input(Input::Bytes(vec![3])).unwrap();
+            assert_eq!(fixture.event().await, Seen::Bytes(vec![3]));
+            connection
+                .input(Input::Paste(Paste::new("你好\n".into()).unwrap().unwrap()))
+                .unwrap();
+            assert_eq!(
+                fixture.event().await,
+                Seen::Bytes(b"\x1b[200~\xc4\xe3\xba\xc3\n\x1b[201~".to_vec())
+            );
+            connection
+                .input(Input::Text(TerminalText::new("🙂".into()).unwrap()))
+                .unwrap();
+            legacy_notice(&mut connection, PasteError::EncodingText).await;
+            connection
+                .input(Input::Paste(Paste::new("🙂".into()).unwrap().unwrap()))
+                .unwrap();
+            legacy_notice(&mut connection, PasteError::EncodingText).await;
+            connection.input(Input::Bytes(vec![0xc4, 0xe3])).unwrap();
+            legacy_notice(&mut connection, PasteError::LegacyRawBytes).await;
+            connection
+                .input(Input::Paste(
+                    Paste::path_token("'/fixture/path'".into())
+                        .unwrap()
+                        .unwrap(),
+                ))
+                .unwrap();
+            legacy_notice(&mut connection, PasteError::LegacyPathUnsupported).await;
+            assert!(
+                timeout(Duration::from_millis(100), fixture.events.recv())
+                    .await
+                    .is_err()
+            );
+        }
+        connection
+            .input(Input::Bytes(end.as_bytes().to_vec()))
+            .unwrap();
+        assert_eq!(fixture.event().await, Seen::Bytes(end.as_bytes().to_vec()));
+        let status = wait_status(&mut connection, |s| {
+            matches!(s, Status::Closed(_) | Status::Failed(_))
+        })
+        .await;
+        match end {
+            "truncate-output" => assert!(
+                matches!(status, Status::Failed(s) if s.contains("EOF") && !s.contains('�'))
+            ),
+            "malformed-output" => {
+                assert!(matches!(status, Status::Failed(s) if s.contains("严格解码")));
+                let last = connection.take_update().1.unwrap();
+                let text = last
+                    .rows
+                    .iter()
+                    .flatten()
+                    .map(|r| r.text.as_str())
+                    .collect::<String>();
+                assert!(!text.contains("BAD-MARK"));
+            }
+            _ => assert_eq!(status, Status::Closed(Some(0))),
+        }
+        assert_eq!(fixture.event().await, Seen::Closed);
+    }
+    fixture.done_with_all_events_drained().await;
+}
+
 #[tokio::test]
 async fn advanced_direct_connect_timeout_stops_stalled_handshake_before_auth() {
     use tokio::io::AsyncReadExt;
@@ -1026,7 +1206,13 @@ async fn advanced_direct_wrong_pin_never_reads_key_and_unsupported_route_never_c
     )
     .unwrap();
     assert!(
-        matches!(Connection::start_direct_advanced(target.clone(),Viewport::new(80,24),session_core::AttemptInputs::new(),non_utf8),Err(error) if error.kind()==std::io::ErrorKind::InvalidInput)
+        session_core::ssh_advanced::AdvancedOptions::new(
+            30000,
+            45000,
+            20000,
+            session_core::terminal_encoding::TerminalEncoding::Iso2022Jp,
+        )
+        .is_err()
     );
     let mut proxied = target;
     proxied.proxy = Some(session_core::proxy::ProxyRoute {
@@ -1035,7 +1221,10 @@ async fn advanced_direct_wrong_pin_never_reads_key_and_unsupported_route_never_c
         auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
     });
     assert!(
-        matches!(Connection::start_direct_advanced(proxied,Viewport::new(80,24),session_core::AttemptInputs::new(),advanced_options(1000,1000)),Err(error) if error.kind()==std::io::ErrorKind::InvalidInput)
+        matches!(Connection::start_direct_advanced(proxied.clone(),Viewport::new(80,24),session_core::AttemptInputs::new(),advanced_options(1000,1000)),Err(error) if error.kind()==std::io::ErrorKind::InvalidInput)
+    );
+    assert!(
+        matches!(Connection::start_direct_advanced(proxied, Viewport::new(80,24), session_core::AttemptInputs::new(), non_utf8),Err(error) if error.kind()==std::io::ErrorKind::InvalidInput)
     );
     assert!(
         timeout(Duration::from_millis(100), listener.accept())

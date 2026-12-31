@@ -58,8 +58,9 @@ impl AdvancedOptions {
     pub const fn encoding(self) -> TerminalEncoding {
         self.encoding
     }
-    /// The first actual route only supports the current UTF-8 PTY pathway.
-    /// Pure legacy codecs exist but cannot silently activate here.
+    /// Reviewed command/macro/control receipts remain UTF-8-only. Legacy
+    /// transport supports only explicitly typed text, safe paste and raw
+    /// ASCII controls until those reviewed lanes gain strict coding.
     pub(crate) fn require_direct_utf8(self) -> Result<(), Error> {
         if self.encoding == TerminalEncoding::Utf8 {
             Ok(())

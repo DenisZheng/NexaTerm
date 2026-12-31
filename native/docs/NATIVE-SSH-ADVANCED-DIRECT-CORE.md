@@ -1,11 +1,11 @@
-# Explicit advanced ordinary direct SSH (UTF-8 first slice)
+# Explicit advanced ordinary direct SSH
 
 This adds a separate API, Connection::start_direct_advanced, with reviewed
 Target, AttemptInputs, viewport and validated AdvancedOptions. No Profile
 schema, UI, CLI, test-login, proxy, jump, vault, X11, transfer-forward,
 batch or restore route is changed. Unsupported choices (including
-non-UTF-8, pending transport codec integration) are rejected before worker
-or socket creation. Internal route validation repeats the preflight.
+stateful ISO-2022-JP pending a verified terminal-aware boundary) are rejected
+before worker or socket creation. Internal route validation repeats the preflight.
 No implicit conversion from any existing profile or session.
 
 Fixed Tauri 98fb921 validates connect/auth 1000–300000 ms, keepalive
@@ -32,9 +32,11 @@ request the existing fixed 20 s phase budget; shell acknowledgement in
 the actual interactive pump remains its own existing 20 s deadline.
 A checked overall cap is the sum of explicit connect/auth and fixed open
 and cleanup budgets. Connected is still only published on actual shell ACK.
-The UTF-8 terminal parser, raw input/output, Files/SFTP/exec channels,
-reviewed controls and local search/copy retain existing behavior. No actual
-legacy terminal stream is activated yet.
+UTF-8 retains the original parser and input/output path. Explicit supported
+legacy encodings use the strict streaming decoder, typed text and paste path
+described in NATIVE-TERMINAL-ENCODING-CORE.md; Files/SFTP/exec remain raw and
+unchanged. Reviewed input/macro/MultiExec and reviewed display lane remain
+UTF-8-only in this core slice. No saved profile/UI selector is added.
 
 Synthetic actual loopback tests cover success/pin/PTY/exact bytes, stalled
 TCP peer handshake timeout and socket release, delayed password response

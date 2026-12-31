@@ -1,6 +1,8 @@
 //! Local workspace snapshots. Only stable saved-profile identity + a
 //! non-secret binding digest, bounded grid geometry, and optional validated
 //! SFTP directory are persisted. No session IDs/credentials/runtime work.
+pub mod startup_policy;
+
 use super::{
     DiskDocument, ProfileId, ProfileStore, SavedProfile, lower_hex, ordinary_path, read_profiles,
     writer_lock,
@@ -10,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, Error, ErrorKind, Read, Write},
+    io::{self, Error, ErrorKind, Write},
     path::PathBuf,
 };
 use tempfile::NamedTempFile;
@@ -104,6 +106,12 @@ impl Layout {
     }
 }
 
+/// Current snapshot schema represents only ordinary saved SSH targets,
+/// including reviewed proxy metadata, not vault or jump routes.
+pub fn supports_snapshot_target(row: &SavedProfile) -> bool {
+    row.profile.jump_profile_id.is_none() && row.profile.vault_password_ref.is_none()
+}
+
 /// Binding detects target changes while permitting a label-only rename.
 /// Profile.validate guarantees no password, passphrase or key bytes exist
 /// in these fields. Digest is not authentication/encryption of local data.
@@ -183,9 +191,9 @@ impl StoredPane {
         Ok(())
     }
     pub fn matches_saved_target(&self, row: &SavedProfile) -> io::Result<bool> {
-        // Existing snapshots have row-only bindings; a new jump route must
-        // never match a previously saved direct target.
-        if row.profile.jump_profile_id.is_some() {
+        // Existing snapshots have row-only bindings; advanced routes must
+        // never match a previously saved ordinary target.
+        if !supports_snapshot_target(row) {
             return Ok(false);
         }
         Ok(self.profile_id == row.id && self.binding == binding(row)?)
@@ -295,16 +303,13 @@ impl WorkspaceSnapshotStore {
     pub fn load(&self) -> io::Result<Option<LoadedWorkspace>> {
         ordinary_path(self.path.parent().ok_or_else(invalid)?, true)?;
         ordinary_path(&self.path, false)?;
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
+        match self.path.symlink_metadata() {
+            Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_BYTES {
-            return Err(invalid());
         }
+        let bytes = crate::sftp::read_local_regular_bounded(&self.path, MAX_BYTES as u64)
+            .map_err(|_| invalid())?;
         let loaded: LoadedWorkspace = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         loaded.validate()?;
         Ok(Some(loaded))
@@ -391,7 +396,13 @@ impl WorkspaceSnapshotStore {
         tmp.as_file().sync_all()?;
         ordinary_path(dir, true)?;
         ordinary_path(&self.path, false)?;
-        tmp.persist(&self.path).map_err(|e| e.error)?;
+        self.verify_loaded(old)?;
+        if old.is_some() {
+            tmp.persist(&self.path)
+        } else {
+            tmp.persist_noclobber(&self.path)
+        }
+        .map_err(|e| e.error)?;
         // On Unix, make the directory entry durable as well. If this fails
         // after rename, caller must reload rather than assume no write.
         #[cfg(unix)]
@@ -491,6 +502,36 @@ impl WorkspaceReview {
     }
 }
 
+/// Project one immutable, already-read catalog onto a validated snapshot.
+fn review_workspace_rows(
+    snapshot: &WorkspaceSnapshot,
+    current: &[SavedProfile],
+) -> io::Result<WorkspaceReview> {
+    snapshot.validate()?;
+    let mut tabs = Vec::new();
+    for tab in &snapshot.tabs {
+        let mut candidates = Vec::new();
+        for pane in &tab.panes {
+            let candidate = match current.iter().find(|row| row.id == pane.profile_id) {
+                Some(row) if pane.matches_saved_target(row)? => {
+                    Candidate::Ready(Box::new(row.clone()))
+                }
+                Some(_) => Candidate::Changed, // user must choose fresh target separately
+                None => Candidate::Missing,
+            };
+            candidates.push(candidate);
+        }
+        tabs.push(ReviewedTab {
+            snapshot: tab.clone(),
+            candidates,
+        });
+    }
+    Ok(WorkspaceReview {
+        snapshot: snapshot.clone(),
+        tabs,
+    })
+}
+
 impl ProfileStore {
     pub fn workspace_snapshot_store(&self) -> io::Result<WorkspaceSnapshotStore> {
         WorkspaceSnapshotStore::at(self.path.with_file_name("workspace.json"))
@@ -505,28 +546,7 @@ impl ProfileStore {
             DiskDocument::Missing => Vec::new(),
             _ => return Err(stale()), // no migration/rewrite from the review path
         };
-        let mut tabs = Vec::new();
-        for tab in &snapshot.tabs {
-            let mut candidates = Vec::new();
-            for pane in &tab.panes {
-                let candidate = match current.iter().find(|row| row.id == pane.profile_id) {
-                    Some(row) if pane.matches_saved_target(row)? => {
-                        Candidate::Ready(Box::new(row.clone()))
-                    }
-                    Some(_) => Candidate::Changed, // user must choose fresh target separately
-                    None => Candidate::Missing,
-                };
-                candidates.push(candidate);
-            }
-            tabs.push(ReviewedTab {
-                snapshot: tab.clone(),
-                candidates,
-            });
-        }
-        Ok(WorkspaceReview {
-            snapshot: snapshot.clone(),
-            tabs,
-        })
+        review_workspace_rows(snapshot, &current)
     }
 
     /// Run immediately before hydration/each manual admission. Existing

@@ -352,7 +352,8 @@ impl Worker {
                     {
                         return Ok(());
                     }
-                    let user_data = matches!(&input, Input::Bytes(_) | Input::Paste(_));
+                    let user_data =
+                        matches!(&input, Input::Bytes(_) | Input::Text(_) | Input::Paste(_));
                     match input.apply(terminal, *self.sizes.borrow()) {
                         Ok((bytes, redraw)) => {
                             dirty |= redraw;

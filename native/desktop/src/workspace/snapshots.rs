@@ -4,7 +4,7 @@ use super::*;
 use gpui_kit::component::WindowExt;
 use session_core::profiles::workspace_snapshot::{
     ApprovedWorkspace, Candidate, Capture, Layout, LoadedWorkspace, Ratio, StoredPane, StoredTab,
-    WorkspaceReview, WorkspaceSnapshot,
+    WorkspaceReview, WorkspaceSnapshot, supports_snapshot_target,
 };
 use std::{
     collections::BTreeSet,
@@ -151,13 +151,21 @@ impl Tab {
         Ok(layout)
     }
 
+    fn snapshot_eligible(&self, cx: &App) -> bool {
+        !self.panes.is_empty()
+            && self.panes.iter().all(|pane| {
+                let pane = pane.read(cx);
+                pane.is_ssh()
+                    && !pane.is_saved_jump()
+                    && !pane.is_saved_x11()
+                    && pane.saved_origin().is_some_and(supports_snapshot_target)
+            })
+    }
+
     fn capture_snapshot(&self, cx: &App) -> io::Result<Option<StoredTab>> {
-        // Exclude complete non-restorable tabs, never restore a fragment.
-        if self
-            .panes
-            .iter()
-            .any(|p| p.read(cx).saved_origin().is_none())
-        {
+        // Exclude complete unsupported route/tab, never restore its fragment
+        // or downgrade an advanced route to a direct SSH pane.
+        if !self.snapshot_eligible(cx) {
             return Ok(None);
         }
         let layout = self.snapshot_layout(cx)?;
@@ -392,6 +400,7 @@ impl Workspace {
                     capture_labels: self
                         .tabs
                         .iter()
+                        .filter(|t| t.snapshot_eligible(cx))
                         .filter_map(|t| {
                             t.panes
                                 .iter()

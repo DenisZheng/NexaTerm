@@ -25,6 +25,7 @@ use crate::{
     Status, Target, TargetAuth,
     proxy::{ProxyAuthMode, ProxyError},
     remote_cwd::Observer,
+    terminal_encoding::{MAX_WIRE_CHUNK, OutputDecoder, TerminalEncoding},
 };
 
 mod jump;
@@ -409,7 +410,7 @@ pub(super) fn accepts_advanced_direct(
     inputs: &AttemptInputs,
     options: crate::ssh_advanced::AdvancedOptions,
 ) -> bool {
-    options.require_direct_utf8().is_ok()
+    options.encoding().supported()
         && target.proxy.is_none()
         && inputs.proxy.is_none()
         && crate::profiles::valid_address(&target.address)
@@ -473,7 +474,7 @@ async fn connect_advanced_direct(
 ) -> std::result::Result<SshClient, StartError> {
     // Defense in depth even if a future private caller bypasses public API.
     if !accepts_advanced_direct(&target, &inputs, options) {
-        return Err("高级连接仅支持明确的可信直连 SSH / UTF-8；未发起连接。".into());
+        return Err("高级连接仅支持明确的可信直连 SSH 和已支持的编码；未发起连接。".into());
     }
     if cancel.is_cancelled() {
         return Err("连接已取消。".into());
@@ -570,6 +571,7 @@ async fn connect(
     route: ConnectionRoute,
     sizes: &mut watch::Receiver<Viewport>,
     cwd_observer: &mut Observer,
+    codec: &mut PtyCodec,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<
     (
@@ -633,12 +635,12 @@ async fn connect(
             biased;
             _ = cancel.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
             _ = revoked.cancelled() => Err(vault_start_error(VaultPasswordOutcome::AuthPossiblySubmitted)),
-            result = open_terminal(&connection, sizes, cwd_observer, None) => result,
+            result = open_terminal(&connection, sizes, cwd_observer, codec, None) => result,
         }
     } else if advanced {
         match timeout(
             START_LIMIT,
-            open_terminal(&connection, sizes, cwd_observer, x11),
+            open_terminal(&connection, sizes, cwd_observer, codec, x11),
         )
         .await
         {
@@ -646,7 +648,7 @@ async fn connect(
             Err(_) => Err("SSH 终端通道或 PTY 请求超时。".into()),
         }
     } else {
-        open_terminal(&connection, sizes, cwd_observer, x11).await
+        open_terminal(&connection, sizes, cwd_observer, codec, x11).await
     };
     match opened {
         Ok((channel, terminal, x11)) => Ok((connection, channel, terminal, permit, x11)),
@@ -661,6 +663,7 @@ async fn open_terminal(
     connection: &SshClient,
     sizes: &mut watch::Receiver<Viewport>,
     cwd_observer: &mut Observer,
+    codec: &mut PtyCodec,
     x11: Option<x11_transport::Pending>,
 ) -> std::result::Result<(SshChannel, Terminal, Option<x11_transport::Session>), StartError> {
     let mut channel = connection
@@ -687,12 +690,19 @@ async fn open_terminal(
             Some(ChannelMsg::Failure) => return Err("服务器拒绝 PTY 请求。".into()),
             Some(ChannelMsg::Data { data }) => {
                 cwd_observer.before_shell(&data);
-                feed(&channel, &mut terminal, &data).await?;
+                codec.feed(&channel, &mut terminal, &data).await?;
             }
             Some(ChannelMsg::ExtendedData { data, .. }) => {
-                feed(&channel, &mut terminal, &data).await?;
+                codec.feed(&channel, &mut terminal, &data).await?;
             }
-            Some(ChannelMsg::Close) | None => return Err("SSH 在 PTY 确认前关闭。".into()),
+            Some(ChannelMsg::Eof) if codec.legacy() => {
+                codec.finish(&channel, &mut terminal).await?;
+                return Err("SSH 在 PTY 确认前结束输出。".into());
+            }
+            Some(ChannelMsg::Close) | None => {
+                codec.finish(&channel, &mut terminal).await?;
+                return Err("SSH 在 PTY 确认前关闭。".into());
+            }
             _ => {}
         }
     }
@@ -711,10 +721,10 @@ async fn open_terminal(
                 }
                 Some(ChannelMsg::Data { data }) => {
                     cwd_observer.before_shell(&data);
-                    feed(&channel, &mut terminal, &data).await?;
+                    codec.feed(&channel, &mut terminal, &data).await?;
                 }
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    feed(&channel, &mut terminal, &data).await?
+                    codec.feed(&channel, &mut terminal, &data).await?
                 }
                 Some(ChannelMsg::Close) | None => return Err("SSH 在 X11 转发确认前关闭。".into()),
                 _ => {}
@@ -762,10 +772,18 @@ pub(super) async fn run(
         }
         _ => START_LIMIT,
     };
+    let encoding = match &attempt {
+        ConnectionRoute::AdvancedDirect(attempt) => attempt.2.encoding(),
+        _ => TerminalEncoding::Utf8,
+    };
+    let mut codec = match PtyCodec::new(encoding) {
+        Ok(codec) => codec,
+        Err(error) => return Status::Failed(error),
+    };
     let mut cwd_observer = Observer::default();
     let cancel = tokio_util::sync::CancellationToken::new();
     let started = {
-        let future = connect(attempt, &mut sizes, &mut cwd_observer, &cancel);
+        let future = connect(attempt, &mut sizes, &mut cwd_observer, &mut codec, &cancel);
         tokio::pin!(future);
         tokio::select! {
             biased;
@@ -819,6 +837,7 @@ pub(super) async fn run(
         history,
         cwd,
         cwd_observer,
+        codec,
         shell_ready,
         output_log,
         batch,
@@ -874,6 +893,67 @@ async fn feed(channel: &SshChannel, terminal: &mut Terminal, data: &[u8]) -> Res
     Ok(())
 }
 
+/// One decoder per reviewed SSH generation, covering pre-PTY/shell bytes
+/// and all later Data/ExtendedData. UTF-8 retains the original raw parser path.
+struct PtyCodec {
+    encoding: TerminalEncoding,
+    decoder: Option<OutputDecoder>,
+    eof: bool,
+}
+const DECODE_FAILED: &str = "终端输出无法严格解码，连接已停止；未替换或重试。";
+const DECODE_EOF_FAILED: &str = "终端输出在 EOF 时包含不完整编码，连接已停止；未替换或重试。";
+impl PtyCodec {
+    fn new(encoding: TerminalEncoding) -> Result<Self> {
+        let decoder = if encoding == TerminalEncoding::Utf8 {
+            None
+        } else {
+            Some(OutputDecoder::new(encoding).map_err(|_| "当前终端编码不受支持。")?)
+        };
+        Ok(Self {
+            encoding,
+            decoder,
+            eof: false,
+        })
+    }
+    fn legacy(&self) -> bool {
+        self.decoder.is_some()
+    }
+    async fn feed(
+        &mut self,
+        channel: &SshChannel,
+        terminal: &mut Terminal,
+        data: &[u8],
+    ) -> Result<()> {
+        if let Some(decoder) = self.decoder.as_mut() {
+            if self.eof {
+                return Err("SSH EOF 后收到了额外终端输出，连接已停止。".into());
+            }
+            for chunk in data.chunks(MAX_WIRE_CHUNK) {
+                let decoded = decoder.decode(chunk).map_err(|_| DECODE_FAILED)?;
+                if !decoded.as_bytes().is_empty() {
+                    feed(channel, terminal, decoded.as_bytes()).await?;
+                }
+            }
+            Ok(())
+        } else {
+            feed(channel, terminal, data).await
+        }
+    }
+    async fn finish(&mut self, channel: &SshChannel, terminal: &mut Terminal) -> Result<()> {
+        if self.eof {
+            return Ok(());
+        }
+        if let Some(decoder) = self.decoder.as_mut() {
+            self.eof = true;
+            let tail = decoder.finish().map_err(|_| DECODE_EOF_FAILED)?;
+            if !tail.as_bytes().is_empty() {
+                feed(channel, terminal, tail.as_bytes()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Interactive {
     keys: mpsc::Receiver<Input>,
     reviewed_input: Option<crate::reviewed_input::Worker>,
@@ -881,6 +961,7 @@ struct Interactive {
     history: mpsc::Receiver<crate::terminal_local::Request>,
     cwd: watch::Sender<RemoteDirectories>,
     cwd_observer: Observer,
+    codec: PtyCodec,
     shell_ready: Arc<OnceLock<Instant>>,
     output_log: crate::session_log::router::Router,
     batch: Option<crate::batch_launch::BatchLaunch>,
@@ -932,27 +1013,42 @@ async fn pump(
                 Some(ChannelMsg::Data { data }) if ready => {
                     interactive.output_log.emit(&data);
                     let startup = initial_cwd_deadline.is_some_and(|deadline| Instant::now() < deadline);
+                    // Raw output log and OSC7 URI bytes are not transcoded.
+                    // Refuse malformed legacy output before publishing a CWD
+                    // hint from that packet. UTF-8 retains the old ordering.
+                    if interactive.codec.legacy() { interactive.codec.feed(channel, terminal, &data).await?; }
                     let Interactive {cwd_observer, cwd, ..} = interactive;
                     cwd_observer.feed(&data, |path| {
                         cwd.send_if_modified(|reports| reports.record(path, startup));
                     });
-                    feed(channel, terminal, &data).await?;
+                    if !interactive.codec.legacy() { interactive.codec.feed(channel, terminal, &data).await?; }
                     dirty = true;
                 }
                 Some(ChannelMsg::Data { data }) => {
                     interactive.cwd_observer.before_shell(&data);
-                    feed(channel, terminal, &data).await?;
+                    interactive.codec.feed(channel, terminal, &data).await?;
                     dirty = true;
                 }
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if ready { interactive.output_log.emit(&data); }
-                    feed(channel, terminal, &data).await?;
+                    interactive.codec.feed(channel, terminal, &data).await?;
                     dirty = true;
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
                 Some(ChannelMsg::ExitSignal { .. }) => return Err("远端 shell 被信号终止。".into()),
-                None | Some(ChannelMsg::Close) if !ready => return Err("SSH 在 shell 确认前关闭。".into()),
-                None | Some(ChannelMsg::Close) => return Ok(code),
+                Some(ChannelMsg::Eof) if interactive.codec.legacy() => {
+                    interactive.codec.finish(channel, terminal).await?;
+                    if !ready { return Err("SSH 在 shell 确认前结束输出。".into()); }
+                    dirty = true;
+                }
+                None | Some(ChannelMsg::Close) if !ready => {
+                    interactive.codec.finish(channel, terminal).await?;
+                    return Err("SSH 在 shell 确认前关闭。".into());
+                }
+                None | Some(ChannelMsg::Close) => {
+                    interactive.codec.finish(channel, terminal).await?;
+                    return Ok(code);
+                }
                 _ => {}
             },
             Some(request) = interactive.history.recv(), if ready && !terminal.synchronizing() => {
@@ -973,11 +1069,15 @@ async fn pump(
             },
             input = interactive.keys.recv(), if ready => match input {
                 Some(input) => {
-                    if matches!(&input, Input::Bytes(_) | Input::Cursor(_) | Input::Paste(_)) {
+                    if interactive.codec.eof {
+                        notices.send_replace(Some(PasteError::LegacyOutputEnded));
+                        continue;
+                    }
+                    if matches!(&input, Input::Bytes(_) | Input::Text(_) | Input::Cursor(_) | Input::Paste(_)) {
                         initial_cwd_deadline = None;
                     }
                     let latest_size = *sizes.borrow();
-                    match input.apply(terminal, latest_size) {
+                    match input.apply_with_encoding(terminal, latest_size, interactive.codec.encoding) {
                         Ok((bytes, redraw)) => {
                             dirty |= redraw;
                             if !bytes.is_empty() {

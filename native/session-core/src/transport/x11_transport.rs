@@ -259,7 +259,7 @@ async fn relay_channel(incoming: Incoming, provider: Arc<dyn Provider>) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::transport::{Pin as HostPin, SshClient, authenticate, open_terminal};
+    use crate::transport::{Pin as HostPin, PtyCodec, SshClient, authenticate, open_terminal};
     use crate::{SshPassword, TargetAuth};
     use russh::{
         Channel, ChannelId, ChannelMsg, Disconnect, MethodKind, MethodSet, Pty,
@@ -488,6 +488,7 @@ mod tests {
                     &client,
                     &mut size,
                     &mut crate::remote_cwd::Observer::default(),
+                    &mut PtyCodec::new(crate::terminal_encoding::TerminalEncoding::Utf8).unwrap(),
                     pending,
                 )
                 .await;

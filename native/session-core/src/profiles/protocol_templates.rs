@@ -18,6 +18,7 @@ use std::{
     collections::BTreeSet,
     io::{self, Error, ErrorKind, Write},
     path::{Path, PathBuf},
+    time::Instant,
 };
 use tempfile::NamedTempFile;
 
@@ -29,6 +30,8 @@ const SEARCH_LIMIT: usize = 50;
 const MAX_BYTES: u64 = 1024 * 1024;
 pub const MAX_TEMPLATES: usize = 128;
 pub const MAX_LABEL_CHARS: usize = 96;
+/// Maximum same-snapshot observed receipts in one metadata-only commit.
+pub const MAX_PROTOCOL_USAGE_BATCH: usize = 16;
 
 fn invalid() -> Error {
     Error::new(
@@ -992,6 +995,7 @@ impl ProtocolStore {
         Ok(PreparedProtocolTemplate {
             path: self.path.clone(),
             doc: self.doc.clone().ok_or_else(stale)?,
+            row: Box::new(expected.clone()),
             draft,
         })
     }
@@ -1002,6 +1006,7 @@ impl ProtocolStore {
 pub struct PreparedProtocolTemplate {
     path: PathBuf,
     doc: Document,
+    row: Box<ProtocolTemplate>,
     draft: ProtocolDraft,
 }
 impl PreparedProtocolTemplate {
@@ -1014,6 +1019,132 @@ impl PreparedProtocolTemplate {
         }
         Ok(self.draft)
     }
+
+    /// Resolve the same exact final catalog guard and optionally return an
+    /// inert, move-only V2 usage ticket. The ticket says which saved record
+    /// was reviewed, **not** that a device or connection has started. The
+    /// actual owner must retain it only for a successfully admitted launch
+    /// and consume it solely after the correct real readiness receipt.
+    /// Legacy V1 never creates a usage ticket and is not upgraded here.
+    pub fn confirm_for_launch(self) -> io::Result<(ProtocolDraft, Option<ProtocolUsageTicket>)> {
+        if read(&self.path)?.as_ref() != Some(&self.doc) {
+            return Err(stale());
+        }
+        let ticket = match self.doc {
+            Document::V1(_) => None,
+            Document::V2(doc) => Some(ProtocolUsageTicket {
+                path: self.path,
+                doc,
+                row: *self.row,
+            }),
+        };
+        Ok((self.draft, ticket))
+    }
+}
+
+/// A classifier for an externally observed readiness receipt. This module
+/// does not produce such receipts or prove actual success; the transport or
+/// owned external runner is responsible for that. A process-start or macOS
+/// handoff receipt is not evidence of remote desktop authentication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtocolUsageEvidence {
+    TelnetTcpConnected,
+    SerialDeviceOpened,
+    ExternalProcessRunning(RunnerKind),
+    ExternalHandoffSubmitted(RunnerKind),
+}
+
+/// Captures a specific V2 document and exact saved row from final review.
+/// Deliberately no public constructor, Clone, Debug, serde or launch method.
+/// It cannot generate readiness: a caller must supply actual observed
+/// evidence and its monotonic timestamp from the corresponding owner.
+pub struct ProtocolUsageTicket {
+    path: PathBuf,
+    doc: OrganizedDocument,
+    row: ProtocolTemplate,
+}
+impl ProtocolUsageTicket {
+    fn accepts(&self, evidence: ProtocolUsageEvidence) -> bool {
+        match (self.row.preview(), evidence) {
+            (Ok(ProtocolDraft::Telnet(_)), ProtocolUsageEvidence::TelnetTcpConnected) => true,
+            (Ok(ProtocolDraft::Serial(_)), ProtocolUsageEvidence::SerialDeviceOpened) => true,
+            (
+                Ok(ProtocolDraft::External(draft)),
+                ProtocolUsageEvidence::ExternalProcessRunning(kind),
+            ) => {
+                draft.accepts_runner(kind)
+                    && !matches!(
+                        kind,
+                        RunnerKind::MacWindowsApp | RunnerKind::MacMicrosoftRemoteDesktop
+                    )
+            }
+            (
+                Ok(ProtocolDraft::External(draft)),
+                ProtocolUsageEvidence::ExternalHandoffSubmitted(kind),
+            ) => {
+                draft.accepts_runner(kind)
+                    && matches!(
+                        kind,
+                        RunnerKind::MacWindowsApp | RunnerKind::MacMicrosoftRemoteDesktop
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Single already-observed actual usage receipt. A stale catalog is
+    /// never reloaded/rebased or retried. Only metadata changes on success.
+    pub fn commit_after_receipt(
+        self,
+        evidence: ProtocolUsageEvidence,
+        at: Instant,
+    ) -> io::Result<()> {
+        commit_protocol_usage_receipts(vec![(self, evidence, at)]).map(|_| ())
+    }
+}
+
+/// Atomically record a bounded batch of externally observed actual usage
+/// receipts from the *same* captured V2 path and document. This preserves
+/// concurrent ready events without letting the first metadata revision
+/// invalidate the rest of one same-snapshot batch. Different documents or
+/// mismatched protocol evidence reject the entire batch. No implicit upgrade,
+/// reload, retry, or timestamp persistence; monotonic observation order maps
+/// only to the existing local organizer sequence.
+pub fn commit_protocol_usage_receipts(
+    mut receipts: Vec<(ProtocolUsageTicket, ProtocolUsageEvidence, Instant)>,
+) -> io::Result<usize> {
+    if receipts.is_empty() {
+        return Ok(0);
+    }
+    if receipts.len() > MAX_PROTOCOL_USAGE_BATCH {
+        return Err(invalid());
+    }
+    let first = &receipts[0].0;
+    if receipts
+        .iter()
+        .any(|(ticket, _, _)| ticket.path != first.path || ticket.doc != first.doc)
+    {
+        return Err(stale());
+    }
+    if receipts.iter().any(|(ticket, evidence, _)| {
+        !ticket.doc.templates.contains(&ticket.row) || !ticket.accepts(*evidence)
+    }) {
+        return Err(invalid());
+    }
+    let mut store = ProtocolStore {
+        path: first.path.clone(),
+        doc: Some(Document::V2(first.doc.clone())),
+    };
+    let mut next = first.doc.clone();
+    // Actual monotonic receipt order, deterministic row-ID tie break.
+    // A repeated actual use of the same template naturally leaves its latest
+    // sequence, preserving other organization metadata.
+    receipts.sort_by(|(a, _, at), (b, _, bt)| at.cmp(bt).then(a.row.id.cmp(&b.row.id)));
+    for (ticket, _, _) in &receipts {
+        next.organizer.mark_connected(&metadata_key(&ticket.row))?;
+    }
+    store.commit(Document::V2(next))?;
+    Ok(receipts.len())
 }
 
 #[cfg(test)]
@@ -1517,5 +1648,290 @@ mod tests {
         let reopened = ProtocolStore::at(path).unwrap();
         assert!(reopened.prepare_search_entry(&rows[0]).is_err());
         assert!(!reopened.connection_search("web lab telnet")[0].same_source(&rows[0]));
+    }
+    #[test]
+    fn usage_legacy_never_upgrades_and_v2_ticket_is_inert_until_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let row = store
+            .create(ProtocolInput::telnet("fixture", &telnet_fixture()).unwrap())
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let (_, legacy) = store.prepare(&row).unwrap().confirm_for_launch().unwrap();
+        assert!(legacy.is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(store.projections().1.is_empty());
+        store.set_favorite(&row, false, true).unwrap(); // explicit V2 mutation
+        let before = fs::read(&path).unwrap();
+        let (_, ticket) = store.prepare(&row).unwrap().confirm_for_launch().unwrap();
+        drop(ticket);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let wrong = store
+            .prepare(&row)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(
+            wrong
+                .commit_after_receipt(ProtocolUsageEvidence::SerialDeviceOpened, Instant::now())
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let actual = store
+            .prepare(&row)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        // Synthetic classification only; the test never opens a socket.
+        actual
+            .commit_after_receipt(ProtocolUsageEvidence::TelnetTcpConnected, Instant::now())
+            .unwrap();
+        let current = ProtocolStore::at(path).unwrap();
+        assert!(current.organization(&row).unwrap().favorite);
+        assert_eq!(current.projections().1[0].id(), row.id());
+    }
+
+    #[test]
+    fn observed_usage_exact_catalog_cas_and_aba_no_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let row = store
+            .create(ProtocolInput::serial("fixture", &serial_fixture()).unwrap())
+            .unwrap();
+        store.set_favorite(&row, false, true).unwrap();
+        let stale_ticket = store
+            .prepare(&row)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        let updated = store
+            .replace(&row, row.duplicate_input("updated").unwrap())
+            .unwrap();
+        let reverted = store
+            .replace(&updated, updated.duplicate_input(row.label()).unwrap())
+            .unwrap();
+        assert!(row == reverted);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            stale_ticket
+                .commit_after_receipt(ProtocolUsageEvidence::SerialDeviceOpened, Instant::now())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(store.projections().1.is_empty());
+        let ticket = store
+            .prepare(&row)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        store.remove(&row).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            ticket
+                .commit_after_receipt(ProtocolUsageEvidence::SerialDeviceOpened, Instant::now())
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn observed_same_snapshot_batch_sorts_receipts_and_refuses_mixed_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let group = store.save_group(None, None, "lab", "#123456").unwrap();
+        let group_path = store.group_path(&group).unwrap();
+        let a = store
+            .create_in_group(
+                ProtocolInput::telnet("A", &telnet_fixture()).unwrap(),
+                Some(&group_path),
+            )
+            .unwrap();
+        let b = store
+            .create(ProtocolInput::serial("B", &serial_fixture()).unwrap())
+            .unwrap();
+        store.set_favorite(&a, false, true).unwrap();
+        let ta = store
+            .prepare(&a)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        let tb = store
+            .prepare(&b)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        let before = Instant::now();
+        let after = before + std::time::Duration::from_millis(1);
+        assert_eq!(
+            commit_protocol_usage_receipts(vec![
+                (tb, ProtocolUsageEvidence::SerialDeviceOpened, after),
+                (ta, ProtocolUsageEvidence::TelnetTcpConnected, before)
+            ])
+            .unwrap(),
+            2
+        );
+        store.reload().unwrap();
+        assert_eq!(
+            store
+                .projections()
+                .1
+                .iter()
+                .map(|row| row.id())
+                .collect::<Vec<_>>(),
+            vec![b.id(), a.id()]
+        );
+        assert!(store.organization(&a).unwrap().favorite);
+        assert_eq!(store.organization(&a).unwrap().group, Some(group));
+        let old = store
+            .prepare(&a)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        store.set_favorite(&a, true, false).unwrap();
+        let fresh = store
+            .prepare(&b)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(
+            commit_protocol_usage_receipts(vec![
+                (old, ProtocolUsageEvidence::TelnetTcpConnected, before),
+                (fresh, ProtocolUsageEvidence::SerialDeviceOpened, after)
+            ])
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // No bounded batch may accidentally combine other paths, even if
+        // another file contains byte-identical V2 data.
+        let other = tempfile::tempdir().unwrap();
+        let other_path = other.path().join(FILE);
+        fs::write(&other_path, &bytes).unwrap();
+        let other = ProtocolStore::at(other_path.clone()).unwrap();
+        let a_from_other = other
+            .prepare(&a)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        let b_from_here = store
+            .prepare(&b)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(
+            commit_protocol_usage_receipts(vec![
+                (
+                    a_from_other,
+                    ProtocolUsageEvidence::TelnetTcpConnected,
+                    before
+                ),
+                (
+                    b_from_here,
+                    ProtocolUsageEvidence::SerialDeviceOpened,
+                    after
+                )
+            ])
+            .is_err()
+        );
+        assert_eq!(fs::read(&other_path).unwrap(), bytes);
+        let over = (0..=MAX_PROTOCOL_USAGE_BATCH)
+            .map(|_| {
+                (
+                    store
+                        .prepare(&a)
+                        .unwrap()
+                        .confirm_for_launch()
+                        .unwrap()
+                        .1
+                        .unwrap(),
+                    ProtocolUsageEvidence::TelnetTcpConnected,
+                    before,
+                )
+            })
+            .collect();
+        assert!(commit_protocol_usage_receipts(over).is_err());
+        assert_eq!(commit_protocol_usage_receipts(Vec::new()).unwrap(), 0);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn observed_external_evidence_respects_runner_and_handoff_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let row = store
+            .create(
+                ProtocolInput::external(
+                    "Vnc",
+                    Protocol::Vnc,
+                    "example.invalid",
+                    5900,
+                    Some(RunnerKind::TigerVnc),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        store.set_favorite(&row, false, true).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        for mismatched in [
+            ProtocolUsageEvidence::ExternalHandoffSubmitted(RunnerKind::TigerVnc),
+            ProtocolUsageEvidence::ExternalProcessRunning(rdp_runner()),
+            ProtocolUsageEvidence::TelnetTcpConnected,
+        ] {
+            let ticket = store
+                .prepare(&row)
+                .unwrap()
+                .confirm_for_launch()
+                .unwrap()
+                .1
+                .unwrap();
+            assert!(
+                ticket
+                    .commit_after_receipt(mismatched, Instant::now())
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        // No external program is started by this metadata test.
+        let ticket = store
+            .prepare(&row)
+            .unwrap()
+            .confirm_for_launch()
+            .unwrap()
+            .1
+            .unwrap();
+        ticket
+            .commit_after_receipt(
+                ProtocolUsageEvidence::ExternalProcessRunning(RunnerKind::TigerVnc),
+                Instant::now(),
+            )
+            .unwrap();
+        let current = ProtocolStore::at(path).unwrap();
+        assert_eq!(current.projections().1[0].id(), row.id());
     }
 }
