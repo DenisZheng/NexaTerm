@@ -53,13 +53,13 @@ fn blink_label(blink: bool, locale: Locale) -> &'static str {
     .text(locale)
 }
 fn summary(s: DisplaySettings, locale: Locale) -> String {
-    let metrics = s.runtime().expect("valid settings").metrics();
+    let metrics = s.runtime().expect("valid settings").nominal_metrics();
     format!(
         "{}px · {}×{} {} · {} · {} · {}",
         s.font_size,
         metrics.width,
         metrics.height,
-        M::DisplayGrid.text(locale),
+        M::DisplayNominalGrid.text(locale),
         cursor_label(s.cursor, locale),
         blink_label(s.cursor_blink, locale),
         scheme_label(s.scheme, locale)
@@ -81,6 +81,27 @@ fn active_settings() -> DisplaySettings {
             Scheme::NexaTerm => SchemeSetting::NexaTerm,
         },
     }
+}
+fn running_summary(locale: Locale) -> String {
+    let d = terminal_runtime::display::process_display();
+    let geometry = d.geometry();
+    let settings = active_settings();
+    let font = crate::terminal_font_geometry::measured_family()
+        .filter(|_| d.measured_geometry().is_some());
+    let status = font.map_or_else(
+        || M::DisplayUnverifiedFont.text(locale).to_owned(),
+        |family| format!("{} · {family}", M::DisplayMeasuredGrid.text(locale)),
+    );
+    format!(
+        "{}px · {:.3}×{:.3} · {} · {} · {} · {}",
+        settings.font_size,
+        geometry.width(),
+        geometry.height(),
+        status,
+        cursor_label(settings.cursor, locale),
+        blink_label(settings.cursor_blink, locale),
+        scheme_label(settings.scheme, locale)
+    )
 }
 impl Workspace {
     fn display_surface_clear(&self, cx: &App) -> bool {
@@ -252,7 +273,7 @@ impl Workspace {
                 .child(div().text_xs().child(format!(
                     "{}: {}",
                     tr(cx, M::Running),
-                    summary(active_settings(), i18n::active(cx).effective)
+                    running_summary(i18n::active(cx).effective)
                 )))
                 .child(div().text_xs().child(p.store.as_ref().map_or_else(
                     || tr(cx, M::DisplayDiskReadFailed).into(),

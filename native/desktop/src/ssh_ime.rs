@@ -8,7 +8,7 @@ use crate::{
     ime_state::{ImeTicket, utf16_slice},
     ssh_view::SshView,
 };
-use terminal_runtime::CellPoint;
+use terminal_runtime::{CellPoint, display::CellGeometry};
 
 pub struct TerminalInput {
     pub pane: WeakEntity<SshView>,
@@ -16,20 +16,13 @@ pub struct TerminalInput {
     pub caret: Bounds<Pixels>,
 }
 
-pub fn caret_bounds(bounds: Bounds<Pixels>, cursor: CellPoint) -> Bounds<Pixels> {
-    caret_bounds_for(
-        bounds,
-        cursor,
-        terminal_runtime::display::process_display().metrics(),
-    )
-}
-fn caret_bounds_for(
+pub fn caret_bounds(
     bounds: Bounds<Pixels>,
     cursor: CellPoint,
-    metrics: terminal_runtime::display::Metrics,
+    geometry: CellGeometry,
 ) -> Bounds<Pixels> {
-    let width = f32::from(metrics.width);
-    let height = f32::from(metrics.height);
+    let width = geometry.width();
+    let height = geometry.height();
     let x = px(cursor.col as f32 * width).min((bounds.size.width - px(width)).max(px(0.0)));
     let y = px(cursor.row as f32 * height).min((bounds.size.height - px(height)).max(px(0.0)));
     Bounds {
@@ -159,18 +152,15 @@ mod geometry_tests {
     use super::*;
     #[::core::prelude::v1::test]
     fn ime_caret_uses_scaled_grid_and_clamps_to_visible_bounds() {
-        let metrics = terminal_runtime::display::Metrics {
-            width: 7,
-            height: 18,
-        };
+        let metrics = CellGeometry::new(7.5, 18.25).unwrap();
         let bounds = Bounds {
             origin: point(px(10.), px(20.)),
             size: size(px(140.), px(72.)),
         };
-        let rect = caret_bounds_for(bounds, CellPoint { row: 2, col: 10 }, metrics);
-        assert_eq!(rect.origin, point(px(80.), px(56.)));
-        assert_eq!(rect.size, size(px(7.), px(18.)));
-        let rect = caret_bounds_for(bounds, CellPoint { row: 99, col: 99 }, metrics);
-        assert_eq!(rect.origin, point(px(143.), px(74.)));
+        let rect = caret_bounds(bounds, CellPoint { row: 2, col: 10 }, metrics);
+        assert_eq!(rect.origin, point(px(85.), px(56.5)));
+        assert_eq!(rect.size, size(px(7.5), px(18.25)));
+        let rect = caret_bounds(bounds, CellPoint { row: 99, col: 99 }, metrics);
+        assert_eq!(rect.origin, point(px(142.5), px(73.75)));
     }
 }

@@ -17,7 +17,7 @@ use gpui_kit::{
 use session_core::{
     Fingerprint, Input, PaneSession, PaneStatus, Paste, PasteError, Target, TargetAuth,
 };
-use terminal_runtime::{CellPoint, Viewport};
+use terminal_runtime::{CellPoint, Viewport, display::CellGeometry};
 
 #[path = "ssh_restore.rs"]
 mod ssh_restore;
@@ -73,9 +73,7 @@ use crate::ssh_selection::Selection;
 use crate::{TERMINAL_LINE, render_keyword_rows, terminal_foreground, terminal_frame_surface};
 #[cfg(windows)]
 use crate::{
-    cell_width,
     ime_state::{Preedit, committed_bytes},
-    line_height,
     ssh_ime::{TerminalInput, caret_bounds},
 };
 
@@ -991,7 +989,7 @@ impl SshView {
         let size = self
             .grid_bounds
             .get()
-            .and_then(|bounds| grid_size(bounds.size));
+            .and_then(|bounds| grid_size_for(bounds.size, self.session.frame().display.geometry()));
         let connected = self.session.status() == &PaneStatus::Connected;
         if self.session.poll(size) {
             if connected && self.session.status() != &PaneStatus::Connected {
@@ -1632,6 +1630,7 @@ impl Render for SshView {
             .unwrap_or_else(|| self.session.frame());
         let search_overlays = self.search_overlays(shown, window, cx);
         let search_display = shown.display;
+        let shown_geometry = shown.display.geometry();
         let search_geometry = shown.grid_dimensions();
         let pane = cx.weak_entity();
         let menu_focus = self.focus.clone();
@@ -1642,6 +1641,7 @@ impl Render for SshView {
                 pane.clone(),
                 self.ticket(),
                 self.session.frame().cursor_cell,
+                self.session.frame().display.geometry(),
                 self.last_ime_caret.clone(),
                 self.ime_marked().is_some(),
             )
@@ -1730,9 +1730,9 @@ impl Render for SshView {
                                 let overlay = preedit.map(|(cursor, text)| {
                                     div()
                                         .absolute()
-                                        .left(px(cursor.col as f32 * cell_width()))
-                                        .top(px(cursor.row as f32 * line_height()))
-                                        .h(px(line_height()))
+                                        .left(px(cursor.col as f32 * shown_geometry.width()))
+                                        .top(px(cursor.row as f32 * shown_geometry.height()))
+                                        .h(px(shown_geometry.height()))
                                         .bg(rgb(TERMINAL_LINE))
                                         .underline()
                                         .child(text)
@@ -1746,16 +1746,25 @@ impl Render for SshView {
                                     move |bounds, _, _| {
                                         grid_bounds.set(Some(bounds));
                                         if let Some((stamp, proof)) = &admission_canvas {
-                                            stamp.measure(*proof, bounds.size);
+                                            stamp.measure(*proof, bounds.size, shown_geometry);
                                         }
                                     },
                                     move |bounds, (), window, _cx| {
                                         #[cfg(windows)]
-                                        if let Some((focus, pane, ticket, cursor, last, marked)) =
-                                            native_input
+                                        if let Some((
+                                            focus,
+                                            pane,
+                                            ticket,
+                                            cursor,
+                                            geometry,
+                                            last,
+                                            marked,
+                                        )) = native_input
                                             && focus.is_focused(window)
+                                            && geometry == shown_geometry
+                                            && grid_size_for(bounds.size, geometry).is_some()
                                         {
-                                            let caret = caret_bounds(bounds, cursor);
+                                            let caret = caret_bounds(bounds, cursor, geometry);
                                             window.handle_input(
                                                 &focus,
                                                 TerminalInput {
@@ -1779,7 +1788,11 @@ impl Render for SshView {
                                         if let Some(selection) = selection {
                                             selection.paint(bounds, window);
                                         } else if let Some(all) = all_selection_overlay
-                                            && grid_size(bounds.size).is_some_and(|size| {
+                                            && grid_size_for(
+                                                bounds.size,
+                                                all.frame.display.geometry(),
+                                            )
+                                            .is_some_and(|size| {
                                                 (
                                                     usize::from(size.columns()),
                                                     usize::from(size.rows()),
@@ -1955,16 +1968,15 @@ impl Render for SshView {
     }
 }
 
+#[cfg(test)]
 fn grid_size(size: Size<Pixels>) -> Option<Viewport> {
-    grid_size_for(size, terminal_runtime::display::process_display().metrics())
+    grid_size_for(
+        size,
+        terminal_runtime::display::process_display().geometry(),
+    )
 }
-fn grid_size_for(
-    size: Size<Pixels>,
-    metrics: terminal_runtime::display::Metrics,
-) -> Option<Viewport> {
-    let columns = (f32::from(size.width) / f32::from(metrics.width)) as u16;
-    let rows = (f32::from(size.height) / f32::from(metrics.height)) as u16;
-    (columns >= 2 && rows >= 2).then(|| Viewport::new(columns, rows))
+fn grid_size_for(size: Size<Pixels>, geometry: CellGeometry) -> Option<Viewport> {
+    geometry.viewport_for(f32::from(size.width), f32::from(size.height))
 }
 
 fn encode(key: &Keystroke) -> Option<Input> {
@@ -2077,10 +2089,21 @@ mod tests {
         use terminal_runtime::display::{CursorMode, DisplayConfig, Scheme};
         let metrics = DisplayConfig::new(12, CursorMode::Bar, Scheme::NexaTerm)
             .unwrap()
-            .metrics();
+            .geometry();
         let v = super::grid_size_for(size(px(310.), px(251.)), metrics).unwrap();
         assert_eq!((v.columns(), v.rows()), (44, 13));
         assert!(super::grid_size_for(size(px(13.), px(100.)), metrics).is_none());
+    }
+    #[test]
+    fn measured_grid_exact_fractional_dimensions_and_invalid_canvas() {
+        use gpui_kit::px;
+        let geometry = terminal_runtime::display::CellGeometry::new(7.5, 18.25).unwrap();
+        let a = super::grid_size_for(gpui_kit::size(px(150.), px(73.)), geometry).unwrap();
+        let b = super::grid_size_for(gpui_kit::size(px(225.), px(109.5)), geometry).unwrap();
+        assert_eq!((a.columns(), a.rows()), (20, 4));
+        assert_eq!((b.columns(), b.rows()), (30, 6));
+        assert!(super::grid_size_for(gpui_kit::size(px(14.99), px(73.)), geometry).is_none());
+        assert!(super::grid_size_for(gpui_kit::size(px(f32::NAN), px(73.)), geometry).is_none());
     }
     #[test]
     fn explicit_launch_requires_valid_address_and_pin() {

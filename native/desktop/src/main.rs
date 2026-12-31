@@ -22,6 +22,7 @@ mod ssh_history;
 mod ssh_ime;
 mod ssh_selection;
 mod ssh_view;
+mod terminal_font_geometry;
 mod transfer_settings_ui;
 mod workspace;
 mod workspace_editor;
@@ -35,16 +36,6 @@ const APP_ID: &str = "com.nexaterm.native.preview";
 const TERMINAL_LINE: u32 = 0x263241;
 const PADDING: f32 = 24.0;
 
-fn cell_width() -> f32 {
-    f32::from(terminal_runtime::display::process_display().metrics().width)
-}
-fn line_height() -> f32 {
-    f32::from(
-        terminal_runtime::display::process_display()
-            .metrics()
-            .height,
-    )
-}
 fn terminal_foreground() -> u32 {
     terminal_runtime::display::process_display().foreground()
 }
@@ -52,22 +43,47 @@ fn terminal_foreground() -> u32 {
 mod cursor_blink;
 
 fn render_run(frame: &Frame, run: &Run, cursor_visible: bool) -> Div {
+    render_cells(
+        frame,
+        run.text.clone(),
+        run.columns,
+        run.foreground,
+        run.background,
+        cursor_blink::presentation(frame, run, cursor_visible),
+    )
+}
+fn render_cells(
+    frame: &Frame,
+    text: String,
+    columns: usize,
+    fg: Option<[u8; 3]>,
+    bg: Option<[u8; 3]>,
+    cursor_presentation: cursor_blink::CursorPresentation,
+) -> Div {
     use cursor_blink::CursorPresentation;
-    let cursor_presentation = cursor_blink::presentation(frame, run, cursor_visible);
-    let foreground = color(run.foreground.unwrap_or(frame.default_foreground));
-    let background = color(run.background.unwrap_or(frame.default_background));
+    let geometry = frame.display.geometry();
+    let foreground = color(fg.unwrap_or(frame.default_foreground));
+    let background = color(bg.unwrap_or(frame.default_background));
     let cursor = frame.cursor_color.map(color).unwrap_or(foreground);
     let element = div()
         .flex_none()
         .relative()
-        .w(px(run.columns as f32 * cell_width()))
-        .h(px(line_height()))
-        .child(run.text.clone());
+        .w(px(columns as f32 * geometry.width()))
+        .h(px(geometry.height()))
+        .child(text);
+    // Measured cell clusters must not spill into adjacent cells even if a
+    // CJK/emoji fallback has different advances. Legacy fallback retains its
+    // existing rendering behavior.
+    let element = if frame.display.measured_geometry().is_some() {
+        element.overflow_hidden()
+    } else {
+        element
+    };
     if cursor_presentation == CursorPresentation::Block {
         return element.bg(rgb(cursor)).text_color(rgb(background));
     }
     let element = element.text_color(rgb(foreground));
-    let element = if run.background.is_some() {
+    let element = if bg.is_some() {
         element.bg(rgb(background))
     } else {
         element
@@ -123,18 +139,24 @@ fn terminal_surface_colors(
     background: u32,
     foreground: u32,
 ) -> Div {
-    div()
+    let surface = div()
         .size_full()
         .flex()
         .flex_col()
         .overflow_hidden()
         .bg(rgb(background))
         .text_color(rgb(foreground))
-        .font_family("Consolas")
         .text_size(px(f32::from(display.font_size())))
-        .line_height(px(line_height()))
+        .line_height(px(display.geometry().height()))
         .whitespace_nowrap()
-        .p(px(PADDING))
+        .p(px(PADDING));
+    if let Some(font) =
+        terminal_font_geometry::render_font().filter(|_| display.measured_geometry().is_some())
+    {
+        surface.font(font)
+    } else {
+        surface.font_family("Consolas")
+    }
 }
 fn render_rows(frame: &Frame) -> impl Iterator<Item = Div> + '_ {
     render_keyword_rows(frame, None, false, true)
@@ -152,10 +174,61 @@ fn render_keyword_rows<'a>(
             keywords.and_then(|m| frame.keyword_row(row, m))
         };
         let runs = styled.as_deref().unwrap_or(runs);
-        div().flex().flex_none().h(px(line_height())).children(
-            runs.iter()
-                .map(|run| render_run(frame, run, cursor_visible)),
-        )
+        let line = div()
+            .flex()
+            .flex_none()
+            .h(px(frame.display.geometry().height()));
+        if frame.display.measured_geometry().is_some() {
+            if let Some(clusters) = frame
+                .render_clusters(row, runs)
+                .or_else(|| frame.render_clusters(row, &frame.rows[row]))
+            {
+                // Preserve actual wide/combining cell positions; fallback
+                // glyph advances cannot push later cells across the grid.
+                // Coalesce adjacent non-cursor blank cells only (no shaping
+                // or font-advance assumption) to avoid needless empty nodes.
+                let mut elements = Vec::new();
+                let mut iter = clusters.into_iter().peekable();
+                while let Some(cell) = iter.next() {
+                    let mut columns = cell.columns;
+                    let text = if cell.text == " " && !cell.cursor {
+                        while iter.peek().is_some_and(|next| {
+                            next.text == " "
+                                && !next.cursor
+                                && next.foreground == cell.foreground
+                                && next.background == cell.background
+                                && next.column == cell.column + columns
+                        }) {
+                            if let Some(next) = iter.next() {
+                                columns += next.columns;
+                            } else {
+                                break;
+                            }
+                        }
+                        String::new()
+                    } else {
+                        cell.text.to_owned()
+                    };
+                    elements.push(render_cells(
+                        frame,
+                        text,
+                        columns,
+                        cell.foreground,
+                        cell.background,
+                        cursor_blink::presentation_for_cell(frame, cell.cursor, cursor_visible),
+                    ));
+                }
+                line.children(elements)
+            } else {
+                // Invalid projection never renders stale or guessed text.
+                line
+            }
+        } else {
+            line.children(
+                runs.iter()
+                    .map(|run| render_run(frame, run, cursor_visible)),
+            )
+        }
     })
 }
 
@@ -178,13 +251,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Set one immutable display geometry before any pane, worker, replay
-    // frame or GPUI input handler exists. Missing/invalid persistence never
-    // gets written here; settings panel reports errors on explicit open.
+    // Read the saved launch defaults without writing. Actual geometry is
+    // verified after GPUI initializes its platform text system and before
+    // any terminal pane, frame or worker exists.
     let config = session_core::terminal_display::DisplayStore::open()
         .and_then(|s| s.settings().runtime())
         .unwrap_or_default();
-    let _ = terminal_runtime::display::install_process_display(config);
 
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let startup_failed = failed.clone();
@@ -193,6 +265,7 @@ fn main() -> ExitCode {
         .run(move |cx| {
             cx.set_app_identity(APP_ID, "NexaTerm Native Preview");
             gpui_kit::init(cx);
+            terminal_font_geometry::install_process_display(cx, config);
             localization::initialize(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

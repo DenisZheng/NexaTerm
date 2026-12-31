@@ -439,6 +439,11 @@ MXEND	processes
             session.data(id, b"\x1b]7;file:///later\x07".as_slice())?;
         }
         if matches!(self.shell_reply, ShellReply::LegacyGbk) {
+            if data == b"log-gbk" {
+                session.data(id, b"\r\n\x1b[32m\xd6".as_slice())?;
+                session.extended_data(id, 1, b"\xd0\xce\xc4".as_slice())?;
+                session.data(id, b"\x1b[0m\x1b[6n".as_slice())?;
+            }
             if data == b"truncate-output" {
                 session.data(id, [0xc4].as_slice())?;
                 session.eof(id)?;
@@ -1097,6 +1102,292 @@ async fn advanced_direct_gbk_exact_packets_typed_wire_and_eof_no_replay() {
         }
         assert_eq!(fixture.event().await, Seen::Closed);
     }
+    fixture.done_with_all_events_drained().await;
+}
+
+fn saved_advanced_fixture(
+    fixture: &Fixture,
+) -> (
+    tempfile::TempDir,
+    session_core::profiles::ProfileStore,
+    session_core::profiles::SavedProfile,
+) {
+    use session_core::profiles::{Profile, ProfileAuth, ProfileStore};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+    let (auth, identity) = match &fixture.target.auth {
+        TargetAuth::PrivateKey(path) => (ProfileAuth::PrivateKey, Some(path.clone())),
+        TargetAuth::Password => (ProfileAuth::Password, None),
+    };
+    let id = store
+        .insert_with_id(Profile {
+            label: "saved advanced fixture".into(),
+            address: fixture.target.address.clone(),
+            user: fixture.target.user.clone(),
+            auth,
+            identity,
+            host_key: fixture.target.host_key.to_string(),
+            proxy: None,
+            jump_profile_id: None,
+            vault_password_ref: None,
+            advanced: Some(Box::new(gbk_options())),
+            initial_dir: None,
+        })
+        .unwrap();
+    let row = store.get_by_id(&id).unwrap().clone();
+    (tmp, store, row)
+}
+
+#[tokio::test]
+async fn saved_advanced_pane_exact_layout_raw_log_gbk_and_reconnect() {
+    use session_core::{
+        session_log::{DEFAULT_LOG_BYTES, Format, PreparedDestination, State},
+        terminal_encoding::TerminalText,
+    };
+    let size = Viewport::new(80, 24);
+    let mut fixture =
+        Fixture::start_with_shell(false, 2, false, None, None, None, ShellReply::LegacyGbk).await;
+    let (tmp, mut store, row) = saved_advanced_fixture(&fixture);
+    let reviewed = || store.review_saved_advanced(&row).unwrap();
+    let mut hidden = PaneSession::new_parked_saved_advanced(reviewed());
+    let other = hidden.saved_advanced_review_id().unwrap();
+    assert!(hidden.is_ssh() && !hidden.is_default_local());
+    assert!(!hidden.poll(Some(size)) && !hidden.reconnect());
+    assert!(!hidden.admit_saved_advanced(1, other, &store, Some(size)));
+    assert!(hidden.pending_saved_advanced());
+    assert!(!hidden.admit_saved_advanced(0, other, &store, None));
+    assert!(!hidden.admit_saved_advanced(0, other, &store, Some(size)));
+    let mut cancelled = PaneSession::new_parked_saved_advanced(reviewed());
+    let cancelled_id = cancelled.saved_advanced_review_id().unwrap();
+    assert!(cancelled.disconnect());
+    assert!(!cancelled.admit_saved_advanced(0, cancelled_id, &store, Some(size)));
+    let mut stale = PaneSession::new_parked_saved_advanced(reviewed());
+    let mut edited = row.profile.clone();
+    edited.label = "temporary change".into();
+    store.save(&row, edited).unwrap();
+    let changed = store.get_by_id(&row.id).unwrap().clone();
+    store.save(&changed, row.profile.clone()).unwrap(); // exact-row ABA, persisted review revision changes
+    let stale_id = stale.saved_advanced_review_id().unwrap();
+    assert!(!stale.admit_saved_advanced(0, stale_id, &store, Some(size)));
+    assert!(matches!(stale.status(), PaneStatus::Failed(_)));
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
+
+    let reviewed = || store.review_saved_advanced(&row).unwrap();
+    let mut pane = PaneSession::new_parked_saved_advanced(reviewed());
+    let owner_id = pane.saved_advanced_review_id().unwrap();
+    assert!(pane.bind_output_log_pane(12901));
+    assert!(!pane.admit_saved_advanced(0, other, &store, Some(size)));
+    assert!(pane.pending_saved_advanced());
+    assert!(pane.admit_saved_advanced(0, owner_id, &store, Some(size)));
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+    let has = |p: &PaneSession, marker: &str| {
+        p.frame()
+            .rows
+            .iter()
+            .flatten()
+            .map(|r| r.text.as_str())
+            .collect::<String>()
+            .contains(marker)
+    };
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Connected && has(p, "你好")
+    })
+    .await;
+    assert_eq!(pane.generation(), 1);
+    assert!(!pane.reviewed_input_ready(1));
+    assert_eq!(
+        pane.queue_ssh_command(
+            1,
+            &session_core::multi_exec::CommandText::new("fixture", false).unwrap()
+        ),
+        session_core::multi_exec::QueueReceipt::NotConnected
+    );
+    assert!(!pane.reconnect());
+    let owner = pane.output_log_owner().unwrap();
+    #[cfg(unix)]
+    let path = tmp.path().canonicalize().unwrap().join("gbk-wire.log");
+    #[cfg(not(unix))]
+    let path = tmp.path().join("gbk-wire.log");
+    assert_eq!(pane.output_log_format(), Format::RawBytes);
+    assert!(
+        pane.start_output_log(
+            PreparedDestination::prepare(path.clone())
+                .unwrap()
+                .review(owner, true, DEFAULT_LOG_BYTES)
+                .unwrap()
+        )
+        .is_err()
+    );
+    assert!(!path.exists());
+    let ticket = pane
+        .start_output_log(
+            PreparedDestination::prepare(path.clone())
+                .unwrap()
+                .review_with_format(owner, true, DEFAULT_LOG_BYTES, Format::RawBytes)
+                .unwrap(),
+        )
+        .unwrap();
+    wait_pane(&mut pane, size, |p| {
+        p.output_log_status()
+            .is_some_and(|s| s.state == State::Recording)
+    })
+    .await;
+    assert!(pane.input(Input::Text(TerminalText::new("你好".into()).unwrap())));
+    assert_eq!(
+        fixture.event().await,
+        Seen::Bytes(b"\xc4\xe3\xba\xc3".to_vec())
+    );
+    assert!(pane.input(Input::Text(TerminalText::new("🙂".into()).unwrap())));
+    timeout(Duration::from_secs(4), async {
+        loop {
+            pane.poll(Some(size));
+            if let Some(notice) = pane.take_notice() {
+                assert_eq!(notice, PasteError::EncodingText);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
+    assert!(pane.input(Input::Bytes(b"log-gbk".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"log-gbk".to_vec()));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[2;5R".to_vec()));
+    wait_pane(&mut pane, size, |p| has(p, "中文")).await;
+    pane.stop_output_log(ticket).unwrap();
+    wait_pane(&mut pane, size, |p| {
+        p.output_log_status().is_some_and(|s| !s.state.active())
+    })
+    .await;
+    let expected = b"\r\n\x1b[32m\xd6\xd0\xce\xc4\x1b[0m\x1b[6n";
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+    assert_eq!(
+        pane.output_log_status().unwrap().bytes_written,
+        expected.len() as u64
+    );
+    pane.clear_output_log(ticket).unwrap();
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(!pane.may_reconnect() && !pane.reconnect());
+    assert!(!pane.reconnect_saved_advanced(0, owner_id, &store, reviewed(), Some(size)));
+    assert!(!pane.reconnect_saved_advanced(1, owner_id, &store, reviewed(), None));
+    assert!(pane.reconnect_saved_advanced(1, owner_id, &store, reviewed(), Some(size)));
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        p.status() == &PaneStatus::Connected && has(p, "你好")
+    })
+    .await;
+    assert_eq!(pane.generation(), 2);
+    assert_eq!(pane.output_log_owner().unwrap().generation, 2);
+    assert!(pane.output_log_status().is_none());
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn saved_advanced_pane_password_retry_fresh_review_and_layout() {
+    let size = Viewport::new(80, 24);
+    let mut fixture = Fixture::start_with_shell(
+        false,
+        3,
+        false,
+        None,
+        Some(PasswordReply::Password),
+        None,
+        ShellReply::LegacyGbk,
+    )
+    .await;
+    let (_tmp, mut store, row) = saved_advanced_fixture(&fixture);
+    let mut pane =
+        PaneSession::new_parked_saved_advanced(store.review_saved_advanced(&row).unwrap());
+    let owner_id = pane.saved_advanced_review_id().unwrap();
+    assert!(pane.admit_saved_advanced(0, owner_id, &store, Some(size)));
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let generation = pane.generation();
+    assert!(!pane.retry_with_password(generation, password(PASSWORD_SENTINEL)));
+    assert!(!pane.retry_saved_advanced(
+        generation,
+        owner_id,
+        &store,
+        store.review_saved_advanced(&row).unwrap(),
+        None,
+        session_core::AttemptInputs::new().with_password(password(PASSWORD_SENTINEL))
+    ));
+    assert_eq!(pane.status(), &PaneStatus::PasswordRequired);
+    let stale = store.review_saved_advanced(&row).unwrap();
+    let mut changed = row.profile.clone();
+    changed.label = "changed".into();
+    store.save(&row, changed).unwrap();
+    let after = store.get_by_id(&row.id).unwrap().clone();
+    store.save(&after, row.profile.clone()).unwrap();
+    assert!(!pane.retry_saved_advanced(
+        generation,
+        owner_id,
+        &store,
+        stale,
+        Some(size),
+        session_core::AttemptInputs::new().with_password(password(PASSWORD_SENTINEL))
+    ));
+    assert!(matches!(pane.status(), PaneStatus::Failed(_)));
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
+    // Stale prompt fails closed; no secret or automatic retry. A completely
+    // fresh explicit pane review must acquire the password again.
+    drop(pane);
+    let mut pane =
+        PaneSession::new_parked_saved_advanced(store.review_saved_advanced(&row).unwrap());
+    let owner_id = pane.saved_advanced_review_id().unwrap();
+    assert!(pane.admit_saved_advanced(0, owner_id, &store, Some(size)));
+    password_prompt(&mut pane).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.retry_saved_advanced(
+        pane.generation(),
+        owner_id,
+        &store,
+        store.review_saved_advanced(&row).unwrap(),
+        Some(size),
+        session_core::AttemptInputs::new().with_password(password(PASSWORD_SENTINEL))
+    ));
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(pane.generation(), 2);
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
     fixture.done_with_all_events_drained().await;
 }
 

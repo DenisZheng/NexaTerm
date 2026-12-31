@@ -292,7 +292,7 @@ fn deterministic_overflow_drains_only_accepted_prefix() {
     assert_eq!(entry.lock().status.state, State::Stopping);
     assert_eq!(tap.output(owner(), b"late"), OutputAdmission::Retired);
     let (sink, p) = sink();
-    run_writer(&entry, receiver, sink, DEFAULT_LOG_BYTES);
+    run_writer(&entry, receiver, sink, DEFAULT_LOG_BYTES, Format::Utf8);
     let s = entry.lock().status;
     assert_eq!(s.state, State::Overflow);
     assert!(s.overflowed);
@@ -337,6 +337,7 @@ fn stop_and_drop_never_wait_for_blocked_disk_sink() {
                 release: release_rx,
             },
             DEFAULT_LOG_BYTES,
+            Format::Utf8,
         )
     });
     assert_eq!(
@@ -476,4 +477,29 @@ fn moved_parent_during_capture_stops_before_writing_new_output() {
     assert_eq!(status.bytes_written, 5);
     assert!(!path.exists());
     assert_eq!(fs::read(moved.join("capture.log")).unwrap(), b"first");
+}
+
+#[test]
+fn explicitly_reviewed_raw_bytes_preserve_invalid_utf8_and_exact_byte_limit() {
+    let (_dir, root) = temp();
+    let path = root.join("raw-wire.log");
+    let review = PreparedDestination::prepare(path.clone())
+        .unwrap()
+        .review_with_format(owner(), true, 5, Format::RawBytes)
+        .unwrap();
+    assert_eq!(review.format(), Format::RawBytes);
+    let mut slot = CaptureSlot::new(owner());
+    let tap = slot.start(owner(), review).unwrap();
+    assert_eq!(
+        tap.output(owner(), b"\x1b[\xd6"),
+        OutputAdmission::Queued { bytes: 3 }
+    );
+    assert_eq!(
+        tap.output(owner(), b"\xd0\xff\x81"),
+        OutputAdmission::Queued { bytes: 3 }
+    );
+    let receipt = wait(&slot, tap.ticket());
+    assert_eq!(receipt.state, State::LimitReached);
+    assert_eq!(receipt.bytes_written, 5);
+    assert_eq!(fs::read(path).unwrap(), b"\x1b[\xd6\xd0\xff");
 }

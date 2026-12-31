@@ -124,6 +124,17 @@ impl PreparedDestination {
         acknowledged: bool,
         limit: u64,
     ) -> Result<ReviewedDestination, PathError> {
+        self.review_with_format(owner, acknowledged, limit, super::Format::Utf8)
+    }
+
+    /// The caller must show the exact format and byte limit in its review.
+    pub fn review_with_format(
+        self,
+        owner: Owner,
+        acknowledged: bool,
+        limit: u64,
+        format: super::Format,
+    ) -> Result<ReviewedDestination, PathError> {
         if !acknowledged {
             return Err(PathError::ConsentRequired);
         }
@@ -134,6 +145,7 @@ impl PreparedDestination {
             destination: self,
             owner,
             limit,
+            format,
         })
     }
 }
@@ -141,6 +153,7 @@ pub struct ReviewedDestination {
     destination: PreparedDestination,
     pub(super) owner: Owner,
     pub(super) limit: u64,
+    pub(super) format: super::Format,
 }
 impl ReviewedDestination {
     pub fn path(&self) -> &Path {
@@ -151,6 +164,9 @@ impl ReviewedDestination {
     }
     pub fn limit(&self) -> u64 {
         self.limit
+    }
+    pub fn format(&self) -> super::Format {
+        self.format
     }
     pub(super) fn create(self) -> Result<PinnedFile, CreateFailure> {
         let PreparedDestination { path, proof } = self.destination;

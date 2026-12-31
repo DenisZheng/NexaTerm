@@ -558,6 +558,7 @@ fn validate_jump_pair(parent: &SavedProfile, target: &SavedProfile) -> io::Resul
 /// for explicit caller review; runtime Targets never escape to direct owners.
 pub struct ReviewedSavedAdvanced {
     path: PathBuf,
+    catalog: Catalog,
     target: SavedProfile,
     options: AdvancedOptions,
 }
@@ -1295,15 +1296,15 @@ impl ProfileStore {
             .ok_or_else(|| invalid("此保存连接未配置 SSH 高级设置。"))?;
         Ok(ReviewedSavedAdvanced {
             path: self.path.clone(),
+            catalog: current,
             target: expected.clone(),
             options,
         })
     }
 
     /// Consume the exact reviewed row under the writer guard. No socket is
-    /// opened here; the future dedicated PaneSession launch must use both
+    /// opened here; the dedicated PaneSession launch must use both
     /// target and options together. Other routes cannot use checked_target.
-    #[allow(dead_code)] // wired only when the dedicated PaneSession route is accepted
     pub(crate) fn with_verified_saved_advanced<T>(
         &self,
         review: ReviewedSavedAdvanced,
@@ -1316,6 +1317,12 @@ impl ProfileStore {
         let DiskDocument::Current(current) = read_profiles(&self.path)? else {
             return Err(invalid("连接配置已变化，请重新审核。"));
         };
+        if current != review.catalog {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "连接配置已变化，请重新审核。",
+            ));
+        }
         verify_exact_profile(&current, &review.target)?;
         let target = review.target.profile.checked_target()?;
         launch(target, review.options)
@@ -1674,14 +1681,14 @@ fn advance_catalog_revisions(current: &Catalog, next: &mut Catalog) -> io::Resul
         || next
             .profiles
             .iter()
-            .any(|row| row.profile.jump_profile_id.is_some())
+            .any(|row| row.profile.jump_profile_id.is_some() || row.profile.advanced.is_some())
     {
         next.jump_route_revision = Some(
             current
                 .jump_route_revision
                 .unwrap_or(0)
                 .checked_add(1)
-                .ok_or_else(|| invalid("SSH 跳板配置修订号已耗尽。"))?,
+                .ok_or_else(|| invalid("SSH 连接审核修订号已耗尽。"))?,
         );
     }
     Ok(())

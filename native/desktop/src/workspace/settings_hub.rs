@@ -12,6 +12,7 @@ enum Category {
     Shortcuts,
     TerminalDisplay,
     FileTransfers,
+    WorkspaceStartup,
 }
 
 #[derive(Default)]
@@ -88,6 +89,11 @@ impl Render for HubPanel {
                         Category::FileTransfers,
                         tr(cx, M::TransferSettings),
                         tr(cx, M::TransferSettingsSummary),
+                    ),
+                    (
+                        Category::WorkspaceStartup,
+                        tr(cx, M::StartupPolicyTitle),
+                        tr(cx, M::StartupPolicySummary),
                     ),
                 ]
                 .into_iter()
@@ -258,6 +264,7 @@ pub(super) enum UiSettingsDialog {
     Language(crate::language_ui::LanguageDialog),
     Shortcuts(crate::shortcut_ui::ShortcutDialog),
     FileTransfers(crate::transfer_settings_ui::TransferSettingsDialog),
+    WorkspaceStartup(super::startup_settings::WorkspaceStartupDialog),
 }
 impl UiSettingsDialog {
     fn close(self, window: &mut Window, cx: &mut App) {
@@ -267,6 +274,7 @@ impl UiSettingsDialog {
             Self::Language(dialog) => dialog.close(window, cx),
             Self::Shortcuts(dialog) => dialog.close(window, cx),
             Self::FileTransfers(dialog) => dialog.close(window, cx),
+            Self::WorkspaceStartup(dialog) => dialog.close(window, cx),
         }
     }
 }
@@ -351,6 +359,17 @@ impl Workspace {
                 self.ui_settings_dialog =
                     crate::transfer_settings_ui::TransferSettingsDialog::open(window, cx)
                         .map(UiSettingsDialog::FileTransfers);
+                self.ui_settings_dialog.is_some()
+            }
+            Category::WorkspaceStartup => {
+                let store = self
+                    .profiles
+                    .snapshot_profile_store()
+                    .and_then(|profiles| profiles.workspace_policy_store())
+                    .ok();
+                self.ui_settings_dialog =
+                    super::startup_settings::WorkspaceStartupDialog::open(store, window, cx)
+                        .map(UiSettingsDialog::WorkspaceStartup);
                 self.ui_settings_dialog.is_some()
             }
         }
@@ -457,6 +476,7 @@ impl Workspace {
             Some(UiSettingsDialog::Language(dialog)) => dialog.should_close(window),
             Some(UiSettingsDialog::Shortcuts(dialog)) => dialog.should_close(window),
             Some(UiSettingsDialog::FileTransfers(dialog)) => dialog.should_close(window),
+            Some(UiSettingsDialog::WorkspaceStartup(dialog)) => dialog.should_close(window),
             None => false,
         };
         if close {

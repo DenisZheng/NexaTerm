@@ -61,6 +61,16 @@ impl<W: Write> SessionLog<W> {
         while !output.is_char_boundary(end) {
             end -= 1;
         }
+        self.append_prefix(output.as_bytes(), end)
+    }
+    fn append_raw(&mut self, output: &[u8]) -> LogStatus {
+        if self.status.state != LogState::Recording {
+            return self.status;
+        }
+        let remaining = (self.limit - self.status.bytes_written) as usize;
+        self.append_prefix(output, output.len().min(remaining))
+    }
+    fn append_prefix(&mut self, output: &[u8], end: usize) -> LogStatus {
         let mut offset = 0;
         let mut interruptions = 0;
         while offset < end {
@@ -68,7 +78,7 @@ impl<W: Write> SessionLog<W> {
                 .sink
                 .as_mut()
                 .expect("recording sink")
-                .write(&output.as_bytes()[offset..end])
+                .write(&output[offset..end])
             {
                 Ok(0) => return self.fail(Fault::Io(io::ErrorKind::WriteZero)),
                 Ok(written) if written <= end - offset => {
@@ -136,6 +146,14 @@ impl Utf8Chunks {
         self.pending.drain(..valid);
         Ok(text)
     }
+}
+
+/// Explicit capture format. RawBytes preserves the received byte stream,
+/// including ANSI and incomplete/malformed encoded fragments at byte limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Utf8,
+    RawBytes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -365,6 +383,7 @@ impl CaptureSlot {
                 let _lease = lease;
                 let _guard = WorkerGuard(worker.clone());
                 let limit = reviewed.limit;
+                let format = reviewed.format;
                 let file = match reviewed.create() {
                     Ok(f) => f,
                     Err(e) => {
@@ -372,7 +391,7 @@ impl CaptureSlot {
                         return;
                     }
                 };
-                run_writer(&worker, receiver, file, limit);
+                run_writer(&worker, receiver, file, limit, format);
             })
             .map_err(|_| Admission::WorkerUnavailable)?;
         self.active = Some(entry.clone());
@@ -411,7 +430,13 @@ impl Drop for CaptureSlot {
     }
 }
 
-fn run_writer<W: Write>(entry: &Entry, receiver: Receiver<Vec<u8>>, sink: W, limit: u64) {
+fn run_writer<W: Write>(
+    entry: &Entry,
+    receiver: Receiver<Vec<u8>>,
+    sink: W,
+    limit: u64,
+    format: Format,
+) {
     {
         let mut c = entry.lock();
         c.status.creation = Creation::Created;
@@ -423,14 +448,16 @@ fn run_writer<W: Write>(entry: &Entry, receiver: Receiver<Vec<u8>>, sink: W, lim
     let mut decoder = Utf8Chunks::default();
     let mut outcome = State::Stopped;
     for bytes in receiver {
-        let text = match decoder.push(&bytes) {
-            Ok(text) => text,
-            Err(()) => {
-                outcome = State::InvalidEncoding;
-                break;
-            }
+        let written = match format {
+            Format::Utf8 => match decoder.push(&bytes) {
+                Ok(text) => log.append(&text),
+                Err(()) => {
+                    outcome = State::InvalidEncoding;
+                    break;
+                }
+            },
+            Format::RawBytes => log.append_raw(&bytes),
         };
-        let written = log.append(&text);
         entry.lock().status.bytes_written = written.bytes_written;
         match written.state {
             LogState::Recording => {}

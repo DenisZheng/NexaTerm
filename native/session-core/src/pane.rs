@@ -68,6 +68,14 @@ struct SavedJumpPane {
     review: Option<crate::profiles::ReviewedKeyJump>,
 }
 
+// Never holds a raw generic Target. Fresh exact saved review is required
+// for every generation, including each separately reviewed credential retry.
+struct SavedAdvancedPane {
+    target: crate::profiles::SavedProfile,
+    review_id: u128,
+    review: Option<crate::profiles::ReviewedSavedAdvanced>,
+}
+
 struct SavedVaultPane {
     target: crate::profiles::SavedProfile,
     attempt: Option<crate::vault_worker::ReviewedPasswordAttempt>,
@@ -103,6 +111,7 @@ struct TelnetPane {
 pub struct PaneSession {
     target: Option<Target>,
     saved_jump: Option<Box<SavedJumpPane>>,
+    saved_advanced: Option<Box<SavedAdvancedPane>>,
     saved_vault: Option<Box<SavedVaultPane>>,
     #[cfg(target_os = "linux")]
     saved_x11: Option<Box<SavedX11Pane>>,
@@ -193,6 +202,182 @@ impl PaneSession {
             Ok(connection) => {
                 self.connection = Some(connection);
                 self.generation = generation;
+                self.notice = None;
+                self.frame = blank(size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(error) => {
+                self.state = PaneStatus::Failed(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Inert saved advanced direct SSH. No socket or layout polling may
+    /// start it until its exact visible pane consumes this review.
+    pub fn new_parked_saved_advanced(review: crate::profiles::ReviewedSavedAdvanced) -> Self {
+        let mut pane = Self::with_target(None);
+        pane.saved_advanced = Some(Box::new(SavedAdvancedPane {
+            target: review.target().clone(),
+            review_id: rand::random::<u128>(),
+            review: Some(review),
+        }));
+        pane.state = PaneStatus::Closed(None);
+        pane
+    }
+
+    pub fn is_saved_advanced(&self) -> bool {
+        self.saved_advanced.is_some()
+    }
+
+    pub fn saved_advanced_profile(&self) -> Option<&crate::profiles::SavedProfile> {
+        self.saved_advanced.as_ref().map(|saved| &saved.target)
+    }
+
+    pub fn saved_advanced_review_id(&self) -> Option<u128> {
+        self.saved_advanced.as_ref().map(|saved| saved.review_id)
+    }
+
+    pub fn pending_saved_advanced(&self) -> bool {
+        self.saved_advanced
+            .as_ref()
+            .is_some_and(|saved| saved.review.is_some())
+    }
+
+    pub fn cancel_pending_saved_advanced(&mut self) -> bool {
+        let removed = self
+            .saved_advanced
+            .as_mut()
+            .is_some_and(|saved| saved.review.take().is_some());
+        if removed {
+            self.state = PaneStatus::Closed(None);
+        }
+        removed
+    }
+
+    /// The owner supplies the actually measured current visible viewport.
+    /// Wrong owner/generation is inert; the matching first ticket is consumed
+    /// on failure as well as success.
+    pub fn admit_saved_advanced(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        store: &crate::profiles::ProfileStore,
+        viewport: Option<Viewport>,
+    ) -> bool {
+        if self.generation != generation || self.saved_advanced_review_id() != Some(review_id) {
+            return false;
+        }
+        let Some(review) = self
+            .saved_advanced
+            .as_mut()
+            .and_then(|saved| saved.review.take())
+        else {
+            return false;
+        };
+        if self.state != PaneStatus::Closed(None) || self.connection.is_some() {
+            return false;
+        }
+        let Some(size) = viewport else {
+            self.state = PaneStatus::Failed("SSH 高级设置窗格布局已失效，请重新审核。".into());
+            return false;
+        };
+        self.start_saved_advanced_attempt(store, review, size, AttemptInputs::new())
+    }
+
+    /// Explicit reconnect only. A changed or removed profile cannot be
+    /// silently substituted in an existing pane; open a newly reviewed pane.
+    pub fn reconnect_saved_advanced(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        store: &crate::profiles::ProfileStore,
+        review: crate::profiles::ReviewedSavedAdvanced,
+        viewport: Option<Viewport>,
+    ) -> bool {
+        if self.generation != generation
+            || self.saved_advanced_review_id() != Some(review_id)
+            || self.pending_saved_advanced()
+            || !self.state.can_reconnect()
+            || self.connection.is_some()
+        {
+            return false;
+        }
+        let Some(size) = viewport else {
+            return false;
+        };
+        self.start_saved_advanced_attempt(store, review, size, AttemptInputs::new())
+    }
+
+    /// Secret belongs only to this fresh attempt. There is no queued
+    /// waiting-for-layout retry, and no generic direct/UTF8 fallback.
+    pub fn retry_saved_advanced(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        store: &crate::profiles::ProfileStore,
+        review: crate::profiles::ReviewedSavedAdvanced,
+        viewport: Option<Viewport>,
+        inputs: AttemptInputs,
+    ) -> bool {
+        if self.generation != generation
+            || self.saved_advanced_review_id() != Some(review_id)
+            || self.pending_saved_advanced()
+            || self.connection.is_some()
+            || inputs.proxy.is_some()
+        {
+            return false;
+        }
+        let Some(saved) = self.saved_advanced_profile() else {
+            return false;
+        };
+        let compatible = matches!(
+            (&self.state, &inputs.ssh, saved.profile.auth),
+            (
+                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
+                Some(AttemptSecret::KeyPassphrase(_)),
+                crate::profiles::ProfileAuth::PrivateKey
+            ) | (
+                PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
+                Some(AttemptSecret::Password(_)),
+                crate::profiles::ProfileAuth::Password
+            )
+        );
+        let Some(size) = viewport.filter(|_| compatible) else {
+            return false;
+        };
+        self.start_saved_advanced_attempt(store, review, size, inputs)
+    }
+
+    fn start_saved_advanced_attempt(
+        &mut self,
+        store: &crate::profiles::ProfileStore,
+        review: crate::profiles::ReviewedSavedAdvanced,
+        size: Viewport,
+        inputs: AttemptInputs,
+    ) -> bool {
+        if self.saved_advanced_profile() != Some(review.target())
+            || self.target.is_some()
+            || self.batch.is_some()
+            || self.restore_controlled
+            || self.connection.is_some()
+        {
+            self.state = PaneStatus::Failed("SSH 高级设置或保存连接已变化，请重新选择。".into());
+            return false;
+        }
+        let Some(next) = self.generation.checked_add(1) else {
+            self.state = PaneStatus::Failed("SSH 窗格代次已耗尽。".into());
+            return false;
+        };
+        // Hold exact catalog writer guard through worker admission.
+        match store.with_verified_saved_advanced(review, |target, options| {
+            Connection::start_direct_advanced(target, size, inputs, options)
+        }) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = next;
+                self.stop_error = None;
                 self.notice = None;
                 self.frame = blank(size);
                 self.state = PaneStatus::Connecting;
@@ -775,6 +960,7 @@ impl PaneSession {
     pub fn may_reconnect(&self) -> bool {
         !self.restore_controlled
             && !self.is_saved_jump()
+            && !self.is_saved_advanced()
             && !self.is_saved_vault()
             && !self.is_saved_x11()
             && !self.is_serial()
@@ -786,6 +972,7 @@ impl PaneSession {
     pub fn is_ssh(&self) -> bool {
         self.target.is_some()
             || self.is_saved_jump()
+            || self.is_saved_advanced()
             || self.is_saved_vault()
             || self.is_saved_x11()
     }
@@ -807,6 +994,7 @@ impl PaneSession {
         Self {
             target,
             saved_jump: None,
+            saved_advanced: None,
             saved_vault: None,
             #[cfg(target_os = "linux")]
             saved_x11: None,
@@ -834,6 +1022,7 @@ impl PaneSession {
     pub fn bind_batch_launch(&mut self, batch: crate::batch_launch::BatchLaunch) -> bool {
         if !self.is_ssh()
             || self.is_saved_jump()
+            || self.is_saved_advanced()
             || self.is_saved_vault()
             || self.is_saved_x11()
             || self.state != PaneStatus::WaitingForLayout
@@ -905,6 +1094,23 @@ impl PaneSession {
             generation: self.generation,
         })
     }
+    /// Ordinary sessions retain strict UTF-8 log validation. Explicitly
+    /// selected legacy advanced panes require a separately reviewed raw-byte
+    /// capture so the original receive stream is not silently normalized.
+    pub fn output_log_format(&self) -> crate::session_log::Format {
+        if self
+            .saved_advanced_profile()
+            .and_then(|row| row.profile.advanced_options())
+            .is_some_and(|policy| {
+                policy.encoding() != crate::terminal_encoding::TerminalEncoding::Utf8
+            })
+        {
+            crate::session_log::Format::RawBytes
+        } else {
+            crate::session_log::Format::Utf8
+        }
+    }
+
     /// Only a current, explicitly reviewed destination can begin a capture.
     /// Old unacknowledged receipts block new captures, even after reconnect.
     pub fn start_output_log(
@@ -913,7 +1119,7 @@ impl PaneSession {
     ) -> Result<crate::session_log::Ticket, crate::session_log::Admission> {
         use crate::session_log::{Admission, CaptureSlot};
         let owner = self.output_log_owner().ok_or(Admission::Stale)?;
-        if reviewed.owner() != owner {
+        if reviewed.owner() != owner || reviewed.format() != self.output_log_format() {
             return Err(Admission::Stale);
         }
         if self.log_capture.is_some() {
@@ -1396,6 +1602,7 @@ impl PaneSession {
 
     pub fn disconnect(&mut self) -> bool {
         if self.cancel_pending_saved_jump()
+            || self.cancel_pending_saved_advanced()
             || self.cancel_pending_saved_vault()
             || self.cancel_pending_saved_x11()
             || self.cancel_pending_telnet()
@@ -1438,6 +1645,7 @@ impl PaneSession {
             return Err(Admission::Stale);
         }
         if self.is_saved_jump()
+            || self.is_saved_advanced()
             || self.is_saved_vault()
             || self.is_saved_x11()
             || !self.is_ssh()
@@ -1489,6 +1697,14 @@ impl PaneSession {
                 })
             })
             .or_else(|| {
+                self.saved_advanced.as_ref().map(|saved| {
+                    (
+                        saved.target.profile.user.as_str(),
+                        saved.target.profile.address.as_str(),
+                    )
+                })
+            })
+            .or_else(|| {
                 self.saved_vault.as_ref().map(|s| {
                     (
                         s.target.profile.user.as_str(),
@@ -1511,6 +1727,7 @@ impl PaneSession {
             return QueueReceipt::Stale;
         }
         if self.is_saved_jump()
+            || self.is_saved_advanced()
             || self.is_saved_vault()
             || self.is_saved_x11()
             || !self.is_ssh()
@@ -1633,6 +1850,7 @@ impl PaneSession {
             return Err(Admission::Stale);
         }
         if self.is_saved_jump()
+            || self.is_saved_advanced()
             || self.is_saved_vault()
             || self.is_saved_x11()
             || self.restore_controlled
@@ -1721,8 +1939,13 @@ impl PaneSession {
             }
             // A jump is never an ordinary waiting pane (and must never fall
             // through to a local shell when its direct Target is absent).
-            if self.is_saved_jump() || self.is_saved_vault() || self.is_saved_x11() {
+            if self.is_saved_jump()
+                || self.is_saved_advanced()
+                || self.is_saved_vault()
+                || self.is_saved_x11()
+            {
                 self.cancel_pending_saved_jump();
+                self.cancel_pending_saved_advanced();
                 self.cancel_pending_saved_vault();
                 self.cancel_pending_saved_x11();
                 self.state =
@@ -1896,6 +2119,7 @@ impl PaneSession {
 impl Drop for PaneSession {
     fn drop(&mut self) {
         if (self.is_telnet()
+            || self.is_saved_advanced()
             || self.is_saved_x11()
             || self.is_reviewed_local()
             || self.is_reviewed_serial())

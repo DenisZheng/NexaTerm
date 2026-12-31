@@ -27,7 +27,7 @@ reject a nonempty new optional field via their strict row schema.
 
 The reviewed single direct saved route freezes the exact row, rechecks it
 under the catalog lock at admission, and supplies the validated target and
-options together. It does not yet start a PaneSession. Ordinary target()
+options together. The dedicated core PaneSession route now consumes this ticket; no GUI entry yet. Ordinary target()
 rejects any explicit advanced policy, including UTF-8 advanced; no default
 fallback. Proxy/jump (including a parent), vault, pin-only diagnostics, group
 and split admission, forwarding, X11, temporary launch and existing workspace
@@ -44,7 +44,7 @@ ExistingExact against legacy portable documents. Legacy local migration remains
 strict; unsupported Tauri advanced rows remain skipped by the existing
 migration exporter. Neither portable v2 nor migration v2 is implemented here.
 
-Remaining: dedicated reviewed visible PaneSession launch/reconnect and
-profile advanced settings editor, typed key/IME route integration, actual
-raw receive-only log fixture, portable v2 with explicit preview. No actual
+Remaining: dedicated reviewed **GUI** admission/reconnect and profile advanced
+settings editor, typed key/IME integration, portable v2 with explicit preview. See
+NATIVE-SAVED-SSH-ADVANCED-PANE.md for the actual core route and raw-log fixture. No actual
 remote service, user profile, secret or hardware is used by the schema tests.

@@ -1,7 +1,9 @@
 //! Explicit local workspace checkpoint and review. Restoring a layout creates
 //! only fresh parked SSH panes; there is no implicit live connection.
 use super::*;
+use crate::localization::{UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::workspace_snapshot::startup_policy::{StartupBlock, StartupPlan};
 use session_core::profiles::workspace_snapshot::{
     ApprovedWorkspace, Candidate, Capture, Layout, LoadedWorkspace, Ratio, StoredPane, StoredTab,
     WorkspaceReview, WorkspaceSnapshot, supports_snapshot_target,
@@ -194,8 +196,117 @@ impl Tab {
     }
 }
 
+/// Constructor-only guard. Even a newly created then closed tab increases
+/// next_tab, and a retired settings review changes the context/close epoch.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct StartupOrigin {
+    window: WindowId,
+    next_tab: u64,
+    tabs: usize,
+    active: bool,
+    files_context: u64,
+    close_epoch: u64,
+    obstructed: bool,
+}
+
+impl StartupOrigin {
+    fn pristine(self) -> bool {
+        self.next_tab == 0
+            && self.tabs == 0
+            && !self.active
+            && self.files_context == 0
+            && self.close_epoch == 0
+            && !self.obstructed
+    }
+}
+
+fn startup_block_message(reason: StartupBlock) -> M {
+    match reason {
+        StartupBlock::NoCurrent => M::StartupNoCurrent,
+        StartupBlock::Empty => M::StartupEmpty,
+        StartupBlock::OmittedTabs => M::StartupOmitted,
+        StartupBlock::StoredDirectory => M::StartupOldDirectory,
+        StartupBlock::TooManyPanes => M::StartupOversize,
+        StartupBlock::MissingCatalog => M::StartupMissingCatalog,
+        StartupBlock::UnreadyTabs => M::StartupChanged,
+    }
+}
+
 impl Workspace {
-    pub(super) fn offer_saved_snapshot(&mut self) {
+    fn startup_origin(&self, window: &Window, cx: &App) -> StartupOrigin {
+        StartupOrigin {
+            window: window.window_handle().window_id(),
+            next_tab: self.next_tab,
+            tabs: self.tabs.len(),
+            active: self.active_tab.is_some(),
+            files_context: self.files_context,
+            close_epoch: self.close_epoch,
+            obstructed: self.closing.is_some()
+                || self.close_notice.is_some()
+                || self.snapshot_panel.is_some()
+                || self.snapshot_recorder.is_some()
+                || self.ui_settings_dialog.is_some()
+                || self.pane_modal.active()
+                || self.shown_editor.is_some()
+                || self.pending_editor.is_some()
+                || self.multi_exec.is_some()
+                || self.quick_search.is_some()
+                || self.launcher_panel_open()
+                || !self.profiles.selection_idle()
+                // Constructor runs before gpui-kit installs its WindowState
+                // root plugin. No user modal exists yet; the Workspace-owned
+                // modal/panel fields above are sufficient at this seam.
+                || cx.has_active_drag(),
+        }
+    }
+
+    /// Normal Workspace construction only, before the user can interact.
+    /// Synchronous bounded metadata review avoids an asynchronous startup
+    /// result racing a user's opened tab. OS focus need not yet be active:
+    /// no SSH admission happens here, only inert layout creation.
+    pub(super) fn restore_normal_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = self.startup_origin(window, cx);
+        if !origin.pristine() {
+            return;
+        }
+        let result = self
+            .profiles
+            .snapshot_profile_store()
+            .and_then(|profiles| profiles.prepare_startup_restore());
+        match result {
+            Ok(StartupPlan::Disabled) => self.offer_saved_snapshot(cx),
+            Ok(StartupPlan::Manual(reason)) => {
+                self.snapshot_notice = Some(tr(cx, startup_block_message(reason)).into());
+            }
+            Ok(StartupPlan::Ready(plan)) => {
+                let verified = self
+                    .profiles
+                    .snapshot_profile_store()
+                    .and_then(|profiles| plan.verify(profiles));
+                match verified {
+                    Ok(verified) if self.startup_origin(window, cx) == origin => {
+                        let (approved, targets, _baseline, _policy) = verified.into_parts();
+                        // No recorder is armed in this slice. Existing manual
+                        // recorder remains a separate, explicit per-window action.
+                        self.hydrate_parked(approved, targets, window, cx);
+                        self.snapshot_notice = Some(tr(cx, M::StartupRestoredParked).into());
+                    }
+                    Ok(_) => self.snapshot_notice = Some(tr(cx, M::StartupOwnerChanged).into()),
+                    Err(error) => {
+                        self.snapshot_notice =
+                            Some(format!("{}: {error}", tr(cx, M::StartupRestoreFailed)));
+                    }
+                }
+            }
+            Err(error) => {
+                self.snapshot_notice =
+                    Some(format!("{}: {error}", tr(cx, M::StartupRestoreFailed)));
+            }
+        }
+        cx.notify();
+    }
+
+    fn offer_saved_snapshot(&mut self, cx: &App) {
         // No automatic restore, write or SSH admission merely from launch.
         match self
             .profiles
@@ -204,10 +315,9 @@ impl Workspace {
             .and_then(|s| s.load())
         {
             Ok(Some(doc)) if doc.current.is_some() || doc.previous.is_some() => {
-                self.snapshot_notice =
-                    Some("检测到本机工作区快照，可点击「工作区快照」审核后恢复。".into());
+                self.snapshot_notice = Some(tr(cx, M::StartupManualAvailable).into());
             }
-            Err(e) => self.snapshot_notice = Some(format!("无法读取工作区快照，保留原文件：{e}")),
+            Err(e) => self.snapshot_notice = Some(format!("{}: {e}", tr(cx, M::StartupReadFailed))),
             _ => {}
         }
     }
@@ -980,6 +1090,53 @@ mod tests {
             omitted_tabs: omitted,
             files_visible: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn constructor_origin_is_blank_once_and_cannot_overwrite_user_work() {
+        let origin = StartupOrigin {
+            window: WindowId::from(1),
+            next_tab: 0,
+            tabs: 0,
+            active: false,
+            files_context: 0,
+            close_epoch: 0,
+            obstructed: false,
+        };
+        assert!(origin.pristine());
+        let changed = [
+            StartupOrigin {
+                next_tab: 1,
+                ..origin
+            }, // tab opened and closed
+            StartupOrigin { tabs: 1, ..origin },
+            StartupOrigin {
+                active: true,
+                ..origin
+            },
+            StartupOrigin {
+                files_context: 1,
+                ..origin
+            },
+            StartupOrigin {
+                close_epoch: 1,
+                ..origin
+            },
+            StartupOrigin {
+                obstructed: true,
+                ..origin
+            },
+        ];
+        for current in changed {
+            assert!(!current.pristine());
+            assert!(current != origin);
+        }
+        let replacement = StartupOrigin {
+            window: WindowId::from(2),
+            ..origin
+        };
+        assert!(replacement.pristine());
+        assert!(replacement != origin);
     }
 
     #[::core::prelude::v1::test]

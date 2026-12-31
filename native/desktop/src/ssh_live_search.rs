@@ -679,12 +679,17 @@ pub(super) fn paint_overlays(
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) {
-    let metrics = display.metrics();
-    let width = f32::from(metrics.width);
-    let height = f32::from(metrics.height);
-    let columns = (f32::from(bounds.size.width) / width).floor() as usize;
-    let rows = (f32::from(bounds.size.height) / height).floor() as usize;
-    if (columns.min(300), rows.min(150)) != expected {
+    let geometry = display.geometry();
+    let width = geometry.width();
+    let height = geometry.height();
+    let Some(viewport) =
+        geometry.viewport_for(f32::from(bounds.size.width), f32::from(bounds.size.height))
+    else {
+        return;
+    };
+    let columns = usize::from(viewport.columns());
+    let rows = usize::from(viewport.rows());
+    if (columns, rows) != expected {
         return;
     }
     for (range, selected) in overlays {

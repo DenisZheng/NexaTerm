@@ -242,19 +242,39 @@ mod tests {
         assert!(layout.bind(Some(a)));
         let first = layout.render(Some(a)).unwrap();
         assert!(layout.viewport(Some(a), first).is_none());
-        layout.stamp.measure(first, Size::new(px(0.), px(0.)));
+        layout.stamp.measure(
+            first,
+            Size::new(px(0.), px(0.)),
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(layout.viewport(Some(a), first).is_none());
-        layout.stamp.measure(first, actual);
+        layout.stamp.measure(
+            first,
+            actual,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert_eq!(layout.viewport(Some(a), first), grid_size(actual));
         let second = layout.render(Some(a)).unwrap();
         assert!(layout.viewport(Some(a), first).is_none());
-        layout.stamp.measure(first, actual);
+        layout.stamp.measure(
+            first,
+            actual,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(layout.viewport(Some(a), second).is_none());
-        layout.stamp.measure(second, actual);
+        layout.stamp.measure(
+            second,
+            actual,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(layout.viewport(Some(a), second).is_some());
         assert!(layout.viewport(Some(switched), second).is_none());
         assert!(layout.render(Some(switched)).is_none());
-        layout.stamp.measure(second, actual);
+        layout.stamp.measure(
+            second,
+            actual,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(layout.viewport(Some(a), second).is_none());
         assert!(!layout.bind(Some(a)));
         assert!(layout.render(Some(a)).is_none());
@@ -269,7 +289,11 @@ mod tests {
         let mut layout = JumpLayout::default();
         assert!(layout.bind(Some(a)));
         let proof = layout.render(Some(a)).unwrap();
-        layout.stamp.measure(proof, Size::new(px(800.), px(400.)));
+        layout.stamp.measure(
+            proof,
+            Size::new(px(800.), px(400.)),
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(layout.viewport(Some(a), proof).is_some());
         layout.retire();
         assert!(layout.viewport(Some(a), proof).is_none());

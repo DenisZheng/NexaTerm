@@ -89,7 +89,14 @@ pub(crate) enum CursorPresentation {
 /// Actual renderer consumes this value for both block inversion and shape
 /// overlays. Off-phase uses ordinary foreground/background and source text.
 pub(crate) fn presentation(frame: &Frame, run: &Run, visible: bool) -> CursorPresentation {
-    if !visible || !run.cursor {
+    presentation_for_cell(frame, run.cursor, visible)
+}
+pub(crate) fn presentation_for_cell(
+    frame: &Frame,
+    cursor: bool,
+    visible: bool,
+) -> CursorPresentation {
+    if !visible || !cursor {
         return CursorPresentation::None;
     }
     match frame.cursor_shape {

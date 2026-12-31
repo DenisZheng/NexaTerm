@@ -50,10 +50,10 @@ impl LayoutStamp {
         })
     }
 
-    pub(super) fn measure(&self, proof: RestoreProof, size: Size<Pixels>) {
+    pub(super) fn measure(&self, proof: RestoreProof, size: Size<Pixels>, geometry: CellGeometry) {
         if self.epoch.get() == proof.render {
             self.measured
-                .set(grid_size(size).map(|viewport| (proof, viewport)));
+                .set(grid_size_for(size, geometry).map(|viewport| (proof, viewport)));
         }
     }
 
@@ -197,25 +197,74 @@ mod tests {
         let invalid = Size::new(px(0.), px(0.));
         let first = stamp.next(Some(a)).unwrap();
         assert!(stamp.viewport(first).is_none());
-        stamp.measure(first, invalid);
+        stamp.measure(
+            first,
+            invalid,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(first).is_none());
-        stamp.measure(first, size);
+        stamp.measure(
+            first,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(first).is_some());
         assert!(stamp.next(None).is_none());
-        stamp.measure(first, size);
+        stamp.measure(
+            first,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(first).is_none());
         let second = stamp.next(Some(b)).unwrap();
-        stamp.measure(first, size);
+        stamp.measure(
+            first,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(second).is_none());
-        stamp.measure(second, size);
+        stamp.measure(
+            second,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(second).is_some());
         let returned = stamp.next(Some(RestoreScope::fixture(1, 11, 2))).unwrap();
-        stamp.measure(first, size);
-        stamp.measure(second, size);
+        stamp.measure(
+            first,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
+        stamp.measure(
+            second,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(returned).is_none());
-        stamp.measure(returned, size);
+        stamp.measure(
+            returned,
+            size,
+            terminal_runtime::display::process_display().geometry(),
+        );
         assert!(stamp.viewport(returned).is_some());
         assert!(stamp.viewport(first).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn layout_stamp_uses_exact_frame_geometry_not_previous_measurement() {
+        let stamp = LayoutStamp::default();
+        let a = RestoreScope::fixture(1, 11, 0);
+        let first = stamp.next(Some(a)).unwrap();
+        let measured = CellGeometry::new(7.5, 18.25).unwrap();
+        let bounds = Size::new(px(150.), px(73.));
+        stamp.measure(first, bounds, measured);
+        assert_eq!(stamp.viewport(first), Some(Viewport::new(20, 4)));
+        let second = stamp.next(Some(a)).unwrap();
+        let nominal = CellGeometry::new(10.0, 25.0).unwrap();
+        stamp.measure(first, bounds, measured);
+        assert!(stamp.viewport(second).is_none());
+        stamp.measure(second, bounds, nominal);
+        assert_eq!(stamp.viewport(second), Some(Viewport::new(15, 2)));
     }
 
     #[::core::prelude::v1::test]

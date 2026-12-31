@@ -44,6 +44,7 @@ mod scheduled_inventory_ui;
 mod serial_terminal;
 mod settings_hub;
 mod snapshots;
+mod startup_settings;
 mod telnet_ui;
 mod terminal_display_ui;
 mod vault_ui;
@@ -582,7 +583,7 @@ impl Workspace {
             close_epoch: 0,
         };
         match launch {
-            Launch::Workspace => this.offer_saved_snapshot(),
+            Launch::Workspace => this.restore_normal_startup(window, cx),
             Launch::Ssh(target) => {
                 let title = target.address.clone();
                 this.open(target, title, None, window, cx);
