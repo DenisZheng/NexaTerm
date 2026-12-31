@@ -1,10 +1,12 @@
 //! Explicit fixed single-target network diagnostics on one existing SSH
 //! pane. Draft, task and historical receipt have separate identities.
 use super::*;
+use crate::localization::{self as i18n, OpsText, UiMessage as M, tr};
 use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent},
 };
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     network_diagnostic::{self, Kind, Receipt, Request, Task},
     profiles::SavedProfile,
@@ -118,23 +120,36 @@ struct ResultRow {
     stdout: String,
     stderr: String,
 }
-fn output_preview(bytes: &[u8]) -> String {
+fn output_preview(bytes: &[u8], locale: Locale) -> String {
     let mut text = network_diagnostic::display_output(&bytes[..bytes.len().min(PREVIEW_BYTES)]);
     if bytes.len() > PREVIEW_BYTES {
-        text.push_str(&format!(
-            "\n[界面预览截断：原始 {} 字节，仅显示前 {PREVIEW_BYTES} 字节]",
-            bytes.len()
-        ));
+        text.push_str(
+            &OpsText::PreviewTruncated {
+                original: bytes.len(),
+                shown: PREVIEW_BYTES,
+            }
+            .text(locale),
+        );
     }
     text
 }
+#[cfg(test)]
 fn receipt_result(id: u64, owner: Owner, expected: Request, receipt: Receipt) -> ResultRow {
+    receipt_result_for(id, owner, expected, receipt, Locale::SimplifiedChinese)
+}
+fn receipt_result_for(
+    id: u64,
+    owner: Owner,
+    expected: Request,
+    receipt: Receipt,
+    locale: Locale,
+) -> ResultRow {
     if receipt.generation != owner.generation || receipt.request != expected {
         return ResultRow {
             id,
             owner,
             request: expected,
-            status: "回执来源不一致；结果不可采用。".into(),
+            status: M::OpsSourceMismatch.text(locale).into(),
             elapsed_ms: 0,
             stdout: String::new(),
             stderr: String::new(),
@@ -146,18 +161,26 @@ fn receipt_result(id: u64, owner: Owner, expected: Request, receipt: Receipt) ->
             stdout,
             stderr,
         } => (
-            format!("已收完整退出回执：Exit {exit_status}（不代表目标可达）"),
-            output_preview(&stdout),
-            output_preview(&stderr),
+            OpsText::DiagnosticExit { exit: exit_status }.text(locale),
+            output_preview(&stdout, locale),
+            output_preview(&stderr, locale),
         ),
-        Outcome::Rejected => ("远端拒绝 exec 请求。".into(), String::new(), String::new()),
+        Outcome::Rejected => (
+            M::OpsExecRejected.text(locale).into(),
+            String::new(),
+            String::new(),
+        ),
         Outcome::Incomplete {
             reason,
             may_have_run,
         } => (
-            format!(
-                "Incomplete：{reason:?} · MayHaveRun={may_have_run}；执行结果未确认，不自动重试。"
-            ),
+            OpsText::Incomplete {
+                reason: &format!("{reason:?}"),
+                may_have_run,
+                detail: "",
+                inventory: false,
+            }
+            .text(locale),
             String::new(),
             String::new(),
         ),
@@ -191,20 +214,23 @@ impl DiagnosticUi {
         }
     }
 }
-fn kind_label(kind: Kind) -> &'static str {
+fn kind_label(kind: Kind, locale: Locale) -> &'static str {
     match kind {
         Kind::Ping => "Ping",
-        Kind::Tcp => "TCP 端口",
+        Kind::Tcp => M::OpsTcpPort.text(locale),
         Kind::Dns => "DNS",
-        Kind::Trace => "路由追踪",
+        Kind::Trace => M::OpsTraceRoute.text(locale),
     }
 }
-fn request_label(r: &Request) -> String {
+fn request_label(r: &Request, locale: Locale) -> String {
     format!(
         "{} · {}{}",
-        kind_label(r.kind()),
+        kind_label(r.kind(), locale),
         r.target(),
-        r.port().map_or(String::new(), |p| format!(" · 端口 {p}"))
+        r.port().map_or(String::new(), |p| format!(
+            " · {} {p}",
+            M::OpsPort.text(locale)
+        ))
     )
 }
 impl Workspace {
@@ -315,8 +341,8 @@ impl Workspace {
         };
         let ticket = Rc::new(());
         let scope = cx.focus_handle();
-        let target = cx.new(|cx| InputState::new(window, cx).placeholder("单个主机名 / IP"));
-        let port = cx.new(|cx| InputState::new(window, cx).placeholder("TCP 端口"));
+        let target = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::OpsSingleHost)));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::OpsTcpPort)));
         let mut subscriptions = Vec::new();
         for field in [&target, &port] {
             let token = ticket.clone();
@@ -408,7 +434,7 @@ impl Workspace {
             d.notice = None;
             d.next_profile_check = Instant::now() + PROFILE_CHECK_INTERVAL;
         } else {
-            d.notice = Some("目标或端口无效，或连接配置已修改。请重新核对当前连接。");
+            d.notice = Some(tr(cx, M::OpsInvalidTarget));
         }
         cx.notify();
     }
@@ -431,7 +457,7 @@ impl Workspace {
         {
             let d = self.network_diagnostic.draft.as_mut().unwrap();
             d.invalidate();
-            d.notice = Some("原审核已失效，请重新审核。");
+            d.notice = Some(tr(cx, M::OpsReviewExpired));
             cx.notify();
             return;
         }
@@ -461,12 +487,12 @@ impl Workspace {
                     cancelled: false,
                 });
                 self.network_diagnostic.draft.as_mut().unwrap().notice =
-                    Some("已提交一次固定只读诊断，等待实际回执。");
+                    Some(tr(cx, M::OpsDiagnosticSubmitted));
             }
             Err(e) => {
                 self.network_diagnostic.draft.as_mut().unwrap().notice = Some(match e {
-                    Admission::Busy => "独立 exec 通道繁忙或尚未确认关闭。未排队、未重试。",
-                    _ => "连接不可用或代次已变。未自动重连、未重试。",
+                    Admission::Busy => tr(cx, M::OpsDiagnosticBusy),
+                    _ => tr(cx, M::OpsDiagnosticInvalid),
                 });
             }
         }
@@ -561,9 +587,15 @@ impl Workspace {
                 .filter(|d| Rc::ptr_eq(&d.ticket, &run.draft))
                 && d.review.is_none()
             {
-                d.notice = Some("已收到所属任务回执，见下方详情。");
+                d.notice = Some(tr(cx, M::OpsDiagnosticReceipt));
             }
-            let row = receipt_result(run.id, run.owner, run.request, receipt);
+            let row = receipt_result_for(
+                run.id,
+                run.owner,
+                run.request,
+                receipt,
+                i18n::active(cx).effective,
+            );
             self.network_diagnostic.push_receipt(row);
             // Old receipt cannot clear or replace a newer draft or review.
             cx.notify();
@@ -585,20 +617,24 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .child(div().text_xs().child(format!(
+                        "{} #{id} · {}",
+                        tr(cx, M::OpsTask),
+                        r.owner.label
+                    )))
                     .child(
                         div()
                             .text_xs()
-                            .child(format!("任务 #{id} · {}", r.owner.label)),
+                            .child(request_label(&r.request, i18n::active(cx).effective)),
                     )
-                    .child(div().text_xs().child(request_label(&r.request)))
                     .child(
                         Button::new("network-diag-cancel")
                             .small()
                             .ghost()
                             .label(if r.cancelled {
-                                "正在撤销…"
+                                tr(cx, M::OpsRevoking)
                             } else {
-                                "取消该任务"
+                                tr(cx, M::OpsCancelTask)
                             })
                             .disabled(r.cancelled)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -615,11 +651,7 @@ impl Workspace {
                             })),
                     )
             }))
-            .child(
-                div()
-                    .text_xs()
-                    .child("最近回执（按原任务及连接标记；退出码不代表可达）"),
-            )
+            .child(div().text_xs().child(tr(cx, M::OpsDiagnosticRecent)))
             .children(self.network_diagnostic.receipts.iter().rev().map(|r| {
                 div()
                     .flex()
@@ -628,17 +660,23 @@ impl Workspace {
                     .border_1()
                     .border_color(cx.theme().border)
                     .p_1()
+                    .child(div().text_xs().child(format!(
+                        "{} #{} · {}",
+                        tr(cx, M::OpsReceipt),
+                        r.id,
+                        r.owner.label
+                    )))
                     .child(
                         div()
                             .text_xs()
-                            .child(format!("回执 #{} · {}", r.id, r.owner.label)),
+                            .child(request_label(&r.request, i18n::active(cx).effective)),
                     )
-                    .child(div().text_xs().child(request_label(&r.request)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .child(format!("{} · 本机观察 {} ms", r.status, r.elapsed_ms)),
-                    )
+                    .child(div().text_xs().child(format!(
+                        "{} · {} {} ms",
+                        r.status,
+                        tr(cx, M::OpsLocalObserved),
+                        r.elapsed_ms
+                    )))
                     .children(
                         (!r.stdout.is_empty())
                             .then(|| div().text_xs().child(format!("stdout:\n{}", r.stdout))),
@@ -663,17 +701,13 @@ impl Workspace {
                     .flex_col()
                     .gap_2()
                     .p_2()
-                    .child(div().text_sm().child("网络诊断 · 历史回执"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .child("当前没有可审核的已连接 SSH 窗格；仅查看原任务回执。"),
-                    )
+                    .child(div().text_sm().child(tr(cx, M::OpsDiagnosticHistory)))
+                    .child(div().text_xs().child(tr(cx, M::OpsDiagnosticNoOwner)))
                     .child(self.render_network_diagnostic_records(cx))
                     .child(
                         Button::new("network-diag-receipt-close")
                             .small()
-                            .label("关闭回执")
+                            .label(tr(cx, M::OpsCloseReceipt))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this
                                     .network_diagnostic
@@ -694,44 +728,126 @@ impl Workspace {
         let review = d.ticket.clone();
         let busy = self.network_diagnostic.active.is_some();
         let can_review = d.current(cx).is_some() && !busy;
-        Some(div().id("network-diagnostic-panel").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&d.scope)
-            .child(div().text_sm().child("网络诊断 · 当前 SSH"))
-            .child(div().text_xs().child(d.owner.label.clone()))
-            .child(div().text_xs().child("仅在该已认证 SSH 连接执行。固定单目标 Linux 工具；6 秒工具超时，10 秒通道期限；不扫描、重连或重试。"))
-            .children(d.review.is_none().then(||div().flex().flex_col().gap_1()
-            .child(div().flex().flex_wrap().gap_1().children([Kind::Ping,Kind::Tcp,Kind::Dns,Kind::Trace].into_iter().enumerate().map(|(i,kind)|{
-                let token=d.ticket.clone();
-                Button::new(("network-diag-kind",i)).small().selected(d.kind==kind).label(kind_label(kind))
-                    .on_click(cx.listener(move|this,_,_,cx|{
-                        if let Some(d)=this.network_diagnostic.draft.as_mut().filter(|d|Rc::ptr_eq(&d.ticket,&token)){
-                            d.kind=kind;d.invalidate();d.notice=None;cx.notify();
-                        }
-                    }))
-            })))
-            .child(Input::new(&d.target).small())
-            .children((d.kind==Kind::Tcp).then(||Input::new(&d.port).small()))
-            .child(Button::new("network-diag-review").small().label("审核本次诊断").disabled(!can_review)
-                .on_click(cx.listener(move|this,_,w,cx|this.review_diagnostic(&review,w,cx))))))
-            .children(d.review.as_ref().map(|r|{
-                let expected=r.clone();let ticket=d.ticket.clone();let edit=d.ticket.clone();let edit_review=r.clone();
-                div().flex().flex_col().gap_1().border_1().border_color(cx.theme().border).p_1()
-                    .child(div().text_xs().child(r.owner.label.clone()))
-                    .child(div().text_xs().child(request_label(&r.request)))
-                    .child(div().text_xs().child(r.request.command_preview()))
-                    .child(Button::new("network-diag-start").small().primary().label("确认执行一次").disabled(busy||d.composing(cx))
-                        .on_click(cx.listener(move|this,_,w,cx|this.start_diagnostic(&ticket,&expected,w,cx))))
-                    .child(Button::new("network-diag-edit").small().ghost().label("返回编辑（取消审核）")
-                        .on_click(cx.listener(move|this,_,_,cx|{
-                            if let Some(d)=this.network_diagnostic.draft.as_mut().filter(|d|Rc::ptr_eq(&d.ticket,&edit)&&d.review.as_ref().is_some_and(|r|r.matches(&edit_review))){
-                                d.invalidate();cx.notify();
-                            }
-                        })))
-            }))
-            .children(d.notice.map(|notice|div().text_xs().child(notice)))
-            .child(self.render_network_diagnostic_records(cx))
-            .child(Button::new("network-diag-close").small().ghost().label("关闭面板（取消所属在途任务）")
-                .on_click(cx.listener(move|this,_,_,cx|this.close_diagnostic(&close,cx))))
-            .into_any_element())
+        Some(
+            div()
+                .id("network-diagnostic-panel")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .track_focus(&d.scope)
+                .child(div().text_sm().child(tr(cx, M::OpsDiagnosticTitle)))
+                .child(div().text_xs().child(d.owner.label.clone()))
+                .child(div().text_xs().child(tr(cx, M::OpsDiagnosticPolicy)))
+                .children(d.review.is_none().then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div().flex().flex_wrap().gap_1().children(
+                                [Kind::Ping, Kind::Tcp, Kind::Dns, Kind::Trace]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, kind)| {
+                                        let token = d.ticket.clone();
+                                        Button::new(("network-diag-kind", i))
+                                            .small()
+                                            .selected(d.kind == kind)
+                                            .label(kind_label(kind, i18n::active(cx).effective))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(d) = this
+                                                    .network_diagnostic
+                                                    .draft
+                                                    .as_mut()
+                                                    .filter(|d| Rc::ptr_eq(&d.ticket, &token))
+                                                {
+                                                    d.kind = kind;
+                                                    d.invalidate();
+                                                    d.notice = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                            ),
+                        )
+                        .child(Input::new(&d.target).small())
+                        .children((d.kind == Kind::Tcp).then(|| Input::new(&d.port).small()))
+                        .child(
+                            Button::new("network-diag-review")
+                                .small()
+                                .label(tr(cx, M::OpsDiagnosticReview))
+                                .disabled(!can_review)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.review_diagnostic(&review, w, cx)
+                                })),
+                        )
+                }))
+                .children(d.review.as_ref().map(|r| {
+                    let expected = r.clone();
+                    let ticket = d.ticket.clone();
+                    let edit = d.ticket.clone();
+                    let edit_review = r.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_1()
+                        .child(div().text_xs().child(r.owner.label.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .child(request_label(&r.request, i18n::active(cx).effective)),
+                        )
+                        .child(div().text_xs().child(r.request.command_preview()))
+                        .child(
+                            Button::new("network-diag-start")
+                                .small()
+                                .primary()
+                                .label(tr(cx, M::OpsDiagnosticConfirm))
+                                .disabled(busy || d.composing(cx))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.start_diagnostic(&ticket, &expected, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("network-diag-edit")
+                                .small()
+                                .ghost()
+                                .label(tr(cx, M::OpsReturnEdit))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) =
+                                        this.network_diagnostic.draft.as_mut().filter(|d| {
+                                            Rc::ptr_eq(&d.ticket, &edit)
+                                                && d.review
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.matches(&edit_review))
+                                        })
+                                    {
+                                        d.invalidate();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                }))
+                .children(d.notice.map(|notice| div().text_xs().child(notice)))
+                .child(self.render_network_diagnostic_records(cx))
+                .child(
+                    Button::new("network-diag-close")
+                        .small()
+                        .ghost()
+                        .label(tr(cx, M::OpsCloseDiagnostic))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.close_diagnostic(&close, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 

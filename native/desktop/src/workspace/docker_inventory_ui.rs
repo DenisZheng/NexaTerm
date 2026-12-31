@@ -1,7 +1,9 @@
 //! Read-only inventory on one explicitly reviewed, already authenticated SSH
 //! pane. No container actions, arbitrary commands, privilege changes or retry.
 use super::*;
+use crate::localization::{self as i18n, OpsText, UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     docker_inventory::{Kind, Outcome, Receipt, Rows, Task},
     network_diagnostic::display_output,
@@ -90,18 +92,36 @@ impl Running {
 
 // Core error strings are already escaped. Cap their displayed UTF-8 length
 // without splitting a scalar or reinterpreting the result as rich text.
+#[cfg(test)]
 fn safe_preview(text: &str, limit: usize) -> String {
+    safe_preview_for(text, limit, Locale::SimplifiedChinese)
+}
+fn safe_preview_for(text: &str, limit: usize, locale: Locale) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
     let end = text.floor_char_boundary(limit);
-    format!("{} [预览截断；原 {} 字节]", &text[..end], text.len())
+    match locale {
+        Locale::English => format!(
+            "{} [preview truncated; original {} bytes]",
+            &text[..end],
+            text.len()
+        ),
+        Locale::SimplifiedChinese => format!("{} [预览截断；原 {} 字节]", &text[..end], text.len()),
+    }
 }
+#[cfg(test)]
 fn field(text: &str) -> String {
+    field_for(text, Locale::SimplifiedChinese)
+}
+fn field_for(text: &str, locale: Locale) -> String {
     let end = text.floor_char_boundary(text.len().min(FIELD_PREVIEW));
     let mut out = display_output(&text.as_bytes()[..end]);
     if end < text.len() {
-        out.push_str(" [字段截断]");
+        out.push_str(match locale {
+            Locale::English => " [field truncated]",
+            Locale::SimplifiedChinese => " [字段截断]",
+        });
     }
     out
 }
@@ -122,7 +142,17 @@ impl ResultRow {
             .map_or(1, |r| r.len().div_ceil(ROWS_PER_PAGE).max(1))
     }
 }
+#[cfg(test)]
 fn result_row(id: u64, owner: Owner, kind: Kind, receipt: Receipt) -> ResultRow {
+    result_row_for(id, owner, kind, receipt, Locale::SimplifiedChinese)
+}
+fn result_row_for(
+    id: u64,
+    owner: Owner,
+    kind: Kind,
+    receipt: Receipt,
+    locale: Locale,
+) -> ResultRow {
     let mut result = ResultRow {
         id,
         owner,
@@ -134,7 +164,7 @@ fn result_row(id: u64, owner: Owner, kind: Kind, receipt: Receipt) -> ResultRow 
         page: 0,
     };
     if result.owner.generation != receipt.generation || kind != receipt.kind {
-        result.status = "回执来源不一致；不采用任何清单。".into();
+        result.status = M::DockerMismatch.text(locale).into();
         return result;
     }
     match receipt.outcome {
@@ -146,43 +176,49 @@ fn result_row(id: u64, owner: Owner, kind: Kind, receipt: Receipt) -> ResultRow 
                     | (Kind::Networks, Rows::Networks(_))
             );
             if !matching {
-                result.status = "清单类型不一致；不采用任何清单。".into();
+                result.status = M::DockerTypeMismatch.text(locale).into();
                 return result;
             }
             result.status = if rows.is_empty() {
-                "Exit 0 · 完整空清单（0 条）".into()
+                M::DockerEmpty.text(locale).into()
             } else {
-                format!("Exit 0 · 完整清单（{} 条）", rows.len())
+                OpsText::DockerCount { rows: rows.len() }.text(locale)
             };
             result.rows = Some(rows);
-            result.stderr = safe_preview(&stderr, ERROR_PREVIEW);
+            result.stderr = safe_preview_for(&stderr, ERROR_PREVIEW, locale);
         }
         Outcome::InvalidOutput { error, stderr } => {
-            result.status = format!("Exit 0 · 清单解析失败：{error:?}；不视为空清单。");
-            result.stderr = safe_preview(&stderr, ERROR_PREVIEW);
+            result.status = OpsText::DockerParseFailure {
+                error: &format!("{error:?}"),
+            }
+            .text(locale);
+            result.stderr = safe_preview_for(&stderr, ERROR_PREVIEW, locale);
         }
         Outcome::CommandFailed {
             exit_status,
             stdout: _,
             stderr,
         } => {
-            result.status =
-                format!("Exit {exit_status} · 命令失败；非库存 stdout 已忽略，不视为空清单。");
-            result.stderr = safe_preview(&stderr, ERROR_PREVIEW);
+            result.status = OpsText::DockerCommandFailure { exit: exit_status }.text(locale);
+            result.stderr = safe_preview_for(&stderr, ERROR_PREVIEW, locale);
         }
-        Outcome::Rejected => result.status = "独立 exec 请求被拒绝；未取得库存。".into(),
+        Outcome::Rejected => result.status = M::DockerRejected.text(locale).into(),
         Outcome::Incomplete {
             reason,
             may_have_run,
         } => {
             let detail = if reason == session_core::remote_exec::IncompleteReason::OutputLimit {
-                "（超过总输出上限，部分输出未作为库存）"
+                M::DockerOutputLimit.text(locale)
             } else {
                 ""
             };
-            result.status = format!(
-                "Incomplete：{reason:?}{detail} · MayHaveRun={may_have_run}；无完整库存、不重试。"
-            )
+            result.status = OpsText::Incomplete {
+                reason: &format!("{reason:?}"),
+                may_have_run,
+                detail,
+                inventory: true,
+            }
+            .text(locale)
         }
     }
     result
@@ -217,14 +253,18 @@ impl DockerUi {
         }
     }
 }
-fn kind_label(kind: Kind) -> &'static str {
+fn kind_label(kind: Kind, locale: Locale) -> &'static str {
     match kind {
-        Kind::Containers => "容器",
-        Kind::Images => "镜像",
-        Kind::Networks => "网络",
+        Kind::Containers => M::DockerContainers.text(locale),
+        Kind::Images => M::DockerImages.text(locale),
+        Kind::Networks => M::DockerNetworks.text(locale),
     }
 }
+#[cfg(test)]
 fn page_rows(rows: &Rows, page: usize) -> Vec<Vec<(&'static str, String)>> {
+    page_rows_for(rows, page, Locale::SimplifiedChinese)
+}
+fn page_rows_for(rows: &Rows, page: usize, locale: Locale) -> Vec<Vec<(&'static str, String)>> {
     let start = page.saturating_mul(ROWS_PER_PAGE);
     match rows {
         Rows::Containers(v) => v
@@ -233,14 +273,23 @@ fn page_rows(rows: &Rows, page: usize) -> Vec<Vec<(&'static str, String)>> {
             .take(ROWS_PER_PAGE)
             .map(|r| {
                 vec![
-                    ("ID", field(&r.id)),
-                    ("名称", field(&r.name)),
-                    ("镜像", field(&r.image)),
-                    ("状态", field(&r.state)),
-                    ("详情", field(&r.status)),
-                    ("端口（纯文本）", field(&r.ports)),
-                    ("创建", field(&r.created_at)),
-                    ("运行时间", field(&r.running_for)),
+                    ("ID", field_for(&r.id, locale)),
+                    (M::Name.text(locale), field_for(&r.name, locale)),
+                    (
+                        M::DockerImageField.text(locale),
+                        field_for(&r.image, locale),
+                    ),
+                    (M::OpsStatus.text(locale), field_for(&r.state, locale)),
+                    (M::DockerDetails.text(locale), field_for(&r.status, locale)),
+                    (M::DockerPortsText.text(locale), field_for(&r.ports, locale)),
+                    (
+                        M::DockerCreated.text(locale),
+                        field_for(&r.created_at, locale),
+                    ),
+                    (
+                        M::MonitorUptime.text(locale),
+                        field_for(&r.running_for, locale),
+                    ),
                 ]
             })
             .collect(),
@@ -250,12 +299,18 @@ fn page_rows(rows: &Rows, page: usize) -> Vec<Vec<(&'static str, String)>> {
             .take(ROWS_PER_PAGE)
             .map(|r| {
                 vec![
-                    ("ID", field(&r.id)),
-                    ("仓库", field(&r.repository)),
-                    ("镜像 Tag", field(&r.tag)),
-                    ("创建", field(&r.created_at)),
-                    ("创建时间", field(&r.created_since)),
-                    ("大小", field(&r.size)),
+                    ("ID", field_for(&r.id, locale)),
+                    (M::DockerRepo.text(locale), field_for(&r.repository, locale)),
+                    (M::DockerTag.text(locale), field_for(&r.tag, locale)),
+                    (
+                        M::DockerCreated.text(locale),
+                        field_for(&r.created_at, locale),
+                    ),
+                    (
+                        M::DockerCreatedTime.text(locale),
+                        field_for(&r.created_since, locale),
+                    ),
+                    (M::DockerSize.text(locale), field_for(&r.size, locale)),
                 ]
             })
             .collect(),
@@ -265,10 +320,10 @@ fn page_rows(rows: &Rows, page: usize) -> Vec<Vec<(&'static str, String)>> {
             .take(ROWS_PER_PAGE)
             .map(|r| {
                 vec![
-                    ("ID", field(&r.id)),
-                    ("名称", field(&r.name)),
-                    ("驱动", field(&r.driver)),
-                    ("范围", field(&r.scope)),
+                    ("ID", field_for(&r.id, locale)),
+                    (M::Name.text(locale), field_for(&r.name, locale)),
+                    (M::DockerDriver.text(locale), field_for(&r.driver, locale)),
+                    (M::DockerScope.text(locale), field_for(&r.scope, locale)),
                 ]
             })
             .collect(),
@@ -436,9 +491,7 @@ impl Workspace {
             .docker_profile_current(&p.owner)
             .then(|| Review::new(p.owner.clone(), p.kind));
         let p = self.docker_inventory.panel.as_mut().unwrap();
-        p.notice = review
-            .is_none()
-            .then_some("原保存连接已修改，未审核；请重新核对连接。");
+        p.notice = review.is_none().then_some(tr(cx, M::OpsSavedChanged));
         p.review = review;
         p.next_profile_check = Instant::now() + PROFILE_CHECK_INTERVAL;
         cx.notify();
@@ -460,7 +513,7 @@ impl Workspace {
         {
             let p = self.docker_inventory.panel.as_mut().unwrap();
             p.review = None;
-            p.notice = Some("原审核失效；未提交。");
+            p.notice = Some(tr(cx, M::OpsStaleReview));
             cx.notify();
             return;
         }
@@ -479,7 +532,7 @@ impl Workspace {
         p.review = None;
         match result {
             Ok(task) => {
-                p.notice = Some("已提交一次只读库存，等待实际完整回执。");
+                p.notice = Some(tr(cx, M::DockerSubmitted));
                 self.docker_inventory.next_id = id;
                 self.docker_inventory.active = Some(Running {
                     id,
@@ -492,8 +545,8 @@ impl Workspace {
             }
             Err(e) => {
                 p.notice = Some(match e {
-                    Admission::Busy => "独立 exec 通道繁忙或未确认关闭；未排队、不重试。",
-                    _ => "连接或代次失效；未重连、未重试。",
+                    Admission::Busy => tr(cx, M::OpsBusyNoRetry),
+                    _ => tr(cx, M::OpsConnectionInvalid),
                 })
             }
         }
@@ -585,10 +638,15 @@ impl Workspace {
                 .filter(|p| Rc::ptr_eq(&p.ticket, &run.ticket))
                 && p.review.is_none()
             {
-                p.notice = Some("已收到原任务回执，见下方库存历史。");
+                p.notice = Some(tr(cx, M::DockerReceipt));
             }
-            self.docker_inventory
-                .push(result_row(run.id, run.owner, run.kind, receipt));
+            self.docker_inventory.push(result_row_for(
+                run.id,
+                run.owner,
+                run.kind,
+                receipt,
+                i18n::active(cx).effective,
+            ));
             cx.notify();
         }
     }
@@ -609,8 +667,9 @@ impl Workspace {
                     .flex_col()
                     .gap_1()
                     .child(div().text_xs().child(format!(
-                        "任务 #{id} · {} · {}",
-                        kind_label(run.kind),
+                        "{} #{id} · {} · {}",
+                        tr(cx, M::OpsTask),
+                        kind_label(run.kind, i18n::active(cx).effective),
                         run.owner.label
                     )))
                     .child(
@@ -618,9 +677,9 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label(if run.cancelled {
-                                "正在撤销…"
+                                tr(cx, M::OpsRevoking)
                             } else {
-                                "取消该任务"
+                                tr(cx, M::OpsCancelTask)
                             })
                             .disabled(run.cancelled)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -633,18 +692,17 @@ impl Workspace {
                             })),
                     )
             }))
-            .child(
-                div()
-                    .text_xs()
-                    .child("最近库存回执（保留原任务及连接，不是实时状态）"),
-            )
+            .child(div().text_xs().child(tr(cx, M::DockerRecent)))
             .children(self.docker_inventory.receipts.iter().rev().map(|r| {
                 let id = r.id;
                 let owner = r.owner.clone();
                 Button::new(("docker-inventory-receipt", id))
                     .small()
                     .selected(self.docker_inventory.selected == Some(id))
-                    .label(format!("#{id} · {}", kind_label(r.kind)))
+                    .label(format!(
+                        "#{id} · {}",
+                        kind_label(r.kind, i18n::active(cx).effective)
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this
                             .docker_inventory
@@ -676,19 +734,23 @@ impl Workspace {
                             .border_color(cx.theme().border)
                             .p_1()
                             .child(div().text_xs().child(format!(
-                                "回执 #{id} · {} · {}",
-                                kind_label(r.kind),
+                                "{} #{id} · {} · {}",
+                                tr(cx, M::OpsReceipt),
+                                kind_label(r.kind, i18n::active(cx).effective),
                                 r.owner.label
                             )))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .child(format!("{} · 本机观察 {} ms", r.status, r.elapsed_ms)),
-                            )
+                            .child(div().text_xs().child(format!(
+                                "{} · {} {} ms",
+                                r.status,
+                                tr(cx, M::OpsLocalObserved),
+                                r.elapsed_ms
+                            )))
                             .children((!r.stderr.is_empty()).then(|| {
-                                div()
-                                    .text_xs()
-                                    .child(format!("stderr（纯文本）：\n{}", r.stderr))
+                                div().text_xs().child(format!(
+                                    "{}:\n{}",
+                                    tr(cx, M::OpsStderrPlain),
+                                    r.stderr
+                                ))
                             }))
                             .children(r.rows.as_ref().map(|rows| {
                                 div()
@@ -696,9 +758,11 @@ impl Workspace {
                                     .flex_col()
                                     .gap_1()
                                     .child(div().text_xs().child(format!(
-                                        "第 {}/{} 页 · 总 {} 条",
+                                        "{} {}/{} · {} {}",
+                                        tr(cx, M::OpsPage),
                                         page + 1,
                                         pages,
+                                        tr(cx, M::OpsTotal),
                                         rows.len()
                                     )))
                                     .child(
@@ -708,7 +772,7 @@ impl Workspace {
                                             .child(
                                                 Button::new("docker-inventory-prev")
                                                     .small()
-                                                    .label("上一页")
+                                                    .label(tr(cx, M::PreviousPage))
                                                     .disabled(page == 0)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -721,7 +785,7 @@ impl Workspace {
                                             .child(
                                                 Button::new("docker-inventory-next")
                                                     .small()
-                                                    .label("下一页")
+                                                    .label(tr(cx, M::NextPage))
                                                     .disabled(page + 1 >= pages)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -732,17 +796,25 @@ impl Workspace {
                                                     )),
                                             ),
                                     )
-                                    .children(page_rows(rows, page).into_iter().map(|fields| {
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .border_b_1()
-                                            .border_color(cx.theme().border)
-                                            .p_1()
-                                            .children(fields.into_iter().map(|(label, value)| {
-                                                div().text_xs().child(format!("{label}：{value}"))
-                                            }))
-                                    }))
+                                    .children(
+                                        page_rows_for(rows, page, i18n::active(cx).effective)
+                                            .into_iter()
+                                            .map(|fields| {
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .border_b_1()
+                                                    .border_color(cx.theme().border)
+                                                    .p_1()
+                                                    .children(fields.into_iter().map(
+                                                        |(label, value)| {
+                                                            div()
+                                                                .text_xs()
+                                                                .child(format!("{label}：{value}"))
+                                                        },
+                                                    ))
+                                            }),
+                                    )
                             }))
                     }),
             )
@@ -787,16 +859,14 @@ impl Workspace {
                     .flex_col()
                     .gap_2()
                     .p_2()
-                    .child(div().text_sm().child("Docker · 只读历史"))
-                    .child(div().text_xs().child(
-                        "当前无可审核 SSH 窗格；跳板路线尚未接入本库存工具。只查看原任务回执。",
-                    ))
+                    .child(div().text_sm().child(tr(cx, M::DockerHistory)))
+                    .child(div().text_xs().child(tr(cx, M::DockerNoOwner)))
                     .child(self.render_docker_receipts(cx))
                     .child(
                         Button::new("docker-inventory-close-history")
                             .small()
                             .ghost()
-                            .label("关闭历史")
+                            .label(tr(cx, M::OpsCloseHistory))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this
                                     .docker_inventory
@@ -816,38 +886,123 @@ impl Workspace {
         let ticket = p.ticket.clone();
         let close = ticket.clone();
         let busy = self.docker_inventory.active.is_some();
-        Some(div().id("docker-inventory-panel").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
-            .child(div().text_sm().child("Docker · 只读库存"))
-            .child(div().text_xs().child(p.owner.label.clone()))
-            .child(div().text_xs().child("只读远程 Linux rootful unix:///var/run/docker.sock；rootless/无权限/无 Docker/跳板路线不支持，不提权、不重试。不读取容器命令、labels、日志，不提供操作按钮。"))
-            .children(p.review.is_none().then(||div().flex().flex_col().gap_1()
-                .child(div().flex().flex_wrap().gap_1().children([Kind::Containers,Kind::Images,Kind::Networks].into_iter().enumerate().map(|(i,kind)|{
-                    let token=p.ticket.clone();
-                    Button::new(("docker-inventory-kind",i)).small().selected(p.kind==kind).label(kind_label(kind))
-                        .on_click(cx.listener(move|this,_,_,cx|{
-                            if let Some(p)=this.docker_inventory.panel.as_mut().filter(|p|Rc::ptr_eq(&p.ticket,&token)){p.kind=kind;p.review=None;p.notice=None;cx.notify();}
-                        }))
-                })))
-                .child(Button::new("docker-inventory-review").small().label("审核一次只读清单").disabled(busy)
-                    .on_click(cx.listener(move|this,_,w,cx|this.review_docker(&ticket,w,cx))))))
-            .children(p.review.as_ref().map(|r|{
-                let expected=r.clone();let token=p.ticket.clone();let edit_token=token.clone();let edit_review=r.clone();
-                div().flex().flex_col().gap_1().border_1().border_color(cx.theme().border).p_1()
-                    .child(div().text_xs().child(r.owner.label.clone()))
-                    .child(div().text_xs().child(format!("读取 {} · 固定本地 socket",kind_label(r.kind))))
-                    .child(div().text_xs().child(r.preview.clone()))
-                    .child(Button::new("docker-inventory-start").small().primary().label("确认读取一次").disabled(busy)
-                        .on_click(cx.listener(move|this,_,w,cx|this.start_docker(&token,&expected,w,cx))))
-                    .child(Button::new("docker-inventory-edit").small().ghost().label("返回选择（取消审核）")
-                        .on_click(cx.listener(move|this,_,_,cx|{
-                            if let Some(p)=this.docker_inventory.panel.as_mut().filter(|p|Rc::ptr_eq(&p.ticket,&edit_token)&&p.review.as_ref().is_some_and(|r|r.same(&edit_review))){p.review=None;cx.notify();}
-                        })))
-            }))
-            .children(p.notice.map(|not|div().text_xs().child(not)))
-            .child(self.render_docker_receipts(cx))
-            .child(Button::new("docker-inventory-close").small().ghost().label("关闭（取消所属在途任务）")
-                .on_click(cx.listener(move|this,_,_,cx|this.close_docker(&close,cx))))
-            .into_any_element())
+        Some(
+            div()
+                .id("docker-inventory-panel")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .track_focus(&p.scope)
+                .child(div().text_sm().child(tr(cx, M::DockerTitle)))
+                .child(div().text_xs().child(p.owner.label.clone()))
+                .child(div().text_xs().child(tr(cx, M::DockerPolicy)))
+                .children(p.review.is_none().then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div().flex().flex_wrap().gap_1().children(
+                                [Kind::Containers, Kind::Images, Kind::Networks]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, kind)| {
+                                        let token = p.ticket.clone();
+                                        Button::new(("docker-inventory-kind", i))
+                                            .small()
+                                            .selected(p.kind == kind)
+                                            .label(kind_label(kind, i18n::active(cx).effective))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = this
+                                                    .docker_inventory
+                                                    .panel
+                                                    .as_mut()
+                                                    .filter(|p| Rc::ptr_eq(&p.ticket, &token))
+                                                {
+                                                    p.kind = kind;
+                                                    p.review = None;
+                                                    p.notice = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                            ),
+                        )
+                        .child(
+                            Button::new("docker-inventory-review")
+                                .small()
+                                .label(tr(cx, M::DockerReview))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.review_docker(&ticket, w, cx)
+                                })),
+                        )
+                }))
+                .children(p.review.as_ref().map(|r| {
+                    let expected = r.clone();
+                    let token = p.ticket.clone();
+                    let edit_token = token.clone();
+                    let edit_review = r.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_1()
+                        .child(div().text_xs().child(r.owner.label.clone()))
+                        .child(div().text_xs().child(format!(
+                            "{} {} · {}",
+                            tr(cx, M::OpsRead),
+                            kind_label(r.kind, i18n::active(cx).effective),
+                            tr(cx, M::OpsFixedSocket)
+                        )))
+                        .child(div().text_xs().child(r.preview.clone()))
+                        .child(
+                            Button::new("docker-inventory-start")
+                                .small()
+                                .primary()
+                                .label(tr(cx, M::DockerConfirm))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.start_docker(&token, &expected, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("docker-inventory-edit")
+                                .small()
+                                .ghost()
+                                .label(tr(cx, M::OpsReturnSelect))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) =
+                                        this.docker_inventory.panel.as_mut().filter(|p| {
+                                            Rc::ptr_eq(&p.ticket, &edit_token)
+                                                && p.review
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.same(&edit_review))
+                                        })
+                                    {
+                                        p.review = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                }))
+                .children(p.notice.map(|not| div().text_xs().child(not)))
+                .child(self.render_docker_receipts(cx))
+                .child(
+                    Button::new("docker-inventory-close")
+                        .small()
+                        .ghost()
+                        .label(tr(cx, M::OpsCloseTasks))
+                        .on_click(cx.listener(move |this, _, _, cx| this.close_docker(&close, cx))),
+                )
+                .into_any_element(),
+        )
     }
 }
 

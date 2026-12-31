@@ -4,7 +4,7 @@ use super::*;
 use crate::ssh_view::{LocalReviewPlan, local_review_preview};
 use gpui_kit::component::input::{Input, InputEvent};
 use session_core::{
-    local_profiles::{DetectedShell, ShellReview, discover},
+    local_profiles::{DetectedShell, EnvironmentOverrides, ShellReview, discover},
     profiles::local_shell_templates::{Template, TemplateStore},
 };
 use std::{
@@ -17,6 +17,8 @@ use std::{
     thread,
 };
 
+mod environment_ui;
+use environment_ui::{EnvironmentDraft, environment_review_ready};
 mod template_editor;
 pub(super) use template_editor::TemplateCommit;
 use template_editor::TemplateEditor;
@@ -92,11 +94,15 @@ struct ArgField {
 type Discovery = (Vec<DetectedShell>, Result<TemplateStore, String>);
 struct Preparing {
     raw: Raw,
+    environment_revision: Rc<()>,
+    environment: EnvironmentOverrides,
     result: Receiver<Result<LocalReviewPlan, String>>,
 }
 struct Review {
     ticket: Rc<()>,
     raw: Raw,
+    environment_revision: Rc<()>,
+    environment_revealed: bool,
     plan: LocalReviewPlan,
 }
 fn review_matches(
@@ -143,6 +149,7 @@ pub(super) struct LocalProfilesSetup {
     executable: Entity<InputState>,
     cwd: Entity<InputState>,
     arguments: Vec<ArgField>,
+    environment: EnvironmentDraft,
     next_arg: u64,
     selected: Option<Choice>,
     detected: Vec<DetectedShell>,
@@ -188,9 +195,11 @@ impl LocalProfilesSetup {
         }
     }
     fn composing(&self, cx: &App) -> bool {
-        self.editor
-            .as_ref()
-            .is_some_and(|editor| editor.composing(cx))
+        self.environment.composing(cx)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.composing(cx))
             || self.executable.read(cx).is_composing()
             || self.cwd.read(cx).is_composing()
             || self
@@ -267,8 +276,9 @@ impl Workspace {
             }));
         }
         let token = ticket.clone();
-        subscriptions.push(cx.on_focus_out(&scope, w, move |this, _, _, cx| {
+        subscriptions.push(cx.on_focus_out(&scope, w, move |this, _, window, cx| {
             if this.local_profiles_matches(&token) {
+                this.clear_local_environment_draft(window, cx);
                 this.invalidate_local_profiles_review(cx);
             }
         }));
@@ -288,6 +298,7 @@ impl Workspace {
             executable,
             cwd,
             arguments: Vec::new(),
+            environment: EnvironmentDraft::default(),
             next_arg: 0,
             selected: None,
             detected: Vec::new(),
@@ -352,11 +363,13 @@ impl Workspace {
             || w.has_active_dialog(cx)
             || cx.has_active_drag()
         {
-            self.local_profiles_setup = None;
-            cx.notify();
+            self.retire_local_profiles_setup(w, cx);
             return;
         }
-        if p.composing(cx) || !p.scope.contains_focused(w, cx) {
+        if !p.scope.contains_focused(w, cx) {
+            self.clear_local_environment_draft(w, cx);
+            self.invalidate_local_profiles_review(cx);
+        } else if p.composing(cx) {
             self.invalidate_local_profiles_review(cx);
         }
         let Some(p) = self.local_profiles_setup.as_mut() else {
@@ -396,16 +409,27 @@ impl Workspace {
             Err(TryRecvError::Disconnected) => Err("无法完成本地路径核对；未启动程序。".into()),
             Err(TryRecvError::Empty) => return,
         };
-        let raw = p.preparing.take().expect("active preparation").raw;
-        if raw != p.raw(cx) || p.composing(cx) || !p.scope.contains_focused(w, cx) {
+        let prepared = p.preparing.take().expect("active preparation");
+        let raw = prepared.raw;
+        if raw != p.raw(cx)
+            || !p.environment.matches(&prepared.environment_revision)
+            || p.composing(cx)
+            || !p.scope.contains_focused(w, cx)
+        {
             p.notice = Some("原审核已失效；未启动程序。".into());
         } else {
             match result {
                 Ok(plan) => {
+                    // Consume draft values into the immutable typed review;
+                    // blank and drop the masked fields before showing values.
+                    p.scope.focus(w, cx);
+                    p.environment.clear(w, cx);
                     p.review = Some(Review {
                         ticket: Rc::new(()),
                         raw,
-                        plan,
+                        environment_revision: p.environment.revision(),
+                        environment_revealed: false,
+                        plan: plan.with_environment(prepared.environment),
                     });
                     p.notice = None;
                 }
@@ -443,6 +467,8 @@ impl Workspace {
         }
         p.selected = Some(choice);
         p.arguments.clear(); // no arguments silently carried between programs/templates
+        p.scope.focus(w, cx);
+        p.environment.clear(w, cx);
         self.invalidate_local_profiles_review(cx);
         cx.notify();
     }
@@ -532,10 +558,24 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let environment = match p.environment.review(cx) {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                p.notice = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let environment_revision = p.environment.revision();
         let snapshot = raw.clone();
         match background_job(move || work.prepare(snapshot)) {
             Some(result) => {
-                p.preparing = Some(Preparing { raw, result });
+                p.preparing = Some(Preparing {
+                    raw,
+                    result,
+                    environment,
+                    environment_revision,
+                });
                 p.notice = None;
             }
             None => p.notice = Some("本地路径核对正在进行，请稍后重试；未启动程序。".into()),
@@ -571,6 +611,11 @@ impl Workspace {
             || self.local_profiles_setup.as_ref().is_none_or(|p| {
                 p.review.as_ref().is_none_or(|r| {
                     !review_matches(review, &r.ticket, &r.raw, &p.raw(cx), p.composing(cx))
+                        || !environment_review_ready(
+                            r.plan.review().environment().is_empty(),
+                            r.environment_revealed,
+                            p.environment.matches(&r.environment_revision),
+                        )
                 })
             })
         {
@@ -583,6 +628,7 @@ impl Workspace {
         let Some(review) = panel.review.take() else {
             return;
         };
+        panel.environment.clear(w, cx);
         let base = format!("本地 · {}", review.plan.review().kind().label());
         let ordinal = self.ordinals.entry(base.clone()).or_default();
         *ordinal += 1;
@@ -595,7 +641,11 @@ impl Workspace {
         pane.update(cx, |pane, cx| pane.bind_reviewed_local_scope(scope, cx));
     }
 
-    pub(super) fn render_local_profiles_setup(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_local_profiles_setup(
+        &self,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let p = self.local_profiles_setup.as_ref()?;
         if p.editor.is_some() {
             return self.render_template_editor(p, cx);
@@ -634,13 +684,38 @@ impl Workspace {
             let panel = ticket.clone();
             let cancel_review = exact.clone();
             let cancel_panel = ticket.clone();
+            let environment_nonempty = !review.plan.review().environment().is_empty();
+            let focused_review = w.is_window_active()
+                && p.scope.contains_focused(w, cx)
+                && p.owner == self.local_profiles_owner(w, cx)
+                && !p.composing(cx)
+                && p.environment.matches(&review.environment_revision);
+            let env_visible = environment_nonempty && review.environment_revealed && focused_review;
+            if environment_nonempty && !review.environment_revealed {
+                let reveal_panel = ticket.clone();
+                let reveal_review = review.ticket.clone();
+                body = body.child(
+                    Button::new("local-env-setup-reveal")
+                        .small()
+                        .label("查看并审核本次环境变量值")
+                        .disabled(!focused_review)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.reveal_setup_environment(&reveal_panel, &reveal_review, w, cx)
+                        })),
+                );
+            }
             body = body
-                .child(local_review_preview(&review.plan))
+                .child(local_review_preview(&review.plan, env_visible))
                 .child(
                     Button::new("park-local-reviewed")
                         .primary()
                         .small()
                         .label("创建待确认窗格（尚不启动）")
+                        .disabled(!environment_review_ready(
+                            !environment_nonempty,
+                            review.environment_revealed,
+                            focused_review,
+                        ))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.park_local_profile(&panel, &exact, w, cx)
                         })),
@@ -742,6 +817,9 @@ impl Workspace {
                     .child(Button::new("local-arg-add").small().label("添加一项参数").disabled(p.arguments.len()>=MAX_ARGS)
                         .on_click({let token=ticket.clone();cx.listener(move |this,_,w,cx|this.add_local_arg(&token,w,cx))}));
             }
+            if p.selected.is_some() {
+                body = body.child(self.render_environment_draft(p, cx));
+            }
             body = body.child(self.template_management_controls(p, cx));
             if p.selected.is_some() {
                 let token = ticket.clone();
@@ -766,10 +844,9 @@ impl Workspace {
                 Button::new("local-profiles-close")
                     .small()
                     .label("关闭（未启动）")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, w, cx| {
                         if this.local_profiles_matches(&close) {
-                            this.local_profiles_setup = None;
-                            cx.notify();
+                            this.retire_local_profiles_setup(w, cx);
                         }
                     })),
             )

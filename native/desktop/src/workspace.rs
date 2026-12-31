@@ -594,7 +594,7 @@ impl Workspace {
                 this.cancel_pending_x11_reviews(cx);
                 this.retire_x11_on_deactivate(cx);
                 this.telnet_setup = None;
-                this.local_profiles_setup = None;
+                this.retire_local_profiles_setup(window, cx);
                 this.retire_external_setup(cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);
@@ -677,7 +677,7 @@ impl Workspace {
                     this.cancel_pending_x11_reviews(cx);
                     this.retire_x11_setup(cx);
                     this.telnet_setup = None;
-                    this.local_profiles_setup = None;
+                    this.retire_local_profiles_setup(window, cx);
                     if !this.guard_macro_close(window, cx) {
                         return false;
                     }
@@ -864,7 +864,7 @@ impl Workspace {
         self.cancel_pending_x11_reviews(cx);
         self.retire_x11_setup(cx);
         self.telnet_setup = None;
-        self.local_profiles_setup = None;
+        self.retire_local_profiles_setup(window, cx);
         self.retire_external_setup(cx);
         let panes = match &view {
             TerminalTab::One(pane) => vec![pane.clone()],
@@ -1080,7 +1080,7 @@ impl Workspace {
             self.cancel_pending_x11_reviews(cx);
             self.retire_x11_setup(cx);
             self.telnet_setup = None;
-            self.local_profiles_setup = None;
+            self.retire_local_profiles_setup(window, cx);
             self.retire_external_setup(cx);
             self.retire_vault_pane(cx);
             self.invalidate_ai_review(window, cx);
@@ -2317,7 +2317,7 @@ impl Render for Workspace {
                 panel
             } else if let Some(panel) = self.render_x11_setup(cx) {
                 panel
-            } else if let Some(panel) = self.render_local_profiles_setup(cx) {
+            } else if let Some(panel) = self.render_local_profiles_setup(window, cx) {
                 panel
             } else if let Some(panel) = self.render_telnet_setup(cx) {
                 panel

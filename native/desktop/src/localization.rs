@@ -94,6 +94,220 @@ macro_rules! messages {
     };
 }
 messages! {
+    CommandGroupRecords => ("records", "条"),
+    DockerNetworks => ("Networks", "网络"),
+    DockerImageField => ("Image", "镜像"),
+    OpsTask => ("Task", "任务"),
+    OpsReceipt => ("Receipt", "回执"),
+    OpsLocalObserved => ("Locally observed", "本机观察"),
+    OpsStderrPlain => ("stderr (plain text)", "stderr（纯文本）"),
+    OpsPort => ("port", "端口"),
+    OpsQuery => ("Query", "查询"),
+    OpsPage => ("Page", "页"),
+    OpsTotal => ("Total", "总"),
+    OpsManaged => ("Managed", "托管"),
+    OpsSchedule => ("Schedule", "计划"),
+    OpsUpdatedDeclared => ("Declared update time", "声明更新时间"),
+    OpsCommandDeclaredPlain => ("Declared command (plain text)", "声明命令（纯文本）"),
+    OpsActualLinePlain => ("Actual line (plain text)", "实际行（纯文本）"),
+    OpsFixedSocket => ("Fixed local socket", "固定本地 socket"),
+    OpsRead => ("Read", "读取"),
+    MonitorMount => ("Mount", "挂载"),
+    MonitorDevice => ("Device", "设备"),
+    MonitorUtilization => ("Utilization", "利用率"),
+    MonitorGpuMemory => ("GPU memory", "显存"),
+    MonitorTemperature => ("Temperature", "温度"),
+    MonitorPower => ("Power", "功耗"),
+    MonitorAvailable => ("Available", "可用"),
+    MonitorRead => ("Read", "读"),
+    MonitorWrite => ("Write", "写"),
+    MonitorBusyRate => ("Busy", "繁忙"),
+    MonitorRx => ("Receive", "收"),
+    MonitorTx => ("Send", "发"),
+    CommandNewGroup => ("New group name", "新组名"),
+    CommandSnippet => ("Snippet", "片段"),
+    CommandBytes => ("bytes", "字节"),
+    CommandCopyExact => ("Copy exact text (escaped below)", "复制原样文本（以下转义显示）"),
+    CommandSendOnceWarning => ("These are actual raw terminal bytes. Even without an appended CR, a remote program may process them immediately. Queued does not mean execution succeeded.", "注意：这是实际终端原始字节，即使不追加CR，远端程序也可能立即处理；入队不代表执行成功。"),
+    CommandTargetFrozen => ("Send target is fixed (reopen after switching or reconnecting)", "已固定发送目标（切换/重连后须重新打开）"),
+    CommandActualSendOnce => ("Explicitly send once to", "明确发送一次到"),
+    CommandEscapedText => ("Text (escaped)", "文本（转义显示）"),
+    CommandAppendOneCr => ("Append one CR", "末尾追加一个 CR"),
+    CommandAll => ("All", "全部"),
+    CommandAppendCr => ("Append CR", "末尾追加 CR"),
+    CommandClose => ("Close command library", "关闭命令库"),
+    CommandCloseDraft => ("Save or explicitly discard the draft before closing the command library and window.", "请先保存或明确放弃草稿，再关闭命令库和窗口。"),
+    CommandConfirmCopy => ("Confirm copy", "确认复制"),
+    CommandConfirmDiscard => ("Confirm discard of entire draft", "确认放弃整份草稿"),
+    CommandConfirmGroupRename => ("Confirm rename of entire group", "确认重命名整组"),
+    CommandConfirmSend => ("Confirm queue once to this pane only", "确认仅向该窗格入队一次"),
+    CommandConflict => ("Original record changed; draft cannot overwrite it. Keep the text or explicitly save as a new snippet.", "原记录已变更；草稿不能覆盖。请保留文本，或明确另存为新片段。"),
+    CommandCopyText => ("Copy text…", "复制文本…"),
+    CommandDeleteGroup => ("Delete entire group…", "删除整组…"),
+    CommandDescription => ("Description", "说明"),
+    CommandDiscard => ("Discard draft…", "放弃草稿…"),
+    CommandFavoritesOnly => ("Favorites only", "仅收藏"),
+    CommandGroupField => ("Group (empty means ungrouped)", "分组（空为未分组）"),
+    CommandHiddenDraft => ("Command library hidden; draft remains. Reopen from toolbar.", "命令库已隐藏，草稿仍保留；请从工具栏重新打开。"),
+    CommandHistory => ("Local send history", "本地发送历史"),
+    CommandHistoryWarning => ("Not recorded by default. Plaintext history stores the command and actual queued recipient identity. Do not save passwords or tokens.", "默认不记录；选择明文历史将保存命令和实际入队身份。不要保存密码或令牌。"),
+    CommandLibraryPolicy => ("Save only actively entered regular text (local plaintext JSON); do not save passwords. Copy, or explicitly review and send once to the fixed SSH pane. No automatic execution, broadcasting or terminal history collection.", "仅保存主动录入的普通文本（本地明文 JSON）；不要保存口令。复制或明确审核后仅向固定 SSH 窗格发送一次；不会自动执行、广播或采集终端历史。"),
+    CommandLibraryTitle => ("Command library · local snippets", "命令库 · 本地片段"),
+    CommandNewDraft => ("Convert to new snippet draft", "转换为新片段草稿"),
+    CommandNewGroupName => ("New group name", "组的新名称"),
+    CommandNewSnippet => ("New snippet", "新建片段"),
+    CommandNoCr => ("Do not append CR", "不追加 CR"),
+    CommandOperationIncomplete => ("Operation incomplete; reload and review again.", "操作未完成；请重新读取后再审核。"),
+    CommandOperationSuccess => ("Operation succeeded.", "操作成功。"),
+    CommandCopyRequested => ("Copy requested; verify pasted text, and confirm copy again if unchanged. No command is executed.", "已请求复制；请先核对粘贴内容，未更新时重新确认复制。不执行命令。"),
+    CommandReadFailed => ("Read failed; original file preserved. Repair before reloading.", "读取失败，原文件已保留。请修复后重新读取。"),
+    CommandRecordHistory => ("Confirm queue and save local plaintext history", "确认入队并保存本地明文历史"),
+    CommandReload => ("Reload", "重新读取"),
+    CommandReloadFailed => ("Reload failed; original file and draft retained.", "重新读取失败；原文件和草稿仍保留。"),
+    CommandReloaded => ("Reloaded; draft remains.", "已重新读取；草稿仍保留。"),
+    CommandRenameGroup => ("Rename group…", "重命名组…"),
+    CommandReturnLibrary => ("Return to command library", "返回命令库"),
+    CommandSaveFailed => ("Save failed; draft retained. Check content, capacity or reload external changes.", "保存失败；草稿保留。请检查内容、容量或重新读取外部修改。"),
+    CommandSaved => ("Saved.", "已保存。"),
+    CommandSearch => ("Search names, commands, descriptions, groups and tags", "搜索名称、命令、说明、分组、标签"),
+    CommandSendEnter => ("Send and Enter…", "发送并回车…"),
+    CommandSendText => ("Send text…", "发送文本…"),
+    CommandSingleLineOnly => ("Only single-line UTF-8 commands without control characters, up to 4096 bytes, can be sent. This snippet can only be copied.", "只允许不含控制字符的单行 UTF-8 命令，最多4096字节；此片段只能复制。"),
+    CommandSnippetChanged => ("Original snippet changed; not queued. Reload before review.", "原片段已变化，未入队。请重新读取后审核。"),
+    CommandTags => ("Tags, one per line", "标签，每行一个"),
+    CommandTargetChanged => ("Send target changed; not queued.", "发送目标已变化，未入队。"),
+    CommandText => ("Command text", "命令文本"),
+    CommandUsageFailed => ("Queued; usage count save failed. Never resend.", "已入队；使用次数保存失败，绝不重发。"),
+    CommandUsageUpdated => ("Usage count updated.", "使用次数已更新。"),
+    DockerConfirm => ("Confirm one read", "确认读取一次"),
+    DockerContainers => ("Containers", "容器"),
+    DockerCreated => ("Created", "创建"),
+    DockerCreatedTime => ("Created time", "创建时间"),
+    DockerDetails => ("Details", "详情"),
+    DockerDriver => ("Driver", "驱动"),
+    DockerEmpty => ("Exit 0 · complete empty inventory (0 rows)", "Exit 0 · 完整空清单（0 条）"),
+    DockerHistory => ("Docker · read-only history", "Docker · 只读历史"),
+    DockerImages => ("Images", "镜像"),
+    DockerMismatch => ("Receipt source mismatch; no inventory adopted.", "回执来源不一致；不采用任何清单。"),
+    DockerNoOwner => ("No reviewable SSH pane; jump routes are not connected to this inventory tool. View original task receipts only.", "当前无可审核 SSH 窗格；跳板路线尚未接入本库存工具。只查看原任务回执。"),
+    DockerOutputLimit => ("(total output limit exceeded; partial output not used as inventory)", "（超过总输出上限，部分输出未作为库存）"),
+    DockerPolicy => ("Read-only remote Linux rootful unix:///var/run/docker.sock; rootless, no permission, no Docker and jump routes are unsupported. No privilege escalation or retry. No container commands, labels or logs read; no operation buttons.", "只读远程 Linux rootful unix:///var/run/docker.sock；rootless/无权限/无 Docker/跳板路线不支持，不提权、不重试。不读取容器命令、labels、日志，不提供操作按钮。"),
+    DockerPortsText => ("Ports (plain text)", "端口（纯文本）"),
+    DockerReceipt => ("Original task receipt received; see inventory history below.", "已收到原任务回执，见下方库存历史。"),
+    DockerRecent => ("Recent inventory receipts (original tasks and connections; not live status)", "最近库存回执（保留原任务及连接，不是实时状态）"),
+    DockerRejected => ("Dedicated exec request rejected; inventory not obtained.", "独立 exec 请求被拒绝；未取得库存。"),
+    DockerRepo => ("Repository", "仓库"),
+    DockerReview => ("Review one read-only inventory", "审核一次只读清单"),
+    DockerScope => ("Scope", "范围"),
+    DockerSize => ("Size", "大小"),
+    DockerSubmitted => ("One read-only inventory submitted; awaiting an actual complete receipt.", "已提交一次只读库存，等待实际完整回执。"),
+    DockerTag => ("Image tag", "镜像 Tag"),
+    DockerTitle => ("Docker · read-only inventory", "Docker · 只读库存"),
+    DockerTypeMismatch => ("Inventory type mismatch; no inventory adopted.", "清单类型不一致；不采用任何清单。"),
+    MonitorAddressUnknown => ("Address unknown", "地址未知"),
+    MonitorAuto => ("Automatic sampling (3 sec)", "自动采样（3秒）"),
+    MonitorBaseFrequency => ("Base frequency", "基础频率"),
+    MonitorBasic => ("Basic metrics", "基础指标"),
+    MonitorBasicSelected => ("✓ Basic metrics", "✓ 基础指标"),
+    MonitorBusy => ("Dedicated command channel busy or still closing.", "独立命令通道繁忙或仍待关闭。"),
+    MonitorCancelRead => ("Cancel read", "取消读取"),
+    MonitorChanged => ("Current connection changed; not read.", "当前连接已变化，未读取。"),
+    MonitorClose => ("Close monitor", "关闭监控"),
+    MonitorCpuModel => ("CPU model", "CPU 型号"),
+    MonitorCpuUtilization => ("CPU utilization", "CPU 利用率"),
+    MonitorCurrentFrequency => ("Current frequency", "当前频率"),
+    MonitorDefaultRoute => ("Default route interface", "默认路由接口"),
+    MonitorDetailed => ("Detailed metrics", "详细指标"),
+    MonitorDetailedSelected => ("✓ Detailed metrics", "✓ 详细指标"),
+    MonitorDisk => ("Disk", "磁盘"),
+    MonitorEnvironmentChanged => ("Operation context changed; automatic sampling stopped.", "操作环境已变化，自动采样已停止。"),
+    MonitorFailurePrevious => ("Collection unsuccessful; previous sample retained. Automatic sampling stopped.", "本次采集未成功，保留上一份样本；自动采样已停止。"),
+    MonitorFailureUnsupported => ("Collection unsuccessful or target does not support this Linux metric. Automatic sampling stopped.", "采集未成功或目标不支持此 Linux 指标。自动采样已停止。"),
+    MonitorHighestSensor => ("Highest system sensor temperature", "系统最高传感器温度"),
+    MonitorHostname => ("Hostname", "主机名"),
+    MonitorIdentified => ("Detected", "已识别"),
+    MonitorKernel => ("Kernel", "内核"),
+    MonitorLoad => ("Load", "负载"),
+    MonitorLogicalCpu => ("Logical CPUs", "逻辑 CPU"),
+    MonitorMaxFrequency => ("Max frequency", "最大频率"),
+    MonitorMemoryAvailable => ("Available memory", "可用内存"),
+    MonitorMemoryTotal => ("Total memory", "总内存"),
+    MonitorMemoryUsed => ("Used memory", "已用内存"),
+    MonitorNetwork => ("Network", "网络"),
+    MonitorNoDataUnsupported => ("No data or unsupported", "无数据或不支持"),
+    MonitorNotIdentified => ("Not detected/unknown", "未识别/未知"),
+    MonitorPhysicalCores => ("Physical cores", "物理核"),
+    MonitorProcess => ("Process", "进程"),
+    MonitorReadSuccess => ("Read-only metrics received from the current connection.", "已读取当前连接的只读指标。"),
+    MonitorReading => ("Reading read-only metrics…", "读取只读指标…"),
+    MonitorRefresh => ("Refresh read-only metrics", "刷新只读指标"),
+    MonitorRevoking => ("Cancelling this read…", "正在撤销本次读取…"),
+    MonitorSamplingEnabled => ("Enabled read-only sampling every 3 seconds (one at a time).", "已启用 3 秒间隔只读采样（一次仅一条）。"),
+    MonitorSamplingStopped => ("Automatic sampling stopped; submitted read can still be cancelled.", "已停止自动采样；当前已提交读取仍可取消。"),
+    MonitorScopeChanged => ("Collection scope changed; refresh.", "采集范围已改变，请刷新。"),
+    MonitorSockets => ("Sockets", "插槽"),
+    MonitorStopAuto => ("Stop automatic sampling", "停止自动采样"),
+    MonitorSwap => ("Swap", "交换区"),
+    MonitorSystem => ("System", "系统"),
+    MonitorTargetUnsupported => ("No data or unsupported target", "无数据或目标不支持"),
+    MonitorTitle => ("Host monitor · read-only", "主机监控 · 只读"),
+    MonitorTwoSamples => ("Two samples needed", "需两次采样"),
+    MonitorUnknownVirtual => ("Unknown/virtualized", "未知/虚拟化"),
+    MonitorUptime => ("Uptime", "运行时间"),
+    MonitorVirtualization => ("Virtualization", "虚拟化"),
+    OpsBusyNoRetry => ("Dedicated exec channel busy or closure unconfirmed; not queued, not retried.", "独立 exec 通道繁忙或未确认关闭；未排队、不重试。"),
+    OpsCancelTask => ("Cancel this task", "取消该任务"),
+    OpsCloseDiagnostic => ("Close panel (cancel owned in-flight tasks)", "关闭面板（取消所属在途任务）"),
+    OpsCloseHistory => ("Close history", "关闭历史"),
+    OpsCloseReceipt => ("Close receipts", "关闭回执"),
+    OpsCloseTasks => ("Close (cancel owned in-flight tasks)", "关闭（取消所属在途任务）"),
+    OpsConnectionInvalid => ("Connection or generation invalid; not reconnected or retried.", "连接或代次失效；未重连、未重试。"),
+    OpsDiagnosticBusy => ("Dedicated exec channel busy or closure unconfirmed. Not queued or retried.", "独立 exec 通道繁忙或尚未确认关闭。未排队、未重试。"),
+    OpsDiagnosticConfirm => ("Confirm one execution", "确认执行一次"),
+    OpsDiagnosticHistory => ("Network diagnostics · historical receipts", "网络诊断 · 历史回执"),
+    OpsDiagnosticInvalid => ("Connection unavailable or generation changed. No automatic reconnect or retry.", "连接不可用或代次已变。未自动重连、未重试。"),
+    OpsDiagnosticNoOwner => ("No connected SSH pane available for review; view only original task receipts.", "当前没有可审核的已连接 SSH 窗格；仅查看原任务回执。"),
+    OpsDiagnosticPolicy => ("Run only on this authenticated SSH connection. Fixed single-target Linux tools; 6-second tool timeout, 10-second channel deadline. No scan, reconnect or retry.", "仅在该已认证 SSH 连接执行。固定单目标 Linux 工具；6 秒工具超时，10 秒通道期限；不扫描、重连或重试。"),
+    OpsDiagnosticReceipt => ("Task receipt received; see details below.", "已收到所属任务回执，见下方详情。"),
+    OpsDiagnosticRecent => ("Recent receipts (original task and connection; exit code does not prove reachability)", "最近回执（按原任务及连接标记；退出码不代表可达）"),
+    OpsDiagnosticReview => ("Review this diagnostic", "审核本次诊断"),
+    OpsDiagnosticSubmitted => ("One fixed read-only diagnostic submitted; waiting for the actual receipt.", "已提交一次固定只读诊断，等待实际回执。"),
+    OpsDiagnosticTitle => ("Network diagnostics · current SSH", "网络诊断 · 当前 SSH"),
+    OpsExecRejected => ("Remote exec request rejected.", "远端拒绝 exec 请求。"),
+    OpsInvalidTarget => ("Invalid target/port or changed connection configuration. Review the current connection again.", "目标或端口无效，或连接配置已修改。请重新核对当前连接。"),
+    OpsReturnEdit => ("Return to edit (cancel review)", "返回编辑（取消审核）"),
+    OpsReturnSelect => ("Return to selection (cancel review)", "返回选择（取消审核）"),
+    OpsReviewExpired => ("Original review expired; review again.", "原审核已失效，请重新审核。"),
+    OpsRevoking => ("Cancelling…", "正在撤销…"),
+    OpsSavedChanged => ("Original saved connection changed; not reviewed. Review the connection again.", "原保存连接已修改，未审核；请重新核对连接。"),
+    OpsSingleHost => ("Single hostname / IP", "单个主机名 / IP"),
+    OpsSourceMismatch => ("Receipt source mismatch; result cannot be adopted.", "回执来源不一致；结果不可采用。"),
+    OpsStaleReview => ("Original review expired; not submitted.", "原审核失效；未提交。"),
+    OpsStatus => ("Status", "状态"),
+    OpsTcpPort => ("TCP port", "TCP 端口"),
+    OpsTraceRoute => ("Traceroute", "路由追踪"),
+    ScheduledCancelQuery => ("Cancel this query", "取消该查询"),
+    ScheduledCancelReview => ("Cancel review", "取消审核"),
+    ScheduledClose => ("Close (cancel owned in-flight queries)", "关闭（取消所属在途查询）"),
+    ScheduledConfirm => ("Confirm one query", "确认查询一次"),
+    ScheduledDeclaredDisabled => ("Declared disabled (actual stopping not verified)", "声明禁用（未验证实际停用）"),
+    ScheduledDeclaredEnabled => ("Declared enabled (actual execution not verified)", "声明启用（未验证实际运行）"),
+    ScheduledEmpty => ("Exit 0 · complete empty crontab (0 lines)", "Exit 0 · 完整空 crontab（0 行）"),
+    ScheduledHideCommand => ("Hide command text", "隐藏命令文本"),
+    ScheduledHistory => ("Scheduled tasks · read-only history", "计划任务 · 只读历史"),
+    ScheduledMismatch => ("Receipt generation mismatch; inventory not adopted.", "回执代次不一致；不采用清单。"),
+    ScheduledNoOwner => ("No reviewable SSH pane (jump routes pending support). View original task receipts only.", "当前无可审核 SSH 窗格（跳板路线待支持），只查看原任务回执。"),
+    ScheduledOutputLimit => ("(output limit exceeded; partial output not used as inventory)", "（超过输出上限，部分输出不作为库存）"),
+    ScheduledPolicy => ("Query only current SSH user's crontab. No system-wide schedules, logs or live status. No writing, editing, installation, starting/stopping or triggering. Jump routes unsupported.", "只查询当前 SSH 用户 crontab；不读取系统全局计划、日志或实际运行状态。不写、不编辑、不安装、不启停、不触发，不支持跳板路线。"),
+    ScheduledPrefixConsistent => ("Actual line prefix agrees with declaration (does not prove command equivalence)", "实际行前缀与声明一致（不证明命令等价）"),
+    ScheduledPrefixMismatch => ("Warning: actual line prefix disagrees with declaration", "警告：实际行前缀与声明不一致"),
+    ScheduledReceipt => ("Original task receipt received; see history below.", "已收到原任务回执，见下方历史。"),
+    ScheduledRecent => ("Recent read-only receipts (original task and connection; not live execution status)", "最近只读回执（原任务及连接；非实时运行状态）"),
+    ScheduledRejected => ("Remote dedicated exec request rejected; no inventory obtained.", "远端拒绝独立 exec 请求；未取得清单。"),
+    ScheduledReview => ("Review one read-only query", "审核一次只读查询"),
+    ScheduledShowCommand => ("Show command text (may contain sensitive information)", "显示命令文本（可能含敏感信息）"),
+    ScheduledSubmitted => ("One read-only crontab query submitted; waiting for a complete receipt.", "已提交一次只读 crontab 查询，等待完整回执。"),
+    ScheduledTitle => ("Scheduled tasks · read-only", "计划任务 · 只读"),
     EditorActionCancelled => ("Action cancelled; the draft remains.", "操作已取消，草稿仍保留。"),
     EditorActionStale => ("Draft, connection or IME state changed. The old action was not performed; confirm again.", "草稿、连接或输入法状态已变化，未执行旧操作；请重新确认。"),
     EditorAlreadyFormatted => ("JSON is already formatted; no change needed.", "JSON 已符合格式，无需修改。"),
@@ -758,6 +972,149 @@ impl EditorText<'_> {
 pub(crate) fn editor_text(cx: &App, message: EditorText<'_>) -> String {
     message.text(active(cx).effective)
 }
+pub(crate) enum OpsText<'a> {
+    DiagnosticExit {
+        exit: u32,
+    },
+    Incomplete {
+        reason: &'a str,
+        may_have_run: bool,
+        detail: &'a str,
+        inventory: bool,
+    },
+    DockerCount {
+        rows: usize,
+    },
+    DockerParseFailure {
+        error: &'a str,
+    },
+    DockerCommandFailure {
+        exit: u32,
+    },
+    ScheduledCount {
+        managed: usize,
+        unmanaged: usize,
+    },
+    ScheduledParseFailure {
+        error: &'a str,
+    },
+    ScheduledCommandFailure {
+        exit: u32,
+    },
+    PreviewTruncated {
+        original: usize,
+        shown: usize,
+    },
+    MonitorPartial {
+        detail: &'a str,
+    },
+}
+impl OpsText<'_> {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::DiagnosticExit { exit }, Locale::English) => {
+                format!("Complete exit receipt received: Exit {exit} (does not prove reachability)")
+            }
+            (Self::DiagnosticExit { exit }, Locale::SimplifiedChinese) => {
+                format!("已收完整退出回执：Exit {exit}（不代表目标可达）")
+            }
+            (
+                Self::Incomplete {
+                    reason,
+                    may_have_run,
+                    detail,
+                    inventory: false,
+                },
+                Locale::English,
+            ) => format!(
+                "Incomplete: {reason}{detail} · MayHaveRun={may_have_run}; execution result unconfirmed; no automatic retry."
+            ),
+            (
+                Self::Incomplete {
+                    reason,
+                    may_have_run,
+                    detail,
+                    inventory: false,
+                },
+                Locale::SimplifiedChinese,
+            ) => format!(
+                "Incomplete：{reason}{detail} · MayHaveRun={may_have_run}；执行结果未确认，不自动重试。"
+            ),
+            (
+                Self::Incomplete {
+                    reason,
+                    may_have_run,
+                    detail,
+                    inventory: true,
+                },
+                Locale::English,
+            ) => format!(
+                "Incomplete: {reason}{detail} · MayHaveRun={may_have_run}; no complete inventory; no retry."
+            ),
+            (
+                Self::Incomplete {
+                    reason,
+                    may_have_run,
+                    detail,
+                    inventory: true,
+                },
+                Locale::SimplifiedChinese,
+            ) => format!(
+                "Incomplete：{reason}{detail} · MayHaveRun={may_have_run}；无完整清单、不重试。"
+            ),
+            (Self::DockerCount { rows }, Locale::English) => {
+                format!("Exit 0 · complete inventory ({rows} rows)")
+            }
+            (Self::DockerCount { rows }, Locale::SimplifiedChinese) => {
+                format!("Exit 0 · 完整清单（{rows} 条）")
+            }
+            (Self::DockerParseFailure { error }, Locale::English) => format!(
+                "Exit 0 · inventory parsing failed: {error}; not treated as an empty inventory."
+            ),
+            (Self::DockerParseFailure { error }, Locale::SimplifiedChinese) => {
+                format!("Exit 0 · 清单解析失败：{error}；不视为空清单。")
+            }
+            (Self::DockerCommandFailure { exit }, Locale::English) => format!(
+                "Exit {exit} · command failed; non-inventory stdout ignored; not treated as an empty inventory."
+            ),
+            (Self::DockerCommandFailure { exit }, Locale::SimplifiedChinese) => {
+                format!("Exit {exit} · 命令失败；非库存 stdout 已忽略，不视为空清单。")
+            }
+            (Self::ScheduledCount { managed, unmanaged }, Locale::English) => format!(
+                "Exit 0 · {managed} managed records; {unmanaged} unmanaged lines (line count is not task count)"
+            ),
+            (Self::ScheduledCount { managed, unmanaged }, Locale::SimplifiedChinese) => {
+                format!("Exit 0 · 托管记录 {managed} 条；未托管 {unmanaged} 行（行数不是任务数）")
+            }
+            (Self::ScheduledParseFailure { error }, Locale::English) => format!(
+                "Exit 0 · record parsing failed: {error}; not treated as an empty inventory."
+            ),
+            (Self::ScheduledParseFailure { error }, Locale::SimplifiedChinese) => {
+                format!("Exit 0 · 记录解析失败：{error}；不视为空清单。")
+            }
+            (Self::ScheduledCommandFailure { exit }, Locale::English) => format!(
+                "Exit {exit} · read failed; cannot establish absence of crontab; not treated as empty."
+            ),
+            (Self::ScheduledCommandFailure { exit }, Locale::SimplifiedChinese) => {
+                format!("Exit {exit} · 读取失败；无法确认是否无 crontab，不视为空。")
+            }
+            (Self::PreviewTruncated { original, shown }, Locale::English) => format!(
+                "\n[UI preview truncated: original {original} bytes; showing first {shown} bytes]"
+            ),
+            (Self::PreviewTruncated { original, shown }, Locale::SimplifiedChinese) => {
+                format!("\n[界面预览截断：原始 {original} 字节，仅显示前 {shown} 字节]")
+            }
+            (Self::MonitorPartial { detail }, Locale::English) => {
+                format!(
+                    "Some detailed metrics could not be parsed: {detail}; automatic sampling stopped."
+                )
+            }
+            (Self::MonitorPartial { detail }, Locale::SimplifiedChinese) => {
+                format!("部分详细指标无法解析：{detail}；已停止自动采样。")
+            }
+        }
+    }
+}
 pub(crate) fn tr(cx: &App, message: UiMessage) -> &'static str {
     message.text(active(cx).effective)
 }
@@ -784,6 +1141,26 @@ pub(crate) fn locale_label(cx: &App, locale: Locale) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn ops_receipt_translation_keeps_unknown_and_raw_evidence() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let marker = "owner:{id} 雪";
+            let incomplete = OpsText::Incomplete {
+                reason: marker,
+                may_have_run: true,
+                detail: "",
+                inventory: true,
+            }
+            .text(locale);
+            assert!(incomplete.contains(marker) && incomplete.contains("MayHaveRun=true"));
+            let empty = UiMessage::DockerEmpty.text(locale);
+            assert_ne!(incomplete, empty);
+            let complete = OpsText::DiagnosticExit { exit: 7 }.text(locale);
+            assert!(complete.contains("Exit 7"));
+            let partial = OpsText::MonitorPartial { detail: marker }.text(locale);
+            assert!(partial.contains(marker));
+        }
+    }
     #[::core::prelude::v1::test]
     fn complete_initial_catalog_has_both_variants() {
         for message in UiMessage::ALL {

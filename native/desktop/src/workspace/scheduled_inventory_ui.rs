@@ -1,7 +1,9 @@
 //! Explicit one-shot inventory of the current remote user's crontab. The
 //! decoded metadata and actual line are untrusted, optional display only.
 use super::*;
+use crate::localization::{self as i18n, OpsText, UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     network_diagnostic::display_output,
     profiles::SavedProfile,
@@ -103,24 +105,38 @@ impl Row {
             .map_or(1, |l| l.managed.len().div_ceil(PAGE_SIZE).max(1))
     }
 }
+#[cfg(test)]
 fn preview(text: &str, limit: usize) -> String {
+    preview_for(text, limit, Locale::SimplifiedChinese)
+}
+fn preview_for(text: &str, limit: usize, locale: Locale) -> String {
     let end = text.floor_char_boundary(text.len().min(limit));
     let mut shown = display_output(&text.as_bytes()[..end]);
     if end < text.len() {
-        shown.push_str(" [文本预览截断]");
+        shown.push_str(match locale {
+            Locale::English => " [text preview truncated]",
+            Locale::SimplifiedChinese => " [文本预览截断]",
+        });
     }
     shown
 }
-fn safe_stderr(text: &str) -> String {
+fn safe_stderr(text: &str, locale: Locale) -> String {
     // Core has escaped stderr already. Only bound its text presentation.
     let end = text.floor_char_boundary(text.len().min(ERROR_PREVIEW));
     let mut s = text[..end].to_owned();
     if end < text.len() {
-        s.push_str(" [stderr 预览截断]");
+        s.push_str(match locale {
+            Locale::English => " [stderr preview truncated]",
+            Locale::SimplifiedChinese => " [stderr 预览截断]",
+        });
     }
     s
 }
+#[cfg(test)]
 fn row_from_receipt(id: u64, owner: Owner, receipt: Receipt) -> Row {
+    row_from_receipt_for(id, owner, receipt, Locale::SimplifiedChinese)
+}
+fn row_from_receipt_for(id: u64, owner: Owner, receipt: Receipt, locale: Locale) -> Row {
     let mut row = Row {
         id,
         owner,
@@ -131,63 +147,73 @@ fn row_from_receipt(id: u64, owner: Owner, receipt: Receipt) -> Row {
         page: 0,
     };
     if row.owner.generation != receipt.generation {
-        row.status = "回执代次不一致；不采用清单。".into();
+        row.status = M::ScheduledMismatch.text(locale).into();
         return row;
     }
     match receipt.outcome {
         Outcome::Listed { listing, stderr } => {
             row.status = if listing.managed.is_empty() && listing.unmanaged_lines == 0 {
-                "Exit 0 · 完整空 crontab（0 行）".into()
+                M::ScheduledEmpty.text(locale).into()
             } else {
-                format!(
-                    "Exit 0 · 托管记录 {} 条；未托管 {} 行（行数不是任务数）",
-                    listing.managed.len(),
-                    listing.unmanaged_lines
-                )
+                OpsText::ScheduledCount {
+                    managed: listing.managed.len(),
+                    unmanaged: listing.unmanaged_lines,
+                }
+                .text(locale)
             };
             row.listing = Some(listing);
-            row.stderr = safe_stderr(&stderr);
+            row.stderr = safe_stderr(&stderr, locale);
         }
         Outcome::InvalidOutput { error, stderr } => {
-            row.status = format!("Exit 0 · 记录解析失败：{error:?}；不视为空清单。");
-            row.stderr = safe_stderr(&stderr);
+            row.status = OpsText::ScheduledParseFailure {
+                error: &format!("{error:?}"),
+            }
+            .text(locale);
+            row.stderr = safe_stderr(&stderr, locale);
         }
         Outcome::CommandFailed {
             exit_status,
             stderr,
         } => {
-            row.status =
-                format!("Exit {exit_status} · 读取失败；无法确认是否无 crontab，不视为空。");
-            row.stderr = safe_stderr(&stderr);
+            row.status = OpsText::ScheduledCommandFailure { exit: exit_status }.text(locale);
+            row.stderr = safe_stderr(&stderr, locale);
         }
-        Outcome::Rejected => row.status = "远端拒绝独立 exec 请求；未取得清单。".into(),
+        Outcome::Rejected => row.status = M::ScheduledRejected.text(locale).into(),
         Outcome::Incomplete {
             reason,
             may_have_run,
         } => {
             let detail = if reason == session_core::remote_exec::IncompleteReason::OutputLimit {
-                "（超过输出上限，部分输出不作为库存）"
+                M::ScheduledOutputLimit.text(locale)
             } else {
                 ""
             };
-            row.status = format!(
-                "Incomplete：{reason:?}{detail} · MayHaveRun={may_have_run}；无完整清单、不重试。"
-            );
+            row.status = OpsText::Incomplete {
+                reason: &format!("{reason:?}"),
+                may_have_run,
+                detail,
+                inventory: true,
+            }
+            .text(locale);
         }
     }
     row
 }
+#[cfg(test)]
 fn declaration(task: &ManagedTask) -> (&'static str, &'static str) {
+    declaration_for(task, Locale::SimplifiedChinese)
+}
+fn declaration_for(task: &ManagedTask, locale: Locale) -> (&'static str, &'static str) {
     (
         if task.declared_enabled {
-            "声明启用（未验证实际运行）"
+            M::ScheduledDeclaredEnabled.text(locale)
         } else {
-            "声明禁用（未验证实际停用）"
+            M::ScheduledDeclaredDisabled.text(locale)
         },
         if task.prefix_consistent {
-            "实际行前缀与声明一致（不证明命令等价）"
+            M::ScheduledPrefixConsistent.text(locale)
         } else {
-            "警告：实际行前缀与声明不一致"
+            M::ScheduledPrefixMismatch.text(locale)
         },
     )
 }
@@ -435,9 +461,7 @@ impl Workspace {
             .scheduled_profile_current(&p.owner)
             .then(|| Review::new(p.owner.clone()));
         let p = self.scheduled_inventory.panel.as_mut().unwrap();
-        p.notice = review
-            .is_none()
-            .then_some("原保存连接已修改，未审核；请重新核对连接。");
+        p.notice = review.is_none().then_some(tr(cx, M::OpsSavedChanged));
         p.review = review;
         p.next_profile_check = Instant::now() + PROFILE_CHECK;
         cx.notify();
@@ -459,7 +483,7 @@ impl Workspace {
         {
             let p = self.scheduled_inventory.panel.as_mut().unwrap();
             p.review = None;
-            p.notice = Some("原审核失效；未提交。");
+            p.notice = Some(tr(cx, M::OpsStaleReview));
             cx.notify();
             return;
         }
@@ -477,7 +501,7 @@ impl Workspace {
         p.review = None;
         match result {
             Ok(task) => {
-                p.notice = Some("已提交一次只读 crontab 查询，等待完整回执。");
+                p.notice = Some(tr(cx, M::ScheduledSubmitted));
                 self.scheduled_inventory.next_id = id;
                 self.scheduled_inventory.active = Some(Running {
                     id,
@@ -489,8 +513,8 @@ impl Workspace {
             }
             Err(e) => {
                 p.notice = Some(match e {
-                    Admission::Busy => "独立 exec 通道繁忙或未确认关闭；未排队、不重试。",
-                    _ => "连接或代次失效；未重连、未重试。",
+                    Admission::Busy => tr(cx, M::OpsBusyNoRetry),
+                    _ => tr(cx, M::OpsConnectionInvalid),
                 })
             }
         }
@@ -606,10 +630,14 @@ impl Workspace {
                 .filter(|p| Rc::ptr_eq(&p.ticket, &run.ticket))
                 && p.review.is_none()
             {
-                p.notice = Some("已收到原任务回执，见下方历史。");
+                p.notice = Some(tr(cx, M::ScheduledReceipt));
             }
-            self.scheduled_inventory
-                .push(row_from_receipt(run.id, run.owner, receipt));
+            self.scheduled_inventory.push(row_from_receipt_for(
+                run.id,
+                run.owner,
+                receipt,
+                i18n::active(cx).effective,
+            ));
             cx.notify();
         }
     }
@@ -662,50 +690,265 @@ impl Workspace {
         }
     }
     fn render_scheduled_records(&self, cx: &Context<Self>, presentation: &Rc<()>) -> AnyElement {
-        div().flex().flex_col().gap_2()
-            .children(self.scheduled_inventory.active.as_ref().map(|r|{
-                let id=r.id;let owner=r.owner.clone();let ticket=r.ticket.clone();
-                div().border_1().border_color(cx.theme().border).p_1().flex().flex_col().gap_1()
-                    .child(div().text_xs().child(format!("任务 #{id} · {}",r.owner.label)))
-                    .child(Button::new("scheduled-inventory-cancel").small().ghost().label(if r.cancelled{"正在撤销…"}else{"取消该查询"}).disabled(r.cancelled)
-                        .on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.scheduled_inventory.active.as_mut().filter(|r|r.id==id&&r.owner==owner&&Rc::ptr_eq(&r.ticket,&ticket)){r.cancel();cx.notify();}})))
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(self.scheduled_inventory.active.as_ref().map(|r| {
+                let id = r.id;
+                let owner = r.owner.clone();
+                let ticket = r.ticket.clone();
+                div()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().child(format!(
+                        "{} #{id} · {}",
+                        tr(cx, M::OpsTask),
+                        r.owner.label
+                    )))
+                    .child(
+                        Button::new("scheduled-inventory-cancel")
+                            .small()
+                            .ghost()
+                            .label(if r.cancelled {
+                                tr(cx, M::OpsRevoking)
+                            } else {
+                                tr(cx, M::ScheduledCancelQuery)
+                            })
+                            .disabled(r.cancelled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(r) =
+                                    this.scheduled_inventory.active.as_mut().filter(|r| {
+                                        r.id == id
+                                            && r.owner == owner
+                                            && Rc::ptr_eq(&r.ticket, &ticket)
+                                    })
+                                {
+                                    r.cancel();
+                                    cx.notify();
+                                }
+                            })),
+                    )
             }))
-            .child(div().text_xs().child("最近只读回执（原任务及连接；非实时运行状态）"))
-            .children(self.scheduled_inventory.rows.iter().rev().map(|r|{
-                let id=r.id;let owner=r.owner.clone();
-                Button::new(("scheduled-inventory-receipt",id)).small().selected(self.scheduled_inventory.selected==Some(id)).label(format!("查询 #{id}"))
-                    .on_click(cx.listener(move|this,_,_,cx|{if this.scheduled_inventory.rows.iter().any(|r|r.id==id&&r.owner==owner){
-                        this.scheduled_inventory.selected=Some(id);this.scheduled_inventory.reveal=None;cx.notify();
-                    }}))
+            .child(div().text_xs().child(tr(cx, M::ScheduledRecent)))
+            .children(self.scheduled_inventory.rows.iter().rev().map(|r| {
+                let id = r.id;
+                let owner = r.owner.clone();
+                Button::new(("scheduled-inventory-receipt", id))
+                    .small()
+                    .selected(self.scheduled_inventory.selected == Some(id))
+                    .label(format!("{} #{id}", tr(cx, M::OpsQuery)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this
+                            .scheduled_inventory
+                            .rows
+                            .iter()
+                            .any(|r| r.id == id && r.owner == owner)
+                        {
+                            this.scheduled_inventory.selected = Some(id);
+                            this.scheduled_inventory.reveal = None;
+                            cx.notify();
+                        }
+                    }))
             }))
-            .children(self.scheduled_inventory.selected.and_then(|id|self.scheduled_inventory.rows.iter().find(|r|r.id==id)).map(|r|{
-                let id=r.id;let page=r.page;let pages=r.pages();let previous=r.owner.clone();let next=r.owner.clone();
-                div().flex().flex_col().gap_2().border_1().border_color(cx.theme().border).p_1()
-                    .child(div().text_xs().child(format!("回执 #{id} · {}",r.owner.label)))
-                    .child(div().text_xs().child(format!("{} · 本机观察 {} ms",r.status,r.elapsed_ms)))
-                    .children((!r.stderr.is_empty()).then(||div().text_xs().child(format!("stderr（纯文本）：\n{}",r.stderr))))
-                    .children(r.listing.as_ref().map(|l|div().flex().flex_col().gap_1()
-                        .child(div().text_xs().child(format!("第 {}/{} 页 · 托管 {} 条",page+1,pages,l.managed.len())))
-                        .child(div().flex().gap_1()
-                            .child(Button::new("scheduled-inventory-prev").small().label("上一页").disabled(page==0).on_click(cx.listener(move|this,_,_,cx|this.change_scheduled_page(id,&previous,page,false,cx))))
-                            .child(Button::new("scheduled-inventory-next").small().label("下一页").disabled(page+1>=pages).on_click(cx.listener(move|this,_,_,cx|this.change_scheduled_page(id,&next,page,true,cx)))))
-                        .children(l.managed.iter().enumerate().skip(page*PAGE_SIZE).take(PAGE_SIZE).map(|(index,task)|{
-                            let (declared,prefix)=declaration(task);
-                            let reveal=Reveal{presentation:presentation.clone(),receipt:id,owner:r.owner.clone(),index,task_id:task.id.clone(),page};
-                            let shown=self.scheduled_inventory.reveal.as_ref()==Some(&reveal);
-                            div().flex().flex_col().border_b_1().border_color(cx.theme().border).p_1().gap_1()
-                                .child(div().text_xs().child(format!("名称：{} · ID {}",preview(&task.name,FIELD_PREVIEW),preview(&task.id,FIELD_PREVIEW))))
-                                .child(div().text_xs().child(format!("计划：{}\n{}\n{}",preview(&task.cron,FIELD_PREVIEW),declared,prefix)))
-                                .child(div().text_xs().child(format!("声明更新时间：{}",preview(&task.updated_at,FIELD_PREVIEW))))
-                                .child(Button::new(("scheduled-inventory-show",index)).small().ghost().label(if shown{"隐藏命令文本"}else{"显示命令文本（可能含敏感信息）"})
-                                    .on_click(cx.listener(move|this,_,window,cx|{
-                                        if this.scheduled_presentation_live(&reveal.presentation,window,cx){
-                                            this.scheduled_inventory.toggle_reveal(reveal.clone(),&reveal.presentation);cx.notify();
-                                        }
-                                    })))
-                                .children(shown.then(||div().text_xs().child(format!("声明命令（纯文本）：\n{}\n实际行（纯文本）：\n{}",preview(&task.command,COMMAND_PREVIEW),preview(&task.actual_line,COMMAND_PREVIEW)))))
-                        }))))
-            })).into_any_element()
+            .children(
+                self.scheduled_inventory
+                    .selected
+                    .and_then(|id| self.scheduled_inventory.rows.iter().find(|r| r.id == id))
+                    .map(|r| {
+                        let id = r.id;
+                        let page = r.page;
+                        let pages = r.pages();
+                        let previous = r.owner.clone();
+                        let next = r.owner.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .p_1()
+                            .child(div().text_xs().child(format!(
+                                "{} #{id} · {}",
+                                tr(cx, M::OpsReceipt),
+                                r.owner.label
+                            )))
+                            .child(div().text_xs().child(format!(
+                                "{} · {} {} ms",
+                                r.status,
+                                tr(cx, M::OpsLocalObserved),
+                                r.elapsed_ms
+                            )))
+                            .children((!r.stderr.is_empty()).then(|| {
+                                div().text_xs().child(format!(
+                                    "{}:\n{}",
+                                    tr(cx, M::OpsStderrPlain),
+                                    r.stderr
+                                ))
+                            }))
+                            .children(r.listing.as_ref().map(|l| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().child(format!(
+                                        "{} {}/{} · {} {}",
+                                        tr(cx, M::OpsPage),
+                                        page + 1,
+                                        pages,
+                                        tr(cx, M::OpsManaged),
+                                        l.managed.len()
+                                    )))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("scheduled-inventory-prev")
+                                                    .small()
+                                                    .label(tr(cx, M::PreviousPage))
+                                                    .disabled(page == 0)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.change_scheduled_page(
+                                                                id, &previous, page, false, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("scheduled-inventory-next")
+                                                    .small()
+                                                    .label(tr(cx, M::NextPage))
+                                                    .disabled(page + 1 >= pages)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.change_scheduled_page(
+                                                                id, &next, page, true, cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .children(
+                                        l.managed
+                                            .iter()
+                                            .enumerate()
+                                            .skip(page * PAGE_SIZE)
+                                            .take(PAGE_SIZE)
+                                            .map(|(index, task)| {
+                                                let (declared, prefix) = declaration_for(
+                                                    task,
+                                                    i18n::active(cx).effective,
+                                                );
+                                                let reveal = Reveal {
+                                                    presentation: presentation.clone(),
+                                                    receipt: id,
+                                                    owner: r.owner.clone(),
+                                                    index,
+                                                    task_id: task.id.clone(),
+                                                    page,
+                                                };
+                                                let shown =
+                                                    self.scheduled_inventory.reveal.as_ref()
+                                                        == Some(&reveal);
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .border_b_1()
+                                                    .border_color(cx.theme().border)
+                                                    .p_1()
+                                                    .gap_1()
+                                                    .child(div().text_xs().child(format!(
+                                                        "{}: {} · ID {}",
+                                                        tr(cx, M::Name),
+                                                        preview_for(
+                                                            &task.name,
+                                                            FIELD_PREVIEW,
+                                                            i18n::active(cx).effective
+                                                        ),
+                                                        preview_for(
+                                                            &task.id,
+                                                            FIELD_PREVIEW,
+                                                            i18n::active(cx).effective
+                                                        )
+                                                    )))
+                                                    .child(div().text_xs().child(format!(
+                                                        "{}: {}\n{}\n{}",
+                                                        tr(cx, M::OpsSchedule),
+                                                        preview_for(
+                                                            &task.cron,
+                                                            FIELD_PREVIEW,
+                                                            i18n::active(cx).effective
+                                                        ),
+                                                        declared,
+                                                        prefix
+                                                    )))
+                                                    .child(div().text_xs().child(format!(
+                                                        "{}: {}",
+                                                        tr(cx, M::OpsUpdatedDeclared),
+                                                        preview_for(
+                                                            &task.updated_at,
+                                                            FIELD_PREVIEW,
+                                                            i18n::active(cx).effective
+                                                        )
+                                                    )))
+                                                    .child(
+                                                        Button::new((
+                                                            "scheduled-inventory-show",
+                                                            index,
+                                                        ))
+                                                        .small()
+                                                        .ghost()
+                                                        .label(if shown {
+                                                            tr(cx, M::ScheduledHideCommand)
+                                                        } else {
+                                                            tr(cx, M::ScheduledShowCommand)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if this.scheduled_presentation_live(
+                                                                    &reveal.presentation,
+                                                                    window,
+                                                                    cx,
+                                                                ) {
+                                                                    this.scheduled_inventory
+                                                                        .toggle_reveal(
+                                                                            reveal.clone(),
+                                                                            &reveal.presentation,
+                                                                        );
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                    )
+                                                    .children(shown.then(|| {
+                                                        div().text_xs().child(format!(
+                                                            "{}:\n{}\n{}:\n{}",
+                                                            tr(cx, M::OpsCommandDeclaredPlain),
+                                                            preview_for(
+                                                                &task.command,
+                                                                COMMAND_PREVIEW,
+                                                                i18n::active(cx).effective
+                                                            ),
+                                                            tr(cx, M::OpsActualLinePlain),
+                                                            preview_for(
+                                                                &task.actual_line,
+                                                                COMMAND_PREVIEW,
+                                                                i18n::active(cx).effective
+                                                            )
+                                                        ))
+                                                    }))
+                                            }),
+                                    )
+                            }))
+                    }),
+            )
+            .into_any_element()
     }
     pub(super) fn render_scheduled_inventory(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if let Some(history) = &self.scheduled_inventory.history {
@@ -721,18 +964,14 @@ impl Workspace {
                     .gap_2()
                     .p_2()
                     .track_focus(&history.scope)
-                    .child(div().text_sm().child("计划任务 · 只读历史"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .child("当前无可审核 SSH 窗格（跳板路线待支持），只查看原任务回执。"),
-                    )
+                    .child(div().text_sm().child(tr(cx, M::ScheduledHistory)))
+                    .child(div().text_xs().child(tr(cx, M::ScheduledNoOwner)))
                     .child(self.render_scheduled_records(cx, &history.ticket))
                     .child(
                         Button::new("scheduled-history-close")
                             .small()
                             .ghost()
-                            .label("关闭历史")
+                            .label(tr(cx, M::OpsCloseHistory))
                             .on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.close_scheduled(&ticket, cx)
@@ -746,28 +985,88 @@ impl Workspace {
         let ticket = p.ticket.clone();
         let close = ticket.clone();
         let busy = self.scheduled_inventory.active.is_some();
-        Some(div().id("scheduled-panel").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
-            .child(div().text_sm().child("计划任务 · 只读"))
-            .child(div().text_xs().child(p.owner.label.clone()))
-            .child(div().text_xs().child("只查询当前 SSH 用户 crontab；不读取系统全局计划、日志或实际运行状态。不写、不编辑、不安装、不启停、不触发，不支持跳板路线。"))
-            .children(p.review.is_none().then(||Button::new("scheduled-inventory-review").small().label("审核一次只读查询").disabled(busy)
-                .on_click(cx.listener(move|this,_,w,cx|this.review_scheduled(&ticket,w,cx)))))
-            .children(p.review.as_ref().map(|r|{
-                let expected=r.clone();let token=p.ticket.clone();let edit_token=token.clone();let edit_review=r.clone();
-                div().flex().flex_col().gap_1().border_1().border_color(cx.theme().border).p_1()
-                    .child(div().text_xs().child(r.owner.label.clone()))
-                    .child(div().text_xs().child(r.command))
-                    .child(Button::new("scheduled-inventory-start").small().primary().label("确认查询一次").disabled(busy)
-                        .on_click(cx.listener(move|this,_,w,cx|this.start_scheduled(&token,&expected,w,cx))))
-                    .child(Button::new("scheduled-inventory-edit").small().ghost().label("取消审核")
-                        .on_click(cx.listener(move|this,_,_,cx|{
-                            if let Some(p)=this.scheduled_inventory.panel.as_mut().filter(|p|Rc::ptr_eq(&p.ticket,&edit_token)&&p.review.as_ref().is_some_and(|r|r.same(&edit_review))){p.review=None;cx.notify();}
-                        })))
-            }))
-            .children(p.notice.map(|not|div().text_xs().child(not)))
-            .child(self.render_scheduled_records(cx,&p.ticket))
-            .child(Button::new("scheduled-inventory-close").small().ghost().label("关闭（取消所属在途查询）").on_click(cx.listener(move|this,_,_,cx|this.close_scheduled(&close,cx))))
-            .into_any_element())
+        Some(
+            div()
+                .id("scheduled-panel")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .track_focus(&p.scope)
+                .child(div().text_sm().child(tr(cx, M::ScheduledTitle)))
+                .child(div().text_xs().child(p.owner.label.clone()))
+                .child(div().text_xs().child(tr(cx, M::ScheduledPolicy)))
+                .children(p.review.is_none().then(|| {
+                    Button::new("scheduled-inventory-review")
+                        .small()
+                        .label(tr(cx, M::ScheduledReview))
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(move |this, _, w, cx| {
+                                this.review_scheduled(&ticket, w, cx)
+                            }),
+                        )
+                }))
+                .children(p.review.as_ref().map(|r| {
+                    let expected = r.clone();
+                    let token = p.ticket.clone();
+                    let edit_token = token.clone();
+                    let edit_review = r.clone();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_1()
+                        .child(div().text_xs().child(r.owner.label.clone()))
+                        .child(div().text_xs().child(r.command))
+                        .child(
+                            Button::new("scheduled-inventory-start")
+                                .small()
+                                .primary()
+                                .label(tr(cx, M::ScheduledConfirm))
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.start_scheduled(&token, &expected, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("scheduled-inventory-edit")
+                                .small()
+                                .ghost()
+                                .label(tr(cx, M::ScheduledCancelReview))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) =
+                                        this.scheduled_inventory.panel.as_mut().filter(|p| {
+                                            Rc::ptr_eq(&p.ticket, &edit_token)
+                                                && p.review
+                                                    .as_ref()
+                                                    .is_some_and(|r| r.same(&edit_review))
+                                        })
+                                    {
+                                        p.review = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                }))
+                .children(p.notice.map(|not| div().text_xs().child(not)))
+                .child(self.render_scheduled_records(cx, &p.ticket))
+                .child(
+                    Button::new("scheduled-inventory-close")
+                        .small()
+                        .ghost()
+                        .label(tr(cx, M::ScheduledClose))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.close_scheduled(&close, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 }
 

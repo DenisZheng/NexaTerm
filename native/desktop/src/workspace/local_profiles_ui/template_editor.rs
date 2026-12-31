@@ -340,6 +340,10 @@ impl Workspace {
                 ),
             },
         };
+        if let Some(p) = self.local_profiles_setup.as_ref() {
+            p.scope.focus(w, cx);
+        }
+        self.clear_local_environment_draft(w, cx);
         self.invalidate_local_profiles_review(cx);
         let ticket = Rc::new(());
         let label = cx.new(|cx| {
@@ -402,6 +406,10 @@ impl Workspace {
         }) {
             return;
         }
+        if let Some(p) = self.local_profiles_setup.as_ref() {
+            p.scope.focus(w, cx);
+        }
+        self.clear_local_environment_draft(w, cx);
         self.invalidate_local_profiles_review(cx);
         let p = self.local_profiles_setup.as_mut().unwrap();
         p.editor = Some(TemplateEditor::Delete(Delete {

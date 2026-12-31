@@ -1,7 +1,9 @@
 //! First operational view: fixed read-only Linux host metrics. A refresh
 //! targets only the same active SSH pane + generation, never a profile name.
 use super::*;
+use crate::localization::{self as i18n, OpsText, UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
+use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     remote_exec::{Admission, ExecTask},
     remote_monitor::{
@@ -30,12 +32,12 @@ enum DetailCategory {
     Process,
 }
 impl DetailCategory {
-    fn label(self) -> &'static str {
+    fn label(self, locale: Locale) -> &'static str {
         match self {
             Self::CpuGpu => "CPU/GPU",
-            Self::Disk => "磁盘",
-            Self::Network => "网络",
-            Self::Process => "进程",
+            Self::Disk => M::MonitorDisk.text(locale),
+            Self::Network => M::MonitorNetwork.text(locale),
+            Self::Process => M::MonitorProcess.text(locale),
         }
     }
 }
@@ -163,13 +165,13 @@ impl Workspace {
                     task,
                     detailed: panel.detailed,
                 });
-                panel.notice = Some("读取只读指标…".into());
+                panel.notice = Some(tr(cx, M::MonitorReading).into());
             }
             Err(e) => {
                 panel.auto = None;
                 panel.notice = Some(match e {
-                    Admission::Busy => "独立命令通道繁忙或仍待关闭。".into(),
-                    _ => "当前连接已变化，未读取。".into(),
+                    Admission::Busy => tr(cx, M::MonitorBusy).into(),
+                    _ => tr(cx, M::MonitorChanged).into(),
                 })
             }
         }
@@ -194,7 +196,7 @@ impl Workspace {
         panel.disk_rates.clear();
         panel.net_rates.clear();
         panel.page = 0;
-        panel.notice = Some("采集范围已改变，请刷新。".into());
+        panel.notice = Some(tr(cx, M::MonitorScopeChanged).into());
         panel.ticket = Rc::new(());
         cx.notify();
     }
@@ -219,10 +221,10 @@ impl Workspace {
         let panel = self.monitor_panel.as_mut().unwrap();
         if panel.auto.is_some() {
             panel.auto = None;
-            panel.notice = Some("已停止自动采样；当前已提交读取仍可取消。".into());
+            panel.notice = Some(tr(cx, M::MonitorSamplingStopped).into());
         } else {
             panel.auto = Some(Instant::now() + REFRESH_DELAY);
-            panel.notice = Some("已启用 3 秒间隔只读采样（一次仅一条）。".into());
+            panel.notice = Some(tr(cx, M::MonitorSamplingEnabled).into());
         }
         panel.ticket = Rc::new(());
         cx.notify();
@@ -258,7 +260,11 @@ impl Workspace {
                         panel.disk_rates = detail.disk_rates(panel.detail.as_ref());
                         panel.net_rates = detail.network_rates(panel.detail.as_ref());
                         panel.detail = Some(detail);
-                        let pages = panel.detail_rows().len().div_ceil(PAGE_ROWS).max(1);
+                        let pages = panel
+                            .detail_rows(i18n::active(cx).effective)
+                            .len()
+                            .div_ceil(PAGE_ROWS)
+                            .max(1);
                         panel.page = panel.page.min(pages - 1);
                     }
                     panel.snapshot = Some(snapshot);
@@ -269,13 +275,15 @@ impl Workspace {
                         .map(|d| d.section_errors.as_slice())
                         .unwrap_or(&[]);
                     if partial.is_empty() {
-                        panel.notice = Some("已读取当前连接的只读指标。".into());
+                        panel.notice = Some(tr(cx, M::MonitorReadSuccess).into());
                     } else {
                         panel.auto = None;
-                        panel.notice = Some(format!(
-                            "部分详细指标无法解析：{}；已停止自动采样。",
-                            partial.join("、")
-                        ));
+                        panel.notice = Some(
+                            OpsText::MonitorPartial {
+                                detail: &partial.join("、"),
+                            }
+                            .text(i18n::active(cx).effective),
+                        );
                     }
                     if panel.auto.is_some() {
                         panel.auto = Some(Instant::now() + REFRESH_DELAY);
@@ -285,9 +293,9 @@ impl Workspace {
                     panel.auto = None;
                     panel.notice = Some(
                         if panel.snapshot.is_some() {
-                            "本次采集未成功，保留上一份样本；自动采样已停止。"
+                            tr(cx, M::MonitorFailurePrevious)
                         } else {
-                            "采集未成功或目标不支持此 Linux 指标。自动采样已停止。"
+                            tr(cx, M::MonitorFailureUnsupported)
                         }
                         .into(),
                     );
@@ -300,7 +308,7 @@ impl Workspace {
         if panel.auto_due(Instant::now()) {
             if window.has_active_dialog(cx) || cx.has_active_drag() {
                 panel.auto = None;
-                panel.notice = Some("操作环境已变化，自动采样已停止。".into());
+                panel.notice = Some(tr(cx, M::MonitorEnvironmentChanged).into());
                 panel.ticket = Rc::new(());
                 cx.notify();
             } else {
@@ -317,7 +325,7 @@ impl Workspace {
         let basic = panel.ticket.clone();
         let detailed = panel.ticket.clone();
         let auto = panel.ticket.clone();
-        let unknown = "未知";
+        let unknown = tr(cx, M::Unknown);
         let mib = |n: u64| format!("{:.0} MiB", n as f64 / 1048576.);
         div()
             .id("host-monitor-panel")
@@ -328,7 +336,7 @@ impl Workspace {
             .flex_col()
             .gap_2()
             .p_2()
-            .child(div().text_sm().child("主机监控 · 只读"))
+            .child(div().text_sm().child(tr(cx, M::MonitorTitle)))
             .child(div().text_xs().child(panel.endpoint.clone()))
             .child(
                 div()
@@ -339,9 +347,9 @@ impl Workspace {
                         Button::new("monitor-basic")
                             .small()
                             .label(if panel.detailed {
-                                "基础指标"
+                                tr(cx, M::MonitorBasic)
                             } else {
-                                "✓ 基础指标"
+                                tr(cx, M::MonitorBasicSelected)
                             })
                             .disabled(panel.request.is_some())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -352,9 +360,9 @@ impl Workspace {
                         Button::new("monitor-detailed")
                             .small()
                             .label(if panel.detailed {
-                                "✓ 详细指标"
+                                tr(cx, M::MonitorDetailedSelected)
                             } else {
-                                "详细指标"
+                                tr(cx, M::MonitorDetailed)
                             })
                             .disabled(panel.request.is_some())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -366,9 +374,9 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label(if panel.auto.is_some() {
-                                "停止自动采样"
+                                tr(cx, M::MonitorStopAuto)
                             } else {
-                                "自动采样（3秒）"
+                                tr(cx, M::MonitorAuto)
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_monitor_auto(&auto, window, cx)
@@ -378,7 +386,7 @@ impl Workspace {
             .child(
                 Button::new("monitor-refresh")
                     .small()
-                    .label("刷新只读指标")
+                    .label(tr(cx, M::MonitorRefresh))
                     .disabled(panel.request.is_some())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.refresh_monitor(&refresh, window, cx)
@@ -388,7 +396,7 @@ impl Workspace {
                 Button::new("monitor-cancel")
                     .small()
                     .ghost()
-                    .label("取消读取")
+                    .label(tr(cx, M::MonitorCancelRead))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(p) = this
                             .monitor_panel
@@ -398,7 +406,7 @@ impl Workspace {
                         {
                             task.task.cancel();
                             p.auto = None;
-                            p.notice = Some("正在撤销本次读取…".into());
+                            p.notice = Some(tr(cx, M::MonitorRevoking).into());
                             cx.notify();
                         }
                     }))
@@ -412,7 +420,7 @@ impl Workspace {
             .children(panel.snapshot.as_ref().map(|s| {
                 let rows = [
                     (
-                        "主机名",
+                        tr(cx, M::MonitorHostname),
                         s.hostname
                             .as_deref()
                             .unwrap_or(unknown)
@@ -420,14 +428,14 @@ impl Workspace {
                             .to_string(),
                     ),
                     (
-                        "系统",
+                        tr(cx, M::MonitorSystem),
                         s.os.as_deref()
                             .unwrap_or(unknown)
                             .escape_debug()
                             .to_string(),
                     ),
                     (
-                        "内核",
+                        tr(cx, M::MonitorKernel),
                         s.kernel
                             .as_deref()
                             .unwrap_or(unknown)
@@ -435,13 +443,16 @@ impl Workspace {
                             .to_string(),
                     ),
                     (
-                        "运行时间",
+                        tr(cx, M::MonitorUptime),
                         s.uptime_seconds
-                            .map(|n| format!("{} 秒", n))
+                            .map(|n| match i18n::active(cx).effective {
+                                Locale::English => format!("{n} sec"),
+                                Locale::SimplifiedChinese => format!("{n} 秒"),
+                            })
                             .unwrap_or_else(|| unknown.into()),
                     ),
                     (
-                        "逻辑 CPU",
+                        tr(cx, M::MonitorLogicalCpu),
                         s.cpu
                             .as_ref()
                             .map(|c| c.logical_cores())
@@ -450,27 +461,27 @@ impl Workspace {
                             .unwrap_or_else(|| unknown.into()),
                     ),
                     (
-                        "CPU 利用率",
+                        tr(cx, M::MonitorCpuUtilization),
                         panel
                             .cpu_usage
                             .map(|p| format!("{p:.1}%"))
-                            .unwrap_or_else(|| "需两次采样".into()),
+                            .unwrap_or_else(|| tr(cx, M::MonitorTwoSamples).into()),
                     ),
                     (
-                        "负载",
+                        tr(cx, M::MonitorLoad),
                         s.load_avg
                             .map(|a| format!("{:.2} / {:.2} / {:.2}", a[0], a[1], a[2]))
                             .unwrap_or_else(|| unknown.into()),
                     ),
                     (
-                        "总内存",
+                        tr(cx, M::MonitorMemoryTotal),
                         s.memory
                             .as_ref()
                             .map(|m| mib(m.total_bytes))
                             .unwrap_or_else(|| unknown.into()),
                     ),
                     (
-                        "可用内存",
+                        tr(cx, M::MonitorMemoryAvailable),
                         s.memory
                             .as_ref()
                             .and_then(|m| m.available_bytes)
@@ -478,7 +489,7 @@ impl Workspace {
                             .unwrap_or_else(|| unknown.into()),
                     ),
                     (
-                        "已用内存",
+                        tr(cx, M::MonitorMemoryUsed),
                         s.memory
                             .as_ref()
                             .and_then(|m| m.used_bytes())
@@ -486,7 +497,7 @@ impl Workspace {
                             .unwrap_or_else(|| unknown.into()),
                     ),
                     (
-                        "交换区",
+                        tr(cx, M::MonitorSwap),
                         s.memory
                             .as_ref()
                             .and_then(|m| m.swap_used_bytes.zip(m.swap_total_bytes))
@@ -509,7 +520,7 @@ impl Workspace {
                 Button::new("monitor-close")
                     .small()
                     .ghost()
-                    .label("关闭监控")
+                    .label(tr(cx, M::MonitorClose))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this
                             .monitor_panel
@@ -525,7 +536,7 @@ impl Workspace {
     }
 
     fn render_monitor_details(&self, panel: &MonitorPanel, cx: &Context<Self>) -> AnyElement {
-        let rows = panel.detail_rows();
+        let rows = panel.detail_rows(i18n::active(cx).effective);
         let pages = rows.len().div_ceil(PAGE_ROWS).max(1);
         let current = panel.page.min(pages - 1);
         let prev = panel.ticket.clone();
@@ -534,7 +545,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_sm().child("详细指标"))
+            .child(div().text_sm().child(tr(cx, M::MonitorDetailed)))
             .child(
                 div().flex().flex_wrap().gap_1().children(
                     [
@@ -552,7 +563,7 @@ impl Workspace {
                             .label(format!(
                                 "{}{}",
                                 if c == panel.category { "✓ " } else { "" },
-                                c.label()
+                                c.label(i18n::active(cx).effective)
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this
@@ -581,7 +592,7 @@ impl Workspace {
                     .child(
                         Button::new("monitor-detail-prev")
                             .xsmall()
-                            .label("上一页")
+                            .label(tr(cx, M::PreviousPage))
                             .disabled(current == 0)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this
@@ -598,7 +609,7 @@ impl Workspace {
                     .child(
                         Button::new("monitor-detail-next")
                             .xsmall()
-                            .label("下一页")
+                            .label(tr(cx, M::NextPage))
                             .disabled(current + 1 >= pages)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(p) = this
@@ -606,7 +617,11 @@ impl Workspace {
                                     .as_mut()
                                     .filter(|p| Rc::ptr_eq(&p.ticket, &next))
                                 {
-                                    let n = p.detail_rows().len().div_ceil(PAGE_ROWS).max(1);
+                                    let n = p
+                                        .detail_rows(i18n::active(cx).effective)
+                                        .len()
+                                        .div_ceil(PAGE_ROWS)
+                                        .max(1);
                                     p.page = p.page.saturating_add(1).min(n - 1);
                                     cx.notify();
                                 }
@@ -625,78 +640,91 @@ impl MonitorPanel {
         self.request.is_none() && self.auto.is_some_and(|due| now >= due)
     }
 
-    fn detail_rows(&self) -> Vec<(String, String)> {
+    fn detail_rows(&self, locale: Locale) -> Vec<(String, String)> {
         let Some(d) = self.detail.as_ref() else {
             return vec![];
         };
         let mib = |n: u64| format!("{:.0} MiB", n as f64 / 1048576.);
         let optional_num = |v: Option<f64>, unit: &str| {
             v.map(|n| format!("{n:.1} {unit}"))
-                .unwrap_or_else(|| "未知".into())
+                .unwrap_or_else(|| M::Unknown.text(locale).into())
         };
         let rate = |v: Option<f64>| {
             v.map(|n| format!("{:.1} KiB/s", n / 1024.))
-                .unwrap_or_else(|| "未知".into())
+                .unwrap_or_else(|| M::Unknown.text(locale).into())
         };
         let safe = |v: &str| v.escape_debug().to_string();
         let mut rows = Vec::new();
         match self.category {
             DetailCategory::CpuGpu => {
                 rows.push((
-                    "CPU 型号".into(),
+                    M::MonitorCpuModel.text(locale).into(),
                     d.cpu_model
                         .as_deref()
                         .map(safe)
-                        .unwrap_or_else(|| "未知".into()),
+                        .unwrap_or_else(|| M::Unknown.text(locale).into()),
                 ));
                 rows.push((
-                    "物理核".into(),
+                    M::MonitorPhysicalCores.text(locale).into(),
                     d.physical_cores
                         .map(|n| n.to_string())
-                        .unwrap_or_else(|| "未知/虚拟化".into()),
+                        .unwrap_or_else(|| M::MonitorUnknownVirtual.text(locale).into()),
                 ));
                 rows.push((
-                    "虚拟化".into(),
+                    M::MonitorVirtualization.text(locale).into(),
                     if d.virtualized {
-                        "已识别"
+                        M::MonitorIdentified.text(locale)
                     } else {
-                        "未识别/未知"
+                        M::MonitorNotIdentified.text(locale)
                     }
                     .into(),
                 ));
                 rows.push((
-                    "插槽".into(),
+                    M::MonitorSockets.text(locale).into(),
                     d.cpu_sockets
                         .map(|n| n.to_string())
-                        .unwrap_or_else(|| "未知".into()),
+                        .unwrap_or_else(|| M::Unknown.text(locale).into()),
                 ));
                 rows.push((
-                    "当前频率".into(),
+                    M::MonitorCurrentFrequency.text(locale).into(),
                     optional_num(d.current_frequency_mhz, "MHz"),
                 ));
-                rows.push(("基础频率".into(), optional_num(d.base_frequency_mhz, "MHz")));
-                rows.push(("最大频率".into(), optional_num(d.max_frequency_mhz, "MHz")));
                 rows.push((
-                    "系统最高传感器温度".into(),
+                    M::MonitorBaseFrequency.text(locale).into(),
+                    optional_num(d.base_frequency_mhz, "MHz"),
+                ));
+                rows.push((
+                    M::MonitorMaxFrequency.text(locale).into(),
+                    optional_num(d.max_frequency_mhz, "MHz"),
+                ));
+                rows.push((
+                    M::MonitorHighestSensor.text(locale).into(),
                     optional_num(d.highest_sensor_celsius, "°C"),
                 ));
                 if d.gpus.is_empty() {
-                    rows.push(("NVIDIA GPU".into(), "无数据或不支持".into()));
+                    rows.push((
+                        "NVIDIA GPU".into(),
+                        M::MonitorNoDataUnsupported.text(locale).into(),
+                    ));
                 }
                 for g in &d.gpus {
                     rows.push((
                         format!("GPU {}", g.index),
                         format!(
-                            "{} · 利用率 {} · 显存 {} / {} · 温度 {} · 功耗 {}",
+                            "{} · {} {} · {} {} / {} · {} {} · {} {}",
                             safe(&g.name),
+                            M::MonitorUtilization.text(locale),
                             optional_num(g.usage_percent, "%"),
+                            M::MonitorGpuMemory.text(locale),
                             g.memory_used_bytes
                                 .map(mib)
-                                .unwrap_or_else(|| "未知".into()),
+                                .unwrap_or_else(|| M::Unknown.text(locale).into()),
                             g.memory_total_bytes
                                 .map(mib)
-                                .unwrap_or_else(|| "未知".into()),
+                                .unwrap_or_else(|| M::Unknown.text(locale).into()),
+                            M::MonitorTemperature.text(locale),
                             optional_num(g.temperature_celsius, "°C"),
+                            M::MonitorPower.text(locale),
                             optional_num(g.power_watts, "W")
                         ),
                     ));
@@ -705,12 +733,13 @@ impl MonitorPanel {
             DetailCategory::Disk => {
                 for m in &d.mounts {
                     rows.push((
-                        format!("挂载 {}", safe(&m.mount_point)),
+                        format!("{} {}", M::MonitorMount.text(locale), safe(&m.mount_point)),
                         format!(
-                            "{} · {} / {} · 可用 {} · {}%",
+                            "{} · {} / {} · {} {} · {}%",
                             safe(&m.filesystem),
                             mib(m.used_bytes),
                             mib(m.total_bytes),
+                            M::MonitorAvailable.text(locale),
                             mib(m.available_bytes),
                             m.usage_percent
                         ),
@@ -718,11 +747,13 @@ impl MonitorPanel {
                 }
                 for dev in &d.devices {
                     rows.push((
-                        format!("设备 {}", safe(&dev.name)),
+                        format!("{} {}", M::MonitorDevice.text(locale), safe(&dev.name)),
                         format!(
                             "{} · {} · {}",
                             safe(&dev.kind),
-                            dev.size_bytes.map(mib).unwrap_or_else(|| "未知".into()),
+                            dev.size_bytes
+                                .map(mib)
+                                .unwrap_or_else(|| M::Unknown.text(locale).into()),
                             dev.model.as_deref().map(safe).unwrap_or_default()
                         ),
                     ));
@@ -731,9 +762,12 @@ impl MonitorPanel {
                     rows.push((
                         format!("I/O {}", safe(&r.name)),
                         format!(
-                            "读 {} · 写 {} · 繁忙 {}",
+                            "{} {} · {} {} · {} {}",
+                            M::MonitorRead.text(locale),
                             rate(r.read_bytes_per_sec),
+                            M::MonitorWrite.text(locale),
                             rate(r.write_bytes_per_sec),
+                            M::MonitorBusyRate.text(locale),
                             optional_num(r.busy_percent, "%")
                         ),
                     ));
@@ -741,29 +775,29 @@ impl MonitorPanel {
             }
             DetailCategory::Network => {
                 rows.push((
-                    "默认路由接口".into(),
+                    M::MonitorDefaultRoute.text(locale).into(),
                     d.primary_interface
                         .as_deref()
                         .map(safe)
-                        .unwrap_or_else(|| "未知".into()),
+                        .unwrap_or_else(|| M::Unknown.text(locale).into()),
                 ));
                 for (i, iface) in d.network.iter().enumerate() {
                     let r = self.net_rates.get(i).filter(|r| r.name == iface.name);
                     rows.push((
                         safe(&iface.name),
                         format!(
-                            "{} · {} · {} · 收 {} · 发 {}",
+                            "{} · {} · {} · {} {} · {} {}",
                             iface
                                 .state
                                 .as_deref()
                                 .map(safe)
-                                .unwrap_or_else(|| "未知".into()),
+                                .unwrap_or_else(|| M::Unknown.text(locale).into()),
                             iface
                                 .speed_mbps
                                 .map(|n| format!("{n} Mbps"))
-                                .unwrap_or_else(|| "未知".into()),
+                                .unwrap_or_else(|| M::Unknown.text(locale).into()),
                             if iface.addresses.is_empty() {
-                                "地址未知".into()
+                                M::MonitorAddressUnknown.text(locale).into()
                             } else {
                                 iface
                                     .addresses
@@ -772,7 +806,9 @@ impl MonitorPanel {
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             },
+                            M::MonitorRx.text(locale),
                             rate(r.and_then(|r| r.rx_bytes_per_sec)),
+                            M::MonitorTx.text(locale),
                             rate(r.and_then(|r| r.tx_bytes_per_sec))
                         ),
                     ));
@@ -796,7 +832,10 @@ impl MonitorPanel {
             }
         }
         if rows.is_empty() {
-            rows.push(("状态".into(), "无数据或目标不支持".into()));
+            rows.push((
+                M::OpsStatus.text(locale).into(),
+                M::MonitorTargetUnsupported.text(locale).into(),
+            ));
         }
         rows
     }

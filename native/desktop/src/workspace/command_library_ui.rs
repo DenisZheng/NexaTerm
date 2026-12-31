@@ -2,6 +2,8 @@
 //! admission only; no capture, broadcast, automatic shell action or replay.
 use super::multi_exec::{SingleCommandTarget, receipt_label};
 use super::*;
+use crate::localization::{self as i18n, UiMessage as M, tr};
+use session_core::profiles::ui_preferences::Locale;
 mod history;
 use gpui_kit::component::{
     WindowExt,
@@ -54,11 +56,11 @@ fn row_is_current(store: &CommandLibrary, row: &SavedSnippet) -> bool {
 }
 
 // GPUI's platform clipboard write API returns no OS write receipt.
-fn operation_notice(copy_requested: bool, completed: bool) -> &'static str {
+fn operation_notice(copy_requested: bool, completed: bool) -> M {
     match (copy_requested, completed) {
-        (_, false) => "操作未完成；请重新读取后再审核。",
-        (true, true) => "已请求复制；请先核对粘贴内容，未更新时重新确认复制。不执行命令。",
-        (false, true) => "操作成功。",
+        (_, false) => M::CommandOperationIncomplete,
+        (true, true) => M::CommandCopyRequested,
+        (false, true) => M::CommandOperationSuccess,
     }
 }
 
@@ -183,7 +185,7 @@ impl Workspace {
             }
             let on_closed = on_closed.clone();
             dialog
-                .title("命令库 · 本地片段")
+                .title(tr(cx, M::CommandLibraryTitle))
                 .width(px(720.))
                 .entrance(DialogEntrance::None)
                 .overlay_closable(false)
@@ -219,7 +221,7 @@ impl Workspace {
             p.reopen_announced = true;
             p.view.update(cx, |v, cx| {
                 v.changed(cx);
-                v.notice = Some("命令库已隐藏，草稿仍保留；请从工具栏重新打开。");
+                v.notice = Some(tr(cx, M::CommandHiddenDraft));
                 cx.notify();
             });
             cx.notify();
@@ -265,7 +267,7 @@ impl Workspace {
         };
         p.view.update(cx, |v, cx| {
             v.changed(cx);
-            v.notice = Some("请先保存或明确放弃草稿，再关闭命令库和窗口。");
+            v.notice = Some(tr(cx, M::CommandCloseDraft));
             cx.notify();
         });
         cx.notify();
@@ -275,22 +277,27 @@ impl Workspace {
 
 impl LibraryView {
     fn new(owner: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder("搜索名称、命令、说明、分组、标签"));
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::CommandSearch)));
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::Name)));
         let command = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(5)
-                .placeholder("命令文本")
+                .placeholder(tr(cx, M::CommandText))
         });
-        let description = cx.new(|cx| TextareaState::new(window, cx).rows(2).placeholder("说明"));
-        let group = cx.new(|cx| InputState::new(window, cx).placeholder("分组（空为未分组）"));
+        let description = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder(tr(cx, M::CommandDescription))
+        });
+        let group =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::CommandGroupField)));
         let tags = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(2)
-                .placeholder("标签，每行一个")
+                .placeholder(tr(cx, M::CommandTags))
         });
-        let rename = cx.new(|cx| InputState::new(window, cx).placeholder("组的新名称"));
+        let rename =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr(cx, M::CommandNewGroupName)));
         let scope = cx.focus_handle();
         let mut subscriptions = Vec::new();
         for field in [&search, &title, &group, &rename] {
@@ -321,9 +328,7 @@ impl LibraryView {
             }),
         );
         let store = CommandLibrary::open().ok();
-        let notice = store
-            .is_none()
-            .then_some("读取失败，原文件已保留。请修复后重新读取。");
+        let notice = store.is_none().then_some(tr(cx, M::CommandReadFailed));
         Self {
             owner,
             send_target: None,
@@ -448,9 +453,9 @@ impl LibraryView {
                     .is_some_and(|r| self.store.as_ref().and_then(|s| s.get(r.id())) != Some(r));
         }
         self.notice = Some(if loaded.is_ok() {
-            "已重新读取；草稿仍保留。"
+            tr(cx, M::CommandReloaded)
         } else {
-            "重新读取失败；原文件和草稿仍保留。"
+            tr(cx, M::CommandReloadFailed)
         });
         cx.notify();
     }
@@ -471,9 +476,9 @@ impl LibraryView {
         if result.is_ok() {
             self.scope.focus(window, cx);
             self.editor = None;
-            self.notice = Some("已保存。");
+            self.notice = Some(tr(cx, M::CommandSaved));
         } else {
-            self.notice = Some("保存失败；草稿保留。请检查内容、容量或重新读取外部修改。");
+            self.notice = Some(tr(cx, M::CommandSaveFailed));
         }
         self.changed(cx);
     }
@@ -505,19 +510,18 @@ impl LibraryView {
         cx: &mut Context<Self>,
     ) {
         if self.send_target.as_ref() != Some(target) {
-            self.notice = Some("发送目标已变化，未入队。");
+            self.notice = Some(tr(cx, M::CommandTargetChanged));
             return;
         }
         let Some(command) = CommandText::new(&row.content().command, append_enter) else {
-            self.notice =
-                Some("只允许不含控制字符的单行 UTF-8 命令，最多4096字节；此片段只能复制。");
+            self.notice = Some(tr(cx, M::CommandSingleLineOnly));
             return;
         };
         let Some(store) = self.store.as_mut() else {
             return;
         };
         if store.reload().is_err() || !row_is_current(store, row) {
-            self.notice = Some("原片段已变化，未入队。请重新读取后审核。");
+            self.notice = Some(tr(cx, M::CommandSnippetChanged));
             return;
         }
         let source = cx.entity_id();
@@ -593,14 +597,27 @@ impl LibraryView {
         if result.is_ok() && matches!(expected, Confirm::Group(_) | Confirm::Rename(_, _)) {
             self.filter = None;
         }
-        self.notice = Some(operation_notice(
-            matches!(expected, Confirm::Copy(_)),
-            result.is_ok(),
+        self.notice = Some(tr(
+            cx,
+            operation_notice(matches!(expected, Confirm::Copy(_)), result.is_ok()),
         ));
         cx.notify();
     }
 }
 
+fn localized_queue_receipt(receipt: QueueReceipt, locale: Locale) -> &'static str {
+    if locale == Locale::SimplifiedChinese {
+        return receipt_label(receipt);
+    }
+    match receipt {
+        QueueReceipt::Queued => "Queued (remote result unknown)",
+        QueueReceipt::Stale => "Not queued: connection generation changed",
+        QueueReceipt::NotConnected => "Not queued: connection unavailable",
+        QueueReceipt::Full => "Not queued: send queue full",
+        QueueReceipt::Closed => "Not queued: transport closed",
+        QueueReceipt::InputBusy => "Not queued: input or authentication in progress",
+    }
+}
 impl Render for LibraryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editing = self.editor.is_some();
@@ -631,93 +648,477 @@ impl Render for LibraryView {
             .filter
             .as_ref()
             .and_then(|g| self.store.as_ref()?.plan_group(g).ok());
-        div().size_full().flex().flex_col().gap_2().track_focus(&self.scope)
-            .child(div().text_xs().child("仅保存主动录入的普通文本（本地明文 JSON）；不要保存口令。复制或明确审核后仅向固定 SSH 窗格发送一次；不会自动执行、广播或采集终端历史。"))
-            .children(self.notice.map(|n|div().text_sm().child(n)))
-            .child(div().flex().gap_2()
-                .child(Button::new("cmd-reload").small().label("重新读取").on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx){this.reload(cx);}})))
-                .child(Button::new("cmd-history").small().label(if self.history.is_some() {"返回命令库"} else {"本地发送历史"}).disabled(editing)
-                    .on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx)&&this.editor.is_none(){
-                        let opening=this.history.is_none();this.scope.focus(w,cx);this.changed(cx);
-                        if opening{ this.history=Some(HistoryPanel::open()); } cx.notify();
-                    }})))
-                .child(Button::new("cmd-close").small().label("关闭命令库").disabled(editing).on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx)&&this.editor.is_none(){this.close_requested=true;cx.notify();}}))))
-            .children(self.send_target.as_ref().map(|t| div().text_xs().child(format!("已固定发送目标（切换/重连后须重新打开）：{}",t.label()))))
-            .children(self.last_send.as_ref().map(|r| div().flex().flex_col().gap_1()
-                .child(div().text_xs().child(format!("片段 {} · {} · {} 字节 · {}",r.title.escape_debug(),r.target,r.byte_count,if r.append_enter {"末尾追加 CR"} else {"不追加 CR"})))
-                .child(div().text_xs().child(receipt_label(r.queue)))
-                .children(r.usage_saved.map(|ok| div().text_xs().child(if ok {"使用次数已更新。"} else {"已入队；使用次数保存失败，绝不重发。"})))
-                .children(r.history.map(|notice| div().text_xs().child(notice)))))
-
-            .child(if let Some(panel)=&self.history {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .track_focus(&self.scope)
+            .child(div().text_xs().child(tr(cx, M::CommandLibraryPolicy)))
+            .children(self.notice.map(|n| div().text_sm().child(n)))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("cmd-reload")
+                            .small()
+                            .label(tr(cx, M::CommandReload))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.live(w, cx) {
+                                    this.reload(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("cmd-history")
+                            .small()
+                            .label(if self.history.is_some() {
+                                tr(cx, M::CommandReturnLibrary)
+                            } else {
+                                tr(cx, M::CommandHistory)
+                            })
+                            .disabled(editing)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.live(w, cx) && this.editor.is_none() {
+                                    let opening = this.history.is_none();
+                                    this.scope.focus(w, cx);
+                                    this.changed(cx);
+                                    if opening {
+                                        this.history = Some(HistoryPanel::open());
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("cmd-close")
+                            .small()
+                            .label(tr(cx, M::CommandClose))
+                            .disabled(editing)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.live(w, cx) && this.editor.is_none() {
+                                    this.close_requested = true;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .children(self.send_target.as_ref().map(|t| {
+                div()
+                    .text_xs()
+                    .child(format!("{}: {}", tr(cx, M::CommandTargetFrozen), t.label()))
+            }))
+            .children(self.last_send.as_ref().map(|r| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().child(format!(
+                        "{} {} · {} · {} {} · {}",
+                        tr(cx, M::CommandSnippet),
+                        r.title.escape_debug(),
+                        r.target,
+                        r.byte_count,
+                        tr(cx, M::CommandBytes),
+                        if r.append_enter {
+                            tr(cx, M::CommandAppendCr)
+                        } else {
+                            tr(cx, M::CommandNoCr)
+                        }
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(localized_queue_receipt(r.queue, i18n::active(cx).effective)),
+                    )
+                    .children(r.usage_saved.map(|ok| {
+                        div().text_xs().child(if ok {
+                            tr(cx, M::CommandUsageUpdated)
+                        } else {
+                            tr(cx, M::CommandUsageFailed)
+                        })
+                    }))
+                    .children(r.history.map(|notice| div().text_xs().child(notice)))
+            }))
+            .child(if let Some(panel) = &self.history {
                 panel.render(cx).into_any_element()
-            } else if let Some(editor)=&self.editor {
-                div().id("command-editor-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2()
-                    .child(Input::new(&self.title)).child(Textarea::new(&self.command)).child(Textarea::new(&self.description))
-                    .child(Input::new(&self.group)).child(Textarea::new(&self.tags))
-                    .child(Button::new("cmd-fav-edit").small().selected(editor.favorite).label("收藏")
-                        .on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx){if let Some(e)=&mut this.editor{e.favorite = !e.favorite;}this.changed(cx);}})))
-                    .when(editor.conflict,|d|d.child("原记录已变更；草稿不能覆盖。请保留文本，或明确另存为新片段。")
-                        .child(Button::new("cmd-save-as").small().label("转换为新片段草稿").on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx){if let Some(e)=&mut this.editor {e.expected=None;e.conflict=false;}this.changed(cx);}}))))
-                    .child(Button::new("cmd-save").small().label("保存").disabled(editor.conflict).on_click(cx.listener(|this,_,w,cx|this.save(w,cx))))
-                    .child(Button::new("cmd-discard").small().label(if self.discard_review{"确认放弃整份草稿"}else{"放弃草稿…"})
-                        .on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx){if this.discard_review{this.scope.focus(w,cx);this.editor=None;}this.discard_review = !this.discard_review;cx.notify();}})))
+            } else if let Some(editor) = &self.editor {
+                div()
+                    .id("command-editor-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(Input::new(&self.title))
+                    .child(Textarea::new(&self.command))
+                    .child(Textarea::new(&self.description))
+                    .child(Input::new(&self.group))
+                    .child(Textarea::new(&self.tags))
+                    .child(
+                        Button::new("cmd-fav-edit")
+                            .small()
+                            .selected(editor.favorite)
+                            .label(tr(cx, M::Favorite))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.live(w, cx) {
+                                    if let Some(e) = &mut this.editor {
+                                        e.favorite = !e.favorite;
+                                    }
+                                    this.changed(cx);
+                                }
+                            })),
+                    )
+                    .when(editor.conflict, |d| {
+                        d.child(tr(cx, M::CommandConflict)).child(
+                            Button::new("cmd-save-as")
+                                .small()
+                                .label(tr(cx, M::CommandNewDraft))
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    if this.live(w, cx) {
+                                        if let Some(e) = &mut this.editor {
+                                            e.expected = None;
+                                            e.conflict = false;
+                                        }
+                                        this.changed(cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("cmd-save")
+                            .small()
+                            .label(tr(cx, M::Save))
+                            .disabled(editor.conflict)
+                            .on_click(cx.listener(|this, _, w, cx| this.save(w, cx))),
+                    )
+                    .child(
+                        Button::new("cmd-discard")
+                            .small()
+                            .label(if self.discard_review {
+                                tr(cx, M::CommandConfirmDiscard)
+                            } else {
+                                tr(cx, M::CommandDiscard)
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                if this.live(w, cx) {
+                                    if this.discard_review {
+                                        this.scope.focus(w, cx);
+                                        this.editor = None;
+                                    }
+                                    this.discard_review = !this.discard_review;
+                                    cx.notify();
+                                }
+                            })),
+                    )
                     .into_any_element()
-            } else if let Some(confirm)=self.confirm.clone() {
-                let text=match &confirm {
-                    Confirm::Row(r)=>format!("删除：{}\n{}",r.content().title,r.content().command),
-                    Confirm::Copy(r)=>format!("复制原样文本（以下转义显示）：{}\n{:?}",r.content().title,r.content().command),
-                    Confirm::Send(r,t,enter)=>format!("明确发送一次到：{}\n片段：{}\n文本（转义显示）：{:?}\n{}\n注意：这是实际终端原始字节，即使不追加CR，远端程序也可能立即处理；入队不代表执行成功。",t.label(),r.content().title.escape_debug(),r.content().command,if *enter {"末尾追加一个 CR"} else {"不追加 CR"}),
-                    Confirm::Group(p)|Confirm::Rename(p,_)=>format!("{} · {} 条\n{}",p.name(),p.members().len(),p.members().iter().map(|r|format!("{} (ID={})",r.content().title,r.id().as_str())).collect::<Vec<_>>().join("\n")),
+            } else if let Some(confirm) = self.confirm.clone() {
+                let text = match &confirm {
+                    Confirm::Row(r) => format!(
+                        "{}: {}\n{}",
+                        tr(cx, M::Delete),
+                        r.content().title,
+                        r.content().command
+                    ),
+                    Confirm::Copy(r) => format!(
+                        "{}: {}\n{:?}",
+                        tr(cx, M::CommandCopyExact),
+                        r.content().title,
+                        r.content().command
+                    ),
+                    Confirm::Send(r, t, enter) => format!(
+                        "{}: {}\n{}: {}\n{}: {:?}\n{}\n{}",
+                        tr(cx, M::CommandActualSendOnce),
+                        t.label(),
+                        tr(cx, M::CommandSnippet),
+                        r.content().title.escape_debug(),
+                        tr(cx, M::CommandEscapedText),
+                        r.content().command,
+                        if *enter {
+                            tr(cx, M::CommandAppendOneCr)
+                        } else {
+                            tr(cx, M::CommandNoCr)
+                        },
+                        tr(cx, M::CommandSendOnceWarning)
+                    ),
+                    Confirm::Group(p) | Confirm::Rename(p, _) => format!(
+                        "{} · {} {}\n{}",
+                        p.name(),
+                        p.members().len(),
+                        tr(cx, M::CommandGroupRecords),
+                        p.members()
+                            .iter()
+                            .map(|r| format!("{} (ID={})", r.content().title, r.id().as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
                 };
-                let record_confirm=confirm.clone();
-                let send=matches!(confirm,Confirm::Send(..));
-                let label=match &confirm{Confirm::Copy(_)=>"确认复制",Confirm::Send(..)=>"确认仅向该窗格入队一次",Confirm::Rename(_,_)=>"确认重命名整组",_=>"确认删除"};
-                div().flex_1().flex().flex_col().gap_2()
-                    .children(match &confirm{Confirm::Rename(_,n)=>Some(div().child(format!("新组名：{n}"))),_=>None})
-                    .child(div().id("cmd-review").flex_1().min_h(px(0.)).overflow_y_scroll().child(text))
-                    .child(Button::new("cmd-accept").small().label(label).on_click(cx.listener(move |this,event:&ClickEvent,w,cx|{
-                        if !send || !event.is_keyboard(){this.execute(&confirm,false,w,cx)}
-                    })))
-                    .when(send,|d|d.child(Button::new("cmd-accept-history").small().label("确认入队并保存本地明文历史")
-                        .on_click(cx.listener(move |this,event:&ClickEvent,w,cx|{
-                            if !event.is_keyboard(){ this.execute(&record_confirm,true,w,cx); }
-                        })))
-                        .child(div().text_xs().child("默认不记录；选择明文历史将保存命令和实际入队身份。不要保存密码或令牌。")))
-                    .child(Button::new("cmd-cancel").small().label("取消").on_click(cx.listener(|this,_,_,cx|this.changed(cx))))
+                let record_confirm = confirm.clone();
+                let send = matches!(confirm, Confirm::Send(..));
+                let label = match &confirm {
+                    Confirm::Copy(_) => tr(cx, M::CommandConfirmCopy),
+                    Confirm::Send(..) => tr(cx, M::CommandConfirmSend),
+                    Confirm::Rename(_, _) => tr(cx, M::CommandConfirmGroupRename),
+                    _ => tr(cx, M::ConfirmDelete),
+                };
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(match &confirm {
+                        Confirm::Rename(_, n) => {
+                            Some(div().child(format!("{}: {n}", tr(cx, M::CommandNewGroup))))
+                        }
+                        _ => None,
+                    })
+                    .child(
+                        div()
+                            .id("cmd-review")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .child(text),
+                    )
+                    .child(
+                        Button::new("cmd-accept")
+                            .small()
+                            .label(label)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                                if !send || !event.is_keyboard() {
+                                    this.execute(&confirm, false, w, cx)
+                                }
+                            })),
+                    )
+                    .when(send, |d| {
+                        d.child(
+                            Button::new("cmd-accept-history")
+                                .small()
+                                .label(tr(cx, M::CommandRecordHistory))
+                                .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                                    if !event.is_keyboard() {
+                                        this.execute(&record_confirm, true, w, cx);
+                                    }
+                                })),
+                        )
+                        .child(div().text_xs().child(tr(cx, M::CommandHistoryWarning)))
+                    })
+                    .child(
+                        Button::new("cmd-cancel")
+                            .small()
+                            .label(tr(cx, M::Cancel))
+                            .on_click(cx.listener(|this, _, _, cx| this.changed(cx))),
+                    )
                     .into_any_element()
             } else {
-                div().flex_1().min_h(px(0.)).flex().flex_col().gap_2()
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(Input::new(&self.search))
-                    .child(div().flex().gap_1()
-                        .child(Button::new("cmd-new").small().label("新建片段").disabled(self.store.is_none()).on_click(cx.listener(|this,_,w,cx|this.edit(None,w,cx))))
-                        .child(Button::new("cmd-favorites").small().selected(self.favorites).label("仅收藏").on_click(cx.listener(|this,_,w,cx|{if this.live(w,cx){this.favorites = !this.favorites;this.changed(cx);}}))))
-                    .child(div().id("cmd-group-list").max_h(px(85.)).overflow_y_scroll().flex().flex_wrap().gap_1()
-                        .children(std::iter::once(None).chain(std::iter::once(Some(String::new()))).chain(groups.into_iter().map(Some)).enumerate().map(|(idx,g)|{
-                            let name=g.as_deref().map_or("全部",|v|if v.is_empty(){"未分组"}else{v});
-                            Button::new(SharedString::from(format!("cmd-group-{idx}"))).small().selected(self.filter==g).label(name.to_owned())
-                                .on_click(cx.listener(move|this,_,w,cx|{if this.live(w,cx){this.filter=g.clone();this.changed(cx);}}))
-                        })))
-                    .children(plan.map(|p|{
-                        let delete=p.clone();
-                        div().flex().gap_1().child(Input::new(&self.rename))
-                            .child(Button::new("cmd-rename-group").small().label("重命名组…").on_click(cx.listener(move|this,_,w,cx|{if this.live(w,cx){this.scope.focus(w,cx);this.confirm=Some(Confirm::Rename(p.clone(),this.rename.read(cx).value().to_string()));cx.notify();}})))
-                            .child(Button::new("cmd-delete-group").small().label("删除整组…").on_click(cx.listener(move|this,_,w,cx|{if this.live(w,cx){this.scope.focus(w,cx);this.confirm=Some(Confirm::Group(delete.clone()));cx.notify();}})))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new("cmd-new")
+                                    .small()
+                                    .label(tr(cx, M::CommandNewSnippet))
+                                    .disabled(self.store.is_none())
+                                    .on_click(cx.listener(|this, _, w, cx| this.edit(None, w, cx))),
+                            )
+                            .child(
+                                Button::new("cmd-favorites")
+                                    .small()
+                                    .selected(self.favorites)
+                                    .label(tr(cx, M::CommandFavoritesOnly))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        if this.live(w, cx) {
+                                            this.favorites = !this.favorites;
+                                            this.changed(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cmd-group-list")
+                            .max_h(px(85.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(
+                                std::iter::once(None)
+                                    .chain(std::iter::once(Some(String::new())))
+                                    .chain(groups.into_iter().map(Some))
+                                    .enumerate()
+                                    .map(|(idx, g)| {
+                                        let name =
+                                            g.as_deref().map_or(tr(cx, M::CommandAll), |v| {
+                                                if v.is_empty() {
+                                                    tr(cx, M::Ungrouped)
+                                                } else {
+                                                    v
+                                                }
+                                            });
+                                        Button::new(SharedString::from(format!("cmd-group-{idx}")))
+                                            .small()
+                                            .selected(self.filter == g)
+                                            .label(name.to_owned())
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                if this.live(w, cx) {
+                                                    this.filter = g.clone();
+                                                    this.changed(cx);
+                                                }
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .children(plan.map(|p| {
+                        let delete = p.clone();
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(Input::new(&self.rename))
+                            .child(
+                                Button::new("cmd-rename-group")
+                                    .small()
+                                    .label(tr(cx, M::CommandRenameGroup))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if this.live(w, cx) {
+                                            this.scope.focus(w, cx);
+                                            this.confirm = Some(Confirm::Rename(
+                                                p.clone(),
+                                                this.rename.read(cx).value().to_string(),
+                                            ));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("cmd-delete-group")
+                                    .small()
+                                    .label(tr(cx, M::CommandDeleteGroup))
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        if this.live(w, cx) {
+                                            this.scope.focus(w, cx);
+                                            this.confirm = Some(Confirm::Group(delete.clone()));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
                     }))
-                    .child(div().id("cmd-list").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_1()
-                        .children(rows.into_iter().map(|r|{
-                            let id=r.id().as_str().to_owned();let c=r.content();let a=r.clone();let b=r.clone();let d=r.clone();let send=r.clone();let execute=r.clone();
-                            let sendable=self.send_target.is_some()&&CommandText::new(&c.command,false).is_some();
-                            div().border_b_1().border_color(cx.theme().border).p_1().flex().flex_col().gap_1()
-                                .child(div().child(format!("{}{} · {}",if c.favorite{"★ "}else{""},c.title,if c.group.is_empty(){"未分组"}else{&c.group})))
-                                .child(div().text_xs().truncate().child(c.command.clone()))
-                                .child(div().flex().gap_1()
-                                    .child(Button::new(SharedString::from(format!("cmd-edit-{id}"))).small().label("编辑").on_click(cx.listener(move|this,_,w,cx|this.edit(Some(a.clone()),w,cx))))
-                                    .child(Button::new(SharedString::from(format!("cmd-copy-{id}"))).small().label("复制文本…").on_click(cx.listener(move|this,_,w,cx|{if this.live(w,cx){this.scope.focus(w,cx);this.confirm=Some(Confirm::Copy(b.clone()));cx.notify();}})))
-                                    .child(Button::new(SharedString::from(format!("cmd-send-{id}"))).small().label("发送文本…").disabled(!sendable).on_click(cx.listener(move|this,_,w,cx|{this.prepare_send(&send,false,w,cx)})))
-                                    .child(Button::new(SharedString::from(format!("cmd-send-enter-{id}"))).small().label("发送并回车…").disabled(!sendable).on_click(cx.listener(move|this,_,w,cx|{this.prepare_send(&execute,true,w,cx)})))
-                                    .child(Button::new(SharedString::from(format!("cmd-delete-{id}"))).small().label("删除…").on_click(cx.listener(move|this,_,w,cx|{if this.live(w,cx){this.scope.focus(w,cx);this.confirm=Some(Confirm::Row(d.clone()));cx.notify();}}))))
-                        })))
+                    .child(
+                        div()
+                            .id("cmd-list")
+                            .flex_1()
+                            .min_h(px(0.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(rows.into_iter().map(|r| {
+                                let id = r.id().as_str().to_owned();
+                                let c = r.content();
+                                let a = r.clone();
+                                let b = r.clone();
+                                let d = r.clone();
+                                let send = r.clone();
+                                let execute = r.clone();
+                                let sendable = self.send_target.is_some()
+                                    && CommandText::new(&c.command, false).is_some();
+                                div()
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .p_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().child(format!(
+                                        "{}{} · {}",
+                                        if c.favorite { "★ " } else { "" },
+                                        c.title,
+                                        if c.group.is_empty() {
+                                            tr(cx, M::Ungrouped)
+                                        } else {
+                                            &c.group
+                                        }
+                                    )))
+                                    .child(div().text_xs().truncate().child(c.command.clone()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "cmd-edit-{id}"
+                                                )))
+                                                .small()
+                                                .label(tr(cx, M::Edit))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.edit(Some(a.clone()), w, cx)
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "cmd-copy-{id}"
+                                                )))
+                                                .small()
+                                                .label(tr(cx, M::CommandCopyText))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    if this.live(w, cx) {
+                                                        this.scope.focus(w, cx);
+                                                        this.confirm =
+                                                            Some(Confirm::Copy(b.clone()));
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "cmd-send-{id}"
+                                                )))
+                                                .small()
+                                                .label(tr(cx, M::CommandSendText))
+                                                .disabled(!sendable)
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.prepare_send(&send, false, w, cx)
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "cmd-send-enter-{id}"
+                                                )))
+                                                .small()
+                                                .label(tr(cx, M::CommandSendEnter))
+                                                .disabled(!sendable)
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.prepare_send(&execute, true, w, cx)
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "cmd-delete-{id}"
+                                                )))
+                                                .small()
+                                                .label(tr(cx, M::DeleteEllipsis))
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    if this.live(w, cx) {
+                                                        this.scope.focus(w, cx);
+                                                        this.confirm =
+                                                            Some(Confirm::Row(d.clone()));
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            ),
+                                    )
+                            })),
+                    )
                     .into_any_element()
             })
     }
@@ -725,12 +1126,34 @@ impl Render for LibraryView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandLibrary, SnippetInput, row_is_current};
+    use super::{
+        CommandLibrary, Locale, QueueReceipt, SnippetInput, localized_queue_receipt, row_is_current,
+    };
+    #[test]
+    fn english_queue_receipt_remains_unknown_not_success() {
+        assert_eq!(
+            localized_queue_receipt(QueueReceipt::Queued, Locale::English),
+            "Queued (remote result unknown)"
+        );
+        for failed in [
+            QueueReceipt::Stale,
+            QueueReceipt::NotConnected,
+            QueueReceipt::Full,
+            QueueReceipt::Closed,
+            QueueReceipt::InputBusy,
+        ] {
+            assert!(localized_queue_receipt(failed, Locale::English).starts_with("Not queued"));
+        }
+    }
     #[test]
     fn clipboard_dispatch_is_not_a_confirmed_system_write() {
         assert_eq!(
-            super::operation_notice(true, true),
+            super::operation_notice(true, true).text(Locale::SimplifiedChinese),
             "已请求复制；请先核对粘贴内容，未更新时重新确认复制。不执行命令。"
+        );
+        assert_eq!(
+            super::operation_notice(true, true).text(Locale::English),
+            "Copy requested; verify pasted text, and confirm copy again if unchanged. No command is executed."
         );
         assert_ne!(
             super::operation_notice(true, true),

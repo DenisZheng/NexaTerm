@@ -4,7 +4,7 @@ use super::*;
 use crate::workspace::{RestoreScope, Workspace};
 use gpui_kit::component::WindowExt;
 use session_core::{
-    local_profiles::{ReviewedShell, ShellReview},
+    local_profiles::{EnvironmentOverrides, ReviewedShell, ShellReview},
     profiles::local_shell_templates::TemplateReview,
 };
 use ssh_jump::JumpLayout;
@@ -24,6 +24,13 @@ impl LocalReviewPlan {
         }
     }
 
+    pub(crate) fn with_environment(self, environment: EnvironmentOverrides) -> Self {
+        match self {
+            Self::Selected(review) => Self::Selected(review.with_environment(environment)),
+            Self::Saved(review) => Self::Saved(review.with_environment(environment)),
+        }
+    }
+
     fn confirm(self) -> Result<ReviewedShell, String> {
         match self {
             Self::Selected(review) => Ok(review.confirm()),
@@ -34,7 +41,7 @@ impl LocalReviewPlan {
 
 /// Every argv item is shown independently, preserving empty values, spaces
 /// and punctuation. This is a display only, not a reconstructed command line.
-pub(crate) fn local_review_preview(plan: &LocalReviewPlan) -> Div {
+pub(crate) fn local_review_preview(plan: &LocalReviewPlan, environment_visible: bool) -> Div {
     let review = plan.review();
     div()
         .flex()
@@ -53,7 +60,17 @@ pub(crate) fn local_review_preview(plan: &LocalReviewPlan) -> Div {
                 .enumerate()
                 .map(|(i, arg)| div().child(format!("[{}] {:?}", i + 1, arg))),
         )
-        .child("程序可能执行参数中的指令、启动脚本或继承本机环境；不要在参数中填写密码或令牌。未校验程序签名。")
+        .child(format!("本次环境覆盖（{} 项，不保存）",review.environment().len()))
+        .children(review.environment().entries().map(|(key,value)| {
+            // Only a focused, explicitly revealed exact review passes true.
+            // Never expose these values in a list, status, log or receipt.
+            if environment_visible {
+                div().child(format!("{key} = {value:?}"))
+            } else {
+                div().child(format!("{key} = （值已隐藏）"))
+            }
+        }))
+        .child("程序可能执行参数中的指令、启动脚本或继承本机环境；环境变量会影响程序执行并可能被子进程或系统读取。不要在参数或变量中填写密码或令牌。未校验程序签名。")
 }
 
 pub(super) struct LocalReviewLink {
@@ -61,6 +78,9 @@ pub(super) struct LocalReviewLink {
     window: WindowId,
     layout: JumpLayout,
     plan: Option<LocalReviewPlan>,
+    env_scope: Option<FocusHandle>,
+    env_revealed: bool,
+    _env_leave: Option<Subscription>,
 }
 
 impl SshView {
@@ -70,6 +90,7 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let has_environment = !plan.review().environment().is_empty();
         let mut view = Self::build(
             PaneSession::new_parked_reviewed_local(),
             "",
@@ -78,11 +99,25 @@ impl SshView {
             window,
             cx,
         );
+        // Only this pending selected environment review owns the outer
+        // focus scope. Ordinary Shell/grid and other pane routes are unchanged.
+        let env_scope = has_environment.then(|| cx.focus_handle());
+        let env_leave = env_scope.as_ref().map(|scope| {
+            cx.on_focus_out(scope, window, |pane: &mut SshView, _, _, cx| {
+                pane.cancel_pending_reviewed_local(cx);
+            })
+        });
+        if let Some(scope) = &env_scope {
+            scope.focus(window, cx);
+        }
         view.reviewed_local = Some(Box::new(LocalReviewLink {
             workspace,
             window: window.window_handle().window_id(),
             layout: Default::default(),
             plan: Some(plan),
+            env_scope,
+            env_revealed: false,
+            _env_leave: env_leave,
         }));
         view
     }
@@ -113,6 +148,7 @@ impl SshView {
             let removed = link.plan.take().is_some();
             if removed {
                 link.layout.retire();
+                link.env_revealed = false;
             }
             removed
         });
@@ -165,6 +201,76 @@ impl SshView {
         Some((self.reviewed_local.as_ref()?.layout.stamp.clone(), proof?))
     }
 
+    pub(super) fn reviewed_local_focus_scope(&self) -> Option<FocusHandle> {
+        self.session.pending_reviewed_local_review()?;
+        self.reviewed_local.as_ref()?.env_scope.clone()
+    }
+
+    fn env_review_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        window.is_window_active()
+            && self
+                .reviewed_local
+                .as_ref()
+                .and_then(|link| link.env_scope.as_ref())
+                .is_some_and(|scope| scope.contains_focused(window, cx))
+    }
+
+    pub(super) fn reviewed_local_environment_ready(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        proof: Option<RestoreProof>,
+    ) -> bool {
+        let Some(link) = self.reviewed_local.as_ref() else {
+            return false;
+        };
+        let Some(plan) = link.plan.as_ref() else {
+            return false;
+        };
+        let empty = plan.review().environment().is_empty();
+        final_env_review_ready(
+            empty,
+            link.env_revealed,
+            self.env_review_focused(window, cx),
+            proof.is_some(),
+        )
+    }
+
+    fn reveal_reviewed_local_environment(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        proof: Option<RestoreProof>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.generation() != generation
+            || self.session.pending_reviewed_local_review() != Some(review_id)
+        {
+            return;
+        }
+        let current = self.current_reviewed_local_scope(window, cx);
+        let viewport = self
+            .reviewed_local
+            .as_ref()
+            .and_then(|link| link.layout.viewport(current, proof?));
+        if viewport.is_none()
+            || !self.focus.is_rendered(window)
+            || !self.env_review_focused(window, cx)
+        {
+            self.cancel_pending_reviewed_local(cx);
+            return;
+        }
+        if let Some(link) = self.reviewed_local.as_mut().filter(|link| {
+            link.plan
+                .as_ref()
+                .is_some_and(|plan| !plan.review().environment().is_empty())
+        }) {
+            link.env_revealed = true;
+            cx.notify();
+        }
+    }
+
     pub(super) fn start_reviewed_local(
         &mut self,
         generation: u64,
@@ -187,10 +293,19 @@ impl SshView {
             self.cancel_pending_reviewed_local(cx);
             return;
         }
+        if !self.reviewed_local_environment_ready(window, cx, proof) {
+            self.notice = Some("请在当前聚焦窗格先明确查看本次环境值；未启动。");
+            cx.notify();
+            return;
+        }
         let Some(link) = self.reviewed_local.as_mut() else {
             self.cancel_pending_reviewed_local(cx);
             return;
         };
+        let has_environment = link
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !plan.review().environment().is_empty());
         link.layout.retire();
         let Some(plan) = link.plan.take() else {
             self.cancel_pending_reviewed_local(cx);
@@ -207,7 +322,10 @@ impl SshView {
                 return;
             }
         };
-        if current.is_none() || current != self.current_reviewed_local_scope(window, cx) {
+        if current.is_none()
+            || current != self.current_reviewed_local_scope(window, cx)
+            || (has_environment && !self.env_review_focused(window, cx))
+        {
             self.cancel_pending_reviewed_local(cx);
             return;
         }
@@ -226,9 +344,19 @@ impl SshView {
         cx.notify();
     }
 
-    pub(super) fn reviewed_local_review_panel(&self) -> Option<AnyElement> {
-        self.session.pending_reviewed_local_review()?;
-        let plan = self.reviewed_local.as_ref()?.plan.as_ref()?;
+    pub(super) fn reviewed_local_review_panel(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        proof: Option<RestoreProof>,
+    ) -> Option<AnyElement> {
+        let review_id = self.session.pending_reviewed_local_review()?;
+        let link = self.reviewed_local.as_ref()?;
+        let plan = link.plan.as_ref()?;
+        let has_environment = !plan.review().environment().is_empty();
+        let focused = has_environment && proof.is_some() && self.env_review_focused(window, cx);
+        let visible = focused && link.env_revealed;
+        let generation = self.session.generation();
         Some(
             div()
                 .id("reviewed-local-pane-preview")
@@ -236,8 +364,37 @@ impl SshView {
                 .overflow_y_scroll()
                 .p_1()
                 .child("核对完整程序、目录与各参数后再明确启动当前窗格。")
-                .child(local_review_preview(plan))
+                .children((has_environment && !link.env_revealed).then(|| {
+                    Button::new("local-env-final-reveal")
+                        .xsmall()
+                        .label("查看并审核本次环境值")
+                        .disabled(!focused)
+                        .on_click(cx.listener(move |pane, _, window, cx| {
+                            pane.reveal_reviewed_local_environment(
+                                generation, review_id, proof, window, cx,
+                            )
+                        }))
+                }))
+                .child(local_review_preview(plan, visible))
                 .into_any_element(),
         )
+    }
+}
+
+fn final_env_review_ready(empty: bool, revealed: bool, focused: bool, measured: bool) -> bool {
+    measured && (empty || (revealed && focused))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn final_environment_launch_requires_its_own_reveal_focus_and_measured_proof() {
+        assert!(final_env_review_ready(true, false, false, true));
+        assert!(!final_env_review_ready(true, false, false, false));
+        assert!(final_env_review_ready(false, true, true, true));
+        assert!(!final_env_review_ready(false, false, true, true));
+        assert!(!final_env_review_ready(false, true, false, true));
+        assert!(!final_env_review_ready(false, true, true, false));
     }
 }

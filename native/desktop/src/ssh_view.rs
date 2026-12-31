@@ -1331,7 +1331,11 @@ impl Render for SshView {
             Some(
                 Button::new("local-shell-start-reviewed")
                     .label("确认启动此程序")
-                    .disabled(reviewed_local_proof.is_none())
+                    .disabled(!self.reviewed_local_environment_ready(
+                        window,
+                        cx,
+                        reviewed_local_proof,
+                    ))
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.start_reviewed_local(
                             generation,
@@ -1561,7 +1565,13 @@ impl Render for SshView {
             .ime_marked()
             .map(|marked| (self.session.frame().cursor_cell, marked.text));
 
-        terminal_frame_surface(shown)
+        let surface = terminal_frame_surface(shown);
+        let surface = if let Some(scope) = self.reviewed_local_focus_scope() {
+            surface.track_focus(&scope)
+        } else {
+            surface
+        };
+        surface
             .on_key_down(cx.listener(Self::key_down))
             .child(
                 div()
@@ -1592,7 +1602,7 @@ impl Render for SshView {
             .children(self.jump_review_panel())
             .children(self.vault_review_panel())
             .children(self.telnet_review_panel())
-            .children(self.reviewed_local_review_panel())
+            .children(self.reviewed_local_review_panel(window, cx, reviewed_local_proof))
             .children(self.x11_review_panel())
             .children(self.render_auth_prompt(restore_proof, cx))
             .child(
