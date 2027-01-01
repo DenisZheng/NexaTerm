@@ -23,6 +23,10 @@ use zeroize::Zeroizing;
 
 pub mod bound;
 pub mod client_config;
+mod deferred_monitor;
+// Private synthetic state-machine experiment, not a live tool adapter.
+#[cfg(test)]
+mod monitor_broker;
 pub mod worker;
 
 pub const MAX_HEADER_BYTES: usize = 8192;
@@ -131,13 +135,14 @@ impl ManagedReview {
         self,
         explicitly_approved: bool,
     ) -> Result<(ServiceOwner, Gateway, BearerPresentation), PolicyError> {
-        self.approve_inner(explicitly_approved, None)
+        self.approve_inner(explicitly_approved, None, None)
     }
 
     fn approve_inner(
         self,
         explicitly_approved: bool,
         transport: Option<Arc<bound::TransportLife>>,
+        monitor: Option<Arc<deferred_monitor::MonitorGrant>>,
     ) -> Result<(ServiceOwner, Gateway, BearerPresentation), PolicyError> {
         if !explicitly_approved {
             return Err(PolicyError::Declined);
@@ -155,6 +160,12 @@ impl ManagedReview {
             self.snapshot.approve(true)
         }
         .map_err(|_| PolicyError::InvalidReview)?;
+        if monitor
+            .as_ref()
+            .is_some_and(|m| transport.is_none() || !grant.contains_connection(m.selected()))
+        {
+            return Err(PolicyError::InvalidReview);
+        }
         let (token, digest) = fresh_bearer()?;
         let state = LeaseState {
             generation: 1,
@@ -174,6 +185,7 @@ impl ManagedReview {
             grant: Arc::new(grant),
             state: Mutex::new(state),
             transport,
+            monitor,
         });
         Ok((
             ServiceOwner {
@@ -337,6 +349,7 @@ struct Control {
     grant: Arc<SnapshotGrant>,
     state: Mutex<LeaseState>,
     transport: Option<Arc<bound::TransportLife>>,
+    monitor: Option<Arc<deferred_monitor::MonitorGrant>>,
 }
 impl Control {
     fn lock(&self) -> Result<MutexGuard<'_, LeaseState>, PolicyError> {
@@ -467,6 +480,7 @@ pub struct RequestPermit {
     route: Route,
     body_len: usize,
     deadline: Instant,
+    response_deadline: Option<Instant>,
     cancel: CancellationToken,
     _connection: ConnectionEpoch,
 }
@@ -491,6 +505,21 @@ impl BoundFrame<'_> {
     pub(crate) fn ready(&self) -> bool {
         self.life.is_ready()
     }
+}
+/// Only internal current matched bound grant can offer this one selected
+/// metadata row. No JSON value or public caller can construct this type.
+pub(crate) struct MonitorOffer<'a> {
+    selected: &'a str,
+}
+impl MonitorOffer<'_> {
+    pub(crate) fn selected(&self) -> &str {
+        self.selected
+    }
+}
+
+enum BoundFinish {
+    Immediate(PreparedReply),
+    Deferred(deferred_monitor::DeferredReply),
 }
 impl Drop for RequestPermit {
     fn drop(&mut self) {
@@ -544,6 +573,10 @@ impl AuthorizedReply {
         let state = self.permit.control.lock()?;
         if !self.permit.control.live_at(Instant::now())
             || self.permit.cancel.is_cancelled()
+            || self
+                .permit
+                .response_deadline
+                .is_some_and(|at| Instant::now() >= at)
             || state.generation != self.permit.generation
             || state.pending != Some(self.permit.nonce)
         {
@@ -561,6 +594,9 @@ impl AuthorizedReply {
     }
     pub fn cancellation(&self) -> CancellationToken {
         self.permit.cancellation()
+    }
+    fn response_deadline(&self) -> Option<Instant> {
+        self.permit.response_deadline
     }
     pub fn read_only_cache_control(&self) -> &'static str {
         "no-store"
@@ -893,6 +929,7 @@ impl Gateway {
             route,
             body_len,
             deadline: now + BODY_DEADLINE,
+            response_deadline: None,
             cancel: connection.cancel.child_token(),
             _connection: connection,
         })
@@ -914,7 +951,9 @@ impl Gateway {
         {
             return Err(PolicyError::Retired);
         }
-        if check_body_deadline && now >= p.deadline {
+        if p.response_deadline.is_some_and(|at| now >= at)
+            || (check_body_deadline && now >= p.deadline)
+        {
             return Err(PolicyError::TimedOut);
         }
         Ok(())
@@ -930,6 +969,21 @@ impl Gateway {
         body: &[u8],
         now: Instant,
     ) -> Result<PreparedReply, PolicyError> {
+        match self.finish_dispatch(permit, body, now, false)? {
+            BoundFinish::Immediate(reply) => Ok(reply),
+            BoundFinish::Deferred(_) => Err(PolicyError::Unavailable),
+        }
+    }
+    fn finish_bound(&self, permit: RequestPermit, body: &[u8]) -> Result<BoundFinish, PolicyError> {
+        self.finish_dispatch(permit, body, Instant::now(), true)
+    }
+    fn finish_dispatch(
+        &self,
+        permit: RequestPermit,
+        body: &[u8],
+        now: Instant,
+        allow_deferred: bool,
+    ) -> Result<BoundFinish, PolicyError> {
         let mut state = self.control.lock()?;
         self.current(&state, &permit, now, true)?;
         if body.len() > mcp_protocol::MAX_FRAME {
@@ -945,6 +999,12 @@ impl Gateway {
             .zip(self.control.transport.as_ref())
             .filter(|(actual, expected)| Arc::ptr_eq(actual, expected) && actual.is_ready())
             .map(|(actual, _)| BoundFrame { life: actual });
+        let monitor = if allow_deferred && bound_frame.as_ref().is_some_and(BoundFrame::ready) {
+            self.control.monitor.clone()
+        } else {
+            None
+        };
+        let offered = monitor.as_ref().and_then(|m| m.offer(permit.generation));
         let data = match &permit.route {
             Route::Health => {
                 let transport_bound = bound_frame.as_ref().is_some_and(BoundFrame::ready);
@@ -988,10 +1048,25 @@ impl Gateway {
                     .as_mut()
                     .filter(|s| s.id == *id)
                     .ok_or(PolicyError::SessionUnavailable)?;
-                ResponseData::rpc(
-                    session.protocol.managed_frame(body, bound_frame.as_ref()),
-                    None,
-                )
+                match session.protocol.managed_dispatch(
+                    body,
+                    bound_frame.as_ref(),
+                    offered.as_ref(),
+                ) {
+                    mcp_protocol::ManagedDispatch::Immediate(bytes) => {
+                        ResponseData::rpc(bytes, None)
+                    }
+                    mcp_protocol::ManagedDispatch::Deferred(call) => {
+                        self.current(&state, &permit, Instant::now(), false)?;
+                        // In particular, moving/dropping RequestPermit is
+                        // forbidden while its state mutex is held.
+                        drop(state);
+                        let grant = monitor.as_ref().ok_or(PolicyError::Unavailable)?;
+                        return grant
+                            .claim(self, permit, call, Instant::now())
+                            .map(BoundFinish::Deferred);
+                    }
+                }
             }
             Route::Delete(id) => {
                 if !state.session.as_ref().is_some_and(|s| s.id == *id) {
@@ -1009,7 +1084,7 @@ impl Gateway {
         // is in progress; no stale prepared bytes leave this interface.
         self.current(&state, &permit, Instant::now(), false)?;
         drop(state);
-        Ok(PreparedReply { permit, data })
+        Ok(BoundFinish::Immediate(PreparedReply { permit, data }))
     }
 }
 

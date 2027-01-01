@@ -179,8 +179,14 @@ impl BoundService {
             return Err(StartError::BindFailed);
         }
         let life = Arc::new(TransportLife::new(endpoint));
+        // No live monitor grant constructor is wired into production.
+        // Only private synthetic tests may install a fake local decision lane.
+        #[cfg(test)]
+        let monitor = hooks.monitor.clone();
+        #[cfg(not(test))]
+        let monitor = None;
         let (owner, gateway, inner) = review
-            .approve_inner(true, Some(life.clone()))
+            .approve_inner(true, Some(life.clone()), monitor)
             .map_err(StartError::Policy)?;
         let gateway = Arc::new(gateway);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -379,7 +385,11 @@ async fn write_current(
     #[cfg(test)] hooks: &Hooks,
 ) -> Option<()> {
     let generation = reply.cancellation();
-    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let writer_limit = Instant::now() + WRITE_TIMEOUT;
+    let deadline = reply
+        .response_deadline()
+        .map(Instant::from_std)
+        .map_or(writer_limit, |operation| operation.min(writer_limit));
     let status = reply.status();
     let mut head = Zeroizing::new(format!(
         "HTTP/1.1 {} {}\r\nConnection: close\r\nCache-Control: {}\r\nContent-Length: {}\r\n",
@@ -404,7 +414,11 @@ async fn write_current(
     })
     .await?;
     #[cfg(test)]
-    if let Some(gate) = &hooks.writer {
+    if let Some(gate) = if reply.response_deadline().is_some() {
+        hooks.deferred_writer.as_ref().or(hooks.writer.as_ref())
+    } else {
+        hooks.writer.as_ref()
+    } {
         bounded(&life.stop, &generation, deadline, async {
             gate.pause().await;
             Some(())
@@ -452,12 +466,27 @@ async fn connection(
         )
         .await?;
     }
-    let reply = gateway
-        .finish(permit, &body)
-        .ok()?
-        .authorize_write(&gateway)
-        .ok()?;
+    let prepared = gateway.finish_bound(permit, &body).ok()?;
     drop(body);
+    let prepared = match prepared {
+        super::BoundFinish::Immediate(reply) => reply,
+        super::BoundFinish::Deferred(deferred) => {
+            let deadline = Instant::from_std(deferred.deadline());
+            let cancel = deferred.cancellation();
+            // This strict one-request transport does not support a second
+            // request, nor can it distinguish a useful read-side half-close
+            // from abandonment. A byte or EOF while awaiting a decision
+            // cancels this request; no later request is parsed.
+            tokio::select! {
+                biased;
+                _ = stream.read_u8() => { cancel.cancel(); return None; },
+                reply = bounded(&life.stop,&cancel,deadline,async {
+                    deferred.finish(&gateway).await.ok()
+                }) => reply?,
+            }
+        }
+    };
+    let reply = prepared.authorize_write(&gateway).ok()?;
     write_current(
         &mut stream,
         reply,
@@ -538,8 +567,10 @@ async fn run_listener(
 struct Hooks {
     start: Option<Arc<Pause>>,
     writer: Option<Arc<Pause>>,
+    deferred_writer: Option<Arc<Pause>>,
     accepted: Option<Arc<std::sync::atomic::AtomicUsize>>,
     short_lease: Option<Duration>,
+    monitor: Option<Arc<super::deferred_monitor::MonitorGrant>>,
 }
 
 #[cfg(test)]
@@ -704,6 +735,67 @@ mod tests {
         assert!(head.contains("Connection: close\r\n"));
         assert!(head.contains("Cache-Control: no-store\r\n"));
         (head, &bytes[end..])
+    }
+
+    fn rpc_packet(
+        service: &BoundService,
+        token: &str,
+        session: Option<&str>,
+        body: &[u8],
+    ) -> Zeroizing<Vec<u8>> {
+        let mut extra = format!(
+            "Content-Length: {}\r\nContent-Type: application/json\r\n",
+            body.len()
+        );
+        if let Some(id) = session {
+            extra.push_str(&format!("MCP-Session-Id: {id}\r\n"));
+        }
+        let mut bytes = Zeroizing::new(
+            head(service, "POST", "/mcp", Some(token), &extra)
+                .as_bytes()
+                .to_vec(),
+        );
+        bytes.extend_from_slice(body);
+        bytes
+    }
+    async fn init_rpc(service: &BoundService, token: &str) -> String {
+        let init=serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":crate::mcp_protocol::PROTOCOL_VERSION,"capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}
+        }})).unwrap();
+        let bytes = send(service.endpoint(), &rpc_packet(service, token, None, &init)).await;
+        let (h, _) = response(&bytes);
+        let id = h
+            .lines()
+            .find_map(|line| line.strip_prefix("MCP-Session-Id: "))
+            .unwrap()
+            .to_owned();
+        let notice = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let bytes = send(
+            service.endpoint(),
+            &rpc_packet(service, token, Some(&id), notice),
+        )
+        .await;
+        assert!(response(&bytes).0.starts_with("HTTP/1.1 202 "));
+        id
+    }
+    fn synthetic_monitor() -> crate::remote_monitor::mcp_probe::ApprovedSnapshot {
+        use crate::{remote_exec::Outcome, remote_monitor::mcp_probe::ProbeReview};
+        let (_, pending) = ProbeReview::new().approve(true).unwrap();
+        let result=pending.finish(Outcome::Completed{
+            stdout:b"MXBEGIN\thost\nhostname\tsynthetic-host\nuptime\t123\nMXEND\thost\nMXBEGIN\tos_release\nMXEND\tos_release\nMXBEGIN\tcpu_stat\nMXEND\tcpu_stat\nMXBEGIN\tloadavg\nMXEND\tloadavg\nMXBEGIN\tmeminfo\nMXEND\tmeminfo\nMXBEGIN\tdf\nMXDFSTATUS\t1\nMXEND\tdf\n".to_vec(),
+            stderr:vec![],exit_status:0
+        }).unwrap();
+        result.approve(true).unwrap()
+    }
+    const MONITOR_CALL:&[u8]=br#"{"jsonrpc":"2.0","id":"monitor-1","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#;
+    async fn wait_not_busy(service: &BoundService) {
+        time::timeout(TEST_TIMEOUT, async {
+            while service.status().unwrap().busy {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     async fn wait_counter(counter: &AtomicUsize, n: usize) {
@@ -1162,6 +1254,234 @@ mod tests {
         drop(successor);
         service.stop().await.unwrap();
     }
+    #[tokio::test]
+    async fn synthetic_private_deferred_codec_exact_id_and_one_approved_result() {
+        use super::super::deferred_monitor::MonitorGrant;
+        let (grant, mut requests) =
+            MonitorGrant::fixture("fixture-a".into(), Duration::from_secs(5));
+        let (service, presentation) = fixture(Hooks {
+            monitor: Some(grant),
+            ..Hooks::default()
+        })
+        .await;
+        let token = disclose(presentation, &service);
+        let session = init_rpc(&service, &token).await;
+        let endpoint = service.endpoint();
+        let schema = send(
+            endpoint,
+            &rpc_packet(
+                &service,
+                &token,
+                Some(&session),
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            ),
+        )
+        .await;
+        assert!(!String::from_utf8_lossy(response(&schema).1).contains("server_monitor"));
+        // Invalid calls are not queued; their valid typed RPC ids are
+        // consumed by the same strict Session codec exactly once.
+        for raw in [
+            br#"{"jsonrpc":"2.0","id":"wrong-row","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"hidden"}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":"extra","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a","command":"not-authorized"}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":"duplicate","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a","connection_id":"fixture-a"}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":"extra","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#.as_slice(),
+        ] {
+            let bytes=send(endpoint,&rpc_packet(&service,&token,Some(&session),raw)).await;
+            let value:serde_json::Value=serde_json::from_slice(response(&bytes).1).unwrap();
+            assert!(value.get("error").is_some()||value["result"]["isError"]==true);
+            assert!(matches!(requests.try_recv(),Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        }
+        let notice=br#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#;
+        let bytes = send(
+            endpoint,
+            &rpc_packet(&service, &token, Some(&session), notice),
+        )
+        .await;
+        assert!(response(&bytes).0.starts_with("HTTP/1.1 202 "));
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let mut stream = connect(endpoint).await;
+        stream
+            .write_all(&rpc_packet(&service, &token, Some(&session), MONITOR_CALL))
+            .await
+            .unwrap();
+        let request = time::timeout(TEST_TIMEOUT, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.selected(), "fixture-a");
+        assert!(service.status().unwrap().busy);
+        let approved = synthetic_monitor();
+        let shown = approved.json().to_owned();
+        assert!(request.approved(approved));
+        let bytes = read_closed(&mut stream).await;
+        let value: serde_json::Value = serde_json::from_slice(response(&bytes).1).unwrap();
+        assert_eq!(value["id"], "monitor-1");
+        assert_eq!(value["result"]["content"][0]["text"], shown);
+        assert_eq!(value["result"]["isError"], false);
+        let newest=br#"{"jsonrpc":"2.0","id":"monitor-2","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#;
+        let bytes = send(
+            endpoint,
+            &rpc_packet(&service, &token, Some(&session), newest),
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_slice(response(&bytes).1).unwrap();
+        assert_eq!(value["result"]["isError"], true);
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        service.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn synthetic_deferred_disconnect_rotation_local_cancel_and_deadline_revoke_late_decision()
+    {
+        use super::super::deferred_monitor::MonitorGrant;
+        for mode in 0..4 {
+            let (grant, mut requests) = MonitorGrant::fixture(
+                "fixture-a".into(),
+                if mode == 3 {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(5)
+                },
+            );
+            let (service, presentation) = fixture(Hooks {
+                monitor: Some(grant),
+                ..Hooks::default()
+            })
+            .await;
+            let token = disclose(presentation, &service);
+            let session = init_rpc(&service, &token).await;
+            let mut stream = connect(service.endpoint()).await;
+            stream
+                .write_all(&rpc_packet(&service, &token, Some(&session), MONITOR_CALL))
+                .await
+                .unwrap();
+            let request = time::timeout(TEST_TIMEOUT, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let cancel = request.cancellation();
+            if mode == 0 {
+                drop(stream);
+            } else {
+                match mode {
+                    1 => {
+                        let _new = service.rotate(1, true).unwrap();
+                    }
+                    2 => cancel.cancel(),
+                    _ => {}
+                }
+                assert!(read_closed(&mut stream).await.is_empty());
+            }
+            time::timeout(TEST_TIMEOUT, cancel.cancelled())
+                .await
+                .unwrap();
+            assert!(!request.approved(synthetic_monitor()));
+            wait_not_busy(&service).await;
+            service.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn synthetic_deferred_actual_writer_cancel_rotation_and_deadline_suppress_body_after_headers()
+     {
+        use super::super::deferred_monitor::MonitorGrant;
+        for mode in 0..3 {
+            let limit = if mode == 0 {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(5)
+            };
+            let (grant, mut requests) = MonitorGrant::fixture("fixture-a".into(), limit);
+            let gate = Arc::new(Pause::default());
+            let (service, presentation) = fixture(Hooks {
+                monitor: Some(grant),
+                deferred_writer: Some(gate.clone()),
+                ..Hooks::default()
+            })
+            .await;
+            let token = disclose(presentation, &service);
+            let session = init_rpc(&service, &token).await;
+            let mut stream = connect(service.endpoint()).await;
+            stream
+                .write_all(&rpc_packet(&service, &token, Some(&session), MONITOR_CALL))
+                .await
+                .unwrap();
+            let request = time::timeout(TEST_TIMEOUT, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let cancel = request.cancellation();
+            assert!(request.approved(synthetic_monitor()));
+            time::timeout(TEST_TIMEOUT, gate.entered.notified())
+                .await
+                .unwrap();
+            assert!(service.status().unwrap().busy);
+            if mode == 1 {
+                cancel.cancel();
+            }
+            if mode == 2 {
+                let _new = service.rotate(1, true).unwrap();
+            }
+            let bytes = read_closed(&mut stream).await;
+            let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert_eq!(bytes.len(), end);
+            assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-host"));
+            time::timeout(TEST_TIMEOUT, cancel.cancelled())
+                .await
+                .unwrap();
+            wait_not_busy(&service).await;
+            service.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn synthetic_private_deferred_abandoned_local_review_returns_unavailable_without_retry() {
+        use super::super::deferred_monitor::MonitorGrant;
+        let (grant, mut requests) =
+            MonitorGrant::fixture("fixture-a".into(), Duration::from_secs(5));
+        let (service, presentation) = fixture(Hooks {
+            monitor: Some(grant),
+            ..Hooks::default()
+        })
+        .await;
+        let token = disclose(presentation, &service);
+        let session = init_rpc(&service, &token).await;
+        let endpoint = service.endpoint();
+        let mut stream = connect(endpoint).await;
+        stream
+            .write_all(&rpc_packet(&service, &token, Some(&session), MONITOR_CALL))
+            .await
+            .unwrap();
+        let request = time::timeout(TEST_TIMEOUT, requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(request);
+        let bytes = read_closed(&mut stream).await;
+        let value: serde_json::Value = serde_json::from_slice(response(&bytes).1).unwrap();
+        assert_eq!(value["id"], "monitor-1");
+        assert_eq!(value["result"]["isError"], true);
+        let retry=br#"{"jsonrpc":"2.0","id":"retry-2","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#;
+        let bytes = send(
+            endpoint,
+            &rpc_packet(&service, &token, Some(&session), retry),
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_slice(response(&bytes).1).unwrap();
+        assert_eq!(value["result"]["isError"], true);
+        assert!(matches!(
+            requests.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        service.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn bound_capacity_and_active_socket_shutdown_are_bounded() {
         let seen = Arc::new(AtomicUsize::new(0));

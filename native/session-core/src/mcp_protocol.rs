@@ -96,7 +96,7 @@ impl ConnectionProjection {
         Ok(self)
     }
 }
-fn valid_id(s: &str) -> bool {
+pub(super) fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_ID
         && s.bytes()
@@ -221,6 +221,9 @@ impl SnapshotGrant {
     pub(crate) fn active_at(&self, now: Instant) -> bool {
         self.live.load(Ordering::Acquire) && now < self.expires
     }
+    pub(super) fn contains_connection(&self, id: &str) -> bool {
+        self.rows.iter().any(|row| row.id == id)
+    }
     pub(crate) fn deadline(&self) -> Instant {
         self.expires
     }
@@ -287,11 +290,11 @@ fn exact_keys(o: &Map<String, Value>, names: &[&str]) -> bool {
     o.keys().all(|k| names.contains(&k.as_str()))
 }
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
-enum RequestKey {
+pub(super) enum RequestKey {
     Integer(i128),
     Text(String),
 }
-fn request_key(value: &Value) -> Option<RequestKey> {
+pub(super) fn request_key(value: &Value) -> Option<RequestKey> {
     match value {
         Value::String(s) if valid_text(s, MAX_ID) => Some(RequestKey::Text(s.clone())),
         Value::Number(n) => n
@@ -343,6 +346,49 @@ impl Reply {
         }
     }
 }
+/// Exact typed call extracted only by the existing strict Session codec,
+/// after lifecycle and unique request-id admission. No shell command,
+/// credentials, reply bytes, target endpoint or caller-supplied authority.
+pub(super) struct DeferredMonitorCall {
+    id: Value,
+    selected_id: String,
+}
+impl DeferredMonitorCall {
+    pub(super) fn selected_id(&self) -> &str {
+        &self.selected_id
+    }
+    pub(super) fn response(
+        self,
+        snapshot: Option<&crate::remote_monitor::mcp_probe::ApprovedSnapshot>,
+    ) -> Result<Vec<u8>, ()> {
+        let response = match snapshot {
+            Some(reviewed) => rpc_ok(
+                self.id,
+                json!({
+                    "content":[{"type":"text","text":reviewed.json()}],
+                    "isError":false,
+                }),
+            ),
+            None => tool_error(self.id, "tool unavailable"),
+        };
+        let bytes = serde_json::to_vec(&response).map_err(|_| ())?;
+        if bytes.len() > MAX_RESPONSE {
+            return Err(());
+        }
+        Ok(bytes)
+    }
+}
+enum Decoded {
+    Immediate(Reply),
+    Deferred(DeferredMonitorCall),
+}
+fn immediate(reply: Reply) -> Option<Decoded> {
+    Some(Decoded::Immediate(reply))
+}
+pub(super) enum ManagedDispatch {
+    Immediate(Option<Vec<u8>>),
+    Deferred(DeferredMonitorCall),
+}
 /// One independent stdio session. Not a general MCP client or HTTP server.
 pub struct Session {
     state: State,
@@ -386,11 +432,28 @@ impl Session {
         frame: &[u8],
         bound: Option<&crate::mcp_managed::BoundFrame<'_>>,
     ) -> Option<Vec<u8>> {
-        if !self.managed_policy || self.state == State::Closed || frame.len() > MAX_FRAME {
-            return None;
+        match self.managed_dispatch(frame, bound, None) {
+            ManagedDispatch::Immediate(bytes) => bytes,
+            // No offer is supplied by the metadata-only entry.
+            ManagedDispatch::Deferred(_) => None,
         }
-        self.reply_with_transport(frame, bound.is_some_and(|proof| proof.ready()))
-            .map(|reply| self.encode(reply))
+    }
+    pub(super) fn managed_dispatch(
+        &mut self,
+        frame: &[u8],
+        bound: Option<&crate::mcp_managed::BoundFrame<'_>>,
+        offer: Option<&crate::mcp_managed::MonitorOffer<'_>>,
+    ) -> ManagedDispatch {
+        if !self.managed_policy || self.state == State::Closed || frame.len() > MAX_FRAME {
+            return ManagedDispatch::Immediate(None);
+        }
+        let transport_bound = bound.is_some_and(|proof| proof.ready());
+        let offer = if transport_bound { offer } else { None };
+        match self.reply_with_transport(frame, transport_bound, offer) {
+            Some(Decoded::Immediate(reply)) => ManagedDispatch::Immediate(Some(self.encode(reply))),
+            Some(Decoded::Deferred(call)) => ManagedDispatch::Deferred(call),
+            None => ManagedDispatch::Immediate(None),
+        }
     }
     fn active_rows(&self) -> Option<&[ConnectionProjection]> {
         self.grant
@@ -399,9 +462,17 @@ impl Session {
             .map(|g| g.rows.as_slice())
     }
     fn reply(&mut self, frame: &[u8]) -> Option<Reply> {
-        self.reply_with_transport(frame, false)
+        match self.reply_with_transport(frame, false, None) {
+            Some(Decoded::Immediate(reply)) => Some(reply),
+            _ => None,
+        }
     }
-    fn reply_with_transport(&mut self, frame: &[u8], transport_bound: bool) -> Option<Reply> {
+    fn reply_with_transport(
+        &mut self,
+        frame: &[u8],
+        transport_bound: bool,
+        offer: Option<&crate::mcp_managed::MonitorOffer<'_>>,
+    ) -> Option<Decoded> {
         let parsed = match serde_json::from_slice::<StrictValue>(frame) {
             Ok(value) => value.0,
             Err(error) => {
@@ -410,11 +481,11 @@ impl Session {
                 } else {
                     (-32700, "parse error")
                 };
-                return Some(Reply::plain(rpc_error(Value::Null, code, message)));
+                return immediate(Reply::plain(rpc_error(Value::Null, code, message)));
             }
         };
         let Some(object) = parsed.as_object() else {
-            return Some(Reply::plain(rpc_error(
+            return immediate(Reply::plain(rpc_error(
                 Value::Null,
                 -32600,
                 "invalid request",
@@ -437,7 +508,7 @@ impl Session {
                     })
             })
         {
-            return Some(Reply::plain(rpc_error(echo, -32600, "invalid request")));
+            return immediate(Reply::plain(rpc_error(echo, -32600, "invalid request")));
         }
         let method = method.expect("validated");
         let params = object.get("params");
@@ -456,7 +527,7 @@ impl Session {
         // have distinct typed identity. No state change on a repeated ID.
         let key = key.expect("valid request id");
         if self.seen.len() >= MAX_FRAMES || !self.seen.insert(key) {
-            return Some(Reply::plain(rpc_error(
+            return immediate(Reply::plain(rpc_error(
                 echo,
                 -32600,
                 "duplicate or exhausted request id",
@@ -465,7 +536,7 @@ impl Session {
         let answer = match method {
             "initialize" if self.state == State::New => {
                 if !valid_initialize(params) {
-                    return Some(Reply::plain(rpc_error(echo, -32602, "invalid params")));
+                    return immediate(Reply::plain(rpc_error(echo, -32602, "invalid params")));
                 }
                 self.state = State::AwaitInitialized;
                 // This baseline subset supports one negotiated version.
@@ -494,16 +565,56 @@ impl Session {
                     rpc_error(echo, -32602, "invalid params")
                 } else {
                     let active = self.active_rows().is_some();
-                    return Some(Reply {
+                    return immediate(Reply {
                         value: rpc_ok(echo, json!({"tools":schemas(active)})),
                         requires_grant: active,
                     });
                 }
             }
-            "tools/call" => return Some(self.call(echo, params, transport_bound)),
+            "tools/call" => {
+                // Reuse this already-parsed strict envelope and consumed
+                // unique typed request id. No second JSON parser. The
+                // caller cannot mint MonitorOffer through any JSON field.
+                if let Some(offer) = offer
+                    && self.deferred_monitor_selected(params, offer)
+                {
+                    return Some(Decoded::Deferred(DeferredMonitorCall {
+                        id: echo,
+                        selected_id: offer.selected().to_owned(),
+                    }));
+                }
+                return immediate(self.call(echo, params, transport_bound));
+            }
             _ => rpc_error(echo, -32601, "method not found"),
         };
-        Some(Reply::plain(answer))
+        immediate(Reply::plain(answer))
+    }
+    fn deferred_monitor_selected(
+        &self,
+        params: Option<&Value>,
+        offer: &crate::mcp_managed::MonitorOffer<'_>,
+    ) -> bool {
+        let Some(rows) = self.active_rows() else {
+            return false;
+        };
+        let Some(p) = params.and_then(Value::as_object) else {
+            return false;
+        };
+        if !exact_keys(p, &["name", "arguments"])
+            || p.get("name").and_then(Value::as_str) != Some("server_monitor")
+        {
+            return false;
+        }
+        let Some(args) = p.get("arguments").and_then(Value::as_object) else {
+            return false;
+        };
+        exact_keys(args, &["connection_id"])
+            && args
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| {
+                    valid_id(id) && id == offer.selected() && rows.iter().any(|row| row.id == id)
+                })
     }
     fn call(&self, id: Value, params: Option<&Value>, transport_bound: bool) -> Reply {
         let Some(p) = params
