@@ -32,7 +32,6 @@ use ssh_advanced_ui::AdvancedLink;
 #[path = "ssh_mixed_ui.rs"]
 mod ssh_mixed_ui;
 use ssh_mixed_ui::MixedLink;
-pub(crate) use ssh_mixed_ui::mixed_text;
 #[path = "ssh_vault.rs"]
 mod ssh_vault;
 use ssh_vault::VaultLink;
@@ -1455,12 +1454,7 @@ impl Render for SshView {
             PaneStatus::Closed(None) if self.session.is_saved_vault() => {
                 "SSH 凭据库：已关闭/取消，请重新选择凭据".into()
             }
-            PaneStatus::Closed(_) if self.mixed.is_some() => mixed_text(
-                cx,
-                "SSH：混合窗格等待独立审核",
-                "SSH: pane awaits independent review",
-            )
-            .into(),
+            PaneStatus::Closed(_) if self.mixed.is_some() => tr(cx, M::MixedWaiting).into(),
             PaneStatus::Closed(None) if self.session.pending_saved_advanced() => {
                 tr(cx, M::AdvancedSshWaiting).into()
             }

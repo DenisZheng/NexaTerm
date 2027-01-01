@@ -1192,7 +1192,10 @@ impl Workspace {
                 });
             match result {
                 Ok(()) => self.profiles.message = None,
-                Err(error) => self.profiles.message = Some(error.to_string()),
+                Err(error) => {
+                    self.profiles.message =
+                        Some(format!("{}: {error}", tr(cx, M::MixedPrepareFailed)));
+                }
             }
             cx.notify();
             return;
@@ -2084,18 +2087,10 @@ impl Workspace {
                                 .small()
                                 .label(match draft.mode {
                                     SplitMode::Pair if draft.uses_parked_review() => {
-                                        crate::ssh_view::mixed_text(
-                                            cx,
-                                            "打开双窗格（分别审核）",
-                                            "Open pair (review each pane)",
-                                        )
+                                        tr(cx, M::MixedOpenPair)
                                     }
                                     SplitMode::Quad if draft.uses_parked_review() => {
-                                        crate::ssh_view::mixed_text(
-                                            cx,
-                                            "打开四窗格（分别审核）",
-                                            "Open quad (review each pane)",
-                                        )
+                                        tr(cx, M::MixedOpenQuad)
                                     }
                                     SplitMode::Pair => tr(cx, M::ConnectPair),
                                     SplitMode::Quad => tr(cx, M::ConnectQuad),
@@ -2186,14 +2181,7 @@ impl Workspace {
                             Button::new(("profile-split-choice", index))
                                 .small()
                                 .label(if profile.profile.advanced_options().is_some() {
-                                    format!(
-                                        "{label} · {}",
-                                        crate::ssh_view::mixed_text(
-                                            cx,
-                                            "高级 SSH（独立审核）",
-                                            "Advanced SSH (separate review)"
-                                        )
-                                    )
+                                    format!("{label} · {}", tr(cx, M::MixedAdvancedBadge))
                                 } else {
                                     label
                                 })

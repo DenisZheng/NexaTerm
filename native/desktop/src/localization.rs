@@ -1601,6 +1601,24 @@ messages! {
     Cancel => ("Cancel", "取消"),
     CancelTest => ("Cancel test", "取消测试"),
     ChangedGroup => ("Changed group", "已变化的分组"),
+    MixedPaneA => ("Pane A · ", "窗格 A · "),
+    MixedPaneB => ("Pane B · ", "窗格 B · "),
+    MixedPaneC => ("Pane C · ", "窗格 C · "),
+    MixedPaneD => ("Pane D · ", "窗格 D · "),
+    MixedPairTitle => ("Two SSH panes · Independent review", "双窗格 SSH · 独立审核"),
+    MixedQuadTitle => ("Four SSH panes · Independent review", "四窗格 SSH · 独立审核"),
+    MixedOpenPair => ("Open pair (review each pane)", "打开双窗格（分别审核）"),
+    MixedOpenQuad => ("Open quad (review each pane)", "打开四窗格（分别审核）"),
+    MixedAdvancedBadge => ("Advanced SSH (separate review)", "高级 SSH（独立审核）"),
+    MixedConnectCurrentPane => ("Review and connect this pane", "审核并连接此窗格"),
+    MixedIndependentReview => ("Only this pane connects; other panes remain independent and each requires its own review.", "仅连接当前窗格；其他窗格保持独立，均须单独审核。"),
+    MixedWaiting => ("SSH: pane awaits independent review", "SSH：混合窗格等待独立审核"),
+    MixedLayoutChanged => ("Mixed panes or layout changed; review again.", "混合窗格或布局已变化，请重新审核。"),
+    MixedLayoutUnavailable => ("Current layout is unavailable; select again.", "当前布局不可用，请重新选择。"),
+    MixedPairRequired => ("Mixed pair review requires exactly two panes.", "仅支持双窗格混合审核。"),
+    MixedQuadRequired => ("Mixed quad review requires exactly four panes.", "仅支持四窗格混合审核。"),
+    MixedReviewIdentityChanged => ("Mixed pane order or review identity changed.", "混合窗格顺序或审核身份已变化。"),
+    MixedPrepareFailed => ("Could not prepare mixed SSH panes. Select and review again. Details", "无法准备混合 SSH 窗格，请重新选择并审核。详情"),
     ChoosePair => ("Select configurations for panes A and B in order.", "依次选择窗格 A、B 的连接配置。"),
     ChooseQuad => ("Select configurations for top-left A, top-right B, bottom-left C and bottom-right D in order.", "依次选择左上 A、右上 B、左下 C、右下 D。"),
     ChooseSavedJump => ("Choose saved SSH jump host…", "选择已保存 SSH 跳板…"),
@@ -2933,6 +2951,54 @@ mod tests {
                 .text(Locale::English)
                 .contains("cannot read V6")
         );
+    }
+    #[::core::prelude::v1::test]
+    fn mixed_layout_review_localization_preserves_independent_review() {
+        for (locale, pair, quad, only, peers, separate) in [
+            (
+                Locale::English,
+                "Two",
+                "Four",
+                "Only this pane connects",
+                "other panes",
+                "each requires its own review",
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "双窗格",
+                "四窗格",
+                "仅连接当前窗格",
+                "其他窗格",
+                "均须单独审核",
+            ),
+        ] {
+            assert!(UiMessage::MixedPairTitle.text(locale).contains(pair));
+            assert!(UiMessage::MixedQuadTitle.text(locale).contains(quad));
+            assert_ne!(
+                UiMessage::MixedPairTitle.text(locale),
+                UiMessage::MixedQuadTitle.text(locale)
+            );
+            let prompt = UiMessage::MixedIndependentReview.text(locale);
+            for required in [only, peers, separate] {
+                assert!(prompt.contains(required));
+            }
+            assert_ne!(
+                UiMessage::MixedOpenPair.text(locale),
+                UiMessage::ConnectPair.text(locale)
+            );
+            assert_ne!(
+                UiMessage::MixedOpenQuad.text(locale),
+                UiMessage::ConnectQuad.text(locale)
+            );
+            assert_ne!(
+                UiMessage::MixedPairRequired.text(locale),
+                UiMessage::MixedQuadRequired.text(locale)
+            );
+            assert_ne!(
+                UiMessage::MixedLayoutChanged.text(locale),
+                UiMessage::MixedLayoutUnavailable.text(locale)
+            );
+        }
     }
     #[::core::prelude::v1::test]
     fn native_desktop_review_and_receipt_localization_retains_security_terms() {

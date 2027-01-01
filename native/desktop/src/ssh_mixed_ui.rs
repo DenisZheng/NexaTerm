@@ -1,20 +1,12 @@
-//! Explicit admission for one visible member of a frozen mixed direct pair.
+//! Explicit admission for one visible member of a frozen mixed direct layout.
 use super::*;
 use crate::{
-    localization::{UiMessage as M, active, tr},
+    localization::{UiMessage as M, tr},
     workspace::{MixedLayoutWitness, RestoreScope, Workspace},
 };
 use gpui_kit::component::WindowExt;
-use session_core::{AttemptInputs, profiles::ui_preferences::Locale};
+use session_core::AttemptInputs;
 use ssh_restore::{LayoutStamp, RestoreProof};
-
-pub(crate) fn mixed_text(cx: &App, zh: &'static str, en: &'static str) -> &'static str {
-    if active(cx).effective == Locale::English {
-        en
-    } else {
-        zh
-    }
-}
 
 type MeasuredEpoch = Rc<Cell<Option<(RestoreProof, u64)>>>;
 
@@ -212,11 +204,7 @@ impl SshView {
         let generation = self.session.generation();
         self.session.status().can_reconnect().then(|| {
             Button::new("ssh-mixed-slot-connect")
-                .label(mixed_text(
-                    cx,
-                    "审核并连接此窗格",
-                    "Review and connect this pane",
-                ))
+                .label(tr(cx, M::MixedConnectCurrentPane))
                 .disabled(proof.is_none())
                 .on_click(cx.listener(move |pane, _, window, cx| {
                     pane.start_mixed_ui(generation, nonce, proof, window, cx)
@@ -405,11 +393,7 @@ impl SshView {
                 .flex_col()
                 .gap_1()
                 .p_1()
-                .child(div().text_xs().child(mixed_text(
-                    cx,
-                    "仅连接当前窗格；另一窗格保持独立，须单独审核。",
-                    "Only this pane connects; each peer requires its own review.",
-                )))
+                .child(div().text_xs().child(tr(cx, M::MixedIndependentReview)))
                 .child(div().text_xs().child(format!(
                     "{} · {}@{}",
                     p.label.escape_debug(),
