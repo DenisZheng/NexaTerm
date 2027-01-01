@@ -315,11 +315,18 @@ impl RdpCredential {
         })
     }
 }
-/// Only one bounded vertical detent; no generic wheel quantity or horizontal input.
+/// Only one bounded vertical detent; no generic wheel quantity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerticalWheelDirection {
     Up,
     Down,
+}
+
+/// Only one bounded horizontal detent; no generic wheel quantity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HorizontalWheelDirection {
+    Left,
+    Right,
 }
 
 /// Explicit semantic navigation/function keys only; no arbitrary extended
@@ -412,8 +419,18 @@ pub enum ManualInput {
         y: u16,
         direction: VerticalWheelDirection,
     },
+    HorizontalWheel {
+        x: u16,
+        y: u16,
+        direction: HorizontalWheelDirection,
+    },
 }
 impl ManualInput {
+    fn supported_by(self, state: &State) -> bool {
+        state.supported
+            && (!matches!(self, Self::HorizontalWheel { .. }) || state.horizontal_wheel_supported)
+    }
+
     fn wire(self, w: u16, h: u16) -> Option<ironrdp_pdu::input::fast_path::FastPathInputEvent> {
         use ironrdp_pdu::input::{
             fast_path::{FastPathInputEvent as Event, KeyboardFlags},
@@ -475,6 +492,17 @@ impl ManualInput {
                     number_of_wheel_rotation_units: match direction {
                         VerticalWheelDirection::Up => 120,
                         VerticalWheelDirection::Down => -120,
+                    },
+                    x_position: x,
+                    y_position: y,
+                }))
+            }
+            Self::HorizontalWheel { x, y, direction } if x < w && y < h => {
+                Some(Event::MouseEvent(MousePdu {
+                    flags: PointerFlags::HORIZONTAL_WHEEL,
+                    number_of_wheel_rotation_units: match direction {
+                        HorizontalWheelDirection::Left => -120,
+                        HorizontalWheelDirection::Right => 120,
                     },
                     x_position: x,
                     y_position: y,
@@ -560,6 +588,7 @@ struct State {
     sequence: u64,
     frame: Option<Frame>,
     supported: bool,
+    horizontal_wheel_supported: bool,
     enabled: bool,
     granted_sequence: Option<u64>,
     next: u64,
@@ -626,6 +655,7 @@ impl Shared {
             };
             if s.end.is_some()
                 || !s.enabled
+                || !cmd.event.supported_by(&s)
                 || s.sequence != cmd.sequence
                 || s.granted_sequence != Some(cmd.sequence)
                 || Instant::now() >= cmd.until
@@ -710,6 +740,7 @@ impl SessionOwner {
                 sequence: 0,
                 frame: None,
                 supported: false,
+                horizontal_wheel_supported: false,
                 enabled: false,
                 granted_sequence: None,
                 next: 0,
@@ -768,6 +799,7 @@ impl SessionOwner {
         event.wire(shared.summary.width, shared.summary.height)?;
         let mut s = shared.state.try_lock().ok()?;
         if !shared.current(&s, f)
+            || !event.supported_by(&s)
             || !s.enabled
             || s.granted_sequence != Some(f.sequence)
             || s.pending.is_some()
@@ -1114,6 +1146,7 @@ impl NativeSession {
             .try_lock()
             .map_err(|_| GuiSessionError::InputBusy)?;
         if !self.witness_current(&s, witness)
+            || !event.supported_by(&s)
             || !s.enabled
             || s.granted_sequence != Some(witness.sequence)
         {
@@ -1604,6 +1637,8 @@ async fn drive_active(
         state.supported = connection
             .input_flags
             .intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
+        state.horizontal_wheel_supported =
+            connection.input_flags.contains(InputFlags::TS_MOUSE_HWHEEL);
     }
     let mut image = DecodedImage::new_bounded_rgba(w, h)?;
     let mut stage = ActiveStageBuilder {
@@ -2146,9 +2181,41 @@ mod gui_witness_tests {
                 .is_err()
         );
         assert!(handle.grant_manual_witness(&owner, &second));
+        let horizontal = ManualInput::HorizontalWheel {
+            x: 1,
+            y: 1,
+            direction: HorizontalWheelDirection::Right,
+        };
+        // Fast-path input alone does not advertise horizontal wheel support.
+        assert!(
+            handle
+                .submit_manual_witness(&owner, &second, horizontal)
+                .is_err()
+        );
+        handle
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .horizontal_wheel_supported = true;
+        assert!(
+            handle
+                .submit_manual_witness(&other, &second, horizontal)
+                .is_err()
+        );
+        assert!(
+            handle
+                .submit_manual_witness(&owner, &first, horizontal)
+                .is_err()
+        );
         let id = handle
-            .submit_manual_witness(&owner, &second, ManualInput::Move { x: 1, y: 1 })
+            .submit_manual_witness(&owner, &second, horizontal)
             .unwrap();
+        assert!(
+            handle
+                .submit_manual_witness(&owner, &second, horizontal)
+                .is_err()
+        );
         assert!(!handle.revoke_manual(&owner));
         assert!(matches!(
             handle.poll_input(&owner, id),
@@ -2316,6 +2383,29 @@ mod pointer_input_tests {
             );
             assert_eq!(mouse.number_of_wheel_rotation_units, wheel);
             assert_eq!((mouse.x_position, mouse.y_position), (1, 2));
+            assert!(input.wire(1, 200).is_none());
+            assert!(input.wire(320, 2).is_none());
+        }
+    }
+    #[test]
+    fn horizontal_wheel_exact_bytes_and_bounds() {
+        for (direction, expected) in [
+            (
+                HorizontalWheelDirection::Left,
+                [0x20, 0x88, 0x05, 1, 0, 2, 0],
+            ),
+            (
+                HorizontalWheelDirection::Right,
+                [0x20, 0x78, 0x04, 1, 0, 2, 0],
+            ),
+        ] {
+            let input = ManualInput::HorizontalWheel {
+                x: 1,
+                y: 2,
+                direction,
+            };
+            let wire = input.wire(320, 200).unwrap();
+            assert_eq!(encode_vec(&wire).unwrap(), expected);
             assert!(input.wire(1, 200).is_none());
             assert!(input.wire(320, 2).is_none());
         }

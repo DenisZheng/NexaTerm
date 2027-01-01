@@ -17,7 +17,8 @@ pub use rdp_first_frame_probe::session_adapter::{
     DirectEndpointReview, DirectRunner, DirectSessionAttempt, ReviewedDirectEndpoint,
 };
 use rdp_first_frame_probe::session_adapter::{
-    FramePoll, FrameWitness, GuiSessionError, InputPoll, NavigationKey, VerticalWheelDirection,
+    FramePoll, FrameWitness, GuiSessionError, HorizontalWheelDirection, InputPoll, NavigationKey,
+    VerticalWheelDirection,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
@@ -294,7 +295,7 @@ fn key_release_matches(
 }
 
 /// One vertical pulse for a finite discrete pointer line event. No
-/// horizontal/multi-axis, pixel/touch or momentum synthesis; platform
+/// mixed-axis, pixel/touch or momentum synthesis; platform
 /// direction still needs real GUI acceptance.
 fn vertical_wheel_direction(delta: ScrollDelta) -> Option<VerticalWheelDirection> {
     let ScrollDelta::Lines(delta) = delta else {
@@ -306,6 +307,23 @@ fn vertical_wheel_direction(delta: ScrollDelta) -> Option<VerticalWheelDirection
     match delta.y {
         y if y > 0. => Some(VerticalWheelDirection::Up),
         y if y < 0. => Some(VerticalWheelDirection::Down),
+        _ => None,
+    }
+}
+
+/// Accept only an exact unit horizontal line displacement. Never infer a
+/// detent count from pixels, fractional, coalesced or diagonal displacement.
+/// GPUI reports content displacement, opposite the horizontal wheel direction.
+fn horizontal_wheel_direction(delta: ScrollDelta) -> Option<HorizontalWheelDirection> {
+    let ScrollDelta::Lines(delta) = delta else {
+        return None;
+    };
+    if !delta.x.is_finite() || !delta.y.is_finite() || delta.y != 0. {
+        return None;
+    }
+    match delta.x {
+        1. => Some(HorizontalWheelDirection::Left),
+        -1. => Some(HorizontalWheelDirection::Right),
         _ => None,
     }
 }
@@ -826,15 +844,24 @@ impl RdpPane {
         {
             return;
         }
-        let Some(direction) = vertical_wheel_direction(event.delta) else {
+        let vertical = vertical_wheel_direction(event.delta);
+        let horizontal = horizontal_wheel_direction(event.delta);
+        if vertical.is_none() && horizontal.is_none() {
+            return;
+        }
+        let Some((x, y)) = self.pointer_at(event.position, window, cx) else {
             return;
         };
-        let Some((x, y)) = self.pointer_at(event.position, window, cx) else {
+        let input = if let Some(direction) = vertical {
+            ManualInput::VerticalWheel { x, y, direction }
+        } else if let Some(direction) = horizontal {
+            ManualInput::HorizontalWheel { x, y, direction }
+        } else {
             return;
         };
         // Exactly one event through the same fresh painted owner witness;
         // busy detents are dropped, never accumulated or replayed.
-        let _ = self.send(ManualInput::VerticalWheel { x, y, direction }, window, cx);
+        let _ = self.send(input, window, cx);
     }
 
     fn paint_current(&self, window: &Window) -> Option<(&Projected, FrameStamp)> {
@@ -1305,6 +1332,30 @@ mod pointer_gate_tests {
             ScrollDelta::Pixels(point(px(0.), px(50.))),
         ] {
             assert_eq!(vertical_wheel_direction(delta), None);
+        }
+    }
+
+    #[test]
+    fn discrete_horizontal_wheel_rejects_ambiguous_path() {
+        assert_eq!(
+            horizontal_wheel_direction(ScrollDelta::Lines(point(1., 0.))),
+            Some(HorizontalWheelDirection::Left)
+        );
+        assert_eq!(
+            horizontal_wheel_direction(ScrollDelta::Lines(point(-1., 0.))),
+            Some(HorizontalWheelDirection::Right)
+        );
+        for delta in [
+            ScrollDelta::Lines(point(2., 0.)),
+            ScrollDelta::Lines(point(0.5, 0.)),
+            ScrollDelta::Lines(point(1., 1.)),
+            ScrollDelta::Lines(point(0., 0.)),
+            ScrollDelta::Lines(point(0., 1.)),
+            ScrollDelta::Lines(point(f32::NAN, 0.)),
+            ScrollDelta::Lines(point(1., f32::INFINITY)),
+            ScrollDelta::Pixels(point(px(1.), px(0.))),
+        ] {
+            assert_eq!(horizontal_wheel_direction(delta), None);
         }
     }
 
