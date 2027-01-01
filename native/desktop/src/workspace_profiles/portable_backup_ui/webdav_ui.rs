@@ -17,6 +17,13 @@ use session_core::{
     },
 };
 
+// Real WebDAV servers may accept overlapping conditional writes against the
+// same old ETag or missing resource. The v1 mutable manifest is therefore
+// deliberately read-only in the product, regardless of build features.
+pub(super) fn native_remote_publish_dispatch_allowed() -> bool {
+    false
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AuthChoice {
     Anonymous,
@@ -224,6 +231,10 @@ impl RemoteUi {
         cx: &mut Context<Workspace>,
     ) {
         let locale = active(cx).effective;
+        if sealed.is_some() && !native_remote_publish_dispatch_allowed() {
+            self.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+            return;
+        }
         let credentials =
             target.credentials(&[UiMessage::DavManifestPassword.text(locale)], window, cx);
         self.set_phase(Phase::Observe(Box::new(ObserveDraft {
@@ -233,6 +244,11 @@ impl RemoteUi {
         })));
     }
     fn start(&mut self, operation: Operation, pending: Pending, locale: Locale) {
+        if matches!(&operation, Operation::Publish(..)) && !native_remote_publish_dispatch_allowed()
+        {
+            self.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+            return;
+        }
         match self.worker.start(operation) {
             Ok(id) => {
                 self.set_phase(Phase::Running(Box::new(Running {
@@ -351,6 +367,15 @@ impl Workspace {
         {
             return;
         }
+        if !native_remote_publish_dispatch_allowed() {
+            self.profiles.message = Some(
+                UiMessage::DavNativeWriteDisabled
+                    .text(active(cx).effective)
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let BackupUi::ExportReview(d) = std::mem::take(&mut self.profiles.portable_backup) else {
             return;
         };
@@ -466,6 +491,11 @@ impl Workspace {
                 {
                     let prior = observation_summary(&obs, locale);
                     if let Some(sealed) = sealed {
+                        if !native_remote_publish_dispatch_allowed() {
+                            d.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+                            cx.notify();
+                            return;
+                        }
                         match BackupPublishPlan::prepare(obs, sealed) {
                             Ok(plan) => {
                                 let credentials = target.credentials(
@@ -594,6 +624,11 @@ impl Workspace {
         let Phase::Configure(config) = &d.phase else {
             return;
         };
+        if config.export.is_some() && !native_remote_publish_dispatch_allowed() {
+            d.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+            cx.notify();
+            return;
+        }
         let endpoint = config.endpoint.read(cx).text().to_string();
         let collection = config.collection.read(cx).text().to_string();
         let valid = !config.endpoint.read(cx).is_composing()
@@ -648,6 +683,12 @@ impl Workspace {
         let BackupUi::Remote(d) = &mut self.profiles.portable_backup else {
             return;
         };
+        if !native_remote_publish_dispatch_allowed() {
+            d.clear_passwords(window, cx);
+            d.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+            cx.notify();
+            return;
+        }
         let Phase::Seal(draft) = &d.phase else {
             return;
         };
@@ -733,6 +774,12 @@ impl Workspace {
         let Phase::Observe(draft) = &d.phase else {
             return;
         };
+        if draft.sealed.is_some() && !native_remote_publish_dispatch_allowed() {
+            d.clear_passwords(window, cx);
+            d.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+            cx.notify();
+            return;
+        }
         let auth = draft.target.authorize(&draft.credentials, 0, cx);
         d.clear_passwords(window, cx);
         let auth = match auth {
@@ -815,6 +862,12 @@ impl Workspace {
             return;
         };
         if d.worker.task().is_some() {
+            return;
+        }
+        if !native_remote_publish_dispatch_allowed() {
+            d.clear_passwords(window, cx);
+            d.receipt(UiMessage::DavNativeWriteDisabled.text(locale).into());
+            cx.notify();
             return;
         }
         let Phase::Publish(draft) = &d.phase else {
@@ -1055,6 +1108,9 @@ impl Workspace {
                         })),
                 ),
             Phase::Publish(draft) => {
+                if !native_remote_publish_dispatch_allowed() {
+                    return base.child(UiMessage::DavNativeWriteDisabled.text(locale));
+                }
                 let plan = &draft.plan;
                 let m = plan.manifest();
                 let panel = target_panel(base, &draft.target, locale)
@@ -1191,6 +1247,15 @@ fn service_fields(base: Div, fields: &[Entity<InputState>], locale: Locale) -> D
 mod tests {
     use super::*;
     use crate::workspace::test_profile_import_context;
+    #[::core::prelude::v1::test]
+    fn native_v1_mutable_manifest_is_hard_disabled_for_all_builds() {
+        assert!(!native_remote_publish_dispatch_allowed());
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let reason = UiMessage::DavNativeWriteDisabled.text(locale);
+            assert_ne!(reason, UiMessage::DavConfirmPublish.text(locale));
+            assert_ne!(reason, UiMessage::DavObserveImport.text(locale));
+        }
+    }
     #[::core::prelude::v1::test]
     fn localized_webdav_receipts_distinguish_no_dispatch_conflict_and_unknown() {
         for locale in [Locale::English, Locale::SimplifiedChinese] {

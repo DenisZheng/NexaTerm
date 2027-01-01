@@ -88,6 +88,13 @@ impl GeometryTask {
         self.expected.generation
     }
 
+    /// A reviewed canvas may become invalid before the worker claims it.
+    /// After admission the isolated worker completes its transaction; this
+    /// does not promise cancellation of a resize already submitted.
+    pub fn cancel_before_admission(&self) {
+        self.flight.cancel();
+    }
+
     pub fn poll(&mut self) -> Option<Result<GeometryReceipt, Error>> {
         let reply = self.receiver.as_mut()?;
         let result = match reply.try_recv() {

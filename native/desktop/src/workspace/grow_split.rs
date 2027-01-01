@@ -11,7 +11,11 @@ use gpui_kit::{
 use session_core::profiles::SavedProfile;
 
 use super::{TabId, TerminalTab, Workspace};
-use crate::{split_view::SplitView, ssh_view::SshView};
+use crate::{
+    localization::{UiMessage as M, tr},
+    split_view::SplitView,
+    ssh_view::SshView,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Origin {
@@ -96,8 +100,14 @@ impl Workspace {
         if let Some(draft) = &mut self.grow
             && draft.is_current(ticket, origin)
         {
-            draft.selected = valid.then(|| selected.clone());
-            draft.message = (!valid).then(|| "配置已变化，请重新选择。".into());
+            if valid && selected.profile.advanced_options().is_some() {
+                // Keep an existing selection intact; do not replace it with
+                // an unsupported row, even if a stale click is delivered.
+                draft.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
+            } else {
+                draft.selected = valid.then(|| selected.clone());
+                draft.message = (!valid).then(|| "配置已变化，请重新选择。".into());
+            }
             cx.notify();
         }
     }
@@ -132,6 +142,11 @@ impl Workspace {
         {
             draft.selected = None;
             draft.message = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        if current.profile.advanced_options().is_some() {
+            draft.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
             cx.notify();
             return;
         }
@@ -208,7 +223,12 @@ impl Workspace {
                         Button::new("native-grow-confirm")
                             .small()
                             .label("连接窗格 B")
-                            .disabled(!valid || picked.is_none())
+                            .disabled(
+                                !valid
+                                    || picked
+                                        .as_ref()
+                                        .is_none_or(|row| row.profile.advanced_options().is_some()),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(expected) = &picked {
                                     this.confirm_grow(&confirm_ticket, expected, window, cx);
@@ -235,13 +255,22 @@ impl Workspace {
             .children(profiles.into_iter().enumerate().map(|(index, profile)| {
                 let snapshot = profile.clone();
                 let row_ticket = ticket.clone();
+                let unsupported = profile.profile.advanced_options().is_some();
                 div()
                     .child(
                         Button::new(("native-grow-profile", index))
                             .small()
-                            .label(profile.profile.label.clone())
+                            .label(if unsupported {
+                                format!(
+                                    "{} · {}",
+                                    profile.profile.label,
+                                    tr(cx, M::AdvancedSshMultiPaneUnsupported)
+                                )
+                            } else {
+                                profile.profile.label.clone()
+                            })
                             .selected(selected_id.as_ref() == Some(&profile.id))
-                            .disabled(!valid)
+                            .disabled(!valid || unsupported)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.choose_grow_profile(&row_ticket, &snapshot, cx);
                             })),

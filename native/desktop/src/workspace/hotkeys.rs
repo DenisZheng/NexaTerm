@@ -64,15 +64,29 @@ impl Workspace {
         if current.is_default_local() {
             return Some(NewTerminal::DefaultLocal);
         }
+        // The advanced route may create a *new parked review*, never
+        // clone a worker, generic Target, or another pane's credentials.
+        if current.is_saved_advanced() {
+            if self.active_pane().map(|active| active.entity_id()) != Some(pane.entity_id()) {
+                return None;
+            }
+            let saved = current.connected_advanced_new_tab_origin()?.clone();
+            if self.profiles.current_profile(&saved.id) != Some(&saved)
+                || self
+                    .profiles
+                    .snapshot_profile_store()
+                    .and_then(|store| store.review_saved_advanced(&saved))
+                    .is_err()
+            {
+                return None;
+            }
+            return Some(NewTerminal::Saved(Box::new(saved)));
+        }
         // No inference from title, not-SSH, friendly name or other pane.
-        // Advanced one-shot/saved jump/X11/vault identities must not be cloned
+        // Other reviewed identities must not be cloned
         // as ordinary direct login. An ordinary saved auth/proxy target still
         // uses its actual existing review/credential route.
-        if !current.is_ssh()
-            || current.is_saved_jump()
-            || current.is_saved_advanced()
-            || current.is_saved_x11()
-        {
+        if !current.is_ssh() || current.is_saved_jump() || current.is_saved_x11() {
             return None;
         }
         let saved = current.saved_origin()?.clone();

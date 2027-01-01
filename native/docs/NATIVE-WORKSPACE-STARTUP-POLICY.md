@@ -70,3 +70,43 @@ Stopping this window does not turn off the persisted preference.
 
 Final-window close barrier and final CleanExit capture are separate pending
 work. This slice does not claim close during a pending write is safe.
+
+### Final-close desktop integration (source candidate)
+
+Both the normal OS window-close callback and the existing explicit
+dirty-draft/transfer-close callback now route through the same final snapshot
+barrier. The prior window preflight is factored, not bypassed, and is run
+again before actual window removal. Dirty confirmation freezes exact
+window/epoch, tab/view/pane identities, layout slots and generations, editor
+entity identities and acknowledged buffers before cancellation drains;
+late changes require a fresh confirmation. During final recording, only
+the exclusive final close surface with dedicated focus is rendered; all
+existing background receipt polling continues. Repeated OS close cannot
+alter the reviewed close. Window deactivation latches cancellation even
+before the next regular poll.
+
+The common actual checkpoint/final worker uses a never-reused local monotonic
+write ticket; final close retains the exact accepted prior worker and
+receives its real typed result first. An active recorder may submit one
+CleanExit capture using its original session or persistent policy authority;
+stopped/retired recorder only drains. An earlier sticky fault survives a
+successful accepted checkpoint receipt. Empty/unsupported-only captures
+do not overwrite useful history. The final worker uses the latest confirmed
+whole document for CAS, not a new disk baseline. The final close review
+checks the exact actual selected saved profiles, freezes the same capture
+and all owner/dirty consent, reruns every original window preflight/close
+guard and reads the bounded ordinary local snapshot afresh before removing
+the window. No UI thread waits for a worker or performs the snapshot write;
+the final metadata read is synchronous and bounded, like existing local
+snapshot review.
+
+Unknown/rejected results are not retried or considered success. An explicit
+Return or Close without confirmed snapshot is available only after all
+accepted writes are terminal; close without confirmation reruns the same
+exact current review/guards. Observed review change requires Return and a
+new review, not an old approval. Return stops recording, preserves unresolved
+receipts until explicit acknowledgement/reload and never silently re-arms.
+A CleanExit marker means a capture approved in an attempted close, not proof
+the OS window exited. The reducer's standalone nine synthetic tests pass;
+actual desktop wiring and consent/receipt model tests require integration
+build/regression, and real GUI/platform behavior remains to be accepted.

@@ -5,7 +5,10 @@ use crate::{
     workspace::{RestoreScope, Workspace},
 };
 use gpui_kit::component::WindowExt;
-use session_core::{AttemptInputs, profiles::ReviewedSavedAdvanced};
+use session_core::{
+    AttemptInputs,
+    profiles::{ReviewedSavedAdvanced, SavedProfile},
+};
 use ssh_restore::{LayoutStamp, RestoreProof};
 
 #[derive(Default)]
@@ -74,7 +77,38 @@ pub(super) struct AdvancedAuthReview {
     review: ReviewedSavedAdvanced,
 }
 
+fn exact_connected_advanced_origin<'a>(
+    origin: Option<&'a SavedProfile>,
+    frozen: Option<&SavedProfile>,
+    status: &PaneStatus,
+    generation: u64,
+    input_idle: bool,
+    pending: bool,
+) -> Option<&'a SavedProfile> {
+    let origin = origin?;
+    (status == &PaneStatus::Connected
+        && generation > 0
+        && input_idle
+        && !pending
+        && frozen == Some(origin)
+        && origin.profile.advanced_options().is_some())
+    .then_some(origin)
+}
+
 impl SshView {
+    /// Only the actual connected advanced holder may request an independent
+    /// new saved tab. This returns no credentials, transport, or raw Target.
+    pub(crate) fn connected_advanced_new_tab_origin(&self) -> Option<&SavedProfile> {
+        exact_connected_advanced_origin(
+            self.saved_origin(),
+            self.session.saved_advanced_profile(),
+            self.session.status(),
+            self.session.generation(),
+            self.quick_search_allowed(),
+            self.session.pending_saved_advanced(),
+        )
+    }
+
     pub(crate) fn bind_advanced_scope(
         &mut self,
         scope: Option<RestoreScope>,
@@ -349,6 +383,60 @@ impl SshView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn new_tab_requires_exact_connected_advanced_origin_and_input_idle() {
+        use session_core::{
+            profiles::{Profile, ProfileAuth, ProfileStore},
+            ssh_advanced::AdvancedOptions,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::at(dir.path().join("profiles.json")).unwrap();
+        let id = store
+            .insert_with_id(Profile {
+                label: "fixture".into(),
+                address: "fixture.invalid:22".into(),
+                user: "tester".into(),
+                auth: ProfileAuth::Password,
+                identity: None,
+                host_key: Fingerprint::Sha256([2; 32]).to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                vault_password_ref: None,
+                advanced: Some(Box::new(
+                    AdvancedOptions::new(
+                        30_000,
+                        45_000,
+                        20_000,
+                        session_core::terminal_encoding::TerminalEncoding::Utf8,
+                    )
+                    .unwrap(),
+                )),
+                initial_dir: None,
+            })
+            .unwrap();
+        let row = store.get_by_id(&id).unwrap().clone();
+        let status = PaneStatus::Connected;
+        let accept = |frozen: Option<&SavedProfile>,
+                      status: &PaneStatus,
+                      generation,
+                      idle,
+                      pending| {
+            exact_connected_advanced_origin(Some(&row), frozen, status, generation, idle, pending)
+        };
+        assert!(accept(Some(&row), &status, 1, true, false) == Some(&row));
+        assert!(accept(Some(&row), &status, 0, true, false).is_none());
+        assert!(accept(Some(&row), &status, 1, false, false).is_none());
+        assert!(accept(Some(&row), &status, 1, true, true).is_none());
+        assert!(accept(Some(&row), &PaneStatus::Closed(None), 1, true, false).is_none());
+        assert!(accept(None, &status, 1, true, false).is_none());
+        let mut changed = row.clone();
+        changed.profile.label = "different fixture".into();
+        assert!(accept(Some(&changed), &status, 1, true, false).is_none());
+        assert!(store.review_saved_advanced(&row).is_ok());
+        store.save(&row, changed.profile).unwrap();
+        assert!(store.review_saved_advanced(&row).is_err());
+    }
+
     #[::core::prelude::v1::test]
     fn advanced_layout_requires_initial_scope_latest_measurement_and_fresh_retry_scope() {
         let a = RestoreScope::fixture(1, 2, 3);

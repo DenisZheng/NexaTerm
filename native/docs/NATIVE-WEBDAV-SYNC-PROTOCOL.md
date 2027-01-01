@@ -1,5 +1,13 @@
 # 原生 WebDAV 快照事务协议 V1（无秘密 opaque 命名空间）
 
+> **原生 V1 产品远端写入已停用，本文发布流程仅用于保留的核心及合成测试。**
+> 实际自有回环 Apache 2.4.72（mod_dav/mod_dav_fs）测试：两个使用同一旧强
+> If-Match ETag 的重叠 PUT 均返回 204，后提交覆盖先提交；两个重叠的
+> create-only PUT 均返回 201。另一真实测试中，旧 LOCK 租约下已接纳的 PUT
+> 在租约过期后仍返回 204，并覆盖持有新租约的作者已提交内容。因此条件头、
+> 成功状态及锁 token 均不能证明通用原子 CAS；不得据此启用产品写入。
+> 只读远端恢复及本地加密文件导出仍可使用，Tauri 与通用传输原语不变。
+
 共享事务现另有[原生加密便携连接元数据命名空间](NATIVE-WEBDAV-ENCRYPTED-PROFILE-BACKUP.md)，其公开类型与 opaque API 完全隔离；本文所述 opaque wire 不变。
 
 基线：Tauri `98fb921538c98163c545f67cdf0bb770ae5327be` 的 `src-tauri/src/webdav_sync.rs`、`sync_snapshot.rs`、`sync_import_transaction.rs`；原生增量 base tree `1874e3f1b2ce549dfbff1e6c88e471bf6b063ae4`。Tauri 的 `mxterm-sync` protocol 2/3 manifest 使用固定 `data.enc`/`secrets.enc`、SQLite schema 和独立加密信息，旧上传先覆盖 data/secrets 再上传 `manifest.json`；导入另用数据库事务和 Vault 恢复日志。原生独立数据与此 wire 协议 **不直接兼容**。不修改、读取或迁移 Tauri/原生 ProfileStore、Vault、真实用户数据文件，也不提供本地应用/数据库写入接口。
@@ -39,7 +47,7 @@ Manifest JSON（严格 struct，未知/重复字段、缺失字段、无效 JSON
 
 Observation 是独立 move-only 审阅记录，精确绑定 scope 和本次强 ETag（不是自己生成的版本标签）。`PublishPlan::prepare` 消费 Observation 与已审阅非秘密 payload，生成随机 ID 和 size/hash，提前构造三个固定请求并检查路径/预算，提供对象/manifest 目标及 prior tag/hash/size 元数据供调用者明确审阅。不能通过公开接口手工捏造旧 ETag 后覆盖指针。
 
-## 发布和失败语义
+## 保留核心的发布和失败语义（非产品入口）
 
 1. 对新对象 URL 发送 `PUT` `If-None-Match: *`，必须获 201 Created（非合规 2xx 不继续）。已有对象返回 412 停止，不复用该对象、不重试或覆盖。
 2. 实际 GET 读回同一对象，按准确 declared snapshot size 作为上限；必须完整 200，字节数、SHA256 与新 manifest 精确一致。错误/超限/partial/缺失或不一致停止。成功建立的对象可能残留，不能自动删除。
@@ -47,7 +55,8 @@ Observation 是独立 move-only 审阅记录，精确绑定 scope 和本次强 E
 
 对象状态明确区分 `NotAttempted` / `ConditionRejected` / `MayHaveChanged` / `CreatedReported` / `Verified`，指针状态明确区分 `NotAttempted` / `ConditionRejected` / `MayHaveChanged`；正常提交结果为 `ServerAccepted` 收据。取消前不发送，发送后丢回复/超时/取消不能宣称远端未改变；在最终 PUT 丢回复的情况下，manifest 可能已经发布新快照，用户须另行明确 `observe` 查询，不能无条件重送，也不能自动清理对象。状态描述本次历史事实，不代表其他作者之后没动作。HTTP 服务器必须遵守原子资源替换、强 ETag 和条件更新；不能保证不合规服务器正确实施 CAS 或任意外部客户端不改写不可变对象。
 
-旧有效 manifest 引用的对象始终不由本事务修改；上传新对象、验证失败或 412 冲突均不污染旧版本，两作者基于同一旧强 ETag 只能有一方提交成功（合规服务器）。对象残留和历史对象不自动删除。`download` 只从有效 Observation 对其 immutable ID 的对象做完整 GET，精确长度/hash 匹配才交付 `VerifiedSnapshot`（字节与对应已验证 manifest 绑定）；不会读取其它对象或自动应用。若另一个作者并发发布，已审阅的旧快照仍可下载，不能称为下载了最新版本。
+旧有效 manifest 引用的对象始终不由本事务修改；上传新对象、验证失败或 412 冲突均不污染旧版本，两作者基于同一旧强 ETag 只有一方提交成功是原子 CAS 服务端的必要前提，
+并非当前 V1 能保证的性质（上述 Apache 真实反例违反该前提）。对象残留和历史对象不自动删除。`download` 只从有效 Observation 对其 immutable ID 的对象做完整 GET，精确长度/hash 匹配才交付 `VerifiedSnapshot`（字节与对应已验证 manifest 绑定）；不会读取其它对象或自动应用。若另一个作者并发发布，已审阅的旧快照仍可下载，不能称为下载了最新版本。
 
 ## 验收及剩余工作
 

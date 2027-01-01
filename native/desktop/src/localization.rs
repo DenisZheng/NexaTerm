@@ -97,6 +97,85 @@ macro_rules! messages {
     };
 }
 messages! {
+    ExternalRunnerMstsc => ("Windows MSTSC (external)", "Windows MSTSC（外部）"),
+    ExternalRunnerWindowsApp => ("macOS Windows App (handoff)", "macOS Windows App（交接）"),
+    ExternalRunnerMicrosoft => ("macOS Microsoft Remote Desktop (handoff)", "macOS Microsoft Remote Desktop（交接）"),
+    ExternalRunnerFreeRdpX11 => ("Linux FreeRDP (X11)", "Linux FreeRDP（X11）"),
+    ExternalRunnerFreeRdpWayland => ("Linux FreeRDP (Wayland)", "Linux FreeRDP（Wayland）"),
+    ExternalRunnerTiger => ("TigerVNC (manually verify version and source)", "TigerVNC（人工确认版本及来源）"),
+    ExternalSecurityMstsc => ("The independent client prompts for credentials. Strict server authentication, CredSSP enabled, resource sharing disabled. NexaTerm credentials are never passed to the client.", "独立客户端由系统提示凭据；严格服务端认证、启用 CredSSP、禁资源共享。不会将 NexaTerm 凭据交给客户端。"),
+    ExternalSecurityMac => ("Hands a password-free .rdp file only to the explicitly installed app; authentication and windows are controlled by that app. Successful open does not mean connected; NexaTerm cannot close the external app session.", "仅向明确安装的 App 交接无密码 .rdp，认证及窗口由外部 App 控制。open 成功不是已连接；无法从 NexaTerm 关闭该 App 的会话。"),
+    ExternalSecurityFreeRdp => ("Fixed NLA, reject certificate mismatches, no clipboard/drive/audio sharing. No GUI credential prompt: valid local DISPLAY/Wayland and an actual local console are required or launch is refused.", "固定 NLA、证书不匹配即拒绝、禁剪贴板/驱动器/音频。不提供 GUI 凭据提示；必须有有效图形 DISPLAY/Wayland 及真实本地控制台，否则拒绝启动。"),
+    ExternalSecurityTiger => ("Only manually confirmed TigerVNC 1.15/1.16; fixed X509Vnc / X509Plain, no weaker authentication fallback, clipboard/primary selection/automatic reconnect disabled. Unsupported older VNC servers are unavailable; these are not generic RealVNC arguments.", "只允许已确认的 TigerVNC 1.15/1.16，固定 X509Vnc / X509Plain、禁低安全认证回退、禁剪贴板/主选择/自动重连。旧 VNC 服务器若不支持则不可用；非通用 RealVNC 参数。"),
+    ExternalVersion115 => ("Confirmed 1.15.x", "已确认 1.15.x"),
+    ExternalVersion116 => ("Confirmed 1.16.x", "已确认 1.16.x"),
+    ExternalErrorHost => ("Invalid host or unsupported address format for this runner (initial TigerVNC support is DNS/IPv4 only).", "主机无效或该 runner 的地址格式暂不支持（TigerVNC 首版仅 DNS/IPv4）。"),
+    ExternalErrorPort => ("Port must be decimal digits from 1 to 65535.", "端口必须为 1–65535 的十进制数字。"),
+    ExternalErrorPlatform => ("This platform does not support that external runner.", "当前平台不支持该外部 runner。"),
+    ExternalErrorTigerVersion => ("Explicitly verify the TigerVNC installation source and version 1.15/1.16.", "必须明确确认 TigerVNC 安装来源与 1.15/1.16 版本。"),
+    ExternalErrorUnavailable => ("The explicitly selected external client was not found; no automatic fallback.", "未找到明确选择的外部客户端；没有自动回退。"),
+    ExternalErrorChanged => ("Client path or file identity changed; cancel this plan, probe again, and review.", "客户端路径或文件身份已变化；取消本计划，重新探测并审核。"),
+    ExternalErrorDisplay => ("Local graphical DISPLAY / Wayland environment unavailable for this client; not started.", "缺少该客户端的本地图形 DISPLAY / Wayland 环境；未启动。"),
+    ExternalErrorCredentialPrompt => ("This FreeRDP version has no GUI credential prompt without a local console; not started.", "FreeRDP 此版本不支持无本地控制台的 GUI 凭据提示；未启动。"),
+    ExternalErrorConfig => ("Could not safely create a temporary RDP configuration; not started.", "无法安全创建临时 RDP 配置；未启动。"),
+    ExternalErrorSpawn => ("External client start failed; no automatic retry or fallback.", "外部客户端启动失败；不会自动重试或回退。"),
+    ExternalErrorStatus => ("Could not obtain the owned child process status; connection and exit status are unknown.", "无法取得所持有子进程状态；连接及退出情况未知。"),
+    ExternalErrorClose => ("Could not close the owned child process; ownership is retained. Explicitly retry cancellation or wait for exit.", "无法关闭所持有子进程；仍保留所有权，请重试取消或等待其退出。"),
+    ExternalReceiptAdmitting => ("Submitting launch request; external process existence is not confirmed.", "提交启动请求中；尚未确认外部进程存在。"),
+    ExternalReceiptCancelRequested => ("Cancellation requested. If startup has begun, the external program may already be open; waiting for an exact receipt.", "已请求取消；若已进入启动阶段，外部程序可能已经打开，等待准确回执。"),
+    ExternalReceiptCancelledBefore => ("Cancelled before launch; no external process was created.", "启动前已取消；未创建外部进程。"),
+    ExternalReceiptWorkerLost => ("Launch management receipt lost; external client status is unknown. Check the external client.", "启动管理回执丢失，外部客户端状态未知；请在外部客户端检查。"),
+    ExternalReceiptProcessRunning => ("The owned local external process is running; this does not establish remote connection or authentication.", "所持有的本地外部进程仍在运行；不代表远端已连接或认证。"),
+    ExternalReceiptProcessCancelled => ("Only the owned local child was cancelled and reaped; handoff to an independent client may have occurred. Remote status is unknown.", "仅已取消并回收所持有的本地子进程；可能已交接到独立客户端，远端状态未知。"),
+    ExternalReceiptHandoffPending => ("Handing off to the selected macOS external app; open has not yet returned a result.", "正在向所选 macOS 外部 App 交接；尚未得到 open 结果。"),
+    ExternalReceiptHandoffSubmitted => ("open exited successfully and handoff was submitted; this does not establish app connection or authentication. Operate and close the external app itself.", "open 已正常退出，交接已提交；不代表 App 已连通或认证。请在外部 App 操作与关闭。"),
+    ExternalReceiptHandoffUnknown => ("The owned open child was cancelled; handoff may already have happened. The entire Mac app is not terminated; check the external app.", "已取消所持有的 open 子进程；交接可能已发生。不会终止整个 Mac App，请在外部 App 检查。"),
+    ExternalProbeWorkerFailed => ("Could not start client path probing; no external program started.", "无法启动客户端路径探测；没有启动任何外部程序。"),
+    ExternalReviewRetired => ("Review expired; no external client started.", "审核已失效；未启动任何外部客户端。"),
+    ExternalProbeLost => ("Path probe did not complete; not started.", "路径探测未完成；未启动。"),
+    ExternalUnreviewablePath => ("Actual client path cannot be reviewed losslessly; not started.", "客户端实际路径无法无损审核；未启动。"),
+    ExternalTemplateStale => ("Saved template changed or cannot be checked; external client not started. Choose again.", "保存模板已变化或不可核对；未启动外部客户端，请重新选择。"),
+    ExternalSavedProbeFailed => ("Could not start client path probing; no program started.", "无法启动客户端路径探测；没有启动程序。"),
+    ExternalHostPlaceholder => ("Hostname / IP (no username, URL, or port)", "主机名 / IP（不含用户名、URL 或端口）"),
+    ExternalPortPlaceholder => ("Select protocol first", "先选择协议"),
+    ExternalTitle => ("External remote desktop (experimental)", "外部远程桌面（实验性）"),
+    ExternalScope => ("Starts only a locally installed external client explicitly selected here. No built-in RDP/VNC, terminal pane or SSH; no passwords/private keys/arbitrary command arguments or automatic fallback.", "只启动明确选择的本机外部客户端；不是内置 RDP/VNC、终端窗格或 SSH。无密码/私钥/任意命令参数，不自动回退。"),
+    ExternalWorkerFailed => ("Could not create the background launch worker; not started.", "无法创建后台启动 worker；未启动。"),
+    ExternalDismissUnknown => ("Acknowledge unknown status and close receipt", "确认状态未知并关闭记录"),
+    ExternalDismissReceipt => ("Close launch receipt", "关闭启动记录"),
+    ExternalCancelOwned => ("Cancel owned launcher/client process", "取消所持有的启动/客户端进程"),
+    ExternalReviewWarning => ("Confirm the client source is trusted, its absolute path and target are correct. Authentication belongs to the external client. NexaTerm cannot verify that the remote session actually connected.", "请确认客户端来源可信、绝对路径及目标正确；认证由外部客户端负责。本应用无法验证远端是否真的连接。"),
+    ExternalConfirmStart => ("Confirm and start this external client", "确认并启动此外部客户端"),
+    ExternalEditReview => ("Revoke review and edit parameters", "撤销审核，修改参数"),
+    ExternalChooseProtocol => ("Protocol (explicit runner selection still required)", "协议（必须再明确选择 runner）"),
+    ExternalHostPort => ("Host / port", "主机 / 端口"),
+    ExternalProbing => ("Probing known installation paths (no client is executed).", "正在探测固定安装路径（不会执行任何客户端）。"),
+    ExternalPathPresent => ("Path exists; version/connectivity not verified", "路径存在，尚未验证版本/连通性"),
+    ExternalPathAbsent => ("Not found / path cannot be fully reviewed", "未找到 / 路径不可完整审核"),
+    ExternalChooseRunner => ("Choose this known type and path", "选择此已知类型及路径"),
+    ExternalSavedRunnerUnavailable => ("The template-selected client is unavailable; no alternative client will be selected.", "模板指定的客户端不可用；不会改选其他客户端。"),
+    ExternalNoRunner => ("No known runner path can be listed on this platform; no other program will be started.", "此平台没有可列出的已知 runner 路径；不会启动其他程序。"),
+    ExternalTigerVerify => ("Manually verify this really is TigerVNC (not another program with the same name) and is one of the following versions. NexaTerm will not run --version automatically.", "请自行确认安装的确实是 TigerVNC（非其他同名程序），且版本为以下系列。本应用不会自动执行 --version。"),
+    ExternalPrepare => ("Review target and external client", "审核目标与外部客户端"),
+    ExternalCancelSetup => ("Cancel without starting", "取消，不启动"),
+    ExternalPickTemplate => ("Choose a local RDP/VNC template", "选择本机 RDP/VNC 模板"),
+    ExternalTemplateDirectory => ("Local external remote desktop templates (manage in Session templates)", "本机外部远程桌面模板（管理：会话模板）"),
+    ExternalDetachTemplate => ("Detach template and return to manual configuration", "脱离模板，返回手工配置"),
+    ExternalLoadingTemplates => ("Reading local templates…", "读取本机模板…"),
+    ExternalTemplateFailed => ("Template expired or cannot be checked; client not started. Detach and select again.", "模板已失效或无法核对；未启动客户端。请脱离后重新选择。"),
+    ExternalNoTemplates => ("No local RDP/VNC templates.", "没有本机 RDP/VNC 模板。"),
+    ExternalSelectAtLaunch => ("Explicitly choose at launch", "启动时明确选择"),
+    ExternalTemplateReviewWarning => ("Still explicitly choose the current trusted client, absolute path, and required version; no fallback when the preferred client is unavailable.", "仍须明确选择当前可信客户端、绝对路径及必要版本；偏好不可用时不回退。"),
+    ExternalTemplateInvalid => ("Invalid template type; not started.", "模板类型无效；未启动。"),
+    ExternalReviewedTarget => ("Reviewed target", "已审核目标"),
+    ExternalReviewTarget => ("Review target", "审核目标"),
+    ExternalProgramPath => ("Absolute executable", "绝对程序"),
+    ExternalAppPath => ("Absolute app", "绝对 App"),
+    ExternalTemplateLabel => ("Template", "模板"),
+    ExternalRunnerPreference => ("Client preference", "客户端偏好"),
+    ExternalSavedRdp => ("RDP (external)", "RDP（外部）"),
+    ExternalSavedVnc => ("VNC (external)", "VNC（外部）"),
+
     StartupPolicyTitle => ("Workspace startup", "工作区启动"),
     StartupPolicySummary => ("Configure parked startup restore and optional persistent layout recording.", "设置启动停放布局恢复和可选持久布局记录。"),
     StartupPolicyRestore => ("Restore a parked workspace at next launch", "下次启动恢复断开的工作区"),
@@ -137,6 +216,19 @@ messages! {
     RecorderReadFailed => ("Snapshot reload failed; recording result remains unresolved.", "重新读取快照失败；记录结果仍待确认。"),
     RecorderSaveCurrent => ("Confirm Save (arms recording if enabled in Preferences)", "确认保存（若偏好已启用则开始持久记录）"),
     RecorderSaveSession => ("Save and record this window only", "保存并仅记录本窗口"),
+    FinalCloseTitle => ("Finish workspace snapshot before closing", "关闭前完成工作区快照"),
+    FinalCloseWaiting => ("Waiting for accepted layout recording, then at most one final save. Please keep this window open; no new terminal or file actions.", "等待已接受的布局记录，随后最多执行一次最终保存。请保持窗口打开；不发起新的终端或文件操作。"),
+    FinalCloseCheckpointRejected => ("Earlier checkpoint was not admitted. No final write started; return or explicitly leave without a confirmed snapshot.", "先前检查点未被接受。未发起最终写入；请返回，或明确选择无已确认快照关闭。"),
+    FinalCloseCheckpointUnknown => ("Earlier checkpoint result is unknown; it may have saved. No automatic retry. Return or explicitly leave without a confirmed snapshot.", "先前检查点结果未知，可能已保存。不自动重试。请返回，或明确选择无已确认快照关闭。"),
+    FinalCloseCaptureUnconfirmed => ("Earlier layout capture failed. No final write started; return or explicitly leave without a confirmed snapshot.", "先前布局捕获失败。未发起最终写入；请返回，或明确选择无已确认快照关闭。"),
+    FinalCloseRejected => ("Final snapshot write was not admitted. Return or explicitly leave without a confirmed snapshot.", "最终快照写入未被接受。请返回，或明确选择无已确认快照关闭。"),
+    FinalCloseUnknown => ("Final snapshot write result is unknown; it may have saved. No automatic retry.", "最终快照写入结果未知，可能已保存。不自动重试。"),
+    FinalCloseReadback => ("Current disk snapshot could not be verified after recording. No confirmed final close.", "记录结束后无法核对磁盘当前快照；最终关闭未确认。"),
+    FinalCloseReviewChanged => ("Window, layout, drafts, or close guards changed. Return and review again; previous consent cannot close this window.", "窗口、布局、草稿或关闭条件已变化。请返回重新审核；原确认不可关闭当前窗口。"),
+    FinalCloseReturn => ("Return to workspace (recording stops)", "返回工作区（停止记录）"),
+    FinalCloseLeaveUnconfirmed => ("Explicitly close without confirmed final snapshot", "明确关闭（无已确认最终快照）"),
+    FinalCloseReturnedAfterReceipt => ("Close cancelled; a historical final capture was confirmed. Window remains open and recording stopped.", "关闭已取消；历史最终捕获已有确认回执。窗口仍打开，记录已停止。"),
+    FinalCloseReturned => ("Close cancelled. Recording stopped; unresolved results require acknowledgement and reload.", "关闭已取消。记录已停止；未确认结果须确认并重新读取。"),
     StartupManualAvailable => ("A local workspace snapshot is available. Use Workspace snapshot to review manually.", "检测到本机工作区快照，请使用「工作区快照」手动审核后恢复。"),
     StartupReadFailed => ("Cannot read workspace snapshot; original retained", "无法读取工作区快照，保留原文件"),
     StartupNoCurrent => ("No current workspace snapshot to restore. Use Workspace snapshot for manual review.", "没有可恢复的当前工作区快照；可使用「工作区快照」手动审核。"),
@@ -364,6 +456,7 @@ messages! {
     AdvancedSshDraftApplied => ("Advanced options applied to draft. Save to persist.", "高级设置已应用至草稿；保存后持久化。"),
     AdvancedSshDraftStale => ("Advanced settings edit scope changed; cancel this draft and reopen.", "高级设置编辑上下文已变化，请取消本次草稿并重新打开。"),
     AdvancedSshDraftReset => ("Draft reset to native defaults. Save to persist.", "草稿已恢复原生默认设置；保存后持久化。"),
+    AdvancedSshMultiPaneUnsupported => ("Advanced SSH unavailable in this layout or batch; open a single reviewed tab instead.", "此布局或批量连接暂不支持 SSH 高级设置；请独立审核后打开单标签。"),
     AdvancedSshSavedPolicy => ("Advanced SSH", "SSH 高级设置"),
     PortableAdvancedConflict => ("Same endpoint/user has a different advanced SSH policy; import blocked.", "同一主机与用户存在不同 SSH 高级设置，禁止导入。"),
     PortableLegacyPolicy => ("Native legacy SSH policy (no explicit advanced options)", "原生默认 SSH 设置（无明确高级选项）"),
@@ -598,10 +691,11 @@ messages! {
     DavDownloadReview => ("Download only the immutable ciphertext object from this exact observation; length and SHA256 must match exactly. No automatic import.", "只下载这次精确观察的不可变密文对象；长度和SHA256必须完全匹配。不是自动导入。"),
     DavAnonymousRequest => ("This request is explicitly anonymous.", "本次请求为明确匿名。"),
     DavConfirmDownload => ("Explicitly download this observed ciphertext", "明确下载此已观察密文"),
-    DavPublishReview => ("Fixed order: exclusively create object, verify with complete GET, then conditionally commit manifest. Keep old objects; no resend or deletion on conflict or unknown outcome.", "顺序固定：独占创建对象、完整 GET 验证、最后条件提交 manifest。旧对象保留；冲突或结果未知不重发、不删除。"),
-    DavConfirmPublish => ("Explicitly publish this encrypted backup (one conditional transaction)", "明确发布该加密备份（一次条件事务）"),
+    DavNativeWriteDisabled => ("WebDAV v1 remote writing is disabled: some servers accept conflicting conditional requests, risking lost concurrent backups. Existing remote backups can still be restored; use local encrypted export for new backups.", "WebDAV v1 远端写入已禁用：部分服务器会接受相互冲突的条件请求，可能丢失并发备份。仍可恢复已有远端备份；新增备份请使用本地加密导出。"),
+    DavPublishReview => ("Fixed order: request create-only object PUT, verify with complete GET, then send conditional manifest PUT. No cross-client atomicity guarantee. Keep old objects; no resend or deletion on conflict or unknown outcome.", "顺序固定：请求仅创建对象的 PUT、完整 GET 验证、最后发送条件 manifest PUT。不保证跨客户端原子性。旧对象保留；冲突或结果未知不重发、不删除。"),
+    DavConfirmPublish => ("Explicitly publish this encrypted backup (conditional requests)", "明确发布该加密备份（条件请求）"),
     DavDownloading => ("Download immutable ciphertext GET", "下载不可变密文 GET"),
-    DavPublishing => ("Conditional publish transaction", "条件发布事务"),
+    DavPublishing => ("Conditional publish requests", "条件发布请求"),
     DavCancelledWait => ("Cancelled; wait for real receipt; no retry.", "已取消；等待真实收据，不会重试。"),
     DavRunningReviewed => ("Independent network worker executing explicitly reviewed operation; no automatic retry on failure.", "独立网络工作线程正在执行已明确审阅操作；失败不会自动重试。"),
     DavPublishRetention => ("Publish may have created an object or updated a pointer; retain the receipt even if window/pane changes.", "发布可能已创建对象或更新指针；即使窗口/窗格变化也保留收据。"),
@@ -759,6 +853,13 @@ messages! {
     DisplayBlink => ("Default cursor blinking (remote control may override it)", "默认光标闪烁（远端控制仍可覆盖）"),
     DisplayBlinkOn => ("Blink", "闪烁"),
     DisplayBlinkOff => ("Static", "静态"),
+    DisplayPaneFontPolicy => ("Font size changes only this connected pane and reflows its grid, preserving the connection. The verified startup font is measured again. Apply font size separately from colors/cursor; reconnect restores startup defaults.", "字号仅修改当前已连接窗格并重新排布网格，保留连接；重新测量启动时验证的字体。与配色／光标分开应用，重连恢复启动默认。"),
+    DisplayPaneFontUnavailable => ("Live font size unavailable until this pane has an exact measured visible grid.", "当前窗格尚无准确的可见实测网格，暂不可实时改字号。"),
+    DisplayPaneFontApply => ("Apply pane font size", "应用本窗格字号"),
+    DisplayPaneFontPending => ("Waiting for exact pane resize and visible frame…", "等待本窗格准确尺寸处理和可见画面…"),
+    DisplayPaneFontApplied => ("Verified resized pane frame; connection preserved. Remote protocol delivery is not a remote acknowledgement.", "已验证本窗格尺寸画面，连接保持。协议发送不代表远端确认。"),
+    DisplayPaneFontUncertain => ("Pane geometry review changed or exact visible frame was not verified. Inspect current size; no automatic retry.", "窗格布局审核已变化或未验证准确可见画面。请检查当前字号，不会自动重试。"),
+    DisplayPaneFontRejected => ("Live font request not admitted; reopen the review.", "实时字号请求未获准；请重新打开审核。"),
     DisplayPaneBlinkPolicy => ("Changes only this pane's palette and default cursor shape/blink. Remote overrides take priority. Preserves content, history, connection, font and size; reconnect restores launch defaults.", "仅修改当前窗格配色、默认光标形状和闪烁，远端显式覆盖优先。保留内容、历史、连接、字体及尺寸；重连恢复本次启动默认值。"),
     DisplayDirtyClose => ("Unsaved display settings. Save or explicitly cancel before closing window.", "存在未保存的显示设置。请保存或明确取消后关闭窗口。"),
     DisplayDirtySuffix => (" · Unsaved changes", " · 有未保存修改"),
@@ -766,7 +867,7 @@ messages! {
     DisplayDiskReadFailed => ("Disk settings: read failed", "磁盘设置：读取失败"),
     DisplayFontSize => ("Font size (px)", "字号（px）"),
     DisplayNative => ("Native preview default", "原生预览默认"),
-    DisplayPolicy => ("This page changes global terminal display for next launch only. Current connections are not disconnected, rearranged or cleared. On launch, an installed monospace font is verified; otherwise the legacy nominal grid is used. Live font size/family changes are not available yet.", "本页仅修改下次启动的全局终端显示，不会断开、重排或清除当前连接。启动时验证本机等宽字体，无法验证则沿用旧名义网格。暂不支持实时字号或字体切换。"),
+    DisplayPolicy => ("This page changes global terminal display for next launch only. Current connections are not disconnected, rearranged or cleared. On launch, an installed monospace font is verified; otherwise the legacy nominal grid is used. A verified live pane can change its size separately; family changes require startup selection.", "本页仅修改下次启动的全局终端显示，不会断开、重排或清除当前连接。启动时验证本机等宽字体，无法验证则沿用旧名义网格。已验证的实时窗格可单独调整字号；字体族仍由启动选择。"),
     DisplayReload => ("Reload (keep existing draft)", "重新读取（保留已有草稿）"),
     DisplayReloadFailed => ("Read failed; original file and draft retained. Cannot save.", "读取失败，保留原文件和草稿；无法保存。"),
     DisplayReloadedDraft => ("Reloaded. Existing draft retained; review current disk settings before saving.", "已重新读取。已有草稿保留；保存前请核对当前磁盘设置。"),
@@ -2384,10 +2485,10 @@ impl DavText {
                 format!("已观察：snapshot {a} · {b} B · SHA256 {c} · 强 ETag {d}")
             }
             (Self::ServerAccepted([a, b, c, d, e]), Locale::English) => format!(
-                "{a}\nServer reported acceptance HTTP {b} · snapshot {c} · {d} B · SHA256 {e}. Another writer may advance it afterward; no automatic synchronization."
+                "{a}\nServer reported acceptance HTTP {b} · snapshot {c} · {d} B · SHA256 {e}. Concurrent conditional requests may also be accepted or overwrite this pointer; no atomicity or automatic synchronization guarantee."
             ),
             (Self::ServerAccepted([a, b, c, d, e]), Locale::SimplifiedChinese) => format!(
-                "{a}\n服务器报告接受 HTTP {b} · snapshot {c} · {d} B · SHA256 {e}。不保证之后未被另一作者推进；不自动同步。"
+                "{a}\n服务器报告接受 HTTP {b} · snapshot {c} · {d} B · SHA256 {e}。并发条件请求也可能被接受或覆盖此指针；不保证原子性，不自动同步。"
             ),
             (Self::PublishStopped([a, b, c, d, e, f]), Locale::English) => format!(
                 "{a}\nStopped at: {b}; object {c}: {d}; manifest: {e}. {f} No automatic resend or object deletion."
@@ -2624,6 +2725,44 @@ impl ShellPaneText {
             (Self::HiddenEnv([a]), Locale::English) => format!("{a} = (value hidden)"),
             (Self::HiddenEnv([a]), Locale::SimplifiedChinese) => {
                 format!("{a} = （值已隐藏）")
+            }
+        }
+    }
+}
+
+/// Dynamic external desktop presentation. The code/label values remain raw;
+/// neither process exit nor handoff is phrased as a confirmed remote login.
+pub(crate) enum ExternalText<'a> {
+    Exited { code: Option<i32>, success: bool },
+    HandoffFailed { code: Option<i32> },
+    TemplateReview { label: &'a str },
+}
+impl ExternalText<'_> {
+    pub(crate) fn text(self, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::Exited { code, success }, Locale::English) => format!(
+                "The owned local launcher/client process exited ({}, exit code {}); remote authentication/connection/disconnection and descendants cannot be determined from this.",
+                if success { "success" } else { "failure" },
+                code.map_or("none".into(), |v| v.to_string())
+            ),
+            (Self::Exited { code, success }, Locale::SimplifiedChinese) => format!(
+                "所持有的本地启动/客户端进程已退出（{}，退出码 {}）；无法据此判断远端认证/连接/断开或其后代进程。",
+                if success { "正常" } else { "异常" },
+                code.map_or("无".into(), |v| v.to_string())
+            ),
+            (Self::HandoffFailed { code }, Locale::English) => format!(
+                "The open child process failed (exit code {}); no alternative app. Remote status is unknown.",
+                code.map_or("none".into(), |v| v.to_string())
+            ),
+            (Self::HandoffFailed { code }, Locale::SimplifiedChinese) => format!(
+                "open 子进程失败（退出码 {}）；不切换其他 App。远端状态未知。",
+                code.map_or("无".into(), |v| v.to_string())
+            ),
+            (Self::TemplateReview { label }, Locale::English) => {
+                format!("Local template: {label}; check its directory again before launch.")
+            }
+            (Self::TemplateReview { label }, Locale::SimplifiedChinese) => {
+                format!("本机模板：{label}；启动前再次核对目录。")
             }
         }
     }

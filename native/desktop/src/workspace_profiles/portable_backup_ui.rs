@@ -1772,10 +1772,22 @@ impl Workspace {
                     Button::new("backup-choose-webdav")
                         .small()
                         .label(UiMessage::PortableReviewWebDav.text(locale))
-                        .disabled(d.choosing)
+                        .disabled(
+                            d.choosing || !webdav_ui::native_remote_publish_dispatch_allowed(),
+                        )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.begin_remote_backup_export(&remote, window, cx)
                         })),
+                )
+                .when(
+                    !webdav_ui::native_remote_publish_dispatch_allowed(),
+                    |panel| {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .child(UiMessage::DavNativeWriteDisabled.text(locale)),
+                        )
+                    },
                 )
         } else if let (Some(dest), Some(fields)) = (&d.destination, &d.passwords) {
             base.child(div().text_xs().child(

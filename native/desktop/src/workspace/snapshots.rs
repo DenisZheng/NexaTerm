@@ -1,7 +1,10 @@
 //! Explicit local workspace checkpoint and review. Restoring a layout creates
 //! only fresh parked SSH panes; there is no implicit live connection.
 use super::*;
+mod final_close;
+use super::snapshot_close_ledger::{Ticket, WriteKind};
 use crate::localization::{UiMessage as M, tr};
+pub(super) use final_close::{FinalClose, WindowConsent};
 use gpui_kit::component::WindowExt;
 use session_core::profiles::workspace_snapshot::startup_policy::{
     StartupBlock, StartupPlan, WorkspacePolicyStore,
@@ -43,8 +46,9 @@ enum RecorderAuthority {
         retired: Rc<Cell<bool>>,
     },
 }
+type SnapshotTicket = Ticket<LoadedWorkspace, WorkspaceSnapshot>;
 struct PendingCheckpoint {
-    submitted: WorkspaceSnapshot,
+    ticket: SnapshotTicket,
     receiver: Receiver<RecordingOutcome>,
 }
 
@@ -553,7 +557,7 @@ impl Workspace {
             };
             if let Some(result) = result {
                 let pending = recorder.pending.take().expect("accepted checkpoint");
-                recorder.receive(result, &pending.submitted);
+                recorder.receive(result, &pending.ticket.capture);
                 if let Some(fault) = recorder.fault {
                     self.snapshot_notice = Some(tr(cx, fault).into());
                 } else {
@@ -598,59 +602,87 @@ impl Workspace {
         }
         recorder.observe(snapshot, now);
         if recorder.due(now) {
-            let snapshot = recorder.observed.clone();
-            let (send, recv) = mpsc::sync_channel(1);
-            match &recorder.authority {
-                RecorderAuthority::Session => {
-                    let store = match self
-                        .profiles
-                        .snapshot_profile_store()
-                        .and_then(|s| s.workspace_snapshot_store())
-                    {
-                        Ok(store) => store,
-                        Err(_) => {
-                            recorder.fault = Some(M::RecorderSnapshotRejected);
-                            recorder.stopping = true;
-                            self.snapshot_notice = Some(tr(cx, M::RecorderSnapshotRejected).into());
-                            self.snapshot_recorder = Some(recorder);
-                            cx.notify();
-                            return;
-                        }
-                    };
-                    let expected = recorder.expected.clone();
-                    let submitted = snapshot.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let outcome = match store.save(Some(&expected), submitted) {
-                                Ok(saved) => RecordingOutcome::Recorded(Box::new(saved)),
-                                Err(_) => RecordingOutcome::Unknown,
-                            };
-                            let _ = send.send(outcome);
-                        })
-                        .detach();
-                }
-                RecorderAuthority::Policy { authority, .. } => {
-                    let Ok(job) = authority.prepare(&recorder.expected, snapshot.clone()) else {
-                        recorder.fault = Some(M::RecorderSnapshotRejected);
-                        recorder.stopping = true;
-                        self.snapshot_notice = Some(tr(cx, M::RecorderSnapshotRejected).into());
-                        self.snapshot_recorder = Some(recorder);
-                        cx.notify();
-                        return;
-                    };
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = send.send(job.execute());
-                        })
-                        .detach();
+            let Some(id) = self.next_snapshot_write_id() else {
+                recorder.fault = Some(M::RecorderSnapshotRejected);
+                recorder.stopping = true;
+                self.snapshot_notice = Some(tr(cx, M::RecorderSnapshotRejected).into());
+                self.snapshot_recorder = Some(recorder);
+                cx.notify();
+                return;
+            };
+            let ticket = SnapshotTicket {
+                id,
+                kind: WriteKind::Checkpoint,
+                expected: recorder.expected.clone(),
+                capture: recorder.observed.clone(),
+            };
+            match self.spawn_snapshot_write(&recorder.authority, ticket.clone(), cx) {
+                Ok(pending) => recorder.pending = Some(pending),
+                Err(result) => {
+                    recorder.receive(result, &ticket.capture);
+                    self.snapshot_notice = recorder.fault.map(|fault| tr(cx, fault).into());
+                    cx.notify();
                 }
             }
-            recorder.pending = Some(PendingCheckpoint {
-                submitted: snapshot,
-                receiver: recv,
-            });
         }
         self.snapshot_recorder = Some(recorder);
+    }
+
+    fn next_snapshot_write_id(&mut self) -> Option<u128> {
+        self.snapshot_write_seq = self.snapshot_write_seq.checked_add(1)?;
+        Some(self.snapshot_write_seq)
+    }
+
+    /// Same actual one-shot worker for ordinary checkpoints and final writes.
+    /// All failures before dispatch are known not admitted; missing/error
+    /// session receipts after dispatch are conservative Unknown.
+    fn spawn_snapshot_write(
+        &self,
+        authority: &RecorderAuthority,
+        ticket: SnapshotTicket,
+        cx: &Context<Self>,
+    ) -> Result<PendingCheckpoint, RecordingOutcome> {
+        let (send, receiver) = mpsc::sync_channel(1);
+        let reject =
+            || RecordingOutcome::NotAdmitted(RecordingRejection::SnapshotChangedOrUnreadable);
+        match authority {
+            RecorderAuthority::Session => {
+                let store = self
+                    .profiles
+                    .snapshot_profile_store()
+                    .and_then(|s| s.workspace_snapshot_store())
+                    .map_err(|_| reject())?;
+                let expected = ticket.expected.clone();
+                let submitted = ticket.capture.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let outcome = match store.save(Some(&expected), submitted) {
+                            Ok(saved) => RecordingOutcome::Recorded(Box::new(saved)),
+                            Err(_) => RecordingOutcome::Unknown,
+                        };
+                        let _ = send.send(outcome);
+                    })
+                    .detach();
+            }
+            RecorderAuthority::Policy {
+                authority, retired, ..
+            } => {
+                if retired.get() {
+                    return Err(RecordingOutcome::NotAdmitted(
+                        RecordingRejection::PolicyChangedOrUnreadable,
+                    ));
+                }
+                let job = authority
+                    .prepare(&ticket.expected, ticket.capture.clone())
+                    .map_err(|_| reject())?;
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = send.send(job.execute());
+                    })
+                    .detach();
+            }
+        }
+        Ok(PendingCheckpoint { ticket, receiver })
     }
 
     fn capture_workspace(&self, cx: &App) -> io::Result<WorkspaceSnapshot> {
@@ -1422,7 +1454,12 @@ mod tests {
         assert!(r.due(later));
         let (send, recv) = mpsc::sync_channel(1);
         r.pending = Some(PendingCheckpoint {
-            submitted: with_omitted(2),
+            ticket: SnapshotTicket {
+                id: 1,
+                kind: WriteKind::Checkpoint,
+                expected: r.expected.clone(),
+                capture: with_omitted(2),
+            },
             receiver: recv,
         });
         r.observe(with_omitted(3), later);
@@ -1431,7 +1468,10 @@ mod tests {
         send.send(RecordingOutcome::Recorded(Box::new(saved.clone())))
             .unwrap();
         let pending = r.pending.take().unwrap();
-        r.receive(pending.receiver.try_recv().unwrap(), &pending.submitted);
+        r.receive(
+            pending.receiver.try_recv().unwrap(),
+            &pending.ticket.capture,
+        );
         assert_eq!(r.expected, saved);
         assert!(r.due(later + CHECKPOINT_DELAY));
         r.stopping = true;

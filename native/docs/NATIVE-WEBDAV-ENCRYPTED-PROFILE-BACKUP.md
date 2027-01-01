@@ -2,6 +2,17 @@
 
 See the independent [native WebDAV backup UI](NATIVE-WEBDAV-ENCRYPTED-BACKUP-UI.md) for explicit user operations built on this typed core.
 
+> **V1 native product remote publication is disabled.** Owned loopback Apache
+> 2.4.72 with mod_dav/mod_dav_fs accepted two overlapping PUTs with the same
+> old strong If-Match ETag (both 204) and overwrote the first commit. Two
+> overlapping create-only PUTs also both returned 201. A separate real fixture
+> showed that a PUT admitted under an expired LOCK lease could overwrite a
+> later successful PUT while the newer lease was held (both 204). Conditional
+> HTTP responses and a LOCK token are therefore insufficient evidence of
+> atomic CAS. Publication below is retained core/synthetic-test behavior only.
+> Read-only remote restore and local encrypted-file export remain available;
+> no change to Tauri or generic transport behavior is implied.
+
 This typed adapter shares the existing immutable object and conditional manifest
 publication implementation with native opaque sync. It is not Tauri protocol
 2/3, the opaque `nexaterm-native-sync` format, a Vault/secret backup, or a
@@ -48,7 +59,7 @@ unknown manifest fields, malformed ID/hash/length, or weak/missing ETag fail
 closed. Object path derives only from validated snapshot ID. The private
 domain is fixed by the typed scope, not any remote field or caller's raw string.
 
-## Explicit operations
+## Core operations (publication is historical/core-only)
 
 1. After local export selection, review and exact V6 CAS source confirmation,
    create the encrypted DTO with a distinct move-only user backup password.
@@ -71,7 +82,8 @@ domain is fixed by the typed scope, not any remote field or caller's raw string.
    full contents and check exact size/hash, then conditional manifest PUT. If
    missing, create-only (201); otherwise exact observed strong If-Match
    (200/204). A lost reply can mean the operation happened; 412 or readback
-   failure stops, does not retry or delete. Explicit observation resolves
+   failure stops, does not retry or delete. No overwrite/lost-update guarantee
+   is established for arbitrary servers by these status checks. Explicit observation resolves
    uncertain receipt; old published objects remain.
 5. `profile_backup::download` consumes a reviewed observation and one exact
    scope credential. It must GET the bounded immutable object and verify exact

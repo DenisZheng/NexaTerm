@@ -1129,6 +1129,8 @@ impl Workspace {
             .position(|item| item.id == selected.id)
         {
             draft.selected.remove(index);
+        } else if selected.profile.advanced_options().is_some() {
+            self.profiles.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
         } else if draft.selected.len() < draft.mode.count() {
             draft.selected.push(selected.clone());
         }
@@ -1153,6 +1155,14 @@ impl Workspace {
         else {
             return;
         };
+        if expected
+            .iter()
+            .any(|row| row.profile.advanced_options().is_some())
+        {
+            self.profiles.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
+            cx.notify();
+            return;
+        }
         let Some(store) = &self.profiles.store else {
             return;
         };
@@ -2042,7 +2052,13 @@ impl Workspace {
                                     SplitMode::Pair => tr(cx, M::ConnectPair),
                                     SplitMode::Quad => tr(cx, M::ConnectQuad),
                                 })
-                                .disabled(expected.len() != count || !self.can_choose_split())
+                                .disabled(
+                                    expected.len() != count
+                                        || !self.can_choose_split()
+                                        || expected
+                                            .iter()
+                                            .any(|row| row.profile.advanced_options().is_some()),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_profile_split(&confirm_ticket, &expected, window, cx);
                                 })),
@@ -2124,12 +2140,22 @@ impl Workspace {
                             Some(i) => format!("{} · {}", PANE_LABELS[i], profile.profile.label),
                             None => profile.profile.label.clone(),
                         };
+                        let unsupported = profile.profile.advanced_options().is_some();
                         return div().child(
                             Button::new(("profile-split-choice", index))
                                 .small()
-                                .label(label)
+                                .label(if unsupported {
+                                    format!(
+                                        "{label} · {}",
+                                        tr(cx, M::AdvancedSshMultiPaneUnsupported)
+                                    )
+                                } else {
+                                    label
+                                })
                                 .disabled(
-                                    (flag.is_none() && draft.selected.len() == draft.mode.count())
+                                    (flag.is_none()
+                                        && (unsupported
+                                            || draft.selected.len() == draft.mode.count()))
                                         || !self.can_choose_split(),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {

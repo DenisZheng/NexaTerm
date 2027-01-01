@@ -182,6 +182,8 @@ pub struct SshView {
     #[cfg(target_os = "linux")]
     x11: Option<Box<X11Link>>,
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    geometry_canvas: Rc<Cell<Option<ssh_live_display::GeometryCanvas>>>,
+    geometry_layout_epoch: Rc<Cell<Option<u64>>>,
     selection: Option<Selection>,
     remote_drag: bool,
     last_motion: Option<CellPoint>,
@@ -200,6 +202,7 @@ pub struct SshView {
     special_attempt: Option<ssh_special_key::KeyAttempt>,
     display_review: Option<Rc<Cell<bool>>>,
     pending_display: Option<ssh_live_display::Pending>,
+    pending_geometry: Option<ssh_live_display::PendingGeometry>,
     display_notice: Option<&'static str>,
     live_search: Option<ssh_live_search::LiveSearch>,
     full_selection: Option<ssh_select_all::FullSelection>,
@@ -467,6 +470,8 @@ impl SshView {
             #[cfg(target_os = "linux")]
             x11: None,
             grid_bounds: Rc::new(Cell::new(None)),
+            geometry_canvas: Rc::new(Cell::new(None)),
+            geometry_layout_epoch: Rc::new(Cell::new(Some(0))),
             selection: None,
             remote_drag: false,
             last_motion: None,
@@ -485,6 +490,7 @@ impl SshView {
             special_attempt: None,
             display_review: None,
             pending_display: None,
+            pending_geometry: None,
             display_notice: None,
             live_search: None,
             full_selection: None,
@@ -829,7 +835,10 @@ impl SshView {
     }
 
     fn open_history(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connected_generation() != Some(generation) || self.history_loading {
+        if self.geometry_pending()
+            || self.connected_generation() != Some(generation)
+            || self.history_loading
+        {
             return;
         }
         let Ok(mut history) = self.session.request_history() else {
@@ -898,7 +907,8 @@ impl SshView {
     }
 
     pub(crate) fn quick_search_allowed(&self) -> bool {
-        self.auth_prompt.is_none()
+        !self.geometry_pending()
+            && self.auth_prompt.is_none()
             && !self.session.status().awaits_secret()
             && self.ime.borrow().marked(self.ticket()).is_none()
     }
@@ -1020,9 +1030,13 @@ impl SshView {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let size = self
-            .grid_bounds
-            .get()
+        self.check_pending_geometry_layout(window);
+        // The reviewed worker owns size admission. While waiting for its
+        // exact receipt and visible frame, poll for data but post no ordinary
+        // size watch value derived from an older or mismatched painted grid.
+        let size = (!self.geometry_pending())
+            .then(|| self.grid_bounds.get())
+            .flatten()
             .and_then(|bounds| grid_size_for(bounds.size, self.session.frame().display.geometry()));
         let connected = self.session.status() == &PaneStatus::Connected;
         if self.session.poll(size) {
@@ -1045,6 +1059,7 @@ impl SshView {
         }
         self.poll_special_key(cx);
         self.poll_live_display(cx);
+        self.poll_live_geometry(cx);
         self.poll_live_search(window, cx);
         self.poll_select_all(window, cx);
         let log = self.log_status();
@@ -1061,6 +1076,7 @@ impl SshView {
                 .special_key_status()
                 .is_some_and(|s| s.outcome.is_none())
             || self.pending_display.is_some()
+            || self.geometry_pending()
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1116,7 +1132,8 @@ impl SshView {
 
     #[cfg(windows)]
     pub fn accepts_native_input(&self, ticket: ImeTicket, window: &Window) -> bool {
-        self.ticket() == ticket
+        !self.geometry_pending()
+            && self.ticket() == ticket
             && self.focus.is_focused(window)
             && self.session.status() == &PaneStatus::Connected
     }
@@ -1171,7 +1188,7 @@ impl SshView {
     }
 
     fn copy(&mut self, generation: u64, cx: &mut Context<Self>) {
-        if self.session.generation() != generation {
+        if self.geometry_pending() || self.session.generation() != generation {
             return;
         }
         if let Some(selection) = self.selection.take() {
@@ -1183,7 +1200,8 @@ impl SshView {
     }
 
     fn paste(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.generation() != generation
+        if self.geometry_pending()
+            || self.session.generation() != generation
             || self.session.status() != &PaneStatus::Connected
         {
             return;
@@ -1228,7 +1246,8 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.status() != &PaneStatus::Connected
+        if self.geometry_pending()
+            || self.session.status() != &PaneStatus::Connected
             || self.ime.borrow().marked(self.ticket()).is_some()
         {
             return;
@@ -1249,6 +1268,10 @@ impl SshView {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) {
+            return;
+        }
+        if self.geometry_pending() {
+            cx.stop_propagation();
             return;
         }
         // 组合中由平台处理候选键，不能同时送给 PTY。
@@ -1721,6 +1744,15 @@ impl Render for SshView {
         let all_selection_panel = self.render_select_all_panel(window, cx);
         let all_selection_overlay = self.select_all_overlay(window, cx);
         let grid_bounds = self.grid_bounds.clone();
+        let geometry_canvas = self.geometry_canvas.clone();
+        let prepaint_epoch = self.geometry_layout_epoch.clone();
+        let paint_epoch = self.geometry_layout_epoch.clone();
+        let canvas_generation = self.session.generation();
+        let canvas_frame = self
+            .selection
+            .as_ref()
+            .map(|selection| selection.frame.clone())
+            .unwrap_or_else(|| self.session.snapshot());
         let selection = self.selection.clone();
         let shown = self
             .selection
@@ -1734,17 +1766,18 @@ impl Render for SshView {
         let pane = cx.weak_entity();
         let menu_focus = self.focus.clone();
         #[cfg(windows)]
-        let native_input = (state == &PaneStatus::Connected).then(|| {
-            (
-                self.focus.clone(),
-                pane.clone(),
-                self.ticket(),
-                self.session.frame().cursor_cell,
-                self.session.frame().display.geometry(),
-                self.last_ime_caret.clone(),
-                self.ime_marked().is_some(),
-            )
-        });
+        let native_input =
+            (state == &PaneStatus::Connected && !self.geometry_pending()).then(|| {
+                (
+                    self.focus.clone(),
+                    pane.clone(),
+                    self.ticket(),
+                    self.session.frame().cursor_cell,
+                    self.session.frame().display.geometry(),
+                    self.last_ime_caret.clone(),
+                    self.ime_marked().is_some(),
+                )
+            });
         #[cfg(windows)]
         let preedit = self
             .ime_marked()
@@ -1845,12 +1878,26 @@ impl Render for SshView {
                             .child(
                                 canvas(
                                     move |bounds, _, _| {
-                                        grid_bounds.set(Some(bounds));
+                                        if grid_bounds.replace(Some(bounds)) != Some(bounds) {
+                                            prepaint_epoch.set(
+                                                prepaint_epoch
+                                                    .get()
+                                                    .and_then(|epoch| epoch.checked_add(1)),
+                                            );
+                                        }
                                         if let Some((stamp, proof)) = &admission_canvas {
                                             stamp.measure(*proof, bounds.size, shown_geometry);
                                         }
                                     },
                                     move |bounds, (), window, _cx| {
+                                        geometry_canvas.set(paint_epoch.get().and_then(|epoch| {
+                                            ssh_live_display::GeometryCanvas::from_frame(
+                                                canvas_generation,
+                                                &canvas_frame,
+                                                bounds,
+                                                epoch,
+                                            )
+                                        }));
                                         #[cfg(windows)]
                                         if let Some((
                                             focus,
@@ -1925,7 +1972,8 @@ impl Render for SshView {
                                     model.selection.is_some()
                                 };
                                 let expected_stamp = model.session.frame().grid_stamp();
-                                let connected = model.session.status() == &PaneStatus::Connected;
+                                let connected = model.session.status() == &PaneStatus::Connected
+                                    && !model.geometry_pending();
                                 let copy = pane.clone();
                                 let paste = pane.clone();
                                 let select_all = pane.clone();

@@ -37,3 +37,21 @@ editor and portable backup v2 are separate subsequent slices. Source-level model
 tests exercise current render/stale measurement, explicit log format choice,
 and typed vs existing raw keyboard/IME input. Real GUI, Windows native IME,
 remote SSH, and device acceptance remain separate.
+
+
+### New-tab shortcut and unavailable multi-pane routes
+
+For a connected saved advanced direct SSH pane, the existing New terminal tab
+shortcut resolves the exact frozen saved origin and current catalog row, then
+opens another independent, parked single-tab review using the same saved
+profile. It does not copy transport state, credentials, input, or output logs.
+The second tab must be visible, measured and explicitly confirmed before any
+connection. Authentication/IME/close and stale profile guards remain in force;
+ordinary saved shortcut behavior is unchanged.
+
+Advanced rows remain visible with an explicit unavailable label in pair, quad,
+grow and group-batch pickers. They cannot become a new selection or default
+batch recipient, and callback/core validation still refuses an unsupported
+launch. A previously selected advanced row remains removable in the pair or
+batch selection; it cannot launch. Mixed advanced layouts and group-batch
+admission require separate independent typed per-pane/worker route work.

@@ -1,6 +1,6 @@
-//! Startup-only effective terminal mono font and measured logical cell
-//! geometry. No font installation/download or persistence, no live size
-//! control. An unavailable/unverifiable font keeps the legacy nominal grid.
+//! Effective process-selected terminal mono font and measured logical cells.
+//! Live point-size changes reverify only the same startup-selected face.
+//! No installation, download, family switching or persistence of live size.
 use gpui_kit::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -36,6 +36,15 @@ fn configured_font(family: &str) -> Font {
 }
 pub(crate) fn render_font() -> Option<Font> {
     measured_family().map(configured_font)
+}
+
+/// Remeasure the exact process-selected face at the requested size. Never
+/// choose a different font or synthesize a nominal fallback for a live grid.
+pub(crate) fn measure_live_size(cx: &App, font_size: u8) -> Option<CellGeometry> {
+    if !(12..=16).contains(&font_size) {
+        return None;
+    }
+    measure_face(cx.text_system(), measured_family()?, font_size)
 }
 
 fn candidates() -> &'static [&'static str] {

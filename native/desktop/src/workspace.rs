@@ -43,6 +43,7 @@ mod protocol_catalog_ui;
 mod scheduled_inventory_ui;
 mod serial_terminal;
 mod settings_hub;
+mod snapshot_close_ledger;
 mod snapshots;
 mod startup_settings;
 mod telnet_ui;
@@ -62,6 +63,8 @@ pub(crate) struct Workspace {
     snapshot_panel: Option<snapshots::SnapshotPanel>,
     snapshot_notice: Option<String>,
     snapshot_recorder: Option<snapshots::AutoRecorder>,
+    snapshot_write_seq: u128,
+    snapshot_final_close: Option<snapshots::FinalClose>,
     monitor_panel: Option<monitor::MonitorPanel>,
     network_diagnostic: network_diagnostic_ui::DiagnosticUi,
     docker_inventory: docker_inventory_ui::DockerUi,
@@ -528,6 +531,8 @@ impl Workspace {
             snapshot_panel: None,
             snapshot_notice: None,
             snapshot_recorder: None,
+            snapshot_write_seq: 0,
+            snapshot_final_close: None,
             monitor_panel: None,
             network_diagnostic: Default::default(),
             docker_inventory: Default::default(),
@@ -595,6 +600,7 @@ impl Workspace {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.retire_final_snapshot_close_review(cx);
                 this.close_ui_settings(window, cx);
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
@@ -668,6 +674,7 @@ impl Workspace {
                         }) {
                             cx.notify();
                         }
+                        this.poll_final_snapshot_close(window, cx);
                     })
                     .is_err()
                 {
@@ -680,61 +687,72 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             workspace
                 .update(cx, |this, cx| {
-                    if !this.guard_protocol_commit_close(cx) {
+                    // Repeated OS close cannot mutate an existing final review
+                    // or dirty/transfer confirmation.
+                    if this.snapshot_final_close.is_some() || this.closing.is_some() {
                         return false;
                     }
-                    if !this.guard_local_template_commit_close(cx) {
-                        return false;
-                    }
-                    this.close_ui_settings(window, cx);
-                    if !this.guard_portable_backup_close(window, cx) {
-                        return false;
-                    }
-                    this.retire_mobaxterm_import(cx);
-                    this.cancel_pending_telnet_reviews(cx);
-                    this.cancel_pending_x11_reviews(cx);
-                    this.retire_x11_setup(cx);
-                    this.telnet_setup = None;
-                    this.protocol_catalog = None;
-                    this.retire_local_profiles_setup(window, cx);
-                    if !this.guard_macro_close(window, cx) {
-                        return false;
-                    }
-                    if !this.guard_external_desktop_close(cx) {
-                        return false;
-                    }
-                    let ai_clear = this.guard_ai_close(window, cx);
-                    let vault_clear = this.guard_vault_close(window, cx);
-                    if !ai_clear || !vault_clear {
-                        return false;
-                    }
-                    if !this.guard_display_settings_close(cx)
-                        || !this.guard_command_library_close(cx)
+                    if !this.window_close_preflight(window, cx)
+                        || !this.guard_close(Close::Window, cx)
                     {
                         return false;
                     }
-                    for pane in this.panes() {
-                        pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
-                    }
-                    this.poll_saved_ready(cx);
-                    this.close_global_search_on_window_close(window, cx);
-                    this.invalidate_profile_test(window, cx);
-                    this.close_multi_exec_on_window_close(window, cx);
-                    this.snapshot_panel = None;
-                    this.monitor_panel = None;
-                    this.suspend_network_diagnostic(cx);
-                    this.suspend_docker_inventory(cx);
-                    this.suspend_scheduled_inventory(cx);
-                    this.clear_forward_secret(window, cx);
-                    this.pause_group_on_window_close(window, cx);
-                    if this.closing.is_some() {
-                        return false;
-                    }
-                    this.guard_close(Close::Window, cx)
+                    this.begin_window_snapshot_close(snapshots::WindowConsent::Clean, window, cx)
                 })
                 .unwrap_or(true)
         });
         this
+    }
+
+    /// The existing OS close preflight, shared by clean close, previously
+    /// confirmed dirty/transfer close, and final receipt recheck.
+    fn window_close_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.guard_protocol_commit_close(cx) {
+            return false;
+        }
+        if !self.guard_local_template_commit_close(cx) {
+            return false;
+        }
+        self.close_ui_settings(window, cx);
+        if !self.guard_portable_backup_close(window, cx) {
+            return false;
+        }
+        self.retire_mobaxterm_import(cx);
+        self.cancel_pending_telnet_reviews(cx);
+        self.cancel_pending_x11_reviews(cx);
+        self.retire_x11_setup(cx);
+        self.telnet_setup = None;
+        self.protocol_catalog = None;
+        self.retire_local_profiles_setup(window, cx);
+        if !self.guard_macro_close(window, cx) {
+            return false;
+        }
+        if !self.guard_external_desktop_close(cx) {
+            return false;
+        }
+        let ai_clear = self.guard_ai_close(window, cx);
+        let vault_clear = self.guard_vault_close(window, cx);
+        if !ai_clear || !vault_clear {
+            return false;
+        }
+        if !self.guard_display_settings_close(cx) || !self.guard_command_library_close(cx) {
+            return false;
+        }
+        for pane in self.panes() {
+            pane.update(cx, |pane, cx| pane.clear_auth_prompt(window, cx));
+        }
+        self.poll_saved_ready(cx);
+        self.close_global_search_on_window_close(window, cx);
+        self.invalidate_profile_test(window, cx);
+        self.close_multi_exec_on_window_close(window, cx);
+        self.snapshot_panel = None;
+        self.monitor_panel = None;
+        self.suspend_network_diagnostic(cx);
+        self.suspend_docker_inventory(cx);
+        self.suspend_scheduled_inventory(cx);
+        self.clear_forward_secret(window, cx);
+        self.pause_group_on_window_close(window, cx);
+        true
     }
 
     pub(crate) fn open(
@@ -1587,6 +1605,24 @@ impl Workspace {
             self.close_editor(owner, window, cx);
             return;
         }
+        let mut window_consent = if target == Close::Window {
+            match self.discard_window_consent(window, cx) {
+                Ok(consent) => Some(consent),
+                Err(_) => {
+                    self.snapshot_notice = Some(
+                        crate::localization::tr(
+                            cx,
+                            crate::localization::UiMessage::FinalCloseReviewChanged,
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let owners = self.close_owners(target);
         let drafts: Vec<_> = owners
             .iter()
@@ -1635,6 +1671,14 @@ impl Workspace {
                         cx.notify();
                         return true;
                     }
+                    if window_consent
+                        .as_ref()
+                        .is_some_and(|consent| !this.window_consent_live(consent, window, cx))
+                    {
+                        // Replacement document or late buffer change needs new explicit consent.
+                        cx.notify();
+                        return true;
+                    }
                     this.closing = None;
                     match target {
                         Close::Tab(id) => this.close_tab(id, window, cx),
@@ -1647,8 +1691,11 @@ impl Workspace {
                             this.close_pane(target, restore, window, cx)
                         }
                         Close::Window => {
-                            this.poll_saved_ready(cx);
-                            window.remove_window();
+                            if let Some(consent) = window_consent.take()
+                                && this.begin_window_snapshot_close(consent, window, cx)
+                            {
+                                window.remove_window();
+                            }
                         }
                         Close::Editor(_) => unreachable!(),
                     }
@@ -1841,6 +1888,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.snapshot_final_close.is_some() {
+            return self.render_final_snapshot_close(cx);
+        }
         self.poll_mobaxterm_import(window, cx);
         self.poll_portable_backup(window, cx);
         if !self.profiles_visible() || !self.profiles.selection_idle() {

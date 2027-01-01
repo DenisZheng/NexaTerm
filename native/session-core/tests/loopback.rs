@@ -1219,6 +1219,25 @@ async fn saved_advanced_pane_exact_layout_raw_log_gbk_and_reconnect() {
     })
     .await;
     assert_eq!(pane.generation(), 1);
+    // New-tab review from this exact saved row does not clone an admitted
+    // worker or its credentials, and cannot consume the source's nonce.
+    let mut second = PaneSession::new_parked_saved_advanced(reviewed());
+    let second_id = second.saved_advanced_review_id().unwrap();
+    assert_ne!(owner_id, second_id);
+    assert!(second.saved_advanced_profile() == Some(&row));
+    assert_eq!(second.generation(), 0);
+    assert!(!second.poll(Some(size)));
+    assert!(!second.admit_saved_advanced(0, owner_id, &store, Some(size)));
+    assert!(second.pending_saved_advanced());
+    assert!(second.cancel_pending_saved_advanced());
+    assert!(!second.admit_saved_advanced(0, second_id, &store, Some(size)));
+    assert_eq!(pane.generation(), 1);
+    assert_eq!(pane.status(), &PaneStatus::Connected);
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
     assert!(!pane.reviewed_input_ready(1));
     assert_eq!(
         pane.queue_ssh_command(

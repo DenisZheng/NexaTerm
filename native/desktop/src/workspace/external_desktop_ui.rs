@@ -2,6 +2,8 @@
 //! creates a terminal pane, an SSH connection or credential. Saved templates
 //! remain inert metadata until a fresh explicit runner review.
 use super::*;
+use crate::localization::{ExternalText, UiMessage as M, active, tr};
+use session_core::profiles::ui_preferences::Locale;
 mod saved;
 use gpui_kit::component::{
     WindowExt,
@@ -337,7 +339,7 @@ pub(super) struct ExternalDesktopPanel {
     probes: Vec<RunnerProbe>,
     review: Option<Review>,
     run: Option<Run>,
-    notice: Option<String>,
+    notice: Option<M>,
     _subscriptions: Vec<Subscription>,
 }
 impl ExternalDesktopPanel {
@@ -379,100 +381,79 @@ fn reviewable_runner(runner: &RunnerProbe) -> bool {
         && runner.application().is_none_or(path_reviewable)
 }
 
-fn runner_label(kind: RunnerKind) -> &'static str {
+fn runner_label(kind: RunnerKind, locale: Locale) -> &'static str {
     match kind {
-        RunnerKind::WindowsMstsc => "Windows MSTSC（外部）",
-        RunnerKind::MacWindowsApp => "macOS Windows App（交接）",
-        RunnerKind::MacMicrosoftRemoteDesktop => "macOS Microsoft Remote Desktop（交接）",
-        RunnerKind::LinuxFreeRdpX11 => "Linux FreeRDP（X11）",
-        RunnerKind::LinuxFreeRdpWayland => "Linux FreeRDP（Wayland）",
-        RunnerKind::TigerVnc => "TigerVNC（人工确认版本及来源）",
+        RunnerKind::WindowsMstsc => M::ExternalRunnerMstsc.text(locale),
+        RunnerKind::MacWindowsApp => M::ExternalRunnerWindowsApp.text(locale),
+        RunnerKind::MacMicrosoftRemoteDesktop => M::ExternalRunnerMicrosoft.text(locale),
+        RunnerKind::LinuxFreeRdpX11 => M::ExternalRunnerFreeRdpX11.text(locale),
+        RunnerKind::LinuxFreeRdpWayland => M::ExternalRunnerFreeRdpWayland.text(locale),
+        RunnerKind::TigerVnc => M::ExternalRunnerTiger.text(locale),
     }
 }
-fn security_label(kind: RunnerKind) -> &'static str {
+fn security_label(kind: RunnerKind, locale: Locale) -> &'static str {
     match kind {
-        RunnerKind::WindowsMstsc => {
-            "独立客户端由系统提示凭据；严格服务端认证、启用 CredSSP、禁资源共享。不会将 NexaTerm 凭据交给客户端。"
-        }
+        RunnerKind::WindowsMstsc => M::ExternalSecurityMstsc.text(locale),
         RunnerKind::MacWindowsApp | RunnerKind::MacMicrosoftRemoteDesktop => {
-            "仅向明确安装的 App 交接无密码 .rdp，认证及窗口由外部 App 控制。open 成功不是已连接；无法从 NexaTerm 关闭该 App 的会话。"
+            M::ExternalSecurityMac.text(locale)
         }
         RunnerKind::LinuxFreeRdpX11 | RunnerKind::LinuxFreeRdpWayland => {
-            "固定 NLA、证书不匹配即拒绝、禁剪贴板/驱动器/音频。不提供 GUI 凭据提示；必须有有效图形 DISPLAY/Wayland 及真实本地控制台，否则拒绝启动。"
+            M::ExternalSecurityFreeRdp.text(locale)
         }
-        RunnerKind::TigerVnc => {
-            "只允许已确认的 TigerVNC 1.15/1.16，固定 X509Vnc / X509Plain、禁低安全认证回退、禁剪贴板/主选择/自动重连。旧 VNC 服务器若不支持则不可用；非通用 RealVNC 参数。"
-        }
+        RunnerKind::TigerVnc => M::ExternalSecurityTiger.text(locale),
     }
 }
 
-fn version_label(version: TigerVncVersion) -> &'static str {
+fn version_label(version: TigerVncVersion, locale: Locale) -> &'static str {
     match version {
-        TigerVncVersion::V1_15 => "已确认 1.15.x",
-        TigerVncVersion::V1_16 => "已确认 1.16.x",
+        TigerVncVersion::V1_15 => M::ExternalVersion115.text(locale),
+        TigerVncVersion::V1_16 => M::ExternalVersion116.text(locale),
     }
 }
 
-fn error_label(error: LaunchError) -> &'static str {
+fn error_message(error: LaunchError) -> M {
     match error {
-        LaunchError::InvalidHost => {
-            "主机无效或该 runner 的地址格式暂不支持（TigerVNC 首版仅 DNS/IPv4）。"
-        }
-        LaunchError::InvalidPort => "端口必须为 1–65535 的十进制数字。",
-        LaunchError::UnsupportedPlatform => "当前平台不支持该外部 runner。",
-        LaunchError::UnsupportedTigerVncVersion => {
-            "必须明确确认 TigerVNC 安装来源与 1.15/1.16 版本。"
-        }
-        LaunchError::RunnerUnavailable => "未找到明确选择的外部客户端；没有自动回退。",
-        LaunchError::RunnerChanged => "客户端路径或文件身份已变化；取消本计划，重新探测并审核。",
-        LaunchError::LocalDisplayUnavailable => {
-            "缺少该客户端的本地图形 DISPLAY / Wayland 环境；未启动。"
-        }
-        LaunchError::CredentialPromptUnavailable => {
-            "FreeRDP 此版本不支持无本地控制台的 GUI 凭据提示；未启动。"
-        }
-        LaunchError::ConfigCreationFailed => "无法安全创建临时 RDP 配置；未启动。",
-        LaunchError::SpawnFailed => "外部客户端启动失败；不会自动重试或回退。",
-        LaunchError::ProcessStatusFailed => "无法取得所持有子进程状态；连接及退出情况未知。",
-        LaunchError::ProcessCloseFailed => {
-            "无法关闭所持有子进程；仍保留所有权，请重试取消或等待其退出。"
-        }
+        LaunchError::InvalidHost => M::ExternalErrorHost,
+        LaunchError::InvalidPort => M::ExternalErrorPort,
+        LaunchError::UnsupportedPlatform => M::ExternalErrorPlatform,
+        LaunchError::UnsupportedTigerVncVersion => M::ExternalErrorTigerVersion,
+        LaunchError::RunnerUnavailable => M::ExternalErrorUnavailable,
+        LaunchError::RunnerChanged => M::ExternalErrorChanged,
+        LaunchError::LocalDisplayUnavailable => M::ExternalErrorDisplay,
+        LaunchError::CredentialPromptUnavailable => M::ExternalErrorCredentialPrompt,
+        LaunchError::ConfigCreationFailed => M::ExternalErrorConfig,
+        LaunchError::SpawnFailed => M::ExternalErrorSpawn,
+        LaunchError::ProcessStatusFailed => M::ExternalErrorStatus,
+        LaunchError::ProcessCloseFailed => M::ExternalErrorClose,
     }
 }
-fn receipt_label(receipt: Receipt) -> String {
+fn receipt_label(receipt: Receipt, locale: Locale) -> String {
     match receipt {
-        Receipt::Admitting => "提交启动请求中；尚未确认外部进程存在。".into(),
-        Receipt::CancelRequested => {
-            "已请求取消；若已进入启动阶段，外部程序可能已经打开，等待准确回执。".into()
-        }
-        Receipt::CancelledBeforeStart => "启动前已取消；未创建外部进程。".into(),
-        Receipt::StartFailed(e) => error_label(e).into(),
-        Receipt::ControlError(e) => error_label(e).into(),
-        Receipt::WorkerLost => "启动管理回执丢失，外部客户端状态未知；请在外部客户端检查。".into(),
+        Receipt::Admitting => M::ExternalReceiptAdmitting.text(locale).into(),
+        Receipt::CancelRequested => M::ExternalReceiptCancelRequested.text(locale).into(),
+        Receipt::CancelledBeforeStart => M::ExternalReceiptCancelledBefore.text(locale).into(),
+        Receipt::StartFailed(e) | Receipt::ControlError(e) => error_message(e).text(locale).into(),
+        Receipt::WorkerLost => M::ExternalReceiptWorkerLost.text(locale).into(),
         Receipt::Process(RunnerState::ProcessRunning) => {
-            "所持有的本地外部进程仍在运行；不代表远端已连接或认证。".into()
+            M::ExternalReceiptProcessRunning.text(locale).into()
         }
-        Receipt::Process(RunnerState::ProcessExited { code, success }) => format!(
-            "所持有的本地启动/客户端进程已退出（{}，退出码 {}）；无法据此判断远端认证/连接/断开或其后代进程。",
-            if success { "正常" } else { "异常" },
-            code.map_or("无".into(), |v| v.to_string())
-        ),
+        Receipt::Process(RunnerState::ProcessExited { code, success }) => {
+            ExternalText::Exited { code, success }.text(locale)
+        }
         Receipt::Process(RunnerState::ProcessCancelled) => {
-            "仅已取消并回收所持有的本地子进程；可能已交接到独立客户端，远端状态未知。".into()
+            M::ExternalReceiptProcessCancelled.text(locale).into()
         }
         Receipt::Process(RunnerState::HandoffPending) => {
-            "正在向所选 macOS 外部 App 交接；尚未得到 open 结果。".into()
+            M::ExternalReceiptHandoffPending.text(locale).into()
         }
         Receipt::Process(RunnerState::HandoffSubmitted) => {
-            "open 已正常退出，交接已提交；不代表 App 已连通或认证。请在外部 App 操作与关闭。".into()
+            M::ExternalReceiptHandoffSubmitted.text(locale).into()
         }
-        Receipt::Process(RunnerState::HandoffFailed { code }) => format!(
-            "open 子进程失败（退出码 {}）；不切换其他 App。远端状态未知。",
-            code.map_or("无".into(), |v| v.to_string())
-        ),
+        Receipt::Process(RunnerState::HandoffFailed { code }) => {
+            ExternalText::HandoffFailed { code }.text(locale)
+        }
         Receipt::Process(RunnerState::HandoffUnknown) => {
-            "已取消所持有的 open 子进程；交接可能已发生。不会终止整个 Mac App，请在外部 App 检查。"
-                .into()
+            M::ExternalReceiptHandoffUnknown.text(locale).into()
         }
     }
 }
@@ -514,9 +495,10 @@ impl Workspace {
         let owner = self.external_owner(w, cx);
         let ticket = Rc::new(());
         let scope = cx.focus_handle();
-        let host = cx
-            .new(|cx| InputState::new(w, cx).placeholder("主机名 / IP（不含用户名、URL 或端口）"));
-        let port = cx.new(|cx| InputState::new(w, cx).placeholder("先选择协议"));
+        let host =
+            cx.new(|cx| InputState::new(w, cx).placeholder(tr(cx, M::ExternalHostPlaceholder)));
+        let port =
+            cx.new(|cx| InputState::new(w, cx).placeholder(tr(cx, M::ExternalPortPlaceholder)));
         let mut subscriptions = Vec::new();
         for field in [&host, &port] {
             let token = ticket.clone();
@@ -555,8 +537,7 @@ impl Workspace {
             probes: Vec::new(),
             review: None,
             run: None,
-            notice: (!probe_started)
-                .then(|| "无法启动客户端路径探测；没有启动任何外部程序。".into()),
+            notice: (!probe_started).then_some(M::ExternalProbeWorkerFailed),
             _subscriptions: subscriptions,
         });
         let weak = cx.weak_entity();
@@ -594,7 +575,7 @@ impl Workspace {
         if let Some(panel) = self.external_desktop.as_mut()
             && panel.review.take().is_some()
         {
-            panel.notice = Some("审核已失效；未启动任何外部客户端。".into());
+            panel.notice = Some(M::ExternalReviewRetired);
             cx.notify();
         }
     }
@@ -632,7 +613,7 @@ impl Workspace {
                 }
                 Err(TryRecvError::Disconnected) => {
                     panel.probing = None;
-                    panel.notice = Some("路径探测未完成；未启动。".into());
+                    panel.notice = Some(M::ExternalProbeLost);
                     cx.notify();
                 }
                 Err(TryRecvError::Empty) => {}
@@ -693,10 +674,10 @@ impl Workspace {
                 panel.notice = None;
             }
             Ok(_) => {
-                panel.notice = Some("客户端实际路径无法无损审核；未启动。".into());
+                panel.notice = Some(M::ExternalUnreviewablePath);
             }
             Err(e) => {
-                panel.notice = Some(error_label(e).into());
+                panel.notice = Some(error_message(e));
             }
         }
         cx.notify();
@@ -746,8 +727,7 @@ impl Workspace {
                 panel.reset_choices();
                 panel.probing = None;
                 panel.probes.clear();
-                panel.notice =
-                    Some("保存模板已变化或不可核对；未启动外部客户端，请重新选择。".into());
+                panel.notice = Some(M::ExternalTemplateStale);
                 cx.notify();
                 return;
             }
@@ -824,27 +804,41 @@ impl Workspace {
 
     pub(super) fn render_external_desktop(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = self.external_desktop.as_ref()?;
+        let locale = active(cx).effective;
         let ticket = p.ticket.clone();
-        let mut d=div().id("experimental-external-desktop").flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_2().p_2().track_focus(&p.scope)
-            .child(div().text_sm().child("外部远程桌面（实验性）"))
-            .child(div().text_xs().whitespace_normal().child("只启动明确选择的本机外部客户端；不是内置 RDP/VNC、终端窗格或 SSH。无密码/私钥/任意命令参数，不自动回退。"));
+        let mut d = div()
+            .id("experimental-external-desktop")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .track_focus(&p.scope)
+            .child(div().text_sm().child(tr(cx, M::ExternalTitle)))
+            .child(
+                div()
+                    .text_xs()
+                    .whitespace_normal()
+                    .child(tr(cx, M::ExternalScope)),
+            );
         if let Some(run) = &p.run {
             let cancel_panel = ticket.clone();
             let cancel_run = run.ticket.clone();
             let close_panel = ticket.clone();
             let close_run = run.ticket.clone();
             d = d
+                .child(div().text_xs().whitespace_normal().child(format!(
+                    "{}: {}",
+                    tr(cx, M::ExternalReviewedTarget),
+                    run.endpoint
+                )))
                 .child(
                     div()
                         .text_xs()
                         .whitespace_normal()
-                        .child(format!("已审核目标：{}", run.endpoint)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .whitespace_normal()
-                        .child(runner_label(run.runner)),
+                        .child(runner_label(run.runner, locale)),
                 )
                 .child(
                     div()
@@ -862,9 +856,9 @@ impl Workspace {
                         .text_xs()
                         .whitespace_normal()
                         .child(if run.local_error {
-                            "无法创建后台启动 worker；未启动。".into()
+                            tr(cx, M::ExternalWorkerFailed).into()
                         } else {
-                            receipt_label(run.receipt())
+                            receipt_label(run.receipt(), locale)
                         }),
                 );
             if run.can_dismiss() {
@@ -873,9 +867,9 @@ impl Workspace {
                         .small()
                         .label(
                             if !run.local_error && run.receipt() == Receipt::WorkerLost {
-                                "确认状态未知并关闭记录"
+                                tr(cx, M::ExternalDismissUnknown)
                             } else {
-                                "关闭启动记录"
+                                tr(cx, M::ExternalDismissReceipt)
                             },
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -886,7 +880,7 @@ impl Workspace {
                 d = d.child(
                     Button::new("external-desktop-cancel-owned")
                         .small()
-                        .label("取消所持有的启动/客户端进程")
+                        .label(tr(cx, M::ExternalCancelOwned))
                         .disabled(run.receipt() == Receipt::CancelRequested)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.cancel_external_run(&cancel_panel, &cancel_run, cx)
@@ -900,26 +894,80 @@ impl Workspace {
                 d = d.child(
                     div()
                         .text_xs()
-                        .child(format!("本机模板：{label}；启动前再次核对目录。")),
+                        .child(ExternalText::TemplateReview { label }.text(locale)),
                 );
             }
             let confirm_panel = ticket.clone();
             let confirm = r.ticket.clone();
             let edit_panel = ticket.clone();
             let edit = r.ticket.clone();
-            d=d.child(div().text_xs().whitespace_normal().child(format!("审核目标：{}",r.plan.endpoint())))
-                .child(div().text_xs().whitespace_normal().child(runner_label(r.plan.kind())))
-                .child(div().text_xs().whitespace_normal().child(format!("绝对程序：{}",r.plan.executable().display())))
-                .children(r.plan.application().map(|app|div().text_xs().whitespace_normal().child(format!("绝对 App：{}",app.display()))))
-                .children(r.plan.tiger_version().map(|version|div().text_xs().whitespace_normal().child(version_label(version))))
-                .child(div().text_xs().whitespace_normal().child(security_label(r.plan.kind())))
-                .child(div().text_xs().whitespace_normal().child("请确认客户端来源可信、绝对路径及目标正确；认证由外部客户端负责。本应用无法验证远端是否真的连接。"))
-                .child(Button::new("external-desktop-confirm").small().primary().label("确认并启动此外部客户端")
-                    .on_click(cx.listener(move|this,_,w,cx|this.start_reviewed_external(&confirm_panel,&confirm,w,cx))))
-                .child(Button::new("external-desktop-edit").small().label("撤销审核，修改参数")
-                    .on_click(cx.listener(move|this,_,_,cx|{
-                        if this.external_matches(&edit_panel) && this.external_desktop.as_ref().and_then(|p|p.review.as_ref()).is_some_and(|r|Rc::ptr_eq(&r.ticket,&edit)){this.invalidate_external_review(cx);}
-                    })));
+            d = d
+                .child(div().text_xs().whitespace_normal().child(format!(
+                    "{}: {}",
+                    tr(cx, M::ExternalReviewTarget),
+                    r.plan.endpoint()
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .child(runner_label(r.plan.kind(), locale)),
+                )
+                .child(div().text_xs().whitespace_normal().child(format!(
+                    "{}: {}",
+                    tr(cx, M::ExternalProgramPath),
+                    r.plan.executable().display()
+                )))
+                .children(r.plan.application().map(|app| {
+                    div().text_xs().whitespace_normal().child(format!(
+                        "{}: {}",
+                        tr(cx, M::ExternalAppPath),
+                        app.display()
+                    ))
+                }))
+                .children(r.plan.tiger_version().map(|version| {
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .child(version_label(version, locale))
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .child(security_label(r.plan.kind(), locale)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_normal()
+                        .child(tr(cx, M::ExternalReviewWarning)),
+                )
+                .child(
+                    Button::new("external-desktop-confirm")
+                        .small()
+                        .primary()
+                        .label(tr(cx, M::ExternalConfirmStart))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.start_reviewed_external(&confirm_panel, &confirm, w, cx)
+                        })),
+                )
+                .child(
+                    Button::new("external-desktop-edit")
+                        .small()
+                        .label(tr(cx, M::ExternalEditReview))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.external_matches(&edit_panel)
+                                && this
+                                    .external_desktop
+                                    .as_ref()
+                                    .and_then(|p| p.review.as_ref())
+                                    .is_some_and(|r| Rc::ptr_eq(&r.ticket, &edit))
+                            {
+                                this.invalidate_external_review(cx);
+                            }
+                        })),
+                );
         } else {
             d = d.child(self.render_saved_external(p, cx));
             if p.saved.is_none() {
@@ -928,7 +976,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .whitespace_normal()
-                            .child("协议（必须再明确选择 runner）"),
+                            .child(tr(cx, M::ExternalChooseProtocol)),
                     )
                     .child(div().flex().gap_1().children(
                         [Protocol::Rdp, Protocol::Vnc].into_iter().enumerate().map(
@@ -971,7 +1019,12 @@ impl Workspace {
                             },
                         ),
                     ))
-                    .child(div().text_xs().whitespace_normal().child("主机 / 端口"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .whitespace_normal()
+                            .child(tr(cx, M::ExternalHostPort)),
+                    )
                     .child(Input::new(&p.host))
                     .child(Input::new(&p.port));
             }
@@ -981,7 +1034,7 @@ impl Workspace {
                         div()
                             .text_xs()
                             .whitespace_normal()
-                            .child("正在探测固定安装路径（不会执行任何客户端）。"),
+                            .child(tr(cx, M::ExternalProbing)),
                     );
                 }
                 let mut listed = false;
@@ -1000,12 +1053,12 @@ impl Workspace {
                             .flex_col()
                             .gap_1()
                             .child(div().text_xs().whitespace_normal().child(format!(
-                                "{}：{}",
-                                runner_label(runner.kind()),
+                                "{}: {}",
+                                runner_label(runner.kind(), locale),
                                 if reviewable_runner(runner) {
-                                    "路径存在，尚未验证版本/连通性"
+                                    tr(cx, M::ExternalPathPresent)
                                 } else {
-                                    "未找到 / 路径不可完整审核"
+                                    tr(cx, M::ExternalPathAbsent)
                                 }
                             )))
                             .child(
@@ -1023,7 +1076,7 @@ impl Workspace {
                             .child(
                                 Button::new(("external-desktop-runner", i))
                                     .small()
-                                    .label("选择此已知类型及路径")
+                                    .label(tr(cx, M::ExternalChooseRunner))
                                     .disabled(
                                         !reviewable_runner(runner)
                                             || !p.accepts_saved_runner(runner.kind()),
@@ -1059,30 +1112,59 @@ impl Workspace {
                         p.accepts_saved_runner(runner.kind()) && reviewable_runner(runner)
                     })
                 {
-                    d = d.child("模板指定的客户端不可用；不会改选其他客户端。");
+                    d = d.child(tr(cx, M::ExternalSavedRunnerUnavailable));
                 }
                 if !listed && p.probing.is_none() && p.protocol.is_some() {
                     d = d.child(
                         div()
                             .text_xs()
                             .whitespace_normal()
-                            .child("此平台没有可列出的已知 runner 路径；不会启动其他程序。"),
+                            .child(tr(cx, M::ExternalNoRunner)),
                     );
                 }
                 if p.selected
                     .and_then(|i| p.probes.get(i))
                     .is_some_and(|r| r.kind() == RunnerKind::TigerVnc)
                 {
-                    d=d.child(div().text_xs().whitespace_normal().child("请自行确认安装的确实是 TigerVNC（非其他同名程序），且版本为以下系列。本应用不会自动执行 --version。"))
-                    .child(div().flex().flex_wrap().gap_1().children([TigerVncVersion::V1_15,TigerVncVersion::V1_16].into_iter().enumerate().map(|(i,v)|{
-                        let ticket=ticket.clone();
-                        let epoch=p.choice_epoch.clone();
-                        Button::new(("external-desktop-version",i)).small().label(version_label(v)).selected(p.tiger_version==Some(v))
-                            .on_click(cx.listener(move|this,_,w,cx|{
-                                if this.external_setup_live(&ticket,w,cx) && let Some(p)=&mut this.external_desktop && p.review.is_none() && Rc::ptr_eq(&p.choice_epoch,&epoch)
-                                    && p.selected.and_then(|i|p.probes.get(i)).is_some_and(|r|r.kind()==RunnerKind::TigerVnc&&p.accepts_saved_runner(r.kind())) {p.tiger_version=Some(v);p.notice=None;cx.notify();}
-                            }))
-                    })));
+                    d = d
+                        .child(
+                            div()
+                                .text_xs()
+                                .whitespace_normal()
+                                .child(tr(cx, M::ExternalTigerVerify)),
+                        )
+                        .child(
+                            div().flex().flex_wrap().gap_1().children(
+                                [TigerVncVersion::V1_15, TigerVncVersion::V1_16]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, v)| {
+                                        let ticket = ticket.clone();
+                                        let epoch = p.choice_epoch.clone();
+                                        Button::new(("external-desktop-version", i))
+                                            .small()
+                                            .label(version_label(v, locale))
+                                            .selected(p.tiger_version == Some(v))
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                if this.external_setup_live(&ticket, w, cx)
+                                                    && let Some(p) = &mut this.external_desktop
+                                                    && p.review.is_none()
+                                                    && Rc::ptr_eq(&p.choice_epoch, &epoch)
+                                                    && p.selected
+                                                        .and_then(|i| p.probes.get(i))
+                                                        .is_some_and(|r| {
+                                                            r.kind() == RunnerKind::TigerVnc
+                                                                && p.accepts_saved_runner(r.kind())
+                                                        })
+                                                {
+                                                    p.tiger_version = Some(v);
+                                                    p.notice = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                            ),
+                        );
                 }
                 let confirm = ticket.clone();
                 let epoch = p.choice_epoch.clone();
@@ -1091,7 +1173,7 @@ impl Workspace {
                     Button::new("external-desktop-prepare")
                         .small()
                         .primary()
-                        .label("审核目标与外部客户端")
+                        .label(tr(cx, M::ExternalPrepare))
                         .disabled(selected.is_none_or(|r| {
                             !reviewable_runner(r)
                                 || Some(r.kind().protocol()) != p.protocol
@@ -1115,12 +1197,12 @@ impl Workspace {
             d.children(
                 p.notice
                     .as_ref()
-                    .map(|notice| div().text_xs().whitespace_normal().child(notice.clone())),
+                    .map(|notice| div().text_xs().whitespace_normal().child(tr(cx, *notice))),
             )
             .child(
                 Button::new("external-desktop-close-setup")
                     .small()
-                    .label("取消，不启动")
+                    .label(tr(cx, M::ExternalCancelSetup))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.external_matches(&close) {
                             this.retire_external_setup(cx);
@@ -1344,23 +1426,64 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn handoff_receipts_never_claim_connected_and_unsupported_error_is_clear() {
-        assert!(
-            receipt_label(Receipt::Process(RunnerState::HandoffSubmitted))
-                .contains("不代表 App 已连通或认证")
-        );
-        assert!(
-            receipt_label(Receipt::Process(RunnerState::HandoffUnknown))
-                .contains("不会终止整个 Mac App")
-        );
-        assert!(
-            receipt_label(Receipt::StartFailed(
-                LaunchError::CredentialPromptUnavailable
-            ))
-            .contains("未启动")
-        );
-        assert!(
-            receipt_label(Receipt::Process(RunnerState::ProcessRunning))
-                .contains("不代表远端已连接")
-        );
+        for (locale, handoff, no_kill, no_start, no_connection) in [
+            (
+                Locale::SimplifiedChinese,
+                "不代表 App 已连通或认证",
+                "不会终止整个 Mac App",
+                "未启动",
+                "不代表远端已连接",
+            ),
+            (
+                Locale::English,
+                "does not establish app connection or authentication",
+                "entire Mac app is not terminated",
+                "not started",
+                "does not establish remote connection",
+            ),
+        ] {
+            assert!(
+                receipt_label(Receipt::Process(RunnerState::HandoffSubmitted), locale)
+                    .contains(handoff)
+            );
+            assert!(
+                receipt_label(Receipt::Process(RunnerState::HandoffUnknown), locale)
+                    .contains(no_kill)
+            );
+            assert!(
+                receipt_label(
+                    Receipt::StartFailed(LaunchError::CredentialPromptUnavailable),
+                    locale
+                )
+                .contains(no_start)
+            );
+            assert!(
+                receipt_label(Receipt::Process(RunnerState::ProcessRunning), locale)
+                    .contains(no_connection)
+            );
+            let raw_label = "用户模板 / host.invalid:5900";
+            assert!(
+                ExternalText::TemplateReview { label: raw_label }
+                    .text(locale)
+                    .contains(raw_label)
+            );
+            let exited = receipt_label(
+                Receipt::Process(RunnerState::ProcessExited {
+                    code: Some(-7),
+                    success: false,
+                }),
+                locale,
+            );
+            assert!(exited.contains("-7"));
+            let failed = receipt_label(
+                Receipt::Process(RunnerState::HandoffFailed { code: None }),
+                locale,
+            );
+            assert!(failed.contains(if locale == Locale::English {
+                "unknown"
+            } else {
+                "未知"
+            }));
+        }
     }
 }

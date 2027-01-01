@@ -41,6 +41,9 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.geometry_pending() {
+            return;
+        }
         self.focus.focus(window, cx);
         if self.invalidate_select_all() {
             cx.notify();
@@ -76,6 +79,9 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.geometry_pending() {
+            return;
+        }
         if let (Some(selection), Some(bounds)) = (self.selection.as_mut(), self.grid_bounds.get())
             && selection.dragging
         {
@@ -116,6 +122,9 @@ impl SshView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.geometry_pending() && !self.remote_drag {
+            return;
+        }
         if std::mem::take(&mut self.remote_drag) {
             if let Some(at) = self.remote_cell(event.position) {
                 self.send_mouse(at, MouseKind::PrimaryUp, event.modifiers, false);
@@ -145,7 +154,7 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.is_window_active() || !self.focus.is_focused(window) {
+        if self.geometry_pending() || !window.is_window_active() || !self.focus.is_focused(window) {
             return;
         }
         let Some(at) = self.remote_cell(event.position) else {

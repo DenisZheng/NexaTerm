@@ -75,7 +75,7 @@ impl ExternalDesktopPanel {
         self.notice = self
             .probing
             .is_none()
-            .then(|| "无法启动客户端路径探测；没有启动程序。".into());
+            .then_some(M::ExternalSavedProbeFailed);
     }
 }
 
@@ -206,11 +206,12 @@ impl Workspace {
         p: &ExternalDesktopPanel,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let locale = active(cx).effective;
         let (panel, epoch) = (p.ticket.clone(), p.choice_epoch.clone());
         let Some(saved) = &p.saved else {
             return Button::new("external-template-open")
                 .small()
-                .label("选择本机 RDP/VNC 模板")
+                .label(tr(cx, M::ExternalPickTemplate))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.open_saved_external(&panel, &epoch, w, cx)
                 }))
@@ -221,18 +222,18 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .child("本机外部远程桌面模板（管理：会话模板）")
+            .child(tr(cx, M::ExternalTemplateDirectory))
             .child(
                 Button::new("external-template-detach")
                     .small()
-                    .label("脱离模板，返回手工配置")
+                    .label(tr(cx, M::ExternalDetachTemplate))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.detach_saved_external(&detach_panel, &detach_epoch, w, cx)
                     })),
             );
         d = match saved {
-            Saved::Loading(_) => d.child("读取本机模板…"),
-            Saved::Failed => d.child("模板已失效或无法核对；未启动客户端。请脱离后重新选择。"),
+            Saved::Loading(_) => d.child(tr(cx, M::ExternalLoadingTemplates)),
+            Saved::Failed => d.child(tr(cx, M::ExternalTemplateFailed)),
             Saved::Directory(store) => {
                 let rows: Vec<_> = store
                     .templates()
@@ -240,7 +241,7 @@ impl Workspace {
                     .filter(|row| matches!(row.kind(), ProtocolKind::Rdp | ProtocolKind::Vnc))
                     .collect();
                 if rows.is_empty() {
-                    d = d.child("没有本机 RDP/VNC 模板。");
+                    d = d.child(tr(cx, M::ExternalNoTemplates));
                 }
                 for (i, row) in rows.into_iter().enumerate() {
                     let (panel, epoch, row) = (panel.clone(), epoch.clone(), row.clone());
@@ -250,12 +251,21 @@ impl Workspace {
                     let text = format!(
                         "{} · {} · {}:{} · {}",
                         row.label(),
-                        row.kind().label(),
+                        tr(
+                            cx,
+                            if draft.protocol() == Protocol::Rdp {
+                                M::ExternalSavedRdp
+                            } else {
+                                M::ExternalSavedVnc
+                            }
+                        ),
                         draft.host(),
                         draft.port(),
                         draft
                             .desired_runner()
-                            .map_or("启动时明确选择", runner_label)
+                            .map_or(tr(cx, M::ExternalSelectAtLaunch), |kind| runner_label(
+                                kind, locale
+                            ))
                     );
                     d = d.child(
                         Button::new(("external-template-row", i))
@@ -271,21 +281,25 @@ impl Workspace {
             Saved::Selected { label, prepared } => {
                 if let ProtocolDraft::External(draft) = prepared.draft() {
                     d.child(format!(
-                        "模板：{} · {:?} · {}:{}",
+                        "{}: {} · {:?} · {}:{}",
+                        tr(cx, M::ExternalTemplateLabel),
                         label,
                         draft.protocol(),
                         draft.host(),
                         draft.port()
                     ))
                     .child(format!(
-                        "客户端偏好：{}",
+                        "{}: {}",
+                        tr(cx, M::ExternalRunnerPreference),
                         draft
                             .desired_runner()
-                            .map_or("启动时明确选择", runner_label)
+                            .map_or(tr(cx, M::ExternalSelectAtLaunch), |kind| runner_label(
+                                kind, locale
+                            ))
                     ))
-                    .child("仍须明确选择当前可信客户端、绝对路径及必要版本；偏好不可用时不回退。")
+                    .child(tr(cx, M::ExternalTemplateReviewWarning))
                 } else {
-                    d.child("模板类型无效；未启动。")
+                    d.child(tr(cx, M::ExternalTemplateInvalid))
                 }
             }
         };

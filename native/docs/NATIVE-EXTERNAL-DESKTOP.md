@@ -47,3 +47,20 @@ Tauri `src-tauri/src/x11_forward.rs` 48–120、122–207、232–331：读取 x
 运行管理使用 `Admission` 一次性 CAS 与取消 revision；取消若在 admission 前完成，start closure 永远不调用。之后取消按一次确切所持有的 Child 处理，旧请求回执不能回答最新取消；控制失败保持 owner 并展示错误，只有新用户取消可重试，不自动重新启动。Worker 独立保存实际 child 与回执，切换/关闭底层 Terminal tab 或外部客户端夺取焦点不销毁已提交的启动记录。窗口关闭尝试先请求取消并等待终态；尚未得到回执不关闭窗口，回执丢失需明确承认状态未知；macOS open 成功仅为交接提交，不杀整个 App，不从 PID 或退出码推断远端连接/认证/断开。已结束记录须主动关闭，重新创建需完整审核，旧执行按钮不能重放。不保证管理已脱离 launcher 的后代进程；GPUI/系统进程强退只能 best-effort cancel 本地所持有 Child。
 
 新增 UI 逻辑测试使用完全合成的 raw review、one-shot admission、cancel revision、控制失败/回执丢失、严格错误/交接文案，另以当前测试二进制作为无副作用 benign child 测试两个实际后台 owner 的独立取消，不启动真实 mstsc/FreeRDP/TigerVNC/open/X11/SSH。构建和测试结果应查运行日志；真实 GPUI 窗口布局、路径安装、客户端凭据提示、证书拒绝、平台真实互操作与窗口交接/退出仍待各平台验收。本切片明确保持 Linux 无真实本地控制台返回 `CredentialPromptUnavailable`，不称普通桌面启动的 FreeRDP GUI 登录已对齐。X11 仍独立未实现。
+
+### English / Simplified Chinese presentation
+
+The external RDP/VNC runner selection, local path probes, explicit
+client/version/security review, saved template picker, and launch/cancel/
+terminal receipt surfaces use typed English/Simplified Chinese presentation.
+The 78 new static keys and three dynamic messages retain raw template labels,
+selected endpoint, runner/version and executable/application paths; raw
+protocol and approval/choice identities are unchanged. Stored notices are
+typed and render under the current locale. A local process running/exiting,
+macOS open handoff submitted/failed and unknown/lost receipt remain distinct
+from authentication, remote connection, or termination of the external app.
+No behavior, schema, runner detection/invocation, credential policy or
+fallback rules change. Pure tests cover both locale receipt interpretations
+and exact raw label/exit code preservation. The dynamic message source also
+passed an independent extracted std-only fixture; complete desktop
+compile/regression and real external-client acceptance remain separate.

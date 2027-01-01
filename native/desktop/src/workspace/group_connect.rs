@@ -1,7 +1,10 @@
 //! One reviewed SSH group launch at a time. Only real active-tab layout
 //! admits a transport; receipt and cancellation use a separate worker ledger.
 use super::*;
-use crate::workspace_profiles::batch_connect::{Observation, RowState, Run};
+use crate::{
+    localization::{UiMessage as M, tr},
+    workspace_profiles::batch_connect::{Observation, RowState, Run},
+};
 use session_core::{
     PaneStatus,
     batch_launch::{BatchLaunch, Decision},
@@ -46,6 +49,22 @@ struct Preview {
     retry: Option<Rc<()>>,
 }
 
+fn initial_group_selection(
+    plan: &GroupConnectPlan,
+    open: &BTreeSet<ProfileId>,
+    only: Option<&BTreeSet<ProfileId>>,
+) -> BTreeSet<ProfileId> {
+    plan.members
+        .iter()
+        .filter(|(row, _)| {
+            !open.contains(&row.id)
+                && row.profile.advanced_options().is_none()
+                && only.is_none_or(|ids| ids.contains(&row.id))
+        })
+        .take(MAX_BATCH_NEW)
+        .map(|(row, _)| row.id.clone())
+        .collect()
+}
 impl Preview {
     fn candidates(&self) -> impl Iterator<Item = &(SavedProfile, GroupId)> {
         self.plan.members.iter().filter(|(row, _)| {
@@ -67,7 +86,11 @@ impl Preview {
         self.reviewed.extend(visible);
     }
     fn ready(&self) -> bool {
-        !self.selected.is_empty() && self.selected.is_subset(&self.reviewed)
+        !self.selected.is_empty()
+            && self.selected.is_subset(&self.reviewed)
+            && !self.plan.members.iter().any(|(row, _)| {
+                self.selected.contains(&row.id) && row.profile.advanced_options().is_some()
+            })
     }
 }
 
@@ -147,15 +170,7 @@ impl Workspace {
         cx: &App,
     ) -> Preview {
         let open = self.reviewed_open_ids(&plan, cx);
-        let selected = plan
-            .members
-            .iter()
-            .filter(|(row, _)| {
-                !open.contains(&row.id) && only.is_none_or(|ids| ids.contains(&row.id))
-            })
-            .take(MAX_BATCH_NEW)
-            .map(|(row, _)| row.id.clone())
-            .collect();
+        let selected = initial_group_selection(&plan, &open, only);
         let mut preview = Preview {
             ticket: Rc::new(()),
             plan,
@@ -286,7 +301,12 @@ impl Workspace {
             }
         }
         if !preview.selected.remove(id) {
-            if preview.selected.len() < MAX_BATCH_NEW {
+            if preview
+                .page_members()
+                .any(|(row, _)| &row.id == id && row.profile.advanced_options().is_some())
+            {
+                self.group_connect.notice = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
+            } else if preview.selected.len() < MAX_BATCH_NEW {
                 preview.selected.insert(id.clone());
             } else {
                 self.group_connect.notice = Some("单次最多审核 20 个新连接。".into());
@@ -732,6 +752,7 @@ impl Workspace {
                 .children(preview.page_members().map(|(row, group)| {
                     let selected = preview.selected.contains(&row.id);
                     let open = preview.open.contains(&row.id);
+                    let unsupported = row.profile.advanced_options().is_some();
                     let ticket = preview.ticket.clone();
                     let id = row.id.clone();
                     let group_name = preview
@@ -754,7 +775,7 @@ impl Workspace {
                             )))
                             .xsmall()
                             .selected(selected)
-                            .disabled(open)
+                            .disabled(open || (unsupported && !selected))
                             .label(format!(
                                 "{}{}",
                                 if open {
@@ -772,6 +793,13 @@ impl Workspace {
                                 },
                             )),
                         )
+                        .when(unsupported, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .child(tr(cx, M::AdvancedSshMultiPaneUnsupported)),
+                            )
+                        })
                         .child(div().text_xs().truncate().child(format!(
                             "{group_name} · {}@{}",
                             row.profile.user, row.profile.address
@@ -1014,7 +1042,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Preview, REVIEW_PAGE};
+    use super::{Preview, REVIEW_PAGE, initial_group_selection};
     use session_core::{
         Fingerprint,
         profiles::{Profile, ProfileAuth, ProfileStore},
@@ -1076,5 +1104,30 @@ mod tests {
         assert_eq!(preview.page_members().count(), 2);
         preview.visit_page();
         assert!(preview.ready());
+        // An advanced row stays visible in the same reviewed inventory but
+        // cannot silently become a default batch selection or launch.
+        let advanced_id = all[0].clone();
+        let old = store.get_by_id(&advanced_id).unwrap().clone();
+        let mut advanced = old.profile.clone();
+        advanced.advanced = Some(Box::new(
+            session_core::ssh_advanced::AdvancedOptions::new(
+                30_000,
+                45_000,
+                20_000,
+                session_core::terminal_encoding::TerminalEncoding::Gbk,
+            )
+            .unwrap(),
+        ));
+        store.save_with_advanced_options(&old, advanced).unwrap();
+        let plan = store.group_connect_plan(&root, true).unwrap();
+        assert!(plan.members.iter().any(|(r, _)| r.id == advanced_id));
+        let default = initial_group_selection(&plan, &BTreeSet::new(), None);
+        assert_eq!(default.len(), 20);
+        assert!(!default.contains(&advanced_id));
+        preview.plan = plan;
+        preview.allowed = None;
+        preview.selected = BTreeSet::from([advanced_id.clone()]);
+        preview.reviewed = BTreeSet::from([advanced_id]);
+        assert!(!preview.ready());
     }
 }
