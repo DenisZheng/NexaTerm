@@ -75,6 +75,16 @@ struct SplitDraft {
 }
 
 impl SplitDraft {
+    fn uses_parked_review(&self) -> bool {
+        self.selected
+            .iter()
+            .any(|row| row.profile.advanced_options().is_some())
+    }
+
+    fn confirmation_ready(&self, can_choose: bool) -> bool {
+        can_choose && self.selected.len() == self.mode.count()
+    }
+
     fn matches(&self, ticket: &Rc<()>, expected: &[SavedProfile]) -> bool {
         Rc::ptr_eq(&self.ticket, ticket)
             && expected.len() == self.mode.count()
@@ -1165,9 +1175,7 @@ impl Workspace {
         else {
             return;
         };
-        let has_advanced = expected
-            .iter()
-            .any(|row| row.profile.advanced_options().is_some());
+        let has_advanced = draft.uses_parked_review();
         let Some(store) = &self.profiles.store else {
             return;
         };
@@ -2075,28 +2083,24 @@ impl Workspace {
                             Button::new("profile-split-confirm")
                                 .small()
                                 .label(match draft.mode {
-                                    SplitMode::Pair
-                                        if expected.iter().any(|row| {
-                                            row.profile.advanced_options().is_some()
-                                        }) =>
-                                    {
+                                    SplitMode::Pair if draft.uses_parked_review() => {
                                         crate::ssh_view::mixed_text(
                                             cx,
                                             "打开双窗格（分别审核）",
                                             "Open pair (review each pane)",
                                         )
                                     }
+                                    SplitMode::Quad if draft.uses_parked_review() => {
+                                        crate::ssh_view::mixed_text(
+                                            cx,
+                                            "打开四窗格（分别审核）",
+                                            "Open quad (review each pane)",
+                                        )
+                                    }
                                     SplitMode::Pair => tr(cx, M::ConnectPair),
                                     SplitMode::Quad => tr(cx, M::ConnectQuad),
                                 })
-                                .disabled(
-                                    expected.len() != count
-                                        || !self.can_choose_split()
-                                        || (matches!(draft.mode, SplitMode::Quad)
-                                            && expected.iter().any(|row| {
-                                                row.profile.advanced_options().is_some()
-                                            })),
-                                )
+                                .disabled(!draft.confirmation_ready(self.can_choose_split()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_profile_split(&confirm_ticket, &expected, window, cx);
                                 })),
@@ -2217,14 +2221,15 @@ mod split_draft_tests {
     };
 
     #[test]
-    fn mixed_pair_picker_requires_exact_ticket_order_and_direct_rows() {
+    fn mixed_pair_and_quad_picker_requires_exact_ticket_order_and_direct_rows() {
         use session_core::{ssh_advanced::AdvancedOptions, terminal_encoding::TerminalEncoding};
         let temp = tempfile::tempdir().unwrap();
         let mut store = ProfileStore::at(temp.path().join("profiles.json")).unwrap();
-        let rows = [false, true].map(|advanced| {
+        let rows = [0, 1, 2, 3].map(|index| {
+            let advanced = index % 2 == 1;
             let id = store
                 .insert_with_id(Profile {
-                    label: if advanced { "advanced" } else { "ordinary" }.into(),
+                    label: format!("fixture-{index}"),
                     address: "fixture.invalid:22".into(),
                     user: "fixture".into(),
                     auth: ProfileAuth::Password,
@@ -2248,12 +2253,15 @@ mod split_draft_tests {
         let draft = SplitDraft {
             mode: SplitMode::Pair,
             ticket: ticket.clone(),
-            selected: rows.to_vec(),
+            selected: rows[..2].to_vec(),
         };
-        assert!(draft.matches(&ticket, &rows));
-        assert!(!draft.matches(&Rc::new(()), &rows));
+        assert!(draft.uses_parked_review());
+        assert!(draft.confirmation_ready(true));
+        assert!(!draft.confirmation_ready(false));
+        assert!(draft.matches(&ticket, &rows[..2]));
+        assert!(!draft.matches(&Rc::new(()), &rows[..2]));
         assert!(!draft.matches(&ticket, &[rows[1].clone(), rows[0].clone()]));
-        let plan = store.review_mixed_saved_layout(&rows).unwrap();
+        let plan = store.review_mixed_saved_layout(&rows[..2]).unwrap();
         assert!(plan.slots()[0].row() == &rows[0]);
         assert!(plan.slots()[1].row() == &rows[1]);
         assert_eq!(plan.slots()[0].slot(), 0);
@@ -2264,6 +2272,27 @@ mod split_draft_tests {
                 .review_mixed_saved_layout(&[rows[0].clone(), rows[0].clone()])
                 .is_err()
         );
+
+        let quad = SplitDraft {
+            mode: SplitMode::Quad,
+            ticket: ticket.clone(),
+            selected: rows.to_vec(),
+        };
+        assert!(quad.uses_parked_review());
+        assert!(quad.confirmation_ready(true));
+        assert!(!quad.confirmation_ready(false));
+        assert!(quad.matches(&ticket, &rows));
+        assert!(!quad.matches(&ticket, &rows[..2]));
+        let mut reordered = rows.clone();
+        reordered.swap(2, 3);
+        assert!(!quad.matches(&ticket, &reordered));
+        let plan = store.review_mixed_saved_layout(&rows).unwrap();
+        for (index, slot) in plan.slots().iter().enumerate() {
+            assert!(slot.row() == &rows[index]);
+            assert_eq!(slot.slot(), index);
+            assert_eq!(slot.count(), 4);
+            assert_eq!(slot.layout_id(), plan.slots()[0].layout_id());
+        }
     }
 
     #[test]
