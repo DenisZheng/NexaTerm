@@ -1,6 +1,7 @@
 //! Opt-in native VNC workspace lane. Separate from terminal/profile/SSH
 //! panes. No saved credentials or automatic connections / restoration.
 use super::*;
+use crate::localization::{UiMessage, active, tr};
 use gpui_kit::component::input::{Input, InputEvent};
 use nexaterm_vnc_gpui_bridge::{
     Access, CredentialDecision, CredentialReview, EndpointReview, NativeSession, PaneStatus,
@@ -12,6 +13,7 @@ use session_core::profiles::protocol_templates::{
     PreparedProtocolTemplate, ProtocolDraft, ProtocolKind, ProtocolStore, ProtocolTemplate,
     StrictDesktopUsageEvidence, StrictDesktopUsageTicket, StrictVncAccess, StrictVncDraft,
 };
+use session_core::profiles::ui_preferences::Locale;
 use std::{
     net::SocketAddr,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -88,7 +90,7 @@ impl Summary {
             && c.root_fingerprints() == self.fingerprints.as_slice()
             && c.access() == self.access
     }
-    fn text(&self) -> String {
+    fn text(&self, locale: Locale) -> String {
         let fingerprints = self
             .fingerprints
             .iter()
@@ -101,9 +103,9 @@ impl Summary {
             self.identity,
             fingerprints,
             if self.access == Access::Interactive {
-                "交互（须另行启用）"
+                UiMessage::NativeDesktopInteractiveSeparate.text(locale)
             } else {
-                "仅查看"
+                UiMessage::NativeDesktopViewOnly.text(locale)
             }
         )
     }
@@ -160,7 +162,7 @@ impl SavedBinding {
         )
         .is_ok_and(|r| self.matches(&Summary::from_review(&r)))
     }
-    fn text(&self) -> String {
+    fn text(&self, locale: Locale) -> String {
         format!(
             "{} · {}\nTLS SAN: {}\nCA SHA-256 (DER): {}\n{}",
             self.label,
@@ -168,9 +170,9 @@ impl SavedBinding {
             self.draft.san(),
             self.draft.ca_sha256(),
             if self.access() == Access::Interactive {
-                "交互（须另行启用）"
+                UiMessage::NativeDesktopInteractiveSeparate.text(locale)
             } else {
-                "仅查看"
+                UiMessage::NativeDesktopViewOnly.text(locale)
             }
         )
     }
@@ -298,7 +300,7 @@ pub(super) struct VncWorkspace {
     runtime: Option<Runtime>,
     close_all: bool,
     unknown: Option<ActionStamp>,
-    notice: Option<&'static str>,
+    notice: Option<UiMessage>,
 }
 impl Drop for VncWorkspace {
     fn drop(&mut self) {
@@ -363,7 +365,7 @@ impl VncWorkspace {
     }
     fn unknown(&mut self, stamp: ActionStamp) {
         self.unknown = Some(stamp);
-        self.notice = Some("VNC 工作线程收尾未确认。核对状态后才能继续。");
+        self.notice = Some(UiMessage::NativeDesktopWorkerVncUnconfirmed);
     }
     fn cleanup_stale(&mut self, stamp: ActionStamp, mut session: NativeSession) {
         session.request_stop();
@@ -477,7 +479,7 @@ impl Workspace {
         Button::new("native-vnc-preview-entry")
             .xsmall()
             .ghost()
-            .label("原生 VNC（预览）")
+            .label(tr(cx, UiMessage::NativeDesktopVncPreview))
             .disabled(!self.can_enter_native_vnc(window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.can_enter_native_vnc(window, cx) {
@@ -563,9 +565,13 @@ impl Workspace {
         let Some(stamp) = self.native_vnc.gate.next() else {
             return;
         };
-        let endpoint =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Numeric IP:port / [IPv6]:port"));
-        let identity = cx.new(|cx| InputState::new(window, cx).placeholder("TLS DNS/IP SAN"));
+        let endpoint = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(cx, UiMessage::NativeDesktopNumericPlaceholder))
+        });
+        let identity = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(cx, UiMessage::NativeDesktopSanPlaceholder))
+        });
         let mut subscriptions = Vec::new();
         for field in [&endpoint, &identity] {
             subscriptions.push(cx.subscribe(field, |this, field, event: &InputEvent, cx| {
@@ -651,7 +657,7 @@ impl Workspace {
         };
         let Some(saved) = SavedBinding::select(store, row) else {
             setup.catalog = Some(SavedCatalog::Failed);
-            self.native_vnc.notice = Some("模板已变化或不是严格 TLS VNC。未连接。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopVncTemplateChanged);
             cx.notify();
             return;
         };
@@ -664,7 +670,7 @@ impl Workspace {
         setup.saved = Some(saved);
         setup.ca = None;
         setup.review = None;
-        self.native_vnc.notice = Some("已选保存模板。重新选择匹配的公开 CA，再审核连接。");
+        self.native_vnc.notice = Some(UiMessage::NativeDesktopSavedSelected);
         cx.notify();
     }
 
@@ -720,7 +726,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择一个公开 CA PEM 证书（不是私钥）".into()),
+            prompt: Some(tr(cx, UiMessage::NativeDesktopPublicCaPicker).into()),
         });
         let executor = cx.background_executor().clone();
         let window_id = window.window_handle().window_id();
@@ -770,7 +776,7 @@ impl Workspace {
                         });
                         setup.review = None;
                         this.native_vnc.notice = if setup.ca.is_none() {
-                            Some("未选择有效单一 CA，或与保存模板不匹配。")
+                            Some(UiMessage::NativeDesktopInvalidVncCa)
                         } else {
                             None
                         };
@@ -815,7 +821,7 @@ impl Workspace {
             .ok()
         });
         let Some(approved) = reviewed else {
-            self.native_vnc.notice = Some("检查数值地址、独立 TLS SAN 和已选择的 CA。未连接。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopReviewVncFields);
             cx.notify();
             return;
         };
@@ -826,7 +832,7 @@ impl Workspace {
             .is_some_and(|saved| !saved.current() || !saved.matches(&summary))
         {
             setup.ca = None;
-            self.native_vnc.notice = Some("保存模板已变化或证书不匹配。未连接。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopVncCaMismatch);
             cx.notify();
             return;
         }
@@ -875,7 +881,7 @@ impl Workspace {
             if let Some(setup) = &mut self.native_vnc.setup {
                 setup.review = None;
             }
-            self.native_vnc.notice = Some("审核或保存模板已变化。未连接。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopVncReviewChanged);
             cx.notify();
             return;
         }
@@ -887,7 +893,7 @@ impl Workspace {
                 .ok();
         }
         let Some(runtime) = self.native_vnc.runtime.as_ref() else {
-            self.native_vnc.notice = Some("无法建立 VNC 专用运行时。未连接。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopVncWorkerFailed);
             cx.notify();
             return;
         };
@@ -898,7 +904,7 @@ impl Workspace {
             Some(saved) => match saved.prepared.prepare_strict_desktop_usage() {
                 Ok(ticket) => Some(ticket),
                 Err(_) => {
-                    self.native_vnc.notice = Some("保存模板已变化；未连接。");
+                    self.native_vnc.notice = Some(UiMessage::NativeDesktopVncTemplateStale);
                     cx.notify();
                     return;
                 }
@@ -936,7 +942,7 @@ impl Workspace {
             received_prompt: false,
             cancelled: false,
         });
-        self.native_vnc.notice = Some("连接及严格 TLS 校验中。15 秒内完成一次性认证。");
+        self.native_vnc.notice = Some(UiMessage::NativeDesktopVncHandshake);
         cx.notify();
     }
 
@@ -956,7 +962,7 @@ impl Workspace {
             .is_some_and(|p| p.stamp == stamp && (!p.saved_current() || p.task.is_finished()))
         {
             self.native_vnc.cancel_pending(window, cx);
-            self.native_vnc.notice = Some("保存模板已变化；本次连接取消，未提交口令。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopVncTemplateCancelled);
             cx.notify();
             return;
         }
@@ -988,7 +994,7 @@ impl Workspace {
         };
         prompt.field.update(cx, |i, cx| i.set_value("", window, cx));
         let _ = prompt.reply.send(password);
-        self.native_vnc.notice = Some("一次性口令已交付当前验证连接；等待认证及首帧。");
+        self.native_vnc.notice = Some(UiMessage::NativeDesktopVncPasswordDelivered);
         cx.notify();
     }
 
@@ -1044,12 +1050,11 @@ impl Workspace {
                                         text.len() <= 8
                                             && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
                                     })
-                                    .placeholder("本次 VNC 口令（1–8 ASCII）")
+                                    .placeholder(tr(cx, UiMessage::NativeDesktopPromptVncPassword))
                             }),
                             reply: message.reply,
                         });
-                        self.native_vnc.notice =
-                            Some("TLS 证书身份已通过；只为当前连接输入本次口令。");
+                        self.native_vnc.notice = Some(UiMessage::NativeDesktopTlsPrompt);
                     } else {
                         let _ = message.reply.send(Err(CredentialDecision::Cancelled));
                         if let Some(prompt) = pending.prompt.take() {
@@ -1059,7 +1064,7 @@ impl Workspace {
                         pending.cancelled = true;
                         pending.usage = None;
                         pending.owner.cancel_current();
-                        self.native_vnc.notice = Some("当前审核或连接已变化；本次口令请求取消。");
+                        self.native_vnc.notice = Some(UiMessage::NativeDesktopVncPromptCancelled);
                     }
                     cx.notify();
                 }
@@ -1112,7 +1117,7 @@ impl Workspace {
                                     });
                                 }
                                 self.native_vnc.notice =
-                                    Some("VNC 认证完成；等待实际帧，输入默认关闭。");
+                                    Some(UiMessage::NativeDesktopVncAuthenticated);
                             }
                             Err(_) => self.native_vnc.unknown(pending.stamp),
                         }
@@ -1123,7 +1128,7 @@ impl Workspace {
                 }
                 Ok(Err(failed)) => {
                     let _ = pending.owner.release_failed(failed);
-                    self.native_vnc.notice = Some("VNC 连接未建立或已取消；没有自动重试。");
+                    self.native_vnc.notice = Some(UiMessage::NativeDesktopVncConnectionEnded);
                 }
                 Err(_) => self.native_vnc.unknown(pending.stamp),
             }
@@ -1137,7 +1142,7 @@ impl Workspace {
         {
             let cleanup = self.native_vnc.cleanup.take().unwrap();
             if cleanup.result.try_recv() == Ok(true) {
-                self.native_vnc.notice = Some("过期 VNC 工作线程已结束。");
+                self.native_vnc.notice = Some(UiMessage::NativeDesktopVncExpiredWorker);
             } else {
                 self.native_vnc.unknown(cleanup.stamp);
             }
@@ -1176,9 +1181,9 @@ impl Workspace {
                             )
                             .is_ok()
                         {
-                            "VNC 已显示认证帧；已记录最近使用。"
+                            UiMessage::NativeDesktopVncFrameSaved
                         } else {
-                            "VNC 已显示认证帧；最近使用写入未确认，不会重试。"
+                            UiMessage::NativeDesktopVncFrameUnconfirmed
                         },
                     );
                     cx.notify();
@@ -1229,8 +1234,7 @@ impl Workspace {
             self.native_vnc.cancel_pending(window, cx);
             self.native_vnc.lane.suspend(window, cx);
             self.native_vnc.lane.request_close_all(window, cx);
-            self.native_vnc.notice =
-                Some("关闭窗口前，等待所有 VNC 工作线程并检查收尾回执。完成后再次关闭窗口。");
+            self.native_vnc.notice = Some(UiMessage::NativeDesktopVncCloseWait);
             cx.notify();
             return false;
         }
@@ -1261,7 +1265,7 @@ impl Workspace {
                     .child(
                         Button::new("native-vnc-back")
                             .small()
-                            .label("返回终端工作区")
+                            .label(tr(cx, UiMessage::NativeDesktopReturnTerminal))
                             .disabled(closing)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_vnc.gate.mode == mode
@@ -1274,7 +1278,7 @@ impl Workspace {
                     .child(
                         Button::new("native-vnc-new")
                             .small()
-                            .label("新建严格 TLS VNC")
+                            .label(tr(cx, UiMessage::NativeDesktopNewVnc))
                             .disabled(!self.native_vnc.can_setup(window, cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_vnc.gate.mode == mode {
@@ -1282,15 +1286,15 @@ impl Workspace {
                                 }
                             })),
                     )
-                    .child("仅支持 RFB 3.8 / VeNCrypt X509Vnc，禁止明文降级"),
+                    .child(tr(cx, UiMessage::NativeDesktopVncSecurity)),
             );
         if let Some(notice) = self.native_vnc.notice {
-            root = root.child(div().p_2().child(notice));
+            root = root.child(div().p_2().child(tr(cx, notice)));
         }
         if let Some(stamp) = self.native_vnc.unknown {
             root = root.child(
                 Button::new("vnc-ack-unconfirmed-start")
-                    .label("已知悉本次收尾未确认")
+                    .label(tr(cx, UiMessage::NativeDesktopAcknowledgeCleanup))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if !event.is_keyboard()
                             && this.native_vnc.visible()
@@ -1321,9 +1325,18 @@ impl Workspace {
                             this.native_vnc.lane.activate(id, false, window, cx); cx.notify();
                         }
                     })))
-                .child(format!("{status:?}"))
+                .child(format!(
+                    "{} · {status:?}",
+                    tr(cx, match status {
+                        Some(PaneStatus::Live) => UiMessage::NativeDesktopStatusLive,
+                        Some(PaneStatus::Closing) => UiMessage::NativeDesktopStatusClosing,
+                        Some(PaneStatus::Closed(Ok(_))) => UiMessage::NativeDesktopStatusClosed,
+                        Some(PaneStatus::Closed(Err(_))) => UiMessage::NativeDesktopStatusUnconfirmed,
+                        None => UiMessage::NativeDesktopStatusUnavailable,
+                    })
+                ))
                 .child(Button::new(SharedString::from(format!("vnc-close-{id:?}"))).small().ghost()
-                    .label(if closed { "移除回执" } else { "停止" })
+                    .label(if closed { tr(cx, UiMessage::NativeDesktopRemoveReceipt) } else { tr(cx, UiMessage::NativeDesktopStop) })
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.is_keyboard() || !this.native_vnc.visible() || !this.native_vnc.exact_window(window)
                             || !window.is_window_active() || window.has_active_dialog(cx) || this.native_vnc.lane.status(id, cx) != status { return; }
@@ -1342,7 +1355,7 @@ impl Workspace {
                 .when(closed, |row| {
                     let unconfirmed = matches!(status, Some(PaneStatus::Closed(Err(_)))) || matches!(status, Some(PaneStatus::Closed(Ok(r))) if r.cleanup == SessionCleanup::Unconfirmed);
                     row.when(unconfirmed, |row| row.child(
-                        Button::new(SharedString::from(format!("vnc-ack-{id:?}"))).small().label("已知悉未确认收尾并移除")
+                        Button::new(SharedString::from(format!("vnc-ack-{id:?}"))).small().label(tr(cx, UiMessage::NativeDesktopAcknowledgeRemove))
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if !event.is_keyboard() && this.native_vnc.visible() && this.native_vnc.exact_window(window)
                                     && window.is_window_active() && !window.has_active_dialog(cx) && this.native_vnc.lane.status(id, cx) == status
@@ -1367,14 +1380,14 @@ impl Workspace {
                     .gap_2()
                     .p_4()
                     .when(setup.saved.is_none() && setup.catalog.is_none(), |row| {
-                        row.child("数值连接端点（不在此执行 DNS 解析）")
+                        row.child(tr(cx, UiMessage::NativeDesktopNumericEndpoint))
                             .child(Input::new(&setup.endpoint))
-                            .child("单独核对的 TLS DNS/IP SAN")
+                            .child(tr(cx, UiMessage::NativeDesktopIndependentSan))
                             .child(Input::new(&setup.identity))
                             .child(
                                 Button::new("vnc-open-saved")
                                     .small()
-                                    .label("选择保存的严格 TLS VNC 模板")
+                                    .label(tr(cx, UiMessage::NativeDesktopSelectSavedVnc))
                                     .disabled(!actionable || setup.picking)
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
@@ -1386,9 +1399,11 @@ impl Workspace {
                             )
                     })
                     .when_some(setup.catalog.as_ref(), |row, catalog| match catalog {
-                        SavedCatalog::Loading(_) => row.child("正在读取本机模板目录，未连接。"),
+                        SavedCatalog::Loading(_) => {
+                            row.child(tr(cx, UiMessage::NativeDesktopCatalogLoading))
+                        }
                         SavedCatalog::Failed => {
-                            row.child("模板目录读取失败或已变化。请退出并重新选择。")
+                            row.child(tr(cx, UiMessage::NativeDesktopCatalogStale))
                         }
                         SavedCatalog::Directory(store) => {
                             let rows = store
@@ -1415,23 +1430,23 @@ impl Workspace {
                                 })
                                 .collect::<Vec<_>>();
                             row.child(if rows.is_empty() {
-                                "没有保存的严格 TLS VNC 模板。"
+                                tr(cx, UiMessage::NativeDesktopNoSavedVnc)
                             } else {
-                                "只选择严格 TLS VNC 模板，不会连接。"
+                                tr(cx, UiMessage::NativeDesktopOnlySelectVnc)
                             })
                             .child(div().flex().flex_wrap().gap_1().children(rows))
                         }
                     })
                     .when_some(setup.saved.as_ref(), |row, saved| {
-                        row.child("保存模板（只读；不会自动连接）")
-                            .child(saved.text())
+                        row.child(tr(cx, UiMessage::NativeDesktopSavedReadOnly))
+                            .child(saved.text(active(cx).effective))
                     })
                     .when(setup.catalog.is_some() || setup.saved.is_some(), |row| {
                         row.child(
                             Button::new("vnc-detach-saved")
                                 .small()
                                 .ghost()
-                                .label("退出保存模板，清空并手动输入")
+                                .label(tr(cx, UiMessage::NativeDesktopExitSaved))
                                 .disabled(!actionable || setup.picking)
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
@@ -1446,9 +1461,9 @@ impl Workspace {
                         Button::new("vnc-select-ca")
                             .small()
                             .label(if setup.ca.is_some() {
-                                "已选证书，重新选择"
+                                tr(cx, UiMessage::NativeDesktopReselectCa)
                             } else {
-                                "选择 CA PEM 文件"
+                                tr(cx, UiMessage::NativeDesktopSelectCa)
                             })
                             .disabled(!actionable || setup.picking || setup.catalog.is_some())
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1466,9 +1481,9 @@ impl Workspace {
                                 .small()
                                 .selected(setup.access == access)
                                 .label(if access == Access::ViewOnly {
-                                    "仅查看"
+                                    tr(cx, UiMessage::NativeDesktopViewOnly)
                                 } else {
-                                    "交互"
+                                    tr(cx, UiMessage::NativeDesktopInteractive)
                                 })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
@@ -1494,17 +1509,17 @@ impl Workspace {
                     .child(
                         Button::new("vnc-prepare-review")
                             .small()
-                            .label("审核端点、证书和权限")
+                            .label(tr(cx, UiMessage::NativeDesktopReviewVnc))
                             .disabled(!actionable || setup.picking || setup.catalog.is_some())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.review_native_vnc(stamp, window, cx)
                             })),
                     )
                     .when_some(reviewed, |row, review| {
-                        row.child(review.summary.text()).child(
+                        row.child(review.summary.text(active(cx).effective)).child(
                             Button::new("vnc-start-reviewed")
                                 .small()
-                                .label("确认以上身份与证书，开始一次连接")
+                                .label(tr(cx, UiMessage::NativeDesktopConfirmVnc))
                                 .disabled(!actionable)
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
@@ -1519,7 +1534,7 @@ impl Workspace {
                         Button::new("vnc-cancel-setup")
                             .small()
                             .ghost()
-                            .label("取消")
+                            .label(tr(cx, UiMessage::NativeDesktopCancel))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.native_vnc.gate.current(stamp)
                                     && this
@@ -1542,17 +1557,21 @@ impl Workspace {
                     .flex_col()
                     .gap_2()
                     .p_4()
-                    .child(pending.summary.text())
+                    .child(pending.summary.text(active(cx).effective))
                     .when_some(pending.saved.as_ref(), |row, saved| {
-                        row.child(format!("保存模板：{}", saved.label))
+                        row.child(format!(
+                            "{}{}",
+                            tr(cx, UiMessage::NativeDesktopSavedTemplate),
+                            saved.label
+                        ))
                     })
                     .when_some(pending.prompt.as_ref(), |row, prompt| {
-                        row.child("TLS 校验已通过，只在本次连接使用口令。")
+                        row.child(tr(cx, UiMessage::NativeDesktopTlsVerified))
                             .child(Input::new(&prompt.field))
                             .child(
                                 Button::new("vnc-submit-password")
                                     .small()
-                                    .label("提交本次口令")
+                                    .label(tr(cx, UiMessage::NativeDesktopSubmitPassword))
                                     .disabled(!actionable)
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
@@ -1567,7 +1586,7 @@ impl Workspace {
                         Button::new("vnc-cancel-pending")
                             .small()
                             .ghost()
-                            .label("取消本次连接")
+                            .label(tr(cx, UiMessage::NativeDesktopCancelConnection))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .native_vnc
@@ -1590,7 +1609,7 @@ impl Workspace {
                     .child(
                         Button::new("native-vnc-arm")
                             .small()
-                            .label("明确启用当前 VNC 手动输入")
+                            .label(tr(cx, UiMessage::NativeDesktopEnableVncInput))
                             .disabled(!actionable)
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if !event.is_keyboard()
@@ -1614,7 +1633,7 @@ impl Workspace {
                         Button::new("native-vnc-disarm")
                             .small()
                             .ghost()
-                            .label("停止输入")
+                            .label(tr(cx, UiMessage::NativeDesktopStopInput))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_vnc.gate.mode == mode
                                     && this.native_vnc.scope_revision == scope_revision
@@ -1685,6 +1704,14 @@ mod tests {
             access: Access::ViewOnly,
         };
         assert!(saved.current() && saved.matches(&exact));
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            for text in [exact.text(locale), saved.text(locale)] {
+                assert!(text.contains("192.0.2.7:5900"));
+                assert!(text.contains("vnc.example.invalid"));
+                assert!(text.contains(&"ab".repeat(32)));
+                assert!(text.contains(UiMessage::NativeDesktopViewOnly.text(locale)));
+            }
+        }
         assert!(!saved.matches_certificate(&CertificateDer::from(vec![0u8; 3])));
         for wrong in [
             Summary {

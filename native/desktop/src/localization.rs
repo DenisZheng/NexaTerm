@@ -81,22 +81,128 @@ pub(crate) fn active(cx: &App) -> LanguageRuntime {
 }
 
 macro_rules! messages {
-    ($($key:ident => ($en:literal, $zh:literal)),+ $(,)?) => {
+    (preview { $($preview:ident => ($preview_en:literal, $preview_zh:literal)),+ $(,)? },
+     $($key:ident => ($en:literal, $zh:literal)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum UiMessage { $($key),+ }
+        pub(crate) enum UiMessage {
+            // Keep translations testable even when one or both preview panels are absent.
+            $(
+                #[cfg_attr(not(all(feature = "native-rdp-preview", feature = "native-vnc-preview")), allow(dead_code))]
+                $preview,
+            )+
+            $($key),+
+        }
         impl UiMessage {
             pub(crate) const fn text(self, locale: Locale) -> &'static str {
                 match (self, locale) {
+                    $((Self::$preview, Locale::English) => $preview_en,
+                      (Self::$preview, Locale::SimplifiedChinese) => $preview_zh,)+
                     $((Self::$key, Locale::English) => $en,
                       (Self::$key, Locale::SimplifiedChinese) => $zh,)+
                 }
             }
             #[cfg(test)]
-            const ALL: &'static [Self] = &[$(Self::$key),+];
+            const ALL: &'static [Self] = &[$(Self::$preview,)+ $(Self::$key),+];
         }
     };
 }
 messages! {
+    preview {
+    NativeDesktopStatusLive => ("Live session", "会话已建立"),
+    NativeDesktopStatusClosing => ("Closing", "正在关闭"),
+    NativeDesktopStatusClosed => ("Closed; receipt available", "已关闭；有回执"),
+    NativeDesktopStatusUnconfirmed => ("Closed; cleanup unconfirmed", "已关闭；收尾未确认"),
+    NativeDesktopStatusUnavailable => ("Status unavailable", "状态不可用"),
+    NativeDesktopNumericPlaceholder => ("Numeric IP:port / [IPv6]:port", "数值 IP:端口 / [IPv6]:端口"),
+    NativeDesktopSanPlaceholder => ("TLS DNS/IP SAN", "TLS DNS/IP SAN"),
+    NativeDesktopLeafPlaceholder => ("Leaf DER SHA-256 (64 hex)", "叶证书 DER SHA-256（64 位十六进制）"),
+    NativeDesktopWorkerRdpUnconfirmed => ("RDP worker cleanup is unconfirmed. Review its status before continuing.", "RDP 工作线程收尾未确认。核对状态后才能继续。"),
+    NativeDesktopWorkerVncUnconfirmed => ("VNC worker cleanup is unconfirmed. Review its status before continuing.", "VNC 工作线程收尾未确认。核对状态后才能继续。"),
+    NativeDesktopRdpPreview => ("Native RDP (preview)", "原生 RDP（预览）"),
+    NativeDesktopVncPreview => ("Native VNC (preview)", "原生 VNC（预览）"),
+    NativeDesktopRdpTemplateChanged => ("The template changed or is not strict TLS RDP. Not connected.", "模板已变化或不是严格 TLS RDP。未连接。"),
+    NativeDesktopVncTemplateChanged => ("The template changed or is not strict TLS VNC. Not connected.", "模板已变化或不是严格 TLS VNC。未连接。"),
+    NativeDesktopSavedSelected => ("Saved template selected. Select the matching public CA again, then review the connection.", "已选保存模板。重新选择匹配的公开 CA，再审核连接。"),
+    NativeDesktopPublicCaPicker => ("Select a public CA PEM certificate (not a private key)", "选择一个公开 CA PEM 证书（不是私钥）"),
+    NativeDesktopInvalidCa => ("No valid single CA certificate selected.", "未选择有效单一 CA 证书。"),
+    NativeDesktopInvalidVncCa => ("No valid single CA selected, or it does not match the saved template.", "未选择有效单一 CA，或与保存模板不匹配。"),
+    NativeDesktopReviewRdpFields => ("Check the numeric address, independent TLS SAN, trusted leaf fingerprint and CA. Not connected.", "检查数值地址、独立 TLS SAN、可信叶指纹和 CA。未连接。"),
+    NativeDesktopReviewVncFields => ("Check the numeric address, independent TLS SAN and selected CA. Not connected.", "检查数值地址、独立 TLS SAN 和已选择的 CA。未连接。"),
+    NativeDesktopSavedRdpStale => ("Saved template changed or cannot be rechecked; not connected.", "保存模板已变化或无法复核；未连接。"),
+    NativeDesktopRdpWorkerFailed => ("Cannot start the dedicated RDP worker; not connected.", "无法启动 RDP 专用线程；未连接。"),
+    NativeDesktopRdpHandshake => ("Connecting and performing strict TLS verification. Total handshake deadline: 10 seconds (including one authentication attempt).", "连接及严格 TLS 校验中。10 秒总握手截止（含一次认证）。"),
+    NativeDesktopRdpCredentialDelivered => ("One-time credentials delivered to the current verified connection; waiting for authentication and first frame.", "一次性凭据已交付当前验证连接；等待认证及首帧。"),
+    NativeDesktopRdpCredentialInvalid => ("These credentials are invalid or the deadline expired; connection cancelled.", "本次凭据无效或已过截止时间；连接取消。"),
+    NativeDesktopSavedRdpExit => ("Saved template changed; exit and select again. Not connected.", "保存模板已变化；退出后重新选择。未连接。"),
+    NativeDesktopSavedRdpCancel => ("Saved template changed; current connection cancelled.", "保存模板已变化；当前连接取消。"),
+    NativeDesktopPromptUser => ("Username for this attempt", "本次用户名"),
+    NativeDesktopPromptDomain => ("Domain for this attempt (optional, ≤256 bytes)", "本次域（可选，≤256 字节）"),
+    NativeDesktopPromptRdpPassword => ("RDP password for this attempt (≤512 bytes)", "本次 RDP 口令（≤512 字节）"),
+    NativeDesktopPromptVncPassword => ("VNC password for this attempt (1–8 ASCII)", "本次 VNC 口令（1–8 ASCII）"),
+    NativeDesktopTlsPrompt => ("TLS certificate identity verified; enter a one-time password only for the current connection.", "TLS 证书身份已通过；只为当前连接输入本次口令。"),
+    NativeDesktopRdpFrameSaved => ("Complete first frame received; recent-use record saved. Waiting for actual painting; input disabled by default.", "已收到完整首帧；最近使用记录已保存。等待实际绘制；输入默认关闭。"),
+    NativeDesktopRdpFrameUnconfirmed => ("Complete first frame received; recent-use record unconfirmed, no automatic retry. Input disabled by default.", "已收到完整首帧；最近使用记录未确认，不自动重试。输入默认关闭。"),
+    NativeDesktopRdpFrame => ("Complete first frame received; waiting for actual painting. Input disabled by default.", "已收到完整首帧；等待实际绘制。输入默认关闭。"),
+    NativeDesktopRdpEnded => ("RDP termination receipt received; waiting for worker cleanup, no automatic retry.", "本次 RDP 收到终止回执；等待线程收尾，无自动重试。"),
+    NativeDesktopRdpCloseWait => ("Before closing the window, wait for all RDP workers and check cleanup receipts. Close the window again after completion.", "关闭窗口前，等待所有 RDP 工作线程并检查收尾回执。完成后再次关闭窗口。"),
+    NativeDesktopVncCaMismatch => ("Saved template changed or certificate does not match. Not connected.", "保存模板已变化或证书不匹配。未连接。"),
+    NativeDesktopVncReviewChanged => ("The review or saved template changed. Not connected.", "审核或保存模板已变化。未连接。"),
+    NativeDesktopVncWorkerFailed => ("Cannot create the dedicated VNC runtime. Not connected.", "无法建立 VNC 专用运行时。未连接。"),
+    NativeDesktopVncTemplateStale => ("Saved template changed; not connected.", "保存模板已变化；未连接。"),
+    NativeDesktopVncHandshake => ("Connecting and performing strict TLS verification. Complete one-time authentication within 15 seconds.", "连接及严格 TLS 校验中。15 秒内完成一次性认证。"),
+    NativeDesktopVncTemplateCancelled => ("Saved template changed; this connection was cancelled, password not submitted.", "保存模板已变化；本次连接取消，未提交口令。"),
+    NativeDesktopVncPasswordDelivered => ("One-time password delivered to the current verified connection; waiting for authentication and first frame.", "一次性口令已交付当前验证连接；等待认证及首帧。"),
+    NativeDesktopVncPromptCancelled => ("The current review or connection changed; this password request was cancelled.", "当前审核或连接已变化；本次口令请求取消。"),
+    NativeDesktopVncAuthenticated => ("VNC authenticated; waiting for an actual frame, input disabled by default.", "VNC 认证完成；等待实际帧，输入默认关闭。"),
+    NativeDesktopVncConnectionEnded => ("VNC connection was not established or was cancelled; no automatic retry.", "VNC 连接未建立或已取消；没有自动重试。"),
+    NativeDesktopVncExpiredWorker => ("The expired VNC worker has ended.", "过期 VNC 工作线程已结束。"),
+    NativeDesktopVncFrameSaved => ("VNC displayed an authenticated frame; recent use recorded.", "VNC 已显示认证帧；已记录最近使用。"),
+    NativeDesktopVncFrameUnconfirmed => ("VNC displayed an authenticated frame; recent-use write is unconfirmed, no retry.", "VNC 已显示认证帧；最近使用写入未确认，不会重试。"),
+    NativeDesktopVncCloseWait => ("Before closing the window, wait for all VNC workers and check cleanup receipts. Close the window again after completion.", "关闭窗口前，等待所有 VNC 工作线程并检查收尾回执。完成后再次关闭窗口。"),
+    NativeDesktopReturnTerminal => ("Return to terminal workspace", "返回终端工作区"),
+    NativeDesktopNewRdp => ("New strict TLS RDP", "新建严格 TLS RDP"),
+    NativeDesktopNewVnc => ("New strict TLS VNC", "新建严格 TLS VNC"),
+    NativeDesktopRdpSecurity => ("Strict TLS + NLA only; no downgrade, reconnect or alternative endpoint", "仅支持严格 TLS + NLA，禁止降级、重连及替代端点"),
+    NativeDesktopVncSecurity => ("RFB 3.8 / VeNCrypt X509Vnc only; no plaintext downgrade", "仅支持 RFB 3.8 / VeNCrypt X509Vnc，禁止明文降级"),
+    NativeDesktopAcknowledgeCleanup => ("Acknowledge unconfirmed cleanup", "已知悉本次收尾未确认"),
+    NativeDesktopRemoveReceipt => ("Remove receipt", "移除回执"),
+    NativeDesktopStop => ("Stop", "停止"),
+    NativeDesktopAcknowledgeRemove => ("Acknowledge unconfirmed cleanup and remove", "已知悉未确认收尾并移除"),
+    NativeDesktopNumericEndpoint => ("Numeric connection endpoint (no DNS resolution here)", "数值连接端点（不在此执行 DNS 解析）"),
+    NativeDesktopIndependentSan => ("Independently verified TLS DNS/IP SAN", "单独核对的 TLS DNS/IP SAN"),
+    NativeDesktopTrustedLeaf => ("Leaf certificate SHA-256 from an independent trusted channel (64 hex digits)", "独立可信渠道取得的叶证书 SHA-256（64 位十六进制）"),
+    NativeDesktopSelectSavedRdp => ("Select saved strict TLS RDP template", "选择保存的严格 TLS RDP 模板"),
+    NativeDesktopSelectSavedVnc => ("Select saved strict TLS VNC template", "选择保存的严格 TLS VNC 模板"),
+    NativeDesktopCatalogLoading => ("Reading the local template catalog; not connected.", "正在读取本机模板目录，未连接。"),
+    NativeDesktopCatalogStale => ("Template catalog could not be read or changed. Exit and select again.", "模板目录读取失败或已变化。请退出并重新选择。"),
+    NativeDesktopNoSavedRdp => ("No saved strict TLS RDP templates.", "没有保存的严格 TLS RDP 模板。"),
+    NativeDesktopNoSavedVnc => ("No saved strict TLS VNC templates.", "没有保存的严格 TLS VNC 模板。"),
+    NativeDesktopOnlySelectRdp => ("Select a strict TLS RDP template only; this does not connect.", "只选择严格 TLS RDP 模板，不会连接。"),
+    NativeDesktopOnlySelectVnc => ("Select a strict TLS VNC template only; this does not connect.", "只选择严格 TLS VNC 模板，不会连接。"),
+    NativeDesktopSavedReadOnly => ("Saved template (read-only; no automatic connection)", "保存模板（只读；不会自动连接）"),
+    NativeDesktopExitSaved => ("Leave saved template, clear fields and enter manually", "退出保存模板，清空并手动输入"),
+    NativeDesktopReselectCa => ("Certificate selected; select again", "已选证书，重新选择"),
+    NativeDesktopSelectCa => ("Select CA PEM file", "选择 CA PEM 文件"),
+    NativeDesktopViewOnly => ("View only", "仅查看"),
+    NativeDesktopInteractive => ("Interactive", "交互"),
+    NativeDesktopInteractiveSeparate => ("Interactive (enable separately)", "交互（须另行启用）"),
+    NativeDesktopFixedResolution => ("Fixed initial desktop resolution (display scales proportionally during connection; remote resolution is unchanged)", "初始固定桌面分辨率（连接期间自动等比缩放显示，不改变远端分辨率）"),
+    NativeDesktopReviewRdp => ("Review endpoint, certificate, access and resolution", "审核端点、证书、权限和分辨率"),
+    NativeDesktopReviewVnc => ("Review endpoint, certificate and access", "审核端点、证书和权限"),
+    NativeDesktopConfirmRdp => ("Confirm the connection details above; start one connection", "确认以上连接信息，开始一次连接"),
+    NativeDesktopConfirmVnc => ("Confirm the identity and certificate above; start one connection", "确认以上身份与证书，开始一次连接"),
+    NativeDesktopCancel => ("Cancel", "取消"),
+    NativeDesktopTlsVerified => ("TLS verification passed; use this password only for the current connection.", "TLS 校验已通过，只在本次连接使用口令。"),
+    NativeDesktopDomainPrefix => ("If the username already contains a domain\\ prefix, leave the domain field empty.", "用户名已含域\\前缀时，请将域留空。"),
+    NativeDesktopSubmitPassword => ("Submit password for this attempt", "提交本次口令"),
+    NativeDesktopCancelConnection => ("Cancel this connection", "取消本次连接"),
+    NativeDesktopEnableRdpInput => ("Explicitly enable manual input for current RDP", "明确启用当前 RDP 手动输入"),
+    NativeDesktopEnableVncInput => ("Explicitly enable manual input for current VNC", "明确启用当前 VNC 手动输入"),
+    NativeDesktopStopInput => ("Stop input", "停止输入"),
+    NativeDesktopSavedTemplate => ("Saved template: ", "保存模板："),
+    NativeDesktopLeafLabel => ("Leaf certificate SHA-256 (DER):", "叶证书 SHA-256 (DER):"),
+    NativeDesktopMinutesDirect => ("30 minutes / one direct connection", "30 分钟 / 一次直连"),
+    },
     ExternalRunnerMstsc => ("Windows MSTSC (external)", "Windows MSTSC（外部）"),
     ExternalRunnerWindowsApp => ("macOS Windows App (handoff)", "macOS Windows App（交接）"),
     ExternalRunnerMicrosoft => ("macOS Microsoft Remote Desktop (handoff)", "macOS Microsoft Remote Desktop（交接）"),
@@ -2827,6 +2933,61 @@ mod tests {
                 .text(Locale::English)
                 .contains("cannot read V6")
         );
+    }
+    #[::core::prelude::v1::test]
+    fn native_desktop_review_and_receipt_localization_retains_security_terms() {
+        for (locale, no_downgrade, direct, no_retry, not_connected) in [
+            (
+                Locale::English,
+                "no downgrade",
+                "one direct connection",
+                "no automatic retry",
+                "Not connected",
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "禁止降级",
+                "一次直连",
+                "不自动重试",
+                "未连接",
+            ),
+        ] {
+            assert!(
+                UiMessage::NativeDesktopRdpSecurity
+                    .text(locale)
+                    .contains("NLA")
+            );
+            assert!(
+                UiMessage::NativeDesktopRdpSecurity
+                    .text(locale)
+                    .contains(no_downgrade)
+            );
+            assert!(
+                UiMessage::NativeDesktopVncSecurity
+                    .text(locale)
+                    .contains("X509Vnc")
+            );
+            assert!(
+                UiMessage::NativeDesktopMinutesDirect
+                    .text(locale)
+                    .contains(direct)
+            );
+            assert!(
+                UiMessage::NativeDesktopLeafLabel
+                    .text(locale)
+                    .contains("SHA-256")
+            );
+            assert!(
+                UiMessage::NativeDesktopRdpFrameUnconfirmed
+                    .text(locale)
+                    .contains(no_retry)
+            );
+            assert!(
+                UiMessage::NativeDesktopRdpTemplateChanged
+                    .text(locale)
+                    .contains(not_connected)
+            );
+        }
     }
     #[::core::prelude::v1::test]
     fn upgrade_warnings_preserve_recovery_and_independent_consent_in_both_languages() {

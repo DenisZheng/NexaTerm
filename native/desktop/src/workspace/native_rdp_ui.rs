@@ -1,6 +1,7 @@
 //! Opt-in native RDP workspace lane. Separate from terminal/profile/SSH
 //! panes. No saved credentials or automatic connections / restoration.
 use super::*;
+use crate::localization::{UiMessage, active, tr};
 use gpui_kit::component::input::{Input, InputEvent};
 use nexaterm_rdp_gpui_bridge::{
     Access, CredentialReview, DirectEndpointReview, NativeSession, PaneStatus, RdpCredential,
@@ -13,6 +14,7 @@ use session_core::profiles::protocol_templates::{
     StrictDesktopUsageEvidence, StrictDesktopUsageTicket, StrictRdpAccess, StrictRdpDraft,
     StrictRdpResolution,
 };
+use session_core::profiles::ui_preferences::Locale;
 use std::thread::JoinHandle;
 use std::{
     net::SocketAddr,
@@ -153,7 +155,7 @@ impl Summary {
             && c.dimensions() == self.dimensions
             && c.lease() == Duration::from_secs(1800)
     }
-    fn text(&self) -> String {
+    fn text(&self, locale: Locale) -> String {
         let fingerprints = self
             .fingerprints
             .iter()
@@ -161,20 +163,22 @@ impl Summary {
             .collect::<Vec<_>>()
             .join("\n");
         format!(
-            "{}\nTLS SAN: {}\nCA SHA-256 (DER): {}\n叶证书 SHA-256 (DER): {}\nNLA-only / {}×{} / 30 分钟 / 一次直连\n{}",
+            "{}\nTLS SAN: {}\nCA SHA-256 (DER): {}\n{} {}\nNLA-only / {}×{} / {}\n{}",
             self.endpoint,
             self.identity,
             fingerprints,
+            UiMessage::NativeDesktopLeafLabel.text(locale),
             self.leaf
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
             self.dimensions.0,
             self.dimensions.1,
+            UiMessage::NativeDesktopMinutesDirect.text(locale),
             if self.access == Access::Interactive {
-                "交互（须另行启用）"
+                UiMessage::NativeDesktopInteractiveSeparate.text(locale)
             } else {
-                "仅查看"
+                UiMessage::NativeDesktopViewOnly.text(locale)
             }
         )
     }
@@ -244,19 +248,20 @@ impl SavedBinding {
             .is_ok_and(|r| self.matches(&Summary::from_review(&r)))
         })
     }
-    fn text(&self) -> String {
+    fn text(&self, locale: Locale) -> String {
         format!(
-            "{} · {}\nTLS SAN: {}\nCA SHA-256 (DER): {}\n叶证书 SHA-256 (DER): {}\n{} / {}",
+            "{} · {}\nTLS SAN: {}\nCA SHA-256 (DER): {}\n{} {}\n{} / {}",
             self.label,
             self.draft.endpoint(),
             self.draft.san(),
             self.draft.ca_sha256(),
+            UiMessage::NativeDesktopLeafLabel.text(locale),
             self.draft.leaf_sha256(),
             self.resolution().label(),
             if self.access() == Access::Interactive {
-                "交互（须另行启用）"
+                UiMessage::NativeDesktopInteractiveSeparate.text(locale)
             } else {
-                "仅查看"
+                UiMessage::NativeDesktopViewOnly.text(locale)
             }
         )
     }
@@ -379,7 +384,7 @@ pub(super) struct RdpWorkspace {
     worker: Option<JoinHandle<()>>,
     close_all: bool,
     unknown: Option<ActionStamp>,
-    notice: Option<&'static str>,
+    notice: Option<UiMessage>,
 }
 impl Drop for RdpWorkspace {
     fn drop(&mut self) {
@@ -451,7 +456,7 @@ impl RdpWorkspace {
     }
     fn unknown(&mut self, stamp: ActionStamp) {
         self.unknown = Some(stamp);
-        self.notice = Some("RDP 工作线程收尾未确认。核对状态后才能继续。");
+        self.notice = Some(UiMessage::NativeDesktopWorkerRdpUnconfirmed);
     }
     fn cleanup_stale(
         &mut self,
@@ -598,7 +603,7 @@ impl Workspace {
         Button::new("native-rdp-preview-entry")
             .xsmall()
             .ghost()
-            .label("原生 RDP（预览）")
+            .label(tr(cx, UiMessage::NativeDesktopRdpPreview))
             .disabled(!self.can_enter_native_rdp(window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.can_enter_native_rdp(window, cx) {
@@ -684,11 +689,16 @@ impl Workspace {
         let Some(stamp) = self.native_rdp.gate.next() else {
             return;
         };
-        let endpoint =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Numeric IP:port / [IPv6]:port"));
-        let identity = cx.new(|cx| InputState::new(window, cx).placeholder("TLS DNS/IP SAN"));
-        let leaf =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Leaf DER SHA-256 (64 hex)"));
+        let endpoint = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(cx, UiMessage::NativeDesktopNumericPlaceholder))
+        });
+        let identity = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(cx, UiMessage::NativeDesktopSanPlaceholder))
+        });
+        let leaf = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(cx, UiMessage::NativeDesktopLeafPlaceholder))
+        });
         let mut subscriptions = Vec::new();
         for field in [&endpoint, &identity, &leaf] {
             subscriptions.push(cx.subscribe(field, |this, field, event: &InputEvent, cx| {
@@ -783,7 +793,7 @@ impl Workspace {
         };
         let Some(saved) = SavedBinding::select(store, row) else {
             setup.catalog = Some(SavedCatalog::Failed);
-            self.native_rdp.notice = Some("模板已变化或不是严格 TLS RDP。未连接。");
+            self.native_rdp.notice = Some(UiMessage::NativeDesktopRdpTemplateChanged);
             cx.notify();
             return;
         };
@@ -797,7 +807,7 @@ impl Workspace {
         setup.saved = Some(saved);
         setup.ca = None;
         setup.review = None;
-        self.native_rdp.notice = Some("已选保存模板。重新选择匹配的公开 CA，再审核连接。");
+        self.native_rdp.notice = Some(UiMessage::NativeDesktopSavedSelected);
         cx.notify();
     }
 
@@ -857,7 +867,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择一个公开 CA PEM 证书（不是私钥）".into()),
+            prompt: Some(tr(cx, UiMessage::NativeDesktopPublicCaPicker).into()),
         });
         let executor = cx.background_executor().clone();
         let window_id = window.window_handle().window_id();
@@ -906,7 +916,7 @@ impl Workspace {
                         });
                         setup.review = None;
                         this.native_rdp.notice = if setup.ca.is_none() {
-                            Some("未选择有效单一 CA 证书。")
+                            Some(UiMessage::NativeDesktopInvalidCa)
                         } else {
                             None
                         };
@@ -987,7 +997,7 @@ impl Workspace {
         });
         let Some(approved) = reviewed.filter(|r| setup.saved_matches(&Summary::from_review(r)))
         else {
-            self.native_rdp.notice = Some("检查数值地址、独立 TLS SAN、可信叶指纹和 CA。未连接。");
+            self.native_rdp.notice = Some(UiMessage::NativeDesktopReviewRdpFields);
             cx.notify();
             return;
         };
@@ -1053,7 +1063,7 @@ impl Workspace {
         {
             Ok(ticket) => ticket,
             Err(_) => {
-                self.native_rdp.notice = Some("保存模板已变化或无法复核；未连接。");
+                self.native_rdp.notice = Some(UiMessage::NativeDesktopSavedRdpStale);
                 cx.notify();
                 return;
             }
@@ -1089,7 +1099,7 @@ impl Workspace {
             });
         let Ok(task) = task else {
             owner.cancel_current();
-            self.native_rdp.notice = Some("无法启动 RDP 专用线程；未连接。");
+            self.native_rdp.notice = Some(UiMessage::NativeDesktopRdpWorkerFailed);
             cx.notify();
             return;
         };
@@ -1106,7 +1116,7 @@ impl Workspace {
             received_prompt: false,
             cancelled: false,
         });
-        self.native_rdp.notice = Some("连接及严格 TLS 校验中。10 秒总握手截止（含一次认证）。");
+        self.native_rdp.notice = Some(UiMessage::NativeDesktopRdpHandshake);
         cx.notify();
     }
 
@@ -1158,12 +1168,12 @@ impl Workspace {
         let valid = password.is_ok();
         let delivered = prompt.reply.send(password).is_ok() && valid;
         self.native_rdp.notice = Some(if delivered {
-            "一次性凭据已交付当前验证连接；等待认证及首帧。"
+            UiMessage::NativeDesktopRdpCredentialDelivered
         } else {
             pending.cancelled = true;
             drop(pending.usage.take());
             pending.owner.cancel_current();
-            "本次凭据无效或已过截止时间；连接取消。"
+            UiMessage::NativeDesktopRdpCredentialInvalid
         });
         cx.notify();
     }
@@ -1206,7 +1216,7 @@ impl Workspace {
             setup.ca = None;
             setup.review = None;
             setup.picking = false;
-            self.native_rdp.notice = Some("保存模板已变化；退出后重新选择。未连接。");
+            self.native_rdp.notice = Some(UiMessage::NativeDesktopSavedRdpExit);
             cx.notify();
         }
         if self
@@ -1216,7 +1226,7 @@ impl Workspace {
             .is_some_and(|p| !p.cancelled && !p.saved_current())
         {
             self.native_rdp.cancel_pending(window, cx);
-            self.native_rdp.notice = Some("保存模板已变化；当前连接取消。");
+            self.native_rdp.notice = Some(UiMessage::NativeDesktopSavedRdpCancel);
             cx.notify();
         }
         if let Some(pending) = &mut self.native_rdp.pending {
@@ -1237,26 +1247,25 @@ impl Workspace {
                                     .masked(true)
                                     .context_menu(false)
                                     .validate(|text, _| text.len() <= 256)
-                                    .placeholder("本次用户名")
+                                    .placeholder(tr(cx, UiMessage::NativeDesktopPromptUser))
                             }),
                             domain: cx.new(|cx| {
                                 InputState::new(window, cx)
                                     .masked(true)
                                     .context_menu(false)
                                     .validate(|text, _| text.len() <= 256)
-                                    .placeholder("本次域（可选，≤256 字节）")
+                                    .placeholder(tr(cx, UiMessage::NativeDesktopPromptDomain))
                             }),
                             field: cx.new(|cx| {
                                 InputState::new(window, cx)
                                     .masked(true)
                                     .context_menu(false)
                                     .validate(|text, _| text.len() <= 512 && !text.contains('\0'))
-                                    .placeholder("本次 RDP 口令（≤512 字节）")
+                                    .placeholder(tr(cx, UiMessage::NativeDesktopPromptRdpPassword))
                             }),
                             reply: message.reply,
                         });
-                        self.native_rdp.notice =
-                            Some("TLS 证书身份已通过；只为当前连接输入本次口令。");
+                        self.native_rdp.notice = Some(UiMessage::NativeDesktopTlsPrompt);
                     } else {
                         let _ = message.reply.send(Err(SessionError::Cancelled));
                         if let Some(prompt) = pending.prompt.take() {
@@ -1329,13 +1338,9 @@ impl Workspace {
                                 .is_none_or(|s| s.current() && s.matches(&pending.summary));
                         let usage = record_admitted_usage(&mut pending.usage, admitted);
                         self.native_rdp.notice = Some(match usage {
-                            Some(true) => {
-                                "已收到完整首帧；最近使用记录已保存。等待实际绘制；输入默认关闭。"
-                            }
-                            Some(false) => {
-                                "已收到完整首帧；最近使用记录未确认，不自动重试。输入默认关闭。"
-                            }
-                            None => "已收到完整首帧；等待实际绘制。输入默认关闭。",
+                            Some(true) => UiMessage::NativeDesktopRdpFrameSaved,
+                            Some(false) => UiMessage::NativeDesktopRdpFrameUnconfirmed,
+                            None => UiMessage::NativeDesktopRdpFrame,
                         });
                     }
                     Err(_) => self.native_rdp.unknown(pending.stamp),
@@ -1369,8 +1374,7 @@ impl Workspace {
                     let stamp = cleanup.stamp;
                     self.native_rdp.cleanup = None;
                     if confirmed {
-                        self.native_rdp.notice =
-                            Some("本次 RDP 收到终止回执；等待线程收尾，无自动重试。");
+                        self.native_rdp.notice = Some(UiMessage::NativeDesktopRdpEnded);
                     } else {
                         self.native_rdp.unknown(stamp);
                     }
@@ -1428,8 +1432,7 @@ impl Workspace {
             self.native_rdp.cancel_pending(window, cx);
             self.native_rdp.lane.suspend(window, cx);
             self.native_rdp.lane.request_close_all(window, cx);
-            self.native_rdp.notice =
-                Some("关闭窗口前，等待所有 RDP 工作线程并检查收尾回执。完成后再次关闭窗口。");
+            self.native_rdp.notice = Some(UiMessage::NativeDesktopRdpCloseWait);
             cx.notify();
             return false;
         }
@@ -1460,7 +1463,7 @@ impl Workspace {
                     .child(
                         Button::new("native-rdp-back")
                             .small()
-                            .label("返回终端工作区")
+                            .label(tr(cx, UiMessage::NativeDesktopReturnTerminal))
                             .disabled(closing)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_rdp.gate.mode == mode
@@ -1473,7 +1476,7 @@ impl Workspace {
                     .child(
                         Button::new("native-rdp-new")
                             .small()
-                            .label("新建严格 TLS RDP")
+                            .label(tr(cx, UiMessage::NativeDesktopNewRdp))
                             .disabled(!self.native_rdp.can_setup(window, cx))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_rdp.gate.mode == mode {
@@ -1481,15 +1484,15 @@ impl Workspace {
                                 }
                             })),
                     )
-                    .child("仅支持严格 TLS + NLA，禁止降级、重连及替代端点"),
+                    .child(tr(cx, UiMessage::NativeDesktopRdpSecurity)),
             );
         if let Some(notice) = self.native_rdp.notice {
-            root = root.child(div().p_2().child(notice));
+            root = root.child(div().p_2().child(tr(cx, notice)));
         }
         if let Some(stamp) = self.native_rdp.unknown {
             root = root.child(
                 Button::new("rdp-ack-unconfirmed-start")
-                    .label("已知悉本次收尾未确认")
+                    .label(tr(cx, UiMessage::NativeDesktopAcknowledgeCleanup))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if !event.is_keyboard()
                             && this.native_rdp.visible()
@@ -1545,12 +1548,30 @@ impl Workspace {
                                 }
                             })),
                     )
-                    .child(format!("{status:?}"))
+                    .child(format!(
+                        "{} · {status:?}",
+                        tr(
+                            cx,
+                            match status {
+                                Some(PaneStatus::Live) => UiMessage::NativeDesktopStatusLive,
+                                Some(PaneStatus::Closing) => UiMessage::NativeDesktopStatusClosing,
+                                Some(PaneStatus::Closed(Ok(_))) =>
+                                    UiMessage::NativeDesktopStatusClosed,
+                                Some(PaneStatus::Closed(Err(_))) =>
+                                    UiMessage::NativeDesktopStatusUnconfirmed,
+                                None => UiMessage::NativeDesktopStatusUnavailable,
+                            }
+                        )
+                    ))
                     .child(
                         Button::new(SharedString::from(format!("rdp-close-{id:?}")))
                             .small()
                             .ghost()
-                            .label(if closed { "移除回执" } else { "停止" })
+                            .label(if closed {
+                                tr(cx, UiMessage::NativeDesktopRemoveReceipt)
+                            } else {
+                                tr(cx, UiMessage::NativeDesktopStop)
+                            })
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if event.is_keyboard()
                                     || !this.native_rdp.visible()
@@ -1585,7 +1606,7 @@ impl Workspace {
                             row.child(
                                 Button::new(SharedString::from(format!("rdp-ack-{id:?}")))
                                     .small()
-                                    .label("已知悉未确认收尾并移除")
+                                    .label(tr(cx, UiMessage::NativeDesktopAcknowledgeRemove))
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
                                             if !event.is_keyboard()
@@ -1634,16 +1655,16 @@ impl Workspace {
                     .gap_2()
                     .p_4()
                     .when(setup.saved.is_none() && setup.catalog.is_none(), |row| {
-                        row.child("数值连接端点（不在此执行 DNS 解析）")
+                        row.child(tr(cx, UiMessage::NativeDesktopNumericEndpoint))
                             .child(Input::new(&setup.endpoint))
-                            .child("单独核对的 TLS DNS/IP SAN")
+                            .child(tr(cx, UiMessage::NativeDesktopIndependentSan))
                             .child(Input::new(&setup.identity))
-                            .child("独立可信渠道取得的叶证书 SHA-256（64 位十六进制）")
+                            .child(tr(cx, UiMessage::NativeDesktopTrustedLeaf))
                             .child(Input::new(&setup.leaf))
                             .child(
                                 Button::new("rdp-open-saved")
                                     .small()
-                                    .label("选择保存的严格 TLS RDP 模板")
+                                    .label(tr(cx, UiMessage::NativeDesktopSelectSavedRdp))
                                     .disabled(!cfg!(windows) || !actionable || setup.picking)
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
@@ -1655,9 +1676,11 @@ impl Workspace {
                             )
                     })
                     .when_some(setup.catalog.as_ref(), |row, catalog| match catalog {
-                        SavedCatalog::Loading(_) => row.child("正在读取本机模板目录，未连接。"),
+                        SavedCatalog::Loading(_) => {
+                            row.child(tr(cx, UiMessage::NativeDesktopCatalogLoading))
+                        }
                         SavedCatalog::Failed => {
-                            row.child("模板目录读取失败或已变化。请退出并重新选择。")
+                            row.child(tr(cx, UiMessage::NativeDesktopCatalogStale))
                         }
                         SavedCatalog::Directory(store) => {
                             let rows = store
@@ -1684,23 +1707,23 @@ impl Workspace {
                                 })
                                 .collect::<Vec<_>>();
                             row.child(if rows.is_empty() {
-                                "没有保存的严格 TLS RDP 模板。"
+                                tr(cx, UiMessage::NativeDesktopNoSavedRdp)
                             } else {
-                                "只选择严格 TLS RDP 模板，不会连接。"
+                                tr(cx, UiMessage::NativeDesktopOnlySelectRdp)
                             })
                             .child(div().flex().flex_wrap().gap_1().children(rows))
                         }
                     })
                     .when_some(setup.saved.as_ref(), |row, saved| {
-                        row.child("保存模板（只读；不会自动连接）")
-                            .child(saved.text())
+                        row.child(tr(cx, UiMessage::NativeDesktopSavedReadOnly))
+                            .child(saved.text(active(cx).effective))
                     })
                     .when(setup.catalog.is_some() || setup.saved.is_some(), |row| {
                         row.child(
                             Button::new("rdp-detach-saved")
                                 .small()
                                 .ghost()
-                                .label("退出保存模板，清空并手动输入")
+                                .label(tr(cx, UiMessage::NativeDesktopExitSaved))
                                 .disabled(!actionable || setup.picking)
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
@@ -1715,9 +1738,9 @@ impl Workspace {
                         Button::new("rdp-select-ca")
                             .small()
                             .label(if setup.ca.is_some() {
-                                "已选证书，重新选择"
+                                tr(cx, UiMessage::NativeDesktopReselectCa)
                             } else {
-                                "选择 CA PEM 文件"
+                                tr(cx, UiMessage::NativeDesktopSelectCa)
                             })
                             .disabled(
                                 !actionable
@@ -1740,9 +1763,9 @@ impl Workspace {
                             .selected(setup.access == access)
                             .disabled(setup.saved.is_some() || setup.catalog.is_some())
                             .label(if access == Access::ViewOnly {
-                                "仅查看"
+                                tr(cx, UiMessage::NativeDesktopViewOnly)
                             } else {
-                                "交互"
+                                tr(cx, UiMessage::NativeDesktopInteractive)
                             })
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -1764,7 +1787,7 @@ impl Workspace {
                             ))
                         }),
                     ))
-                    .child("初始固定桌面分辨率（连接期间自动等比缩放显示，不改变远端分辨率）")
+                    .child(tr(cx, UiMessage::NativeDesktopFixedResolution))
                     .child(
                         div()
                             .flex()
@@ -1791,7 +1814,7 @@ impl Workspace {
                     .child(
                         Button::new("rdp-prepare-review")
                             .small()
-                            .label("审核端点、证书、权限和分辨率")
+                            .label(tr(cx, UiMessage::NativeDesktopReviewRdp))
                             .disabled(
                                 !actionable
                                     || setup.picking
@@ -1803,10 +1826,10 @@ impl Workspace {
                             })),
                     )
                     .when_some(reviewed, |row, review| {
-                        row.child(review.summary.text()).child(
+                        row.child(review.summary.text(active(cx).effective)).child(
                             Button::new("rdp-start-reviewed")
                                 .small()
-                                .label("确认以上连接信息，开始一次连接")
+                                .label(tr(cx, UiMessage::NativeDesktopConfirmRdp))
                                 .disabled(!actionable || !setup.saved_current())
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
@@ -1821,7 +1844,7 @@ impl Workspace {
                         Button::new("rdp-cancel-setup")
                             .small()
                             .ghost()
-                            .label("取消")
+                            .label(tr(cx, UiMessage::NativeDesktopCancel))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.native_rdp.gate.current(stamp)
                                     && this
@@ -1844,17 +1867,17 @@ impl Workspace {
                     .flex_col()
                     .gap_2()
                     .p_4()
-                    .child(pending.summary.text())
+                    .child(pending.summary.text(active(cx).effective))
                     .when_some(pending.prompt.as_ref(), |row, prompt| {
-                        row.child("TLS 校验已通过，只在本次连接使用口令。")
+                        row.child(tr(cx, UiMessage::NativeDesktopTlsVerified))
                             .child(Input::new(&prompt.username))
                             .child(Input::new(&prompt.domain))
-                            .child("用户名已含域\\前缀时，请将域留空。")
+                            .child(tr(cx, UiMessage::NativeDesktopDomainPrefix))
                             .child(Input::new(&prompt.field))
                             .child(
                                 Button::new("rdp-submit-password")
                                     .small()
-                                    .label("提交本次口令")
+                                    .label(tr(cx, UiMessage::NativeDesktopSubmitPassword))
                                     .disabled(!actionable)
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, window, cx| {
@@ -1869,7 +1892,7 @@ impl Workspace {
                         Button::new("rdp-cancel-pending")
                             .small()
                             .ghost()
-                            .label("取消本次连接")
+                            .label(tr(cx, UiMessage::NativeDesktopCancelConnection))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .native_rdp
@@ -1892,7 +1915,7 @@ impl Workspace {
                     .child(
                         Button::new("native-rdp-arm")
                             .small()
-                            .label("明确启用当前 RDP 手动输入")
+                            .label(tr(cx, UiMessage::NativeDesktopEnableRdpInput))
                             .disabled(!actionable)
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if !event.is_keyboard()
@@ -1918,7 +1941,7 @@ impl Workspace {
                         Button::new("native-rdp-disarm")
                             .small()
                             .ghost()
-                            .label("停止输入")
+                            .label(tr(cx, UiMessage::NativeDesktopStopInput))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_rdp.gate.mode == mode
                                     && this.native_rdp.scope_revision == scope_revision
@@ -2152,7 +2175,24 @@ mod tests {
         for resolution in Resolution::ALL {
             summary.dimensions = resolution.dimensions();
             assert!(summary.matches_setup(Access::ViewOnly, resolution));
-            assert!(summary.text().contains(resolution.label()));
+            for locale in [Locale::English, Locale::SimplifiedChinese] {
+                let text = summary.text(locale);
+                assert!(text.contains(resolution.label()));
+                assert!(text.contains(&summary.endpoint.to_string()));
+                assert!(text.contains(&summary.identity));
+                assert!(text.contains("NLA-only"));
+                assert!(
+                    text.contains(
+                        &summary
+                            .leaf
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    )
+                );
+                assert!(text.contains(UiMessage::NativeDesktopMinutesDirect.text(locale)));
+                assert!(text.contains(UiMessage::NativeDesktopViewOnly.text(locale)));
+            }
             assert!(!summary.matches_setup(Access::Interactive, resolution));
             for other in Resolution::ALL {
                 assert_eq!(
