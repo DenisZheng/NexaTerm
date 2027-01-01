@@ -1482,6 +1482,523 @@ mod tests {
         service.stop().await.unwrap();
     }
 
+    // All three transports here are real: numeric-loopback HTTP, the
+    // bounded local decision lane, and a pinned loopback SSH exec channel.
+    // The SSH fixture only compares exact request bytes and returns a
+    // constant sample; it never invokes a shell or accesses host metrics.
+    #[tokio::test]
+    async fn actual_monitor_end_to_end_explicit_local_reviews_and_retirement() {
+        use super::super::deferred_monitor::MonitorGrant;
+        use crate::{
+            MonitorError, MonitorLease, MonitorTask, PaneSession, PaneStatus, SshPassword, Target,
+            TargetAuth,
+            profiles::{Profile, ProfileAuth, ProfileStore},
+            remote_monitor::mcp_probe::{MAX_DISCLOSURE_BYTES, ProbeReview},
+        };
+        use russh::{
+            Channel, ChannelId, Pty,
+            keys::{Algorithm, HashAlg, PrivateKey},
+            server::{self, Auth, Msg, Session},
+        };
+        use std::collections::HashMap;
+        use terminal_runtime::Viewport;
+        use tokio::sync::mpsc;
+
+        const PASSWORD: &str = "isolated-monitor-test-sentinel";
+        const HOST: &str = "mcp-e2e-fixture-host";
+        const SAMPLE: &[u8] = b"MXBEGIN\thost\nhostname\tmcp-e2e-fixture-host\nuptime\t123.75\nMXEND\thost\nMXBEGIN\tos_release\nMXEND\tos_release\nMXBEGIN\tcpu_stat\nMXEND\tcpu_stat\nMXBEGIN\tloadavg\n0.10 0.20 0.30\nMXEND\tloadavg\nMXBEGIN\tmeminfo\nMemTotal: 1024 kB\nMemAvailable: 256 kB\nSwapTotal: 512 kB\nSwapFree: 128 kB\nMXEND\tmeminfo\nMXBEGIN\tdf\nFilesystem 1-blocks Used Available Capacity Mounted on\n//UNEXPORTED-source 100 40 60 40% /fixture mount\nMXDFSTATUS\t0\nMXEND\tdf\n";
+
+        struct Peer {
+            seen: mpsc::UnboundedSender<Vec<u8>>,
+            fixed: Arc<Vec<u8>>,
+            pending: HashMap<ChannelId, Channel<Msg>>,
+            shell: Option<ChannelId>,
+        }
+        impl server::Handler for Peer {
+            type Error = russh::Error;
+            async fn auth_password(
+                &mut self,
+                user: &str,
+                password: &str,
+            ) -> Result<Auth, Self::Error> {
+                Ok(if user == "fixture" && password == PASSWORD {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                })
+            }
+            async fn channel_open_session(
+                &mut self,
+                channel: Channel<Msg>,
+                _: &mut Session,
+            ) -> Result<bool, Self::Error> {
+                self.pending.insert(channel.id(), channel);
+                Ok(true)
+            }
+            async fn pty_request(
+                &mut self,
+                id: ChannelId,
+                _: &str,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[(Pty, u32)],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                self.shell = Some(id);
+                self.pending.remove(&id);
+                session.channel_success(id)
+            }
+            async fn shell_request(
+                &mut self,
+                id: ChannelId,
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                assert_eq!(self.shell, Some(id));
+                session.channel_success(id)
+            }
+            async fn exec_request(
+                &mut self,
+                id: ChannelId,
+                data: &[u8],
+                session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                assert_ne!(self.shell, Some(id));
+                assert!(self.pending.remove(&id).is_some());
+                let _ = self.seen.send(data.to_vec());
+                if data != self.fixed.as_slice() {
+                    session.channel_failure(id)?;
+                    return session.close(id);
+                }
+                session.channel_success(id)?;
+                session.data(id, SAMPLE)?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+        }
+
+        async fn wait_pane(pane: &mut PaneSession, want: PaneStatus) {
+            time::timeout(TEST_TIMEOUT, async {
+                while pane.status() != &want {
+                    pane.poll(Some(Viewport::new(40, 12)));
+                    time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        async fn connect_pane(pane: &mut PaneSession) {
+            wait_pane(pane, PaneStatus::PasswordRequired).await;
+            assert!(pane.retry_with_password(
+                pane.generation(),
+                SshPassword::new(PASSWORD.into()).unwrap()
+            ));
+            wait_pane(pane, PaneStatus::Connected).await;
+        }
+        async fn await_sample(
+            task: &mut MonitorTask,
+            pane: &PaneSession,
+            row: &crate::profiles::SavedProfile,
+        ) -> crate::MonitorDisclosure {
+            time::timeout(TEST_TIMEOUT, async {
+                loop {
+                    if let Some(result) = task.poll(Some((pane, row))) {
+                        return result.unwrap();
+                    }
+                    time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Success,
+            DeclineDispatch,
+            StaleRow,
+            Revoke,
+            Expire,
+            Reconnect,
+            DeclineDisclosure,
+            Rotate,
+            Stop,
+            WriterRetirement,
+        }
+
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target {
+            address: listener.local_addr().unwrap().to_string(),
+            user: "fixture".into(),
+            auth: TargetAuth::Password,
+            host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
+            proxy: None,
+        };
+        let cfg = Arc::new(server::Config {
+            keys: vec![host_key],
+            ..Default::default()
+        });
+        let fixed = Arc::new(
+            format!(
+                "sh -c '{}'",
+                ProbeReview::new().script().replace('\'', "'\\''")
+            )
+            .into_bytes(),
+        );
+        let (seen, mut events) = mpsc::unbounded_channel();
+        let server_fixed = fixed.clone();
+        // The task only owns this ephemeral listener. Abort-on-drop also
+        // cleans it up on an assertion panic; no unbounded detached fixture.
+        struct FixtureTask(JoinHandle<()>);
+        impl Drop for FixtureTask {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let ssh = FixtureTask(tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                if let Ok(session) = server::run_stream(
+                    cfg.clone(),
+                    stream,
+                    Peer {
+                        seen: seen.clone(),
+                        fixed: server_fixed.clone(),
+                        pending: HashMap::new(),
+                        shell: None,
+                    },
+                )
+                .await
+                {
+                    let _ = session.await;
+                }
+            }
+        }));
+
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = tmp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = tmp.path().to_path_buf();
+        let mut store = ProfileStore::at(root.join("profiles.json")).unwrap();
+        let id = store
+            .insert_with_id(Profile {
+                label: "MCP e2e exact local row".into(),
+                address: target.address.clone(),
+                user: target.user.clone(),
+                auth: ProfileAuth::Password,
+                identity: None,
+                host_key: target.host_key.to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                vault_password_ref: None,
+                advanced: None,
+                initial_dir: None,
+            })
+            .unwrap();
+        let row = store.get_by_id(&id).unwrap().clone();
+        let mut wrong_row = row.clone();
+        wrong_row.profile.label = "changed row".into();
+        let mut pane = PaneSession::new(target);
+        connect_pane(&mut pane).await;
+
+        for case in [
+            Case::Success,
+            Case::DeclineDispatch,
+            Case::StaleRow,
+            Case::Revoke,
+            Case::Expire,
+            Case::Reconnect,
+            Case::DeclineDisclosure,
+            Case::Rotate,
+            Case::Stop,
+            Case::WriterRetirement,
+        ] {
+            let (grant, mut requests) = MonitorGrant::fixture(
+                id.as_str().into(),
+                if case == Case::Expire {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(30)
+                },
+            );
+            let gate = Arc::new(Pause::default());
+            let hooks = Hooks {
+                monitor: Some(grant),
+                deferred_writer: (case == Case::WriterRetirement).then(|| gate.clone()),
+                ..Hooks::default()
+            };
+            // Real selected-row projection and exact persisted catalog witness,
+            // not a hand-constructed connection_id unrelated to the pane.
+            let mut started = None;
+            for _ in 0..4 {
+                let draft = store
+                    .draft_mcp_live(
+                        std::slice::from_ref(&row),
+                        "synthetic E2E client".into(),
+                        NonZeroU16::new(pick_endpoint().port()).unwrap(),
+                    )
+                    .unwrap();
+                let (review, witness) = draft.prepare(true).unwrap();
+                match BoundService::start_inner(review, true, hooks.clone()).await {
+                    Ok((service, presentation)) => {
+                        started = Some((service, presentation, witness));
+                        break;
+                    }
+                    Err(StartError::BindFailed) => continue,
+                    Err(error) => panic!("bound monitor E2E start: {error:?}"),
+                }
+            }
+            let (service, presentation, witness) = started.expect("fixture bind");
+            let token = disclose(presentation, &service);
+            let session = init_rpc(&service, &token).await;
+            let endpoint = service.endpoint();
+            let call = |rpc_id: &str, selected: &str| {
+                serde_json::to_vec(&serde_json::json!({
+                "jsonrpc":"2.0","id":rpc_id,"method":"tools/call","params":{
+                    "name":"server_monitor","arguments":{"connection_id":selected}}}))
+                .unwrap()
+            };
+            let listed = send(
+                endpoint,
+                &rpc_packet(
+                    &service,
+                    &token,
+                    Some(&session),
+                    br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                ),
+            )
+            .await;
+            assert!(!String::from_utf8_lossy(response(&listed).1).contains("server_monitor"));
+            let rejected = send(
+                endpoint,
+                &rpc_packet(
+                    &service,
+                    &token,
+                    Some(&session),
+                    &call("wrong", "unselected"),
+                ),
+            )
+            .await;
+            let rejected: serde_json::Value =
+                serde_json::from_slice(response(&rejected).1).unwrap();
+            assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true);
+            assert!(matches!(
+                requests.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                events.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+
+            let mut stream = connect(endpoint).await;
+            stream
+                .write_all(&rpc_packet(
+                    &service,
+                    &token,
+                    Some(&session),
+                    &call("actual", id.as_str()),
+                ))
+                .await
+                .unwrap();
+            let request = time::timeout(TEST_TIMEOUT, requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (generation, nonce, session_id, selected, deadline) = request.fixture_identity();
+            assert_eq!(
+                (generation, session_id, selected),
+                (1, session.as_str(), id.as_str())
+            );
+            {
+                let state = service.gateway.control.lock().unwrap();
+                assert_eq!((state.generation, state.pending), (generation, Some(nonce)));
+                assert_eq!(state.session.as_ref().unwrap().id, session);
+            }
+            assert!(deadline <= service.deadline());
+            let cancel = request.cancellation();
+            assert!(service.status().unwrap().busy);
+            witness.verify().unwrap();
+            store.verify_records(std::slice::from_ref(&row)).unwrap();
+            let review = pane
+                .prepare_mcp_monitor(
+                    &row,
+                    pane.generation(),
+                    MonitorLease::new(&cancel, deadline),
+                )
+                .unwrap();
+            assert_eq!(review.script(), ProbeReview::new().script());
+            assert!(matches!(
+                events.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            // The fixture explicitly simulates local refusal or retirement
+            // before dispatch; an HTTP call is never by itself approval.
+            if case == Case::Revoke {
+                cancel.cancel();
+            }
+            if case == Case::Expire {
+                time::timeout(TEST_TIMEOUT, cancel.cancelled())
+                    .await
+                    .unwrap();
+            }
+            if case == Case::Reconnect {
+                assert!(pane.disconnect());
+                wait_pane(&mut pane, PaneStatus::Closed(None)).await;
+                assert!(pane.reconnect());
+                connect_pane(&mut pane).await;
+            }
+            let dispatched = review.dispatch(
+                case != Case::DeclineDispatch,
+                &pane,
+                if case == Case::StaleRow {
+                    &wrong_row
+                } else {
+                    &row
+                },
+            );
+            if matches!(
+                case,
+                Case::DeclineDispatch
+                    | Case::StaleRow
+                    | Case::Revoke
+                    | Case::Expire
+                    | Case::Reconnect
+            ) {
+                assert!(matches!(
+                    dispatched,
+                    Err(MonitorError::Declined | MonitorError::StaleBeforeAdmission)
+                ));
+                assert!(matches!(
+                    events.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                drop(request);
+                let bytes = read_closed(&mut stream).await;
+                assert!(!String::from_utf8_lossy(&bytes).contains(HOST));
+                wait_not_busy(&service).await;
+                service.stop().await.unwrap();
+                continue;
+            }
+            let mut task = dispatched.unwrap();
+            assert_eq!(
+                time::timeout(TEST_TIMEOUT, events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                *fixed
+            );
+            let disclosure = await_sample(&mut task, &pane, &row).await;
+            let shown = disclosure.preview(&pane, &row).unwrap().to_owned();
+            assert!(shown.contains(HOST));
+            assert!(!shown.contains("UNEXPORTED-source"));
+            assert!(shown.len() <= MAX_DISCLOSURE_BYTES);
+            assert!(disclosure.preview(&pane, &wrong_row).is_none());
+            // Real read remains pending until a second explicit local
+            // disclosure review, even though the SSH sample is complete.
+            let mut byte = [0u8; 1];
+            assert!(
+                time::timeout(Duration::from_millis(30), stream.read(&mut byte))
+                    .await
+                    .is_err()
+            );
+            if case == Case::Rotate {
+                let _new = service.rotate(1, true).unwrap();
+                time::timeout(TEST_TIMEOUT, cancel.cancelled())
+                    .await
+                    .unwrap();
+                assert!(disclosure.preview(&pane, &row).is_none());
+                assert!(matches!(
+                    disclosure.approve(true, &pane, &row),
+                    Err(MonitorError::RetiredAfterAdmission { .. })
+                ));
+            } else if case == Case::Stop {
+                service.stop().await.unwrap();
+                assert!(cancel.is_cancelled());
+                assert!(disclosure.preview(&pane, &row).is_none());
+                assert!(matches!(
+                    disclosure.approve(true, &pane, &row),
+                    Err(MonitorError::RetiredAfterAdmission { .. })
+                ));
+                drop(request);
+                assert!(read_closed(&mut stream).await.is_empty());
+                continue;
+            } else if case == Case::DeclineDisclosure {
+                assert!(matches!(
+                    disclosure.approve(false, &pane, &row),
+                    Err(MonitorError::Declined)
+                ));
+            } else {
+                witness.verify().unwrap();
+                store.verify_records(std::slice::from_ref(&row)).unwrap();
+                let approved = disclosure.approve(true, &pane, &row).unwrap();
+                assert!(request.approved(approved.into_snapshot(&pane, &row).unwrap()));
+                if case == Case::WriterRetirement {
+                    time::timeout(TEST_TIMEOUT, gate.entered.notified())
+                        .await
+                        .unwrap();
+                    cancel.cancel();
+                    let bytes = read_closed(&mut stream).await;
+                    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    assert_eq!(bytes.len(), end);
+                    assert!(!String::from_utf8_lossy(&bytes).contains(HOST));
+                } else {
+                    let bytes = read_closed(&mut stream).await;
+                    let (_, body) = response(&bytes);
+                    assert!(body.len() <= crate::mcp_protocol::MAX_FRAME);
+                    let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(value["id"], "actual");
+                    assert_eq!(value["result"]["content"][0]["text"], shown);
+                    assert_eq!(value["result"]["isError"], false);
+                    let repeat = send(
+                        endpoint,
+                        &rpc_packet(
+                            &service,
+                            &token,
+                            Some(&session),
+                            &call("repeat", id.as_str()),
+                        ),
+                    )
+                    .await;
+                    let repeat: serde_json::Value =
+                        serde_json::from_slice(response(&repeat).1).unwrap();
+                    assert_eq!(repeat["result"]["isError"], true);
+                    assert!(matches!(
+                        requests.try_recv(),
+                        Err(mpsc::error::TryRecvError::Empty)
+                    ));
+                }
+                assert!(matches!(
+                    events.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                wait_not_busy(&service).await;
+                service.stop().await.unwrap();
+                continue;
+            }
+            drop(request);
+            let bytes = read_closed(&mut stream).await;
+            assert!(!String::from_utf8_lossy(&bytes).contains(HOST));
+            if case == Case::DeclineDisclosure {
+                let value: serde_json::Value = serde_json::from_slice(response(&bytes).1).unwrap();
+                assert_eq!(value["result"]["isError"], true);
+            }
+            wait_not_busy(&service).await;
+            service.stop().await.unwrap();
+        }
+        assert!(pane.disconnect());
+        wait_pane(&mut pane, PaneStatus::Closed(None)).await;
+        assert!(matches!(
+            events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        drop(ssh);
+    }
+
     #[tokio::test]
     async fn bound_capacity_and_active_socket_shutdown_are_bounded() {
         let seen = Arc::new(AtomicUsize::new(0));

@@ -168,6 +168,15 @@ impl MonitorRequest {
     pub(super) fn cancellation(&self) -> CancellationToken {
         self.binding.cancel.clone()
     }
+    pub(super) fn fixture_identity(&self) -> (u64, u64, &str, &str, Instant) {
+        (
+            self.binding.generation,
+            self.binding.nonce,
+            &self.binding.session,
+            &self.binding.selected,
+            self.binding.deadline,
+        )
+    }
     pub(super) fn approved(mut self, snapshot: ApprovedSnapshot) -> bool {
         if !self.binding.live_at(Instant::now()) {
             return false;
