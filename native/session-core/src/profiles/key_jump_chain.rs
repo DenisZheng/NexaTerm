@@ -4,6 +4,7 @@ use super::{
     Catalog, DiskDocument, ProfileId, ProfileStore, SavedProfile, VAULT_ID_VERSION, invalid,
     read_profiles, valid_address, verify_exact_profile, writer_lock,
 };
+use crate::Fingerprint;
 use std::{
     collections::HashSet,
     io::{self, Error, ErrorKind},
@@ -25,6 +26,65 @@ pub struct ReviewedExplicitKeyJumpChain {
 impl ReviewedExplicitKeyJumpChain {
     pub fn ordered_nodes(&self) -> &[SavedProfile] {
         &self.nodes
+    }
+}
+
+/// Point-in-time approval scoped to the writer guard. Intentionally private,
+/// move-only, non-serializable, and incapable of constructing a runtime Target.
+#[allow(dead_code)] // Future owner admission will consume these frozen fields.
+struct ApprovedExplicitKeyJumpChain {
+    catalog_id: String,
+    revision: u64,
+    path: PathBuf,
+    nodes: Vec<PinnedNode>,
+}
+
+#[allow(dead_code)] // No transport or public accessors in this slice.
+struct PinnedNode {
+    id: ProfileId,
+    address: String,
+    user: String,
+    pin: Fingerprint,
+    identity: PathBuf,
+}
+
+/// Pure bookkeeping for a later authenticated parent owner, not an SSH
+/// owner. A successful open is recorded exactly once, root first. Rejected
+/// handles are returned to their caller for separate cleanup. A caller
+/// handling cancellation/error consumes the stack and drains every admitted
+/// parent in reverse order, including after an earlier cleanup error.
+/// Dropping this model alone does not promise a protocol disconnect.
+#[allow(dead_code)] // Not wired to SessionOwner until a transport review.
+struct ParentStack<T> {
+    max: usize,
+    parents: Vec<T>,
+}
+
+#[allow(dead_code)]
+impl<T> ParentStack<T> {
+    fn from_route(route: &ApprovedExplicitKeyJumpChain) -> Self {
+        Self {
+            max: route.nodes.len() - 1,
+            parents: Vec::with_capacity(route.nodes.len() - 1),
+        }
+    }
+
+    fn record(&mut self, ordinal: usize, owner: T) -> Result<(), T> {
+        if ordinal != self.parents.len() || self.parents.len() >= self.max {
+            return Err(owner);
+        }
+        self.parents.push(owner);
+        Ok(())
+    }
+
+    fn cleanup_reverse<E>(mut self, mut close: impl FnMut(T) -> Result<(), E>) -> Vec<E> {
+        let mut errors = Vec::new();
+        while let Some(owner) = self.parents.pop() {
+            if let Err(err) = close(owner) {
+                errors.push(err);
+            }
+        }
+        errors
     }
 }
 
@@ -129,6 +189,19 @@ impl ProfileStore {
         &self,
         review: ReviewedExplicitKeyJumpChain,
     ) -> io::Result<()> {
+        self.with_current_explicit_key_jump_chain(review, |_| ())
+    }
+
+    /// The private callback sees only the projected pinned metadata and is
+    /// invoked under the same writer guard as the exact catalog comparison.
+    /// Its result is unit: no reusable approval can leave this boundary.
+    /// A later worker must provide an independent, visible owner review
+    /// before credentials, key reads, or transport work are introduced.
+    fn with_current_explicit_key_jump_chain(
+        &self,
+        review: ReviewedExplicitKeyJumpChain,
+        consume: impl FnOnce(&ApprovedExplicitKeyJumpChain),
+    ) -> io::Result<()> {
         if self.path != review.path {
             return Err(stale());
         }
@@ -136,20 +209,47 @@ impl ProfileStore {
         let DiskDocument::Current(current) = read_profiles(&self.path)? else {
             return Err(stale());
         };
-        if current != review.catalog || current != self.doc {
+        if !self.persisted
+            || current.version != VAULT_ID_VERSION
+            || current != review.catalog
+            || current != self.doc
+        {
             return Err(stale());
         }
-        validate_nodes(&current, &review.nodes)
+        let revision = current
+            .catalog_revision
+            .filter(|v| *v != 0)
+            .ok_or_else(stale)?;
+        validate_nodes(&current, &review.nodes)?;
+        let nodes = review
+            .nodes
+            .into_iter()
+            .map(|node| {
+                let p = node.profile;
+                let pin = p.checked_pin()?;
+                Ok(PinnedNode {
+                    id: node.id,
+                    address: p.address,
+                    user: p.user,
+                    pin,
+                    identity: p.identity.ok_or_else(|| invalid("缺少私钥路径。"))?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        consume(&ApprovedExplicitKeyJumpChain {
+            catalog_id: current.catalog_id,
+            revision,
+            path: review.path,
+            nodes,
+        });
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Fingerprint,
-        profiles::{Profile, ProfileAuth},
-    };
+    use crate::profiles::{Profile, ProfileAuth};
     use std::fs;
 
     fn key(label: &str, address: &str) -> Profile {
@@ -215,6 +315,102 @@ mod tests {
         let review = store.review_explicit_key_jump_chain(&rows[..3]).unwrap();
         let other = ProfileStore::at(temp.path().join("other.json")).unwrap();
         assert!(other.confirm_explicit_key_jump_chain(review).is_err());
+    }
+
+    #[test]
+    fn private_route_consumes_exact_pins_and_cleans_partial_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let mut rows = Vec::new();
+        for (i, address) in ["root.test:22", "middle.test:23", "target.test:24"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut p = key(&format!("node{i}"), address);
+            p.host_key = Fingerprint::Sha256([u8::try_from(i).unwrap(); 32]).to_string();
+            let id = store.insert_with_id(p).unwrap();
+            rows.push(store.get_by_id(&id).unwrap().clone());
+        }
+        let upgrade = store.review_portable_upgrade().unwrap();
+        store.enable_reviewed_portable_metadata(upgrade).unwrap();
+        let before = fs::read(&path).unwrap();
+        let review = store.review_explicit_key_jump_chain(&rows).unwrap();
+        store
+            .with_current_explicit_key_jump_chain(review, |approved| {
+                assert_eq!(approved.path, path);
+                assert_eq!(approved.catalog_id, store.doc.catalog_id);
+                assert_eq!(Some(approved.revision), store.doc.catalog_revision);
+                for (frozen, saved) in approved.nodes.iter().zip(&rows) {
+                    assert_eq!(frozen.id, saved.id);
+                    assert_eq!(frozen.address, saved.profile.address);
+                    assert_eq!(frozen.user, saved.profile.user);
+                    assert_eq!(frozen.pin, saved.profile.checked_pin().unwrap());
+                    assert_eq!(Some(&frozen.identity), saved.profile.identity.as_ref());
+                }
+                let mut parents = ParentStack::from_route(approved);
+                assert_eq!(parents.record(1, 9), Err(9)); // no skipped root
+                assert_eq!(parents.record(0, 0), Ok(()));
+                assert_eq!(parents.record(0, 9), Err(9)); // no duplicate
+                let mut closed = Vec::new();
+                assert!(
+                    parents
+                        .cleanup_reverse(|owner| {
+                            closed.push(owner);
+                            Ok::<_, ()>(())
+                        })
+                        .is_empty()
+                );
+                assert_eq!(closed, [0]); // cancel after only the root opened
+
+                let mut parents = ParentStack::from_route(approved);
+                assert_eq!(parents.record(0, 0), Ok(()));
+                assert_eq!(parents.record(1, 1), Ok(()));
+                assert_eq!(parents.record(2, 9), Err(9)); // final is never a parent
+                closed.clear();
+                assert_eq!(
+                    parents.cleanup_reverse(|owner| {
+                        closed.push(owner);
+                        Err(owner)
+                    }),
+                    [1, 0]
+                );
+                assert_eq!(closed, [1, 0]); // one failure cannot skip ancestors
+            })
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let review = store.review_explicit_key_jump_chain(&rows[..2]).unwrap();
+        store
+            .with_current_explicit_key_jump_chain(review, |approved| {
+                let mut parents = ParentStack::from_route(approved);
+                assert_eq!(parents.record(0, 0), Ok(()));
+                assert_eq!(parents.record(1, 1), Err(1));
+                assert!(parents.cleanup_reverse(|_| Ok::<_, ()>(())).is_empty());
+                let empty = ParentStack::<u8>::from_route(approved);
+                assert!(
+                    empty
+                        .cleanup_reverse(|_| -> Result<(), ()> {
+                            panic!("cancel before root must not close anything")
+                        })
+                        .is_empty()
+                );
+            })
+            .unwrap();
+
+        let review = store.review_explicit_key_jump_chain(&rows).unwrap();
+        let mut changed = rows[1].profile.clone();
+        changed.user = "changed".into();
+        store.save(&rows[1], changed).unwrap();
+        let edited = store.get_by_id(&rows[1].id).unwrap().clone();
+        store.save(&edited, rows[1].profile.clone()).unwrap();
+        assert!(
+            store
+                .with_current_explicit_key_jump_chain(review, |_| {
+                    panic!("stale ABA route must not reach the consumer")
+                })
+                .is_err()
+        );
     }
 
     #[test]
