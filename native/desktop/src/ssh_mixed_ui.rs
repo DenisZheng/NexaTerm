@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     localization::{UiMessage as M, active, tr},
-    workspace::{MixedPairWitness, RestoreScope, Workspace},
+    workspace::{MixedLayoutWitness, RestoreScope, Workspace},
 };
 use gpui_kit::component::WindowExt;
 use session_core::{AttemptInputs, profiles::ui_preferences::Locale};
@@ -31,7 +31,7 @@ fn measured_current(
 pub(super) struct MixedLink {
     workspace: WeakEntity<Workspace>,
     window: WindowId,
-    witness: Option<MixedPairWitness>,
+    witness: Option<MixedLayoutWitness>,
     stamp: Rc<LayoutStamp>,
     current: Cell<Option<RestoreScope>>,
     measured_epoch: MeasuredEpoch,
@@ -83,7 +83,11 @@ impl SshView {
         view
     }
 
-    pub(crate) fn bind_mixed_pair(&mut self, witness: MixedPairWitness, cx: &mut Context<Self>) {
+    pub(crate) fn bind_mixed_layout(
+        &mut self,
+        witness: MixedLayoutWitness,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(link) = self.mixed.as_mut()
             && link.witness.is_none()
             && self
@@ -111,7 +115,7 @@ impl SshView {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(Entity<Workspace>, RestoreScope, MixedPairWitness)> {
+    ) -> Option<(Entity<Workspace>, RestoreScope, MixedLayoutWitness)> {
         let link = self.mixed.as_ref()?;
         let witness = link.witness?;
         let slot = self.session.mixed_saved_slot()?;
@@ -126,7 +130,7 @@ impl SshView {
         let workspace = link.workspace.upgrade()?;
         let scope = workspace
             .read(cx)
-            .mixed_pair_scope(cx.entity_id(), witness)?;
+            .mixed_layout_scope(cx.entity_id(), witness, cx)?;
         Some((workspace, scope, witness))
     }
 
@@ -171,7 +175,7 @@ impl SshView {
     ) -> Option<(
         Entity<Workspace>,
         RestoreScope,
-        MixedPairWitness,
+        MixedLayoutWitness,
         Viewport,
         u64,
     )> {
@@ -236,7 +240,10 @@ impl SshView {
         }
         let started = self.mixed_admission(proof, window, cx).and_then(
             |(workspace, scope, witness, size, _)| {
-                let store = workspace.read(cx).mixed_pair_store(scope, witness).ok()?;
+                let store = workspace
+                    .read(cx)
+                    .mixed_layout_store(scope, witness, cx)
+                    .ok()?;
                 let fresh =
                     self.session
                         .begin_mixed_saved_review(generation, nonce, store, Some(size))?;
@@ -283,7 +290,10 @@ impl SshView {
             self.mixed_admission(proof, window, cx)?;
         let generation = self.session.generation();
         let nonce = self.session.mixed_saved_review_id()?;
-        let store = workspace.read(cx).mixed_pair_store(scope, witness).ok()?;
+        let store = workspace
+            .read(cx)
+            .mixed_layout_store(scope, witness, cx)
+            .ok()?;
         let fresh = self
             .session
             .begin_mixed_saved_review(generation, nonce, store, Some(size))?;
@@ -362,7 +372,10 @@ impl SshView {
         }
         let started = self.mixed_admission(proof, window, cx).and_then(
             |(workspace, scope, witness, size, _)| {
-                let store = workspace.read(cx).mixed_pair_store(scope, witness).ok()?;
+                let store = workspace
+                    .read(cx)
+                    .mixed_layout_store(scope, witness, cx)
+                    .ok()?;
                 Some(self.session.admit_mixed_saved(
                     expected.generation,
                     expected.nonce,

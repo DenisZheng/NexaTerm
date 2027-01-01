@@ -1,7 +1,10 @@
-//! A mixed direct pair is installed parked. Neither peer acquires a launch
+//! A mixed direct layout is installed parked. No peer acquires a launch
 //! ticket from selecting the layout; the currently visible slot reviews itself.
 use super::{RestoreScope, TabId, TerminalTab, Workspace};
-use crate::{split_view::SplitView, ssh_view::SshView};
+use crate::{
+    split_view::{QuadView, SplitView},
+    ssh_view::SshView,
+};
 use gpui_kit::{component::WindowExt, *};
 use session_core::{
     PaneSession,
@@ -10,53 +13,89 @@ use session_core::{
 use std::io;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct MixedPairWitness {
+pub(crate) struct MixedLayoutWitness {
     tab: TabId,
     view: EntityId,
-    panes: [EntityId; 2],
+    panes: MixedRoster,
     layout: u128,
 }
 
-impl MixedPairWitness {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MixedRoster {
+    Pair([EntityId; 2]),
+    Quad([EntityId; 4]),
+}
+
+impl MixedRoster {
+    fn as_slice(&self) -> &[EntityId] {
+        match self {
+            Self::Pair(panes) => panes,
+            Self::Quad(panes) => panes,
+        }
+    }
+}
+
+impl MixedLayoutWitness {
     pub(crate) fn owns(&self, owner: EntityId, selected: &MixedSavedSlot) -> bool {
-        selected.count() == 2
+        selected.count() == self.panes.as_slice().len()
             && selected.layout_id() == self.layout
-            && self.panes.get(selected.slot()) == Some(&owner)
+            && self.panes.as_slice().get(selected.slot()) == Some(&owner)
     }
 
-    fn current_pair(&self, tab: TabId, view: EntityId, owners: &[EntityId]) -> bool {
-        self.tab == tab && self.view == view && owners == self.panes
+    fn current_layout(&self, tab: TabId, view: EntityId, owners: &[EntityId]) -> bool {
+        self.tab == tab && self.view == view && owners == self.panes.as_slice()
+    }
+
+    fn current_quad(
+        &self,
+        tab: TabId,
+        view: EntityId,
+        owners: &[EntityId],
+        slots: [Option<EntityId>; 4],
+    ) -> bool {
+        matches!(self.panes, MixedRoster::Quad(expected) if slots == expected.map(Some))
+            && self.current_layout(tab, view, owners)
     }
 }
 
 impl Workspace {
-    pub(crate) fn mixed_pair_scope(
+    pub(crate) fn mixed_layout_scope(
         &self,
         owner: EntityId,
-        witness: MixedPairWitness,
+        witness: MixedLayoutWitness,
+        cx: &App,
     ) -> Option<RestoreScope> {
         if !self.profiles_visible() || self.pane_modal.active() {
             return None;
         }
         let tab = self.active()?;
-        let TerminalTab::Split(view) = &tab.view else {
-            return None;
-        };
-        // Use only entity IDs here, not reads of the SshView currently
-        // updating itself during admission. Slot ownership is frozen on bind.
+        // Do not read the SshView currently updating itself. Quad slot
+        // identity comes from the original sparse view slots, never a dense
+        // list after prune. Any missing/replaced slot retires all reviews.
         let owners = tab.panes.iter().map(Entity::entity_id).collect::<Vec<_>>();
-        if !witness.current_pair(tab.id, view.entity_id(), &owners) {
+        let valid = match (&tab.view, witness.panes) {
+            (TerminalTab::Split(view), MixedRoster::Pair(_)) => {
+                witness.current_layout(tab.id, view.entity_id(), &owners)
+            }
+            (TerminalTab::Quad(view), MixedRoster::Quad(_)) => {
+                let (slots, _) = view.read(cx).snapshot_layout();
+                witness.current_quad(tab.id, view.entity_id(), &owners, slots)
+            }
+            _ => false,
+        };
+        if !valid {
             return None;
         }
         self.restored_scope(owner)
     }
 
-    pub(crate) fn mixed_pair_store(
+    pub(crate) fn mixed_layout_store(
         &self,
         scope: RestoreScope,
-        witness: MixedPairWitness,
+        witness: MixedLayoutWitness,
+        cx: &App,
     ) -> io::Result<&ProfileStore> {
-        if self.mixed_pair_scope(scope.owner, witness) != Some(scope) {
+        if self.mixed_layout_scope(scope.owner, witness, cx) != Some(scope) {
             return Err(io::Error::other("混合窗格或布局已变化，请重新审核。"));
         }
         self.profiles.snapshot_profile_store()
@@ -129,14 +168,94 @@ impl Workspace {
         );
         let tab = self.tabs.last_mut().expect("new mixed tab");
         tab.split_titles = Some(titles);
-        let witness = MixedPairWitness {
+        let witness = MixedLayoutWitness {
             tab: tab.id,
             view,
-            panes: [a.entity_id(), b.entity_id()],
+            panes: MixedRoster::Pair([a.entity_id(), b.entity_id()]),
             layout,
         };
         for pane in [a, b] {
-            pane.update(cx, |pane, cx| pane.bind_mixed_pair(witness, cx));
+            pane.update(cx, |pane, cx| pane.bind_mixed_layout(witness, cx));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn open_parked_mixed_quad(
+        &mut self,
+        plan: MixedSavedLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> io::Result<()> {
+        if !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || cx.has_active_drag()
+            || !self.profiles_visible()
+            || !self.allows_open_connection()
+            || self.pane_modal.active()
+        {
+            return Err(io::Error::other("当前布局不可用，请重新选择。"));
+        }
+        let slots: [MixedSavedSlot; 4] = plan
+            .into_slots()
+            .try_into()
+            .map_err(|_| io::Error::other("仅支持四窗格混合审核。"))?;
+        let layout = slots[0].layout_id();
+        if slots.iter().enumerate().any(|(index, slot)| {
+            slot.slot() != index || slot.count() != 4 || slot.layout_id() != layout
+        }) {
+            return Err(io::Error::other("混合窗格顺序或审核身份已变化。"));
+        }
+        let titles = slots
+            .each_ref()
+            .map(|slot| slot.row().profile.address.clone());
+        let dirs = slots
+            .each_ref()
+            .map(|slot| slot.row().profile.initial_dir.clone());
+        // Construct the entire inert plan before creating any UI entities.
+        let [a, b, c, d] = slots.map(PaneSession::new_parked_mixed_saved);
+        let sessions = [a?, b?, c?, d?];
+        self.cancel_pending_jump_reviews(cx);
+        let workspace = cx.weak_entity();
+        let ime = crate::ssh_view::SharedIme::default();
+        let labels = ["窗格 A · ", "窗格 B · ", "窗格 C · ", "窗格 D · "];
+        let mut index = 0;
+        let panes = sessions.map(|session| {
+            let label = labels[index];
+            let focused = index == 0;
+            index += 1;
+            cx.new(|cx| {
+                SshView::new_parked_mixed_ui(
+                    session,
+                    label,
+                    focused,
+                    ime.clone(),
+                    workspace.clone(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let quad_slots = panes.each_ref().map(|pane| Some(pane.clone()));
+        let quad = cx.new(|cx| QuadView::from_parked_slots(quad_slots, [0.5; 3], cx));
+        let view = quad.entity_id();
+        self.add_with_dirs(
+            "四窗格 SSH · 独立审核".into(),
+            TerminalTab::Quad(quad),
+            dirs,
+            window,
+            cx,
+        );
+        let tab = self.tabs.last_mut().expect("new mixed tab");
+        tab.quad_addresses = Some(titles);
+        let witness = MixedLayoutWitness {
+            tab: tab.id,
+            view,
+            panes: MixedRoster::Quad(panes.each_ref().map(Entity::entity_id)),
+            layout,
+        };
+        for pane in panes {
+            pane.update(cx, |pane, cx| pane.bind_mixed_layout(witness, cx));
         }
         cx.notify();
         Ok(())
@@ -149,17 +268,41 @@ mod tests {
     #[::core::prelude::v1::test]
     fn mixed_pair_witness_refuses_reordered_replaced_hidden_or_pruned_layout() {
         let [a, b, c, view, replacement] = [1_u64, 2, 3, 4, 5].map(EntityId::from);
-        let witness = MixedPairWitness {
+        let witness = MixedLayoutWitness {
             tab: TabId(7),
             view,
-            panes: [a, b],
+            panes: MixedRoster::Pair([a, b]),
             layout: 11,
         };
-        assert!(witness.current_pair(TabId(7), view, &[a, b]));
-        assert!(!witness.current_pair(TabId(8), view, &[a, b]));
-        assert!(!witness.current_pair(TabId(7), replacement, &[a, b]));
-        assert!(!witness.current_pair(TabId(7), view, &[b, a]));
-        assert!(!witness.current_pair(TabId(7), view, &[a, c]));
-        assert!(!witness.current_pair(TabId(7), view, &[a]));
+        assert!(witness.current_layout(TabId(7), view, &[a, b]));
+        assert!(!witness.current_layout(TabId(8), view, &[a, b]));
+        assert!(!witness.current_layout(TabId(7), replacement, &[a, b]));
+        assert!(!witness.current_layout(TabId(7), view, &[b, a]));
+        assert!(!witness.current_layout(TabId(7), view, &[a, c]));
+        assert!(!witness.current_layout(TabId(7), view, &[a]));
+    }
+
+    #[::core::prelude::v1::test]
+    fn mixed_quad_witness_refuses_reordered_replaced_or_pruned_slots() {
+        let [a, b, c, d, view, replacement] = [1_u64, 2, 3, 4, 5, 6].map(EntityId::from);
+        let witness = MixedLayoutWitness {
+            tab: TabId(7),
+            view,
+            panes: MixedRoster::Quad([a, b, c, d]),
+            layout: 11,
+        };
+        assert!(witness.current_quad(TabId(7), view, &[a, b, c, d], [a, b, c, d].map(Some)));
+        assert!(!witness.current_quad(TabId(7), view, &[a, b, c, d], [a, c, b, d].map(Some)));
+        assert!(!witness.current_quad(
+            TabId(7),
+            view,
+            &[a, b, c, d],
+            [Some(a), None, Some(c), Some(d)]
+        ));
+        assert!(!witness.current_layout(TabId(8), view, &[a, b, c, d]));
+        assert!(!witness.current_layout(TabId(7), replacement, &[a, b, c, d]));
+        assert!(!witness.current_layout(TabId(7), view, &[a, c, b, d]));
+        assert!(!witness.current_layout(TabId(7), view, &[a, c, d]));
+        assert!(!witness.current_layout(TabId(7), view, &[a, replacement, c, d]));
     }
 }

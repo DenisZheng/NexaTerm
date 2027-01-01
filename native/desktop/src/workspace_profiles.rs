@@ -1141,10 +1141,6 @@ impl Workspace {
             .position(|item| item.id == selected.id)
         {
             draft.selected.remove(index);
-        } else if selected.profile.advanced_options().is_some()
-            && matches!(draft.mode, SplitMode::Quad)
-        {
-            self.profiles.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
         } else if draft.selected.len() < draft.mode.count() {
             draft.selected.push(selected.clone());
         }
@@ -1172,11 +1168,6 @@ impl Workspace {
         let has_advanced = expected
             .iter()
             .any(|row| row.profile.advanced_options().is_some());
-        if has_advanced && matches!(draft.mode, SplitMode::Quad) {
-            self.profiles.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
-            cx.notify();
-            return;
-        }
         let Some(store) = &self.profiles.store else {
             return;
         };
@@ -1184,9 +1175,13 @@ impl Workspace {
             // The actual mixed plan is an exact reviewed catalog snapshot,
             // not raw Targets. Its members are installed parked and remain
             // separately reviewed. Never fall back to the ordinary path.
+            let mode = draft.mode;
             let result = store
                 .review_mixed_saved_layout(expected)
-                .and_then(|plan| self.open_parked_mixed_pair(plan, window, cx));
+                .and_then(|plan| match mode {
+                    SplitMode::Pair => self.open_parked_mixed_pair(plan, window, cx),
+                    SplitMode::Quad => self.open_parked_mixed_quad(plan, window, cx),
+                });
             match result {
                 Ok(()) => self.profiles.message = None,
                 Err(error) => self.profiles.message = Some(error.to_string()),
@@ -2183,17 +2178,10 @@ impl Workspace {
                             Some(i) => format!("{} · {}", PANE_LABELS[i], profile.profile.label),
                             None => profile.profile.label.clone(),
                         };
-                        let unsupported = matches!(draft.mode, SplitMode::Quad)
-                            && profile.profile.advanced_options().is_some();
                         return div().child(
                             Button::new(("profile-split-choice", index))
                                 .small()
-                                .label(if unsupported {
-                                    format!(
-                                        "{label} · {}",
-                                        tr(cx, M::AdvancedSshMultiPaneUnsupported)
-                                    )
-                                } else if profile.profile.advanced_options().is_some() {
+                                .label(if profile.profile.advanced_options().is_some() {
                                     format!(
                                         "{label} · {}",
                                         crate::ssh_view::mixed_text(
@@ -2206,9 +2194,7 @@ impl Workspace {
                                     label
                                 })
                                 .disabled(
-                                    (flag.is_none()
-                                        && (unsupported
-                                            || draft.selected.len() == draft.mode.count()))
+                                    (flag.is_none() && draft.selected.len() == draft.mode.count())
                                         || !self.can_choose_split(),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
