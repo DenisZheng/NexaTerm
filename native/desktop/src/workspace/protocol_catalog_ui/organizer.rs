@@ -130,7 +130,7 @@ fn row_id(projection: &str, row: &ProtocolTemplate, action: &str) -> SharedStrin
     format!("protocol-{projection}-{}-{action}", row.id()).into()
 }
 impl Workspace {
-    fn idle_catalog(
+    pub(super) fn idle_catalog(
         &self,
         panel: &Rc<()>,
         catalog: &Rc<()>,
@@ -566,13 +566,38 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_1()
-            .child(row_raw(row).map_or_else(|| row.label().to_owned(), |r| summary(row.kind(), &r)))
+            .child(row_raw(row).map_or_else(
+                || {
+                    if let Ok(ProtocolDraft::StrictVnc(draft)) = row.preview() {
+                        format!(
+                            "{} · {} · {} · SAN: {} · CA DER SHA-256: {} · {}",
+                            row.kind().label(),
+                            row.label(),
+                            draft.endpoint(),
+                            draft.san(),
+                            draft.ca_sha256(),
+                            if draft.access() == StrictVncAccess::ViewOnly {
+                                "仅查看"
+                            } else {
+                                "交互（连接时另行审核）"
+                            }
+                        )
+                    } else {
+                        row.label().to_owned()
+                    }
+                },
+                |r| summary(row.kind(), &r),
+            ))
             .child(
                 div()
                     .text_xs()
                     .child(format!("分组：{}", path_label(parent.as_deref()))),
             );
-        for duplicate in [false, true] {
+        for duplicate in [false, true].into_iter().filter(|_| {
+            (row.kind() != ProtocolKind::StrictRdp
+                || (rdp_authoring_supported() && store.strict_rdp_v4()))
+                && (row.kind() != ProtocolKind::StrictVnc || cfg!(feature = "native-vnc-preview"))
+        }) {
             let (panel, catalog, row, query, parent) = (
                 p.ticket.clone(),
                 c.token.clone(),

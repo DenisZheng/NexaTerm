@@ -51,7 +51,7 @@ enum SavedPhase {
     Choose {
         label: String,
         config: SerialConfig,
-        prepared: PreparedProtocolTemplate,
+        prepared: Box<PreparedProtocolTemplate>,
         listed: Vec<String>,
         selected: bool,
     },
@@ -463,7 +463,7 @@ impl Workspace {
                         Ok(listed) => SavedPhase::Choose {
                             label,
                             config,
-                            prepared,
+                            prepared: Box::new(prepared),
                             listed,
                             selected: false,
                         },
@@ -526,8 +526,9 @@ impl Workspace {
         // The actual device still cannot open until its layout confirmation.
         let workspace = cx.weak_entity();
         let title = format!("串口 · {} · {}", config.port, config.baud_rate);
-        let pane = cx
-            .new(|cx| SshView::new_parked_saved_serial(session, workspace, label, prepared, w, cx));
+        let pane = cx.new(|cx| {
+            SshView::new_parked_saved_serial(session, workspace, label, *prepared, w, cx)
+        });
         self.add(title, TerminalTab::One(pane.clone()), None, w, cx);
         let scope = self.jump_scope(pane.entity_id());
         pane.update(cx, |pane, cx| pane.bind_reviewed_serial_scope(scope, cx));

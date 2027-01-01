@@ -134,6 +134,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.native_desktop_visible() {
+            return;
+        }
         // AI local question-only shortcut can open the existing review, never
         // confirm an outbound request. All other global routes remain blocked
         // by the existing panel guards.

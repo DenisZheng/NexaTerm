@@ -1,0 +1,28 @@
+[package]
+name = "nexaterm-vnc-session-adapter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Deliberate independent Cargo resolver/lock. Main native lock unchanged.
+[workspace]
+resolver = "3"
+
+[features]
+default = []
+# Explicit integration opt-in; this does not add a GUI launch route.
+reviewed-direct-dial = []
+
+[dependencies]
+# Repository-vendored exact audited fork source (publish=false); see VENDORED.md.
+vnc = { package = "vnc-rs", version = "=0.6.0", path = "../../vendor/vnc-rs" }
+des = { version = "=0.9.0", features = ["zeroize"] }
+zeroize = "=1.9.2"
+# Already resolved by vnc-rs; exact DER review fingerprints only.
+sha2 = "=0.10.9"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "=1.54.2", features = ["rt", "macros", "net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }

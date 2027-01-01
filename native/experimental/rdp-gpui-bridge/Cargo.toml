@@ -1,0 +1,17 @@
+[package]
+name = "nexaterm-rdp-gpui-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+reviewed-direct-dial = ["rdp-first-frame-probe/reviewed-direct-dial"]
+
+[dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+image = { version = "=0.25.10", default-features = false }
+smallvec = "=1.16.6"
+rdp-first-frame-probe = { path = "../rdp-session-adapter" }

@@ -1,0 +1,38 @@
+[package]
+name = "rdp-first-frame-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone fixture only; no production integration or main lock edits.
+[workspace]
+resolver = "3"
+
+[features]
+# Deliberate experimental gate; default fixture-socket admission is loopback only.
+reviewed-direct-dial = ["dep:tracing", "dep:log"]
+
+[dependencies]
+anyhow = "=1.0.105"
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "=1.54.2", features = ["rt", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+x509-cert = { version = "=0.3.2", default-features = false, features = ["std"] }
+ironrdp-connector = { path = "../../vendor/ironrdp/crates/ironrdp-connector", default-features = false }
+ironrdp-tokio = { path = "../../vendor/ironrdp/crates/ironrdp-tokio", default-features = false }
+ironrdp-pdu = { path = "../../vendor/ironrdp/crates/ironrdp-pdu", default-features = false, features = ["std"] }
+ironrdp-graphics = { path = "../../vendor/ironrdp/crates/ironrdp-graphics", default-features = false }
+ironrdp-session = { path = "../../vendor/ironrdp/crates/ironrdp-session", default-features = false }
+ironrdp-core = { path = "../../vendor/ironrdp/crates/ironrdp-core", default-features = false }
+sha2 = "=0.10.9"
+zeroize = "=1.9.2"
+# SSPI 0.24 can trace plaintext TS credentials, and IronRDP uses tracing/log.
+# Both filters are additive workspace policy; recheck effective constants at
+# runtime before direct dial (including release-specific feature overrides).
+tracing = { version = "=0.1.45", default-features = false, features = ["max_level_info", "release_max_level_info"], optional = true }
+log = { version = "=0.4.35", features = ["max_level_info", "release_max_level_info"], optional = true }
+
+[dev-dependencies]
+async-trait = "=0.1.92"
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
+ironrdp-server = { path = "../../vendor/ironrdp/crates/ironrdp-server", default-features = false, features = ["rustls-ring"] }

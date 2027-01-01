@@ -41,6 +41,10 @@ mod multi_exec;
 mod network_diagnostic_ui;
 mod pane_modal;
 pub(crate) use pane_modal::PaneModalToken;
+#[cfg(feature = "native-rdp-preview")]
+mod native_rdp_ui;
+#[cfg(feature = "native-vnc-preview")]
+mod native_vnc_ui;
 mod protocol_catalog_ui;
 mod scheduled_inventory_ui;
 mod serial_terminal;
@@ -56,6 +60,63 @@ mod windows_subsystem;
 mod x11_ui;
 
 use settings_hub::UiSettingsDialog;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDesktopSurface {
+    Terminal,
+    Rdp,
+    Vnc,
+    Conflict,
+}
+
+fn native_desktop_surface(rdp_visible: bool, vnc_visible: bool) -> NativeDesktopSurface {
+    use NativeDesktopSurface::{Conflict, Rdp, Terminal, Vnc};
+    match (rdp_visible, vnc_visible) {
+        (false, false) => Terminal,
+        (true, false) => Rdp,
+        (false, true) => Vnc,
+        (true, true) => Conflict,
+    }
+}
+
+#[cfg(any(feature = "native-rdp-preview", feature = "native-vnc-preview"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDesktopLane {
+    Rdp,
+    Vnc,
+}
+
+// Close the visible lane first; only once it leaves may a hidden lane
+// enter to show its exact cleanup receipts. Never preempt a visible lane.
+#[cfg(any(feature = "native-rdp-preview", feature = "native-vnc-preview"))]
+fn native_desktop_close_order(vnc_visible: bool) -> [NativeDesktopLane; 2] {
+    use NativeDesktopLane::{Rdp, Vnc};
+    if vnc_visible { [Vnc, Rdp] } else { [Rdp, Vnc] }
+}
+
+#[cfg(all(test, feature = "native-rdp-preview", feature = "native-vnc-preview"))]
+#[::core::prelude::v1::test]
+fn mixed_native_desktop_close_never_preempts_visible_lane() {
+    use NativeDesktopLane::{Rdp, Vnc};
+    assert_eq!(native_desktop_close_order(true), [Vnc, Rdp]);
+    assert_eq!(native_desktop_close_order(false), [Rdp, Vnc]);
+}
+
+#[cfg(all(test, feature = "native-rdp-preview", feature = "native-vnc-preview"))]
+#[::core::prelude::v1::test]
+fn mixed_native_desktop_admission_requires_terminal_surface() {
+    use NativeDesktopSurface::{Conflict, Rdp, Terminal, Vnc};
+    // A suspended/hidden lane cannot claim another foreground surface.
+    assert_eq!(native_desktop_surface(false, false), Terminal);
+    assert_eq!(native_desktop_surface(true, false), Rdp);
+    assert_eq!(native_desktop_surface(false, true), Vnc);
+    assert_eq!(native_desktop_surface(true, true), Conflict);
+    // Entry guard and ordinary routes require Terminal; neither owner
+    // nor the contradictory state is an eligible replacement recipient.
+    for (rdp, vnc) in [(true, false), (false, true), (true, true)] {
+        assert_ne!(native_desktop_surface(rdp, vnc), Terminal);
+    }
+}
 
 pub(crate) struct Workspace {
     pub(crate) profiles: Profiles,
@@ -85,6 +146,10 @@ pub(crate) struct Workspace {
     #[cfg(target_os = "linux")]
     x11_setup: Option<x11_ui::X11Setup>,
     external_desktop: Option<external_desktop_ui::ExternalDesktopPanel>,
+    #[cfg(feature = "native-rdp-preview")]
+    native_rdp: native_rdp_ui::RdpWorkspace,
+    #[cfg(feature = "native-vnc-preview")]
+    native_vnc: native_vnc_ui::VncWorkspace,
     restore_lane: crate::ssh_view::RestoreLane,
     quick_search: Option<global_search::SearchDraft>,
     multi_exec: Option<multi_exec::Draft>,
@@ -553,6 +618,10 @@ impl Workspace {
             #[cfg(target_os = "linux")]
             x11_setup: None,
             external_desktop: None,
+            #[cfg(feature = "native-rdp-preview")]
+            native_rdp: Default::default(),
+            #[cfg(feature = "native-vnc-preview")]
+            native_vnc: Default::default(),
             restore_lane: Default::default(),
             quick_search: None,
             multi_exec: None,
@@ -602,6 +671,10 @@ impl Workspace {
         }
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                #[cfg(feature = "native-rdp-preview")]
+                this.deactivate_native_rdp(window, cx);
+                #[cfg(feature = "native-vnc-preview")]
+                this.deactivate_native_vnc(window, cx);
                 this.retire_final_snapshot_close_review(cx);
                 this.close_ui_settings(window, cx);
                 this.profiles.invalidate_organizer_drag();
@@ -629,12 +702,35 @@ impl Workspace {
             }
         })
         .detach();
+        #[cfg(any(feature = "native-rdp-preview", feature = "native-vnc-preview"))]
+        {
+            cx.observe_window_visibility(window, |this, visibility, window, cx| {
+                if !visibility.is_visible() {
+                    #[cfg(feature = "native-rdp-preview")]
+                    this.deactivate_native_rdp(window, cx);
+                    #[cfg(feature = "native-vnc-preview")]
+                    this.deactivate_native_vnc(window, cx);
+                }
+            })
+            .detach();
+            cx.observe_window_bounds(window, |this, window, cx| {
+                #[cfg(feature = "native-rdp-preview")]
+                this.deactivate_native_rdp(window, cx);
+                #[cfg(feature = "native-vnc-preview")]
+                this.deactivate_native_vnc(window, cx);
+            })
+            .detach();
+        }
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 executor.timer(Duration::from_millis(100)).await;
                 if this
                     .update_in(cx, |this, window, cx| {
+                        #[cfg(feature = "native-rdp-preview")]
+                        this.poll_native_rdp(window, cx);
+                        #[cfg(feature = "native-vnc-preview")]
+                        this.poll_native_vnc(window, cx);
                         this.poll_pane_modal(window, cx);
                         this.poll_ui_settings(window, cx);
                         this.poll_files(window, cx);
@@ -649,7 +745,9 @@ impl Workspace {
                         this.poll_portable_backup(window, cx);
                         this.poll_multi_exec(window, cx);
                         this.poll_group_connect(window, cx);
-                        this.poll_snapshot_recorder(cx);
+                        if !this.native_desktop_visible() {
+                            this.poll_snapshot_recorder(cx);
+                        }
                         this.poll_monitor(window, cx);
                         this.poll_network_diagnostic(window, cx);
                         this.poll_docker_inventory(window, cx);
@@ -709,6 +807,25 @@ impl Workspace {
     /// The existing OS close preflight, shared by clean close, previously
     /// confirmed dirty/transfer close, and final receipt recheck.
     fn window_close_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(any(feature = "native-rdp-preview", feature = "native-vnc-preview"))]
+        for lane in native_desktop_close_order(self.native_vnc_visible()) {
+            match lane {
+                NativeDesktopLane::Rdp =>
+                {
+                    #[cfg(feature = "native-rdp-preview")]
+                    if !self.guard_native_rdp_window_close(window, cx) {
+                        return false;
+                    }
+                }
+                NativeDesktopLane::Vnc =>
+                {
+                    #[cfg(feature = "native-vnc-preview")]
+                    if !self.guard_native_vnc_window_close(window, cx) {
+                        return false;
+                    }
+                }
+            }
+        }
         if !self.guard_protocol_commit_close(cx) {
             return false;
         }
@@ -765,6 +882,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.native_desktop_visible() {
+            return;
+        }
         let ordinal = self.ordinals.entry(title.clone()).or_default();
         *ordinal += 1;
         let title = format!("{title} · 终端 {ordinal}");
@@ -860,7 +980,8 @@ impl Workspace {
     }
 
     pub(crate) fn profiles_visible(&self) -> bool {
-        !self.macro_ui.panel_open()
+        !self.native_desktop_visible()
+            && !self.macro_ui.panel_open()
             && !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
@@ -994,6 +1115,9 @@ impl Workspace {
     }
 
     fn active(&self) -> Option<&Tab> {
+        if self.native_desktop_visible() {
+            return None;
+        }
         self.tabs.iter().find(|tab| Some(tab.id) == self.active_tab)
     }
 
@@ -1065,6 +1189,9 @@ impl Workspace {
     }
 
     fn switch(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_desktop_visible() {
+            return;
+        }
         if !self.tabs.iter().any(|tab| tab.id == id) {
             return;
         }
@@ -1574,6 +1701,9 @@ impl Workspace {
     }
 
     fn request_close(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_desktop_visible() {
+            return;
+        }
         if !self.tabs.iter().any(|tab| tab.id == id) {
             return;
         }
@@ -1712,8 +1842,36 @@ impl Workspace {
         cx.notify();
     }
 
+    fn native_rdp_visible(&self) -> bool {
+        #[cfg(feature = "native-rdp-preview")]
+        {
+            self.native_rdp.visible()
+        }
+        #[cfg(not(feature = "native-rdp-preview"))]
+        {
+            false
+        }
+    }
+
+    fn native_vnc_visible(&self) -> bool {
+        #[cfg(feature = "native-vnc-preview")]
+        {
+            self.native_vnc.visible()
+        }
+        #[cfg(not(feature = "native-vnc-preview"))]
+        {
+            false
+        }
+    }
+
+    fn native_desktop_visible(&self) -> bool {
+        native_desktop_surface(self.native_rdp_visible(), self.native_vnc_visible())
+            != NativeDesktopSurface::Terminal
+    }
+
     pub(crate) fn allows_open_connection(&self) -> bool {
-        !self.macro_ui.panel_open()
+        !self.native_desktop_visible()
+            && !self.macro_ui.panel_open()
             && !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
@@ -1747,7 +1905,8 @@ impl Workspace {
     }
 
     pub(crate) fn allows_file_action(&self) -> bool {
-        !self.pane_modal.active()
+        !self.native_desktop_visible()
+            && !self.pane_modal.active()
             && !self.macro_ui.panel_open()
             && !self.launcher_panel_open()
             && !self.ai_ui.panel_open()
@@ -1892,6 +2051,23 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.snapshot_final_close.is_some() {
             return self.render_final_snapshot_close(cx);
+        }
+        // Defensive fail-closed rendering if a future route violates the
+        // mutual-exclusion entry gate. Neither protocol can receive input.
+        if native_desktop_surface(self.native_rdp_visible(), self.native_vnc_visible())
+            == NativeDesktopSurface::Conflict
+        {
+            return div()
+                .size_full()
+                .child("原生远程桌面活动范围冲突；已暂停显示。");
+        }
+        #[cfg(feature = "native-rdp-preview")]
+        if self.native_rdp_visible() {
+            return self.render_native_rdp(window, cx);
+        }
+        #[cfg(feature = "native-vnc-preview")]
+        if self.native_vnc_visible() {
+            return self.render_native_vnc(window, cx);
         }
         self.poll_mobaxterm_import(window, cx);
         self.poll_portable_backup(window, cx);
@@ -2835,6 +3011,18 @@ impl Render for Workspace {
                                                 this.open_multi_exec(window, cx)
                                             })),
                                     )
+                                    .children({
+                                        #[cfg(feature = "native-rdp-preview")]
+                                        { cfg!(windows).then(|| self.native_rdp_button(window, cx)) }
+                                        #[cfg(not(feature = "native-rdp-preview"))]
+                                        { None::<Button> }
+                                    })
+                                    .children({
+                                        #[cfg(feature = "native-vnc-preview")]
+                                        { Some(self.native_vnc_button(window, cx)) }
+                                        #[cfg(not(feature = "native-vnc-preview"))]
+                                        { None::<Button> }
+                                    })
                                     .children(self.grow_button(cx))
                                     .children(self.move_button(cx))
                                     .children(self.split_layout_button(cx))

@@ -4,7 +4,22 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Preview is compile-time opt-in. Only Windows exposes the route.
+native-rdp-preview = ["dep:nexaterm-rdp-gpui-bridge", "dep:rdp-first-frame-probe", "dep:tokio", "dep:rustls", "dep:zeroize", "nexaterm-rdp-gpui-bridge/reviewed-direct-dial"]
+
+native-vnc-preview = ["dep:nexaterm-vnc-gpui-bridge", "dep:tokio", "dep:rustls", "dep:zeroize", "dep:nexaterm-vnc-session-adapter", "nexaterm-vnc-gpui-bridge/reviewed-direct-dial", "tokio/rt-multi-thread"]
+
 [dependencies]
+nexaterm-vnc-gpui-bridge = { path = "../experimental/vnc-gpui-bridge", optional = true }
+nexaterm-vnc-session-adapter = { path = "../experimental/vnc-strict-probe", optional = true }
+nexaterm-rdp-gpui-bridge = { path = "../experimental/rdp-gpui-bridge", optional = true }
+rdp-first-frame-probe = { path = "../experimental/rdp-session-adapter", optional = true }
+tokio = { version = "=1.54.2", features = ["rt", "sync", "net", "time"], optional = true }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+zeroize = { version = "=1.9.2", optional = true }
+
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 terminal-runtime = { path = "../terminal-runtime" }
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }

@@ -17,6 +17,7 @@ use session_core::{
     external_desktop::{Protocol, RunnerKind},
     profiles::protocol_templates::{
         ProtocolDraft, ProtocolInput, ProtocolKind, ProtocolStore, ProtocolTemplate,
+        StrictRdpAccess, StrictRdpResolution, StrictVncAccess,
     },
     serial::{DataBits, FlowControl, Parity, SerialBackspace, SerialConfig, StopBits},
 };
@@ -26,16 +27,61 @@ use std::{
 };
 
 #[derive(Clone, Eq, PartialEq)]
+struct StrictRaw {
+    san: String,
+    ca_sha256: String,
+}
+
+#[derive(Clone, Eq, PartialEq)]
 struct RawForm {
     label: String,
     primary: String,
     number: String,
     options: [usize; 5],
     runner: Option<RunnerKind>,
+    strict: Option<StrictRaw>,
 }
 impl RawForm {
     fn input(&self, kind: ProtocolKind) -> Option<ProtocolInput> {
-        if self.label.trim() != self.label
+        if self.label.trim() != self.label {
+            return None;
+        }
+        if kind == ProtocolKind::StrictVnc {
+            let fields = self.strict.as_ref()?;
+            if self.runner.is_some() || !self.number.is_empty() || self.options[1..] != [0; 4] {
+                return None;
+            }
+            return ProtocolInput::strict_vnc(
+                &self.label,
+                &self.primary,
+                &fields.san,
+                &fields.ca_sha256,
+                *[StrictVncAccess::ViewOnly, StrictVncAccess::Interactive].get(self.options[0])?,
+            )
+            .ok();
+        }
+        if kind == ProtocolKind::StrictRdp {
+            let fields = self.strict.as_ref()?;
+            if self.runner.is_some() || self.options[2..] != [0; 3] {
+                return None;
+            }
+            return ProtocolInput::strict_rdp(
+                &self.label,
+                &self.primary,
+                &fields.san,
+                &fields.ca_sha256,
+                &self.number,
+                *[StrictRdpAccess::ViewOnly, StrictRdpAccess::Interactive].get(self.options[0])?,
+                *[
+                    StrictRdpResolution::Xga,
+                    StrictRdpResolution::Hd,
+                    StrictRdpResolution::FullHd,
+                ]
+                .get(self.options[1])?,
+            )
+            .ok();
+        }
+        if self.strict.is_some()
             || self.number.is_empty()
             || !self.number.bytes().all(|b| b.is_ascii_digit())
         {
@@ -78,6 +124,7 @@ impl RawForm {
                 },
             )
             .ok(),
+            ProtocolKind::StrictVnc | ProtocolKind::StrictRdp => None,
             ProtocolKind::Rdp | ProtocolKind::Vnc => ProtocolInput::external(
                 &self.label,
                 if kind == ProtocolKind::Rdp {
@@ -93,11 +140,73 @@ impl RawForm {
         }
     }
 }
+fn strict_source_current(store: &ProtocolStore, kind: ProtocolKind, mode: &Mode) -> bool {
+    let version_current = match kind {
+        ProtocolKind::StrictVnc => store.strict_vnc_v3(),
+        ProtocolKind::StrictRdp => store.strict_rdp_v4(),
+        _ => false,
+    };
+    if !version_current {
+        return false;
+    }
+    match mode {
+        Mode::Create => true,
+        Mode::Edit(row) => row.kind() == kind && store.templates().contains(row),
+        Mode::Duplicate(row, parent) => {
+            row.kind() == kind
+                && store.templates().contains(row)
+                && store
+                    .organization(row)
+                    .is_ok_and(|org| match (&org.group, parent) {
+                        (None, None) => true,
+                        (Some(id), Some(path)) => store.group_path(id).is_ok_and(|p| &p == path),
+                        _ => false,
+                    })
+        }
+    }
+}
+fn strict_label_conflict(store: &ProtocolStore, raw: &RawForm, mode: &Mode) -> bool {
+    store.templates().iter().any(|row| {
+        row.label() == raw.label && !matches!(mode, Mode::Edit(expected) if row == expected)
+    })
+}
+fn strict_form_available(store: &ProtocolStore, raw: &RawForm, mode: &Mode) -> bool {
+    strict_source_current(store, ProtocolKind::StrictVnc, mode)
+        && !strict_label_conflict(store, raw, mode)
+        && raw.input(ProtocolKind::StrictVnc).is_some()
+}
+fn rdp_authoring_supported() -> bool {
+    cfg!(all(windows, feature = "native-rdp-preview"))
+}
+fn v3_migration_supported() -> bool {
+    cfg!(feature = "native-vnc-preview") || rdp_authoring_supported()
+}
+fn rdp_form_available(store: &ProtocolStore, raw: &RawForm, mode: &Mode) -> bool {
+    strict_source_current(store, ProtocolKind::StrictRdp, mode)
+        && !strict_label_conflict(store, raw, mode)
+        && raw.input(ProtocolKind::StrictRdp).is_some()
+}
+fn exact_form_review(
+    expected: &Rc<()>,
+    shown: &RawForm,
+    actual: Option<&(Rc<()>, RawForm)>,
+    current: &RawForm,
+    composing: bool,
+) -> bool {
+    !composing
+        && shown == current
+        && actual.is_some_and(|(ticket, raw)| Rc::ptr_eq(ticket, expected) && raw == shown)
+}
 fn options(kind: ProtocolKind) -> &'static [(&'static str, &'static [&'static str])] {
     match kind {
         ProtocolKind::Telnet => &[
             ("Enter", &["CRLF", "CR", "LF"]),
             ("Backspace", &["DEL", "Ctrl+H"]),
+        ],
+        ProtocolKind::StrictVnc => &[("访问权限", &["仅查看", "交互（仍须连接时另行审核）"])],
+        ProtocolKind::StrictRdp => &[
+            ("访问权限", &["仅查看", "交互（仍须连接时另行审核）"]),
+            ("固定分辨率", &["1024x768", "1280x720", "1920x1080"]),
         ],
         ProtocolKind::Serial => &[
             ("数据位", &["8", "7", "6", "5"]),
@@ -152,6 +261,7 @@ fn row_raw(row: &ProtocolTemplate) -> Option<RawForm> {
         number: String::new(),
         options: [0; 5],
         runner: None,
+        strict: None,
     };
     match row.preview().ok()? {
         ProtocolDraft::Telnet(c) => {
@@ -189,6 +299,37 @@ fn row_raw(row: &ProtocolTemplate) -> Option<RawForm> {
                 ),
             ];
         }
+        ProtocolDraft::StrictRdp(c) => {
+            raw.primary = c.endpoint().to_string();
+            raw.number = c.leaf_sha256().to_owned();
+            raw.strict = Some(StrictRaw {
+                san: c.san().to_owned(),
+                ca_sha256: c.ca_sha256().to_owned(),
+            });
+            raw.options[0] = index(
+                &[StrictRdpAccess::ViewOnly, StrictRdpAccess::Interactive],
+                c.access(),
+            );
+            raw.options[1] = index(
+                &[
+                    StrictRdpResolution::Xga,
+                    StrictRdpResolution::Hd,
+                    StrictRdpResolution::FullHd,
+                ],
+                c.resolution(),
+            );
+        }
+        ProtocolDraft::StrictVnc(c) => {
+            raw.primary = c.endpoint().to_string();
+            raw.strict = Some(StrictRaw {
+                san: c.san().to_owned(),
+                ca_sha256: c.ca_sha256().to_owned(),
+            });
+            raw.options[0] = index(
+                &[StrictVncAccess::ViewOnly, StrictVncAccess::Interactive],
+                c.access(),
+            );
+        }
         ProtocolDraft::External(c) => {
             raw.primary = c.host().into();
             raw.number = c.port().to_string();
@@ -198,6 +339,41 @@ fn row_raw(row: &ProtocolTemplate) -> Option<RawForm> {
     Some(raw)
 }
 fn summary(kind: ProtocolKind, raw: &RawForm) -> String {
+    if kind == ProtocolKind::StrictRdp {
+        if let Some(fields) = &raw.strict
+            && let Some(access) = options(kind)[0].1.get(raw.options[0])
+            && let Some(resolution) = options(kind)[1].1.get(raw.options[1])
+        {
+            return format!(
+                "{} · {} · {} · SAN: {} · CA DER SHA-256: {} · Leaf DER SHA-256: {} · {} · {}",
+                kind.label(),
+                raw.label,
+                raw.primary,
+                fields.san,
+                fields.ca_sha256,
+                raw.number,
+                access,
+                resolution
+            );
+        }
+        return "严格 NLA RDP 元数据无效。".into();
+    }
+    if kind == ProtocolKind::StrictVnc {
+        if let Some(fields) = &raw.strict
+            && let Some(access) = options(kind)[0].1.get(raw.options[0])
+        {
+            return format!(
+                "{} · {} · {} · SAN: {} · CA DER SHA-256: {} · {}",
+                kind.label(),
+                raw.label,
+                raw.primary,
+                fields.san,
+                fields.ca_sha256,
+                access
+            );
+        }
+        return "严格 TLS VNC 元数据无效。".into();
+    }
     let mut result = format!(
         "{} · {} · {} · {}",
         kind.label(),
@@ -229,6 +405,7 @@ struct Form {
     number: Entity<InputState>,
     options: [usize; 5],
     runner: Option<RunnerKind>,
+    strict: Option<(Entity<InputState>, Entity<InputState>)>,
     review: Option<(Rc<()>, RawForm)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -240,17 +417,27 @@ impl Form {
             number: self.number.read(cx).value().to_string(),
             options: self.options,
             runner: self.runner,
+            strict: self.strict.as_ref().map(|(san, ca)| StrictRaw {
+                san: san.read(cx).value().to_string(),
+                ca_sha256: ca.read(cx).value().to_string(),
+            }),
         }
     }
     fn composing(&self, cx: &App) -> bool {
         [&self.label, &self.primary, &self.number]
             .iter()
             .any(|v| v.read(cx).is_composing())
+            || self
+                .strict
+                .as_ref()
+                .is_some_and(|(san, ca)| san.read(cx).is_composing() || ca.read(cx).is_composing())
     }
 }
 enum Editor {
     Form(Box<Form>),
     Delete(Rc<()>, ProtocolTemplate),
+    StrictVncMigration(Rc<()>),
+    StrictRdpMigration(Rc<()>),
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Owner {
@@ -283,6 +470,8 @@ enum Mutation {
     Group(organizer::GroupMutation),
     Replace(ProtocolTemplate, ProtocolInput),
     Remove(ProtocolTemplate),
+    StrictVncMigration,
+    StrictRdpMigration,
 }
 impl Mutation {
     fn apply(self, store: &mut ProtocolStore) -> std::io::Result<()> {
@@ -294,6 +483,8 @@ impl Mutation {
             Self::Group(mutation) => mutation.apply(store),
             Self::Replace(row, input) => store.replace(&row, input).map(|_| ()),
             Self::Remove(row) => store.remove(&row),
+            Self::StrictVncMigration => store.migrate_strict_vnc_v3(),
+            Self::StrictRdpMigration => store.migrate_strict_rdp_v4(),
         }
     }
 }
@@ -494,6 +685,58 @@ impl Workspace {
             cx.notify();
         }
     }
+    fn open_strict_vnc_migration(
+        &mut self,
+        panel: &Rc<()>,
+        catalog: &Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !v3_migration_supported() || !self.catalog_live(panel, catalog, w, cx) {
+            return;
+        }
+        let Some(c) = self
+            .protocol_catalog
+            .as_mut()
+            .and_then(|p| p.catalog.as_mut())
+        else {
+            return;
+        };
+        if c.editor.is_none()
+            && c.group_draft.is_none()
+            && c.store.as_ref().is_some_and(|s| !s.strict_vnc_v3())
+        {
+            c.editor = Some(Editor::StrictVncMigration(Rc::new(())));
+            cx.notify();
+        }
+    }
+    fn open_strict_rdp_migration(
+        &mut self,
+        panel: &Rc<()>,
+        catalog: &Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !rdp_authoring_supported() || !self.catalog_live(panel, catalog, w, cx) {
+            return;
+        }
+        let Some(c) = self
+            .protocol_catalog
+            .as_mut()
+            .and_then(|p| p.catalog.as_mut())
+        else {
+            return;
+        };
+        if c.editor.is_none()
+            && c.group_draft.is_none()
+            && c.store
+                .as_ref()
+                .is_some_and(|s| s.strict_vnc_v3() && !s.strict_rdp_v4())
+        {
+            c.editor = Some(Editor::StrictRdpMigration(Rc::new(())));
+            cx.notify();
+        }
+    }
     fn open_form(
         &mut self,
         panel: &Rc<()>,
@@ -519,6 +762,16 @@ impl Workspace {
         if c.editor.is_some() || c.group_draft.is_some() {
             return;
         }
+        if kind == ProtocolKind::StrictVnc
+            && (!cfg!(feature = "native-vnc-preview") || !strict_source_current(store, kind, &mode))
+        {
+            return;
+        }
+        if kind == ProtocolKind::StrictRdp
+            && (!rdp_authoring_supported() || !strict_source_current(store, kind, &mode))
+        {
+            return;
+        }
         let raw = match &mode {
             Mode::Create => RawForm {
                 label: String::new(),
@@ -528,10 +781,17 @@ impl Workspace {
                     ProtocolKind::Serial => "9600",
                     ProtocolKind::Rdp => "3389",
                     ProtocolKind::Vnc => "5900",
+                    ProtocolKind::StrictVnc | ProtocolKind::StrictRdp => "",
                 }
                 .into(),
                 options: [0; 5],
                 runner: None,
+                strict: matches!(kind, ProtocolKind::StrictVnc | ProtocolKind::StrictRdp).then(
+                    || StrictRaw {
+                        san: String::new(),
+                        ca_sha256: String::new(),
+                    },
+                ),
             },
             Mode::Edit(row) | Mode::Duplicate(row, _) => {
                 if !store.templates().contains(row) || row.kind() != kind {
@@ -549,9 +809,18 @@ impl Workspace {
         let label = cx.new(|cx| InputState::new(w, cx).default_value(raw.label));
         let primary = cx.new(|cx| InputState::new(w, cx).default_value(raw.primary));
         let number = cx.new(|cx| InputState::new(w, cx).default_value(raw.number));
+        let strict = raw.strict.map(|fields| {
+            (
+                cx.new(|cx| InputState::new(w, cx).default_value(fields.san)),
+                cx.new(|cx| InputState::new(w, cx).default_value(fields.ca_sha256)),
+            )
+        });
         let mut subscriptions = Vec::new();
         let form = Rc::new(());
-        for field in [&label, &primary, &number] {
+        for field in [&label, &primary, &number]
+            .into_iter()
+            .chain(strict.iter().flat_map(|(san, ca)| [san, ca]))
+        {
             let id = form.clone();
             subscriptions.push(cx.subscribe(field, move |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) && this.catalog_form_matches(&id) {
@@ -574,6 +843,7 @@ impl Workspace {
             number,
             options: raw.options,
             runner: raw.runner,
+            strict,
             review: None,
             _subscriptions: subscriptions,
         })));
@@ -772,7 +1042,9 @@ impl Workspace {
             let cancelcatalog = catalog.clone();
             let id = match editor {
                 Editor::Form(f) => f.ticket.clone(),
-                Editor::Delete(id, _) => id.clone(),
+                Editor::Delete(id, _)
+                | Editor::StrictVncMigration(id)
+                | Editor::StrictRdpMigration(id) => id.clone(),
             };
             body = body.child(
                 Button::new("protocol-editor-cancel")
@@ -786,7 +1058,9 @@ impl Workspace {
                                 .and_then(|p| p.catalog.as_mut())
                             && c.editor.as_ref().is_some_and(|e| match e {
                                 Editor::Form(f) => Rc::ptr_eq(&f.ticket, &id),
-                                Editor::Delete(t, _) => Rc::ptr_eq(t, &id),
+                                Editor::Delete(t, _)
+                                | Editor::StrictVncMigration(t)
+                                | Editor::StrictRdpMigration(t) => Rc::ptr_eq(t, &id),
                             })
                         {
                             c.editor = None;
@@ -801,8 +1075,69 @@ impl Workspace {
                         if this.catalog_live(&panel,&catalog,w,cx)&&matches!(this.protocol_catalog.as_ref().and_then(|p|p.catalog.as_ref()).and_then(|c|c.editor.as_ref()),Some(Editor::Delete(t,r))if Rc::ptr_eq(t,&id)&&r==&row){this.start_commit(&panel,&catalog,Mutation::Remove(row.clone()),w,cx);}
                     }))).into_any_element();
                 }
+                Editor::StrictVncMigration(id) => {
+                    let id = id.clone();
+                    return body
+                        .child("永久升级本机协议模板目录至 V3？旧版本应用无法读取 V3。保留现有模板 ID、元数据和已有分组/收藏/最近使用记录；无现有目录时新建空 V3。不会建立网络连接或创建 VNC 模板，也不会转换外部 VNC 模板。")
+                        .child(Button::new("protocol-v3-migrate-confirm").small().primary()
+                            .label("确认永久升级本机目录")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if v3_migration_supported()
+                                    && this.catalog_live(&panel, &catalog, w, cx)
+                                    && this.protocol_catalog.as_ref().and_then(|p| p.catalog.as_ref()).is_some_and(|c| {
+                                        matches!(c.editor.as_ref(), Some(Editor::StrictVncMigration(t)) if Rc::ptr_eq(t, &id))
+                                            && c.group_draft.is_none()
+                                            && c.store.as_ref().is_some_and(|s| !s.strict_vnc_v3())
+                                    })
+                                {
+                                    this.start_commit(&panel, &catalog, Mutation::StrictVncMigration, w, cx);
+                                }
+                            })))
+                        .into_any_element();
+                }
+                Editor::StrictRdpMigration(id) => {
+                    let id = id.clone();
+                    return body
+                        .child("永久升级本机 V3 协议模板目录至 V4？旧版本应用无法读取 V4（即使没有 RDP 模板）。请先备份原 V3 目录文件；升级保留原模板 ID、元数据、分组、收藏及最近使用记录，不连接网络、不创建模板、不转换外部 RDP。")
+                        .child(Button::new("protocol-v4-migrate-confirm").small().primary()
+                            .label("已备份 V3，确认永久升级")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                if rdp_authoring_supported()
+                                    && this.catalog_live(&panel, &catalog, w, cx)
+                                    && this.protocol_catalog.as_ref().and_then(|p| p.catalog.as_ref()).is_some_and(|c| {
+                                        matches!(c.editor.as_ref(), Some(Editor::StrictRdpMigration(t)) if Rc::ptr_eq(t, &id))
+                                            && c.group_draft.is_none()
+                                            && c.store.as_ref().is_some_and(|s| s.strict_vnc_v3() && !s.strict_rdp_v4())
+                                    })
+                                {
+                                    this.start_commit(&panel, &catalog, Mutation::StrictRdpMigration, w, cx);
+                                }
+                            })))
+                        .into_any_element();
+                }
                 Editor::Form(f) => {
                     body = body.child(f.kind.label());
+                    if matches!(f.kind, ProtocolKind::StrictVnc | ProtocolKind::StrictRdp) {
+                        match &f.mode {
+                            Mode::Create => {
+                                body = body.child(if f.kind == ProtocolKind::StrictRdp {
+                                    "新建严格 NLA RDP 模板"
+                                } else {
+                                    "新建严格 TLS VNC 模板"
+                                })
+                            }
+                            Mode::Edit(row) | Mode::Duplicate(row, _) => {
+                                body = body.child(if matches!(&f.mode, Mode::Edit(_)) {
+                                    "编辑此模板（保留 ID）"
+                                } else {
+                                    "复制此模板（新 ID，原模板不变）"
+                                });
+                                if let Some(original) = row_raw(row) {
+                                    body = body.child(summary(row.kind(), &original));
+                                }
+                            }
+                        }
+                    }
                     if let Some((review, raw)) = &f.review {
                         let (review, raw, id) = (review.clone(), raw.clone(), f.ticket.clone());
                         return body
@@ -826,11 +1161,38 @@ impl Workspace {
                                         else {
                                             return;
                                         };
-                                        if f.composing(cx)
-                                            || f.raw(cx) != raw
-                                            || f.review.as_ref().is_none_or(|(t, r)| {
-                                                !Rc::ptr_eq(t, &review) || r != &raw
-                                            })
+                                        if !exact_form_review(
+                                            &review,
+                                            &raw,
+                                            f.review.as_ref(),
+                                            &f.raw(cx),
+                                            f.composing(cx),
+                                        ) {
+                                            return;
+                                        }
+                                        if f.kind == ProtocolKind::StrictVnc
+                                            && (!cfg!(feature = "native-vnc-preview")
+                                                || !this
+                                                    .protocol_catalog
+                                                    .as_ref()
+                                                    .and_then(|p| p.catalog.as_ref())
+                                                    .and_then(|c| c.store.as_ref())
+                                                    .is_some_and(|s| {
+                                                        strict_form_available(s, &raw, &f.mode)
+                                                    }))
+                                        {
+                                            return;
+                                        }
+                                        if f.kind == ProtocolKind::StrictRdp
+                                            && (!rdp_authoring_supported()
+                                                || !this
+                                                    .protocol_catalog
+                                                    .as_ref()
+                                                    .and_then(|p| p.catalog.as_ref())
+                                                    .and_then(|c| c.store.as_ref())
+                                                    .is_some_and(|s| {
+                                                        rdp_form_available(s, &raw, &f.mode)
+                                                    }))
                                         {
                                             return;
                                         }
@@ -856,18 +1218,35 @@ impl Workspace {
                     body = body
                         .child("名称（勿填秘密）")
                         .child(Input::new(&f.label))
-                        .child(if f.kind == ProtocolKind::Serial {
-                            "串口名（仅存文字，不打开设备）"
-                        } else {
-                            "主机名 / IP"
+                        .child(match f.kind {
+                            ProtocolKind::Serial => "串口名（仅存文字，不打开设备）",
+                            ProtocolKind::StrictVnc | ProtocolKind::StrictRdp => {
+                                "规范数字 IP:端口（IPv6 用方括号；不解析域名）"
+                            }
+                            _ => "主机名 / IP",
                         })
-                        .child(Input::new(&f.primary))
-                        .child(if f.kind == ProtocolKind::Serial {
-                            "波特率"
-                        } else {
-                            "端口"
-                        })
-                        .child(Input::new(&f.number));
+                        .child(Input::new(&f.primary));
+                    if let Some((san, ca)) = &f.strict {
+                        body = body
+                            .child("规范 TLS DNS/IP SAN")
+                            .child(Input::new(san))
+                            .child("公开 CA DER SHA-256（64 位小写十六进制；勿填证书、路径或口令）")
+                            .child(Input::new(ca))
+                            .child("只保存元数据；连接时仍须手动选择匹配的公开 CA、重新审核。");
+                        if f.kind == ProtocolKind::StrictRdp {
+                            body = body.child("公开服务器叶证书 DER SHA-256（64 位小写十六进制）")
+                                .child(Input::new(&f.number))
+                                .child("仅保存严格 NLA 元数据；用户名、域、密码及证书文件不保存。此模板目前不能直接连接。");
+                        }
+                    } else {
+                        body = body
+                            .child(if f.kind == ProtocolKind::Serial {
+                                "波特率"
+                            } else {
+                                "端口"
+                            })
+                            .child(Input::new(&f.number));
+                    }
                     for (i, (name, values)) in options(f.kind).iter().enumerate() {
                         let (panel, catalog, id) =
                             (panel.clone(), catalog.clone(), f.ticket.clone());
@@ -918,25 +1297,51 @@ impl Workspace {
                         );
                     }
                     let id = f.ticket.clone();
+                    let raw = f.raw(cx);
+                    if matches!(f.kind, ProtocolKind::StrictVnc | ProtocolKind::StrictRdp)
+                        && strict_label_conflict(store, &raw, &f.mode)
+                    {
+                        body = body.child("名称已存在；请使用新名称。");
+                    }
+                    let input_valid = if f.kind == ProtocolKind::StrictVnc {
+                        strict_form_available(store, &raw, &f.mode)
+                    } else if f.kind == ProtocolKind::StrictRdp {
+                        rdp_authoring_supported() && rdp_form_available(store, &raw, &f.mode)
+                    } else {
+                        raw.input(f.kind).is_some()
+                    };
                     return body
                         .child(
                             Button::new("protocol-save-review")
                                 .small()
                                 .label("审核模板")
-                                .disabled(f.composing(cx) || f.raw(cx).input(f.kind).is_none())
+                                .disabled(f.composing(cx) || !input_valid)
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.catalog_live(&panel, &catalog, w, cx)
                                         && this.catalog_form_matches(&id)
-                                        && let Some(Editor::Form(f)) = this
+                                        && let Some(c) = this
                                             .protocol_catalog
                                             .as_mut()
                                             .and_then(|p| p.catalog.as_mut())
-                                            .and_then(|c| c.editor.as_mut())
+                                        && let Some(Editor::Form(f)) = c.editor.as_mut()
                                         && f.review.is_none()
                                         && !f.composing(cx)
                                     {
                                         let raw = f.raw(cx);
-                                        if raw.input(f.kind).is_some() {
+                                        let valid = if f.kind == ProtocolKind::StrictVnc {
+                                            cfg!(feature = "native-vnc-preview")
+                                                && c.store.as_ref().is_some_and(|s| {
+                                                    strict_form_available(s, &raw, &f.mode)
+                                                })
+                                        } else if f.kind == ProtocolKind::StrictRdp {
+                                            rdp_authoring_supported()
+                                                && c.store.as_ref().is_some_and(|s| {
+                                                    rdp_form_available(s, &raw, &f.mode)
+                                                })
+                                        } else {
+                                            raw.input(f.kind).is_some()
+                                        };
+                                        if valid {
                                             f.review = Some((Rc::new(()), raw));
                                             cx.notify();
                                         }
@@ -967,6 +1372,74 @@ impl Workspace {
                     })),
             );
         }
+        if v3_migration_supported() {
+            let (panel, catalog) = (panel.clone(), catalog.clone());
+            let query = p.query.read(cx).value().to_string();
+            if store.strict_vnc_v3() && cfg!(feature = "native-vnc-preview") {
+                body = body.child(
+                    Button::new("protocol-strict-vnc-create")
+                        .small()
+                        .label("新建严格 TLS VNC 模板")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.idle_catalog(&panel, &catalog, &query, w, cx) {
+                                this.open_form(
+                                    &panel,
+                                    &catalog,
+                                    ProtocolKind::StrictVnc,
+                                    Mode::Create,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+            } else if !store.strict_vnc_v3() {
+                body = body.child(
+                    Button::new("protocol-v3-review")
+                        .small()
+                        .label("审核 V3 目录升级（严格原生桌面模板前须单独升级）")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.idle_catalog(&panel, &catalog, &query, w, cx) {
+                                this.open_strict_vnc_migration(&panel, &catalog, w, cx);
+                            }
+                        })),
+                );
+            }
+        }
+        if rdp_authoring_supported() && store.strict_vnc_v3() {
+            let query = p.query.read(cx).value().to_string();
+            let (panel, catalog) = (panel.clone(), catalog.clone());
+            if store.strict_rdp_v4() {
+                body = body.child(
+                    Button::new("protocol-strict-rdp-create")
+                        .small()
+                        .label("新建严格 NLA RDP 模板")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.idle_catalog(&panel, &catalog, &query, w, cx) {
+                                this.open_form(
+                                    &panel,
+                                    &catalog,
+                                    ProtocolKind::StrictRdp,
+                                    Mode::Create,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        })),
+                );
+            } else {
+                body = body.child(
+                    Button::new("protocol-v4-review")
+                        .small()
+                        .label("审核 V4 目录升级（严格 RDP 前须单独升级）")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.idle_catalog(&panel, &catalog, &query, w, cx) {
+                                this.open_strict_rdp_migration(&panel, &catalog, w, cx);
+                            }
+                        })),
+                );
+            }
+        }
         body = body.child(self.render_organized_catalog(p, c, store, cx));
         body.into_any_element()
     }
@@ -982,6 +1455,7 @@ mod tests {
             number: number.into(),
             options: [0; 5],
             runner: None,
+            strict: None,
         }
     }
     #[::core::prelude::v1::test]
@@ -1023,6 +1497,34 @@ mod tests {
         );
     }
     #[::core::prelude::v1::test]
+    fn strict_vnc_metadata_is_not_editable_by_legacy_form() {
+        use session_core::profiles::protocol_templates::StrictVncAccess;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProtocolStore::at(dir.path().join("protocol-templates.json")).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        let row = store
+            .create(
+                ProtocolInput::strict_vnc(
+                    "strict metadata",
+                    "192.0.2.7:5900",
+                    "vnc.example.invalid",
+                    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                    StrictVncAccess::ViewOnly,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let shown = row_raw(&row).unwrap();
+        assert!(shown.input(ProtocolKind::StrictVnc).is_some());
+        assert!(shown.input(ProtocolKind::Vnc).is_none());
+        assert!(
+            raw("strict", "192.0.2.7", "5900")
+                .input(ProtocolKind::StrictVnc)
+                .is_none()
+        );
+        assert_eq!(runner_choices(ProtocolKind::StrictVnc), vec![None]);
+    }
+    #[::core::prelude::v1::test]
     fn duplicate_edit_delete_cas_and_selected_guard_cannot_resume_stale_model() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("protocol-templates.json");
@@ -1050,5 +1552,464 @@ mod tests {
         Mutation::Remove(duplicate).apply(&mut b).unwrap();
         assert_eq!(b.templates().len(), 1);
         assert_eq!(b.templates()[0].id(), row.id());
+    }
+
+    fn strict_test_raw(label: &str) -> RawForm {
+        let mut value = raw(label, "192.0.2.7:5900", "");
+        value.strict = Some(StrictRaw {
+            san: "vnc.example.invalid".into(),
+            ca_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+        });
+        value
+    }
+
+    #[::core::prelude::v1::test]
+    fn strict_rdp_authoring_requires_separate_v3_and_v4_and_exact_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol-templates.json");
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let mut raw = strict_test_raw("strict-rdp");
+        raw.primary = "192.0.2.7:3389".into();
+        raw.number = "1".repeat(64);
+        raw.options[1] = 1;
+        assert!(raw.input(ProtocolKind::StrictRdp).is_some());
+        assert!(!rdp_form_available(&store, &raw, &Mode::Create));
+        assert!(Mutation::StrictRdpMigration.apply(&mut store).is_err());
+        assert!(!path.exists());
+        Mutation::StrictVncMigration.apply(&mut store).unwrap();
+        assert!(!rdp_form_available(&store, &raw, &Mode::Create));
+        assert!(
+            Mutation::Create(raw.input(ProtocolKind::StrictRdp).unwrap())
+                .apply(&mut store)
+                .is_err()
+        );
+        let mut stale = ProtocolStore::at(path.clone()).unwrap();
+        Mutation::StrictRdpMigration.apply(&mut store).unwrap();
+        assert!(Mutation::StrictRdpMigration.apply(&mut stale).is_err());
+        assert!(store.templates().is_empty());
+        assert!(rdp_form_available(&store, &raw, &Mode::Create));
+        let mut invalid = raw.clone();
+        invalid.number = "0".repeat(64);
+        assert!(invalid.input(ProtocolKind::StrictRdp).is_none());
+        let mut invalid = raw.clone();
+        invalid.options[1] = 3;
+        assert!(invalid.input(ProtocolKind::StrictRdp).is_none());
+        let review = Rc::new(());
+        let reviewed = Some((review.clone(), raw.clone()));
+        assert!(exact_form_review(
+            &review,
+            &raw,
+            reviewed.as_ref(),
+            &raw,
+            false
+        ));
+        let mut changed = raw.clone();
+        changed.number = "2".repeat(64);
+        assert!(!exact_form_review(
+            &review,
+            &raw,
+            reviewed.as_ref(),
+            &changed,
+            false
+        ));
+        assert!(!exact_form_review(
+            &review,
+            &raw,
+            reviewed.as_ref(),
+            &raw,
+            true
+        ));
+        Mutation::Create(raw.input(ProtocolKind::StrictRdp).unwrap())
+            .apply(&mut store)
+            .unwrap();
+        let row = &store.templates()[0];
+        assert!(row.kind() == ProtocolKind::StrictRdp);
+        assert!(row_raw(row).as_ref() == Some(&raw));
+        assert!(!rdp_form_available(&store, &raw, &Mode::Create));
+        assert!(rdp_form_available(&store, &raw, &Mode::Edit(row.clone())));
+        assert!(summary(ProtocolKind::StrictRdp, &raw).contains(&raw.number));
+    }
+
+    #[::core::prelude::v1::test]
+    fn strict_creation_is_v3_explicit_unique_and_cas_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol-templates.json");
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let raw = strict_test_raw("strict");
+        assert!(!strict_form_available(&store, &raw, &Mode::Create));
+        assert!(!path.exists());
+        let external = store
+            .create(
+                ProtocolInput::external("external", Protocol::Vnc, "192.0.2.7", 5900, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut stale_upgrade = ProtocolStore::at(path.clone()).unwrap();
+        assert!(!strict_form_available(&store, &raw, &Mode::Create));
+        assert!(
+            Mutation::Create(raw.input(ProtocolKind::StrictVnc).unwrap())
+                .apply(&mut store)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        Mutation::StrictVncMigration.apply(&mut store).unwrap();
+        assert!(store.strict_vnc_v3());
+        assert!(store.templates() == std::slice::from_ref(&external));
+        assert!(
+            Mutation::StrictVncMigration
+                .apply(&mut stale_upgrade)
+                .is_err()
+        );
+        assert!(strict_form_available(&store, &raw, &Mode::Create));
+        let mut stale_save = ProtocolStore::at(path.clone()).unwrap();
+        Mutation::Create(raw.input(ProtocolKind::StrictVnc).unwrap())
+            .apply(&mut store)
+            .unwrap();
+        let committed = std::fs::read(&path).unwrap();
+        assert!(!strict_form_available(&store, &raw, &Mode::Create));
+        assert!(
+            Mutation::Create(raw.input(ProtocolKind::StrictVnc).unwrap())
+                .apply(&mut store)
+                .is_err()
+        );
+        assert!(
+            Mutation::Create(
+                strict_test_raw("different")
+                    .input(ProtocolKind::StrictVnc)
+                    .unwrap()
+            )
+            .apply(&mut stale_save)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        assert!(matches!(external.preview(), Ok(ProtocolDraft::External(_))));
+        let row = store
+            .templates()
+            .iter()
+            .find(|row| row.kind() == ProtocolKind::StrictVnc)
+            .unwrap();
+        let ProtocolDraft::StrictVnc(draft) = row.preview().unwrap() else {
+            panic!("strict record changed kind")
+        };
+        assert_eq!(draft.endpoint().to_string(), raw.primary);
+        assert_eq!(draft.san(), raw.strict.as_ref().unwrap().san);
+        assert_eq!(draft.ca_sha256(), raw.strict.as_ref().unwrap().ca_sha256);
+        assert!(draft.access() == StrictVncAccess::ViewOnly);
+    }
+
+    #[::core::prelude::v1::test]
+    fn strict_rdp_edit_duplicate_original_row_group_and_aba_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol-templates.json");
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        store.migrate_strict_rdp_v4().unwrap();
+        let external = store
+            .create(
+                ProtocolInput::external("external", Protocol::Vnc, "192.0.2.7", 5900, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let group = store.save_group(None, None, "fixture", "#123456").unwrap();
+        let parent = store.group_path(&group).unwrap();
+        let mut raw = strict_test_raw("original");
+        raw.primary = "192.0.2.7:3389".into();
+        raw.number = "1".repeat(64);
+        raw.options[1] = 1;
+        let row = store
+            .create_in_group(raw.input(ProtocolKind::StrictRdp).unwrap(), Some(&parent))
+            .unwrap();
+        store.set_favorite(&row, false, true).unwrap();
+        let edit = Mode::Edit(row.clone());
+        assert!(row_raw(&row).is_some_and(|r| r == raw));
+        assert!(rdp_form_available(&store, &raw, &edit)); // unchanged label belongs to self
+        let external_edit = Mode::Edit(external.clone());
+        assert!(!rdp_form_available(&store, &raw, &external_edit));
+        let mut proposed = raw.clone();
+        proposed.label = "external".into();
+        assert!(!rdp_form_available(&store, &proposed, &edit));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            Mutation::Replace(
+                row.clone(),
+                proposed.input(ProtocolKind::StrictRdp).unwrap()
+            )
+            .apply(&mut store)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // A strict edit preserves its ID and organizer. No legacy conversion.
+        proposed.label = raw.label.clone();
+        proposed.options[0] = 1;
+        proposed.options[1] = 2;
+        proposed.number = "2".repeat(64);
+        let mut stale = ProtocolStore::at(path.clone()).unwrap();
+        assert!(rdp_form_available(&store, &proposed, &edit));
+        Mutation::Replace(
+            row.clone(),
+            proposed.input(ProtocolKind::StrictRdp).unwrap(),
+        )
+        .apply(&mut store)
+        .unwrap();
+        let changed = store
+            .templates()
+            .iter()
+            .find(|r| r.id() == row.id())
+            .unwrap()
+            .clone();
+        assert!(row_raw(&changed).is_some_and(|r| r == proposed));
+        assert_eq!(
+            store.organization(&changed).unwrap().group,
+            Some(group.clone())
+        );
+        assert!(store.organization(&changed).unwrap().favorite);
+        assert!(store.organization(&changed).unwrap().recent.is_none());
+        assert!(!rdp_form_available(&store, &raw, &edit));
+
+        // Returning to precisely the original row does not restore the old document CAS.
+        Mutation::Replace(changed, raw.input(ProtocolKind::StrictRdp).unwrap())
+            .apply(&mut store)
+            .unwrap();
+        assert!(store.templates().contains(&row));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            Mutation::Replace(
+                row.clone(),
+                proposed.input(ProtocolKind::StrictRdp).unwrap()
+            )
+            .apply(&mut stale)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let duplicate = Mode::Duplicate(row.clone(), Some(parent.clone()));
+        assert!(!rdp_form_available(&store, &raw, &duplicate));
+        proposed.label = "copy".into();
+        assert!(!rdp_form_available(
+            &store,
+            &proposed,
+            &Mode::Duplicate(row.clone(), None)
+        ));
+        assert!(rdp_form_available(&store, &proposed, &duplicate));
+        let mut stale = ProtocolStore::at(path.clone()).unwrap();
+        Mutation::Duplicate(
+            row.clone(),
+            Some(parent.clone()),
+            proposed.input(ProtocolKind::StrictRdp).unwrap(),
+        )
+        .apply(&mut store)
+        .unwrap();
+        let copy = store
+            .templates()
+            .iter()
+            .find(|r| r.label() == "copy")
+            .unwrap();
+        assert_ne!(copy.id(), row.id());
+        assert!(row_raw(copy).is_some_and(|r| r == proposed));
+        assert_eq!(store.organization(copy).unwrap().group, Some(group.clone()));
+        assert!(!store.organization(copy).unwrap().favorite);
+        assert!(store.organization(copy).unwrap().recent.is_none());
+        assert!(store.templates().contains(&row));
+        assert!(store.templates().contains(&external));
+        proposed.label = "stale duplicate".into();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            Mutation::Duplicate(
+                row.clone(),
+                Some(parent),
+                proposed.input(ProtocolKind::StrictRdp).unwrap()
+            )
+            .apply(&mut stale)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        store.assign_group(&row, Some(&group), None).unwrap();
+        assert!(!rdp_form_available(&store, &proposed, &duplicate));
+    }
+
+    #[::core::prelude::v1::test]
+    fn strict_edit_duplicate_original_row_group_and_aba_cas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("protocol-templates.json");
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        let external = store
+            .create(
+                ProtocolInput::external("external", Protocol::Vnc, "192.0.2.7", 5900, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let group = store.save_group(None, None, "fixture", "#123456").unwrap();
+        let parent = store.group_path(&group).unwrap();
+        let raw = strict_test_raw("original");
+        let row = store
+            .create_in_group(raw.input(ProtocolKind::StrictVnc).unwrap(), Some(&parent))
+            .unwrap();
+        store.set_favorite(&row, false, true).unwrap();
+        let edit = Mode::Edit(row.clone());
+        assert!(row_raw(&row).is_some_and(|r| r == raw));
+        assert!(strict_form_available(&store, &raw, &edit)); // unchanged label belongs to self
+        let external_edit = Mode::Edit(external.clone());
+        assert!(!strict_form_available(&store, &raw, &external_edit));
+        let mut proposed = raw.clone();
+        proposed.label = "external".into();
+        assert!(!strict_form_available(&store, &proposed, &edit));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            Mutation::Replace(
+                row.clone(),
+                proposed.input(ProtocolKind::StrictVnc).unwrap()
+            )
+            .apply(&mut store)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // A strict edit preserves its ID and organizer. No legacy conversion.
+        proposed.label = raw.label.clone();
+        proposed.options[0] = 1;
+        let mut stale = ProtocolStore::at(path.clone()).unwrap();
+        assert!(strict_form_available(&store, &proposed, &edit));
+        Mutation::Replace(
+            row.clone(),
+            proposed.input(ProtocolKind::StrictVnc).unwrap(),
+        )
+        .apply(&mut store)
+        .unwrap();
+        let changed = store
+            .templates()
+            .iter()
+            .find(|r| r.id() == row.id())
+            .unwrap()
+            .clone();
+        assert!(row_raw(&changed).is_some_and(|r| r == proposed));
+        assert_eq!(
+            store.organization(&changed).unwrap().group,
+            Some(group.clone())
+        );
+        assert!(store.organization(&changed).unwrap().favorite);
+        assert!(!strict_form_available(&store, &raw, &edit));
+
+        // Returning to precisely the original row does not restore the old document CAS.
+        Mutation::Replace(changed, raw.input(ProtocolKind::StrictVnc).unwrap())
+            .apply(&mut store)
+            .unwrap();
+        assert!(store.templates().contains(&row));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            Mutation::Replace(
+                row.clone(),
+                proposed.input(ProtocolKind::StrictVnc).unwrap()
+            )
+            .apply(&mut stale)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let duplicate = Mode::Duplicate(row.clone(), Some(parent.clone()));
+        assert!(!strict_form_available(&store, &raw, &duplicate));
+        proposed.label = "copy".into();
+        assert!(!strict_form_available(
+            &store,
+            &proposed,
+            &Mode::Duplicate(row.clone(), None)
+        ));
+        assert!(strict_form_available(&store, &proposed, &duplicate));
+        let mut stale = ProtocolStore::at(path.clone()).unwrap();
+        Mutation::Duplicate(
+            row.clone(),
+            Some(parent.clone()),
+            proposed.input(ProtocolKind::StrictVnc).unwrap(),
+        )
+        .apply(&mut store)
+        .unwrap();
+        let copy = store
+            .templates()
+            .iter()
+            .find(|r| r.label() == "copy")
+            .unwrap();
+        assert_ne!(copy.id(), row.id());
+        assert!(row_raw(copy).is_some_and(|r| r == proposed));
+        assert_eq!(store.organization(copy).unwrap().group, Some(group.clone()));
+        assert!(!store.organization(copy).unwrap().favorite);
+        assert!(store.organization(copy).unwrap().recent.is_none());
+        assert!(store.templates().contains(&row));
+        assert!(store.templates().contains(&external));
+        proposed.label = "stale duplicate".into();
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            Mutation::Duplicate(
+                row.clone(),
+                Some(parent),
+                proposed.input(ProtocolKind::StrictVnc).unwrap()
+            )
+            .apply(&mut stale)
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        store.assign_group(&row, Some(&group), None).unwrap();
+        assert!(!strict_form_available(&store, &proposed, &duplicate));
+    }
+
+    #[::core::prelude::v1::test]
+    fn strict_creation_validates_metadata_and_review_identity() {
+        let raw = strict_test_raw("strict");
+        assert!(raw.input(ProtocolKind::StrictVnc).is_some());
+        assert!(raw.input(ProtocolKind::Vnc).is_none());
+        let shown = summary(ProtocolKind::StrictVnc, &raw);
+        assert!(
+            shown.contains("仅查看")
+                && shown.contains("vnc.example.invalid")
+                && shown.contains(raw.strict.as_ref().unwrap().ca_sha256.as_str())
+        );
+        for bad_endpoint in [
+            "example.invalid:5900",
+            "192.0.2.7:0",
+            "[::ffff:192.0.2.7]:5900",
+        ] {
+            let mut bad = raw.clone();
+            bad.primary = bad_endpoint.into();
+            assert!(bad.input(ProtocolKind::StrictVnc).is_none());
+        }
+        for bad_san in [
+            "VNC.example.invalid",
+            "vnс.example.invalid",
+            "vnc.example.invalid.",
+            "192.0.2.8",
+        ] {
+            let mut bad = raw.clone();
+            bad.strict.as_mut().unwrap().san = bad_san.into();
+            assert!(bad.input(ProtocolKind::StrictVnc).is_none());
+        }
+        for bad_hash in [
+            "CA.pem",
+            "password",
+            "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+        ] {
+            let mut bad = raw.clone();
+            bad.strict.as_mut().unwrap().ca_sha256 = bad_hash.into();
+            assert!(bad.input(ProtocolKind::StrictVnc).is_none());
+        }
+        let a = Rc::new(());
+        let reviewed = (a.clone(), raw.clone());
+        assert!(exact_form_review(&a, &raw, Some(&reviewed), &raw, false));
+        assert!(!exact_form_review(&a, &raw, Some(&reviewed), &raw, true));
+        let mut changed = raw.clone();
+        changed.options[0] = 1;
+        assert!(changed.input(ProtocolKind::StrictVnc).is_some());
+        assert!(!exact_form_review(
+            &a,
+            &raw,
+            Some(&reviewed),
+            &changed,
+            false
+        ));
+        let later = (Rc::new(()), raw.clone());
+        assert!(!exact_form_review(&a, &raw, Some(&later), &raw, false));
+        assert!(!exact_form_review(&a, &raw, None, &raw, false));
+        changed.options[0] = 2;
+        assert!(changed.input(ProtocolKind::StrictVnc).is_none());
     }
 }

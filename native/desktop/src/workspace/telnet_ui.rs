@@ -112,7 +112,7 @@ impl Workspace {
         }
     }
     pub(super) fn launcher_surface_clear(&self, cx: &App) -> bool {
-        if self.macro_ui.panel_open() {
+        if self.native_desktop_visible() || self.macro_ui.panel_open() {
             return false;
         }
         !(self.ai_ui.panel_open()

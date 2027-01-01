@@ -1,0 +1,293 @@
+target	name	version	change	added_features
+x86_64-pc-windows-msvc	aead	0.5.2	new_global	alloc,getrandom,rand_core
+x86_64-pc-windows-msvc	aes	0.8.4	new_active_previously_global	zeroize
+x86_64-pc-windows-msvc	aes-kw	0.3.1	new_global	default,oid
+x86_64-pc-windows-msvc	asn1-rs	0.7.2	new_global	default,std
+x86_64-pc-windows-msvc	asn1-rs-derive	0.6.0	new_global	
+x86_64-pc-windows-msvc	asn1-rs-impl	0.2.0	new_global	
+x86_64-pc-windows-msvc	async-recursion	1.2.0	new_active_previously_global	
+x86_64-pc-windows-msvc	async_io_stream	0.3.3	new_global	
+x86_64-pc-windows-msvc	aws-lc-rs	1.20.0	new_global	aws-lc-sys,prebuilt-nasm
+x86_64-pc-windows-msvc	aws-lc-sys	0.48.0	new_global	prebuilt-nasm
+x86_64-pc-windows-msvc	bitvec	1.1.1	new_global	alloc,atomic,default,std
+x86_64-pc-windows-msvc	block-padding	0.3.3	new_active_previously_global	
+x86_64-pc-windows-msvc	cipher	0.4.4	new_active_previously_global	block-padding,zeroize
+x86_64-pc-windows-msvc	cmac	0.7.2	new_global	
+x86_64-pc-windows-msvc	cmake	0.1.58	new_global	
+x86_64-pc-windows-msvc	const-oid	0.9.6	new_global	
+x86_64-pc-windows-msvc	crypto-mac	0.11.0	new_global	
+x86_64-pc-windows-msvc	cryptoki	0.12.1	new_global	
+x86_64-pc-windows-msvc	cryptoki-sys	0.5.0	new_global	
+x86_64-pc-windows-msvc	ctr	0.9.2	new_global	
+x86_64-pc-windows-msvc	dbl	0.3.2	new_global	
+x86_64-pc-windows-msvc	der	0.7.10	new_global	alloc,oid,pem,std,zeroize
+x86_64-pc-windows-msvc	der-parser	10.0.0	new_global	default,std
+x86_64-pc-windows-msvc	der_derive	0.8.0	new_global	
+x86_64-pc-windows-msvc	eax	0.5.0	new_global	alloc,default,getrandom
+x86_64-pc-windows-msvc	flagset	0.4.7	new_global	
+x86_64-pc-windows-msvc	funty	2.0.0	new_global	
+x86_64-pc-windows-msvc	hash32	0.2.1	new_global	
+x86_64-pc-windows-msvc	heapless	0.7.17	new_global	atomic-polyfill,cas,default
+x86_64-pc-windows-msvc	hmac	0.12.1	new_active_previously_global	
+x86_64-pc-windows-msvc	inout	0.1.4	new_active_previously_global	block-padding
+x86_64-pc-windows-msvc	iso7816	0.1.4	new_global	
+x86_64-pc-windows-msvc	iso7816-tlv	0.4.4	new_global	
+x86_64-pc-windows-msvc	libloading	0.8.9	new_active_previously_global	
+x86_64-pc-windows-msvc	libz-sys	1.1.33	new_global	
+x86_64-pc-windows-msvc	md-5	0.10.6	new_active_previously_global	default,std
+x86_64-pc-windows-msvc	md-5	0.11.0	new_global	alloc,default,oid
+x86_64-pc-windows-msvc	md4	0.11.0	new_global	alloc,default,oid
+x86_64-pc-windows-msvc	minimal-lexical	0.2.1	new_global	std
+x86_64-pc-windows-msvc	nom	7.1.3	new_global	alloc,default,std
+x86_64-pc-windows-msvc	num-bigint-dig	0.8.6	new_global	i128,prime,rand,u64_digit,zeroize
+x86_64-pc-windows-msvc	num-derive	0.5.1	new_global	
+x86_64-pc-windows-msvc	num-iter	0.1.46	new_active_previously_global	i128,std
+x86_64-pc-windows-msvc	oid	0.2.1	new_global	default,serde,serde_support,std
+x86_64-pc-windows-msvc	pem-rfc7468	0.7.0	new_global	alloc
+x86_64-pc-windows-msvc	picky	7.0.0-rc.31	new_global	default,http_signature,http_trait_impl,jose,pkcs12,x509
+x86_64-pc-windows-msvc	picky-asn1	0.10.3	new_global	time,time_conversion,zeroize
+x86_64-pc-windows-msvc	picky-asn1-der	0.5.9	new_global	
+x86_64-pc-windows-msvc	picky-asn1-x509	0.16.2	new_global	crypto-bigint,legacy,pkcs12,pkcs7,widestring,zeroize
+x86_64-pc-windows-msvc	picky-krb	0.13.3	new_global	
+x86_64-pc-windows-msvc	pkcs1	0.7.5	new_global	alloc,pem,pkcs8,std,zeroize
+x86_64-pc-windows-msvc	pkcs8	0.10.2	new_global	alloc,pem,std
+x86_64-pc-windows-msvc	pkg-config	0.3.34	new_active_previously_global	
+x86_64-pc-windows-msvc	radium	0.7.0	new_global	
+x86_64-pc-windows-msvc	rc2	0.9.0	new_global	
+x86_64-pc-windows-msvc	rc4	0.2.0	new_global	
+x86_64-pc-windows-msvc	rsa	0.9.10	new_global	default,pem,std,u64_digit
+x86_64-pc-windows-msvc	rusticata-macros	4.1.0	new_global	
+x86_64-pc-windows-msvc	safe_arch	0.7.4	new_global	bytemuck,default
+x86_64-pc-windows-msvc	secrecy	0.10.3	new_global	
+x86_64-pc-windows-msvc	signature	2.2.0	new_global	alloc,digest,rand_core,std
+x86_64-pc-windows-msvc	spki	0.7.3	new_global	alloc,pem,std
+x86_64-pc-windows-msvc	sspi	0.24.0	new_global	aws-lc-rs,default,scard
+x86_64-pc-windows-msvc	synstructure	0.13.2	new_global	default,proc-macro
+x86_64-pc-windows-msvc	tap	1.0.1	new_global	
+x86_64-pc-windows-msvc	time-macros	0.2.32	new_global	formatting
+x86_64-pc-windows-msvc	tls_codec	0.4.2	new_global	derive,std,tls_codec_derive
+x86_64-pc-windows-msvc	tls_codec_derive	0.4.2	new_global	default,std
+x86_64-pc-windows-msvc	tokio-stream	0.1.19	new_global	default,time
+x86_64-pc-windows-msvc	vcpkg	0.2.15	new_global	
+x86_64-pc-windows-msvc	wide	0.7.33	new_global	default,std
+x86_64-pc-windows-msvc	widestring	1.2.1	new_global	alloc,default,std
+x86_64-pc-windows-msvc	winscard	0.5.0	new_global	
+x86_64-pc-windows-msvc	wyz	0.5.1	new_global	
+x86_64-pc-windows-msvc	x25519-dalek	3.0.0	new_global	default,precomputed-tables,static_secrets,zeroize
+x86_64-pc-windows-msvc	x509-cert	0.3.2	new_global	std
+x86_64-pc-windows-msvc	yuv	0.8.23	new_global	avx,default,rdm,rdp,sse
+x86_64-pc-windows-msvc	aead	0.6.1	features_added	alloc,getrandom
+x86_64-pc-windows-msvc	aes-gcm	0.11.1	features_added	alloc,default,getrandom
+x86_64-pc-windows-msvc	cbc	0.2.1	features_added	alloc
+x86_64-pc-windows-msvc	cipher	0.5.2	features_added	alloc
+x86_64-pc-windows-msvc	const-oid	0.10.3	features_added	db
+x86_64-pc-windows-msvc	crypto-common	0.1.7	features_added	getrandom,rand_core
+x86_64-pc-windows-msvc	der	0.8.3	features_added	derive,flagset
+x86_64-pc-windows-msvc	digest	0.10.7	features_added	const-oid,oid
+x86_64-pc-windows-msvc	displaydoc	0.2.7	features_added	default,std
+x86_64-pc-windows-msvc	ed25519-dalek	3.0.0	features_added	hazmat
+x86_64-pc-windows-msvc	flate2	1.1.11	features_added	any_c_zlib,any_zlib,libz-sys,zlib
+x86_64-pc-windows-msvc	futures-executor	0.3.34	features_added	default
+x86_64-pc-windows-msvc	lazy_static	1.5.1	features_added	spin,spin_no_std
+x86_64-pc-windows-msvc	num-integer	0.1.47	features_added	default
+x86_64-pc-windows-msvc	rsa	0.10.0	features_added	hazmat
+x86_64-pc-windows-msvc	rustls	0.23.49	features_added	aws-lc-rs,aws_lc_rs,log,logging
+x86_64-pc-windows-msvc	rustls-webpki	0.103.17	features_added	aws-lc-rs
+x86_64-pc-windows-msvc	time	0.3.55	features_added	formatting,wasm-bindgen
+x86_64-pc-windows-msvc	tokio	1.54.2	features_added	rt-multi-thread
+x86_64-pc-windows-msvc	tokio-util	0.7.20	features_added	compat,futures-io
+x86_64-pc-windows-msvc	tracing	0.1.45	features_added	max_level_info,release_max_level_info
+x86_64-pc-windows-msvc	windows	0.62.2	features_added	Win32_NetworkManagement,Win32_NetworkManagement_Dns
+x86_64-pc-windows-msvc	zeroize	1.9.2	features_added	derive
+aarch64-apple-darwin	aead	0.5.2	new_global	alloc,getrandom,rand_core
+aarch64-apple-darwin	aes	0.8.4	new_active_previously_global	zeroize
+aarch64-apple-darwin	aes-kw	0.3.1	new_global	default,oid
+aarch64-apple-darwin	asn1-rs	0.7.2	new_global	default,std
+aarch64-apple-darwin	asn1-rs-derive	0.6.0	new_global	
+aarch64-apple-darwin	asn1-rs-impl	0.2.0	new_global	
+aarch64-apple-darwin	async-dnssd	0.5.1	new_global	
+aarch64-apple-darwin	async-recursion	1.2.0	new_active_previously_global	
+aarch64-apple-darwin	async_io_stream	0.3.3	new_global	
+aarch64-apple-darwin	aws-lc-rs	1.20.0	new_global	aws-lc-sys,prebuilt-nasm
+aarch64-apple-darwin	aws-lc-sys	0.48.0	new_global	prebuilt-nasm
+aarch64-apple-darwin	bitvec	1.1.1	new_global	alloc,atomic,default,std
+aarch64-apple-darwin	block-padding	0.3.3	new_active_previously_global	
+aarch64-apple-darwin	cipher	0.4.4	new_active_previously_global	block-padding,zeroize
+aarch64-apple-darwin	cmac	0.7.2	new_global	
+aarch64-apple-darwin	cmake	0.1.58	new_global	
+aarch64-apple-darwin	const-oid	0.9.6	new_global	
+aarch64-apple-darwin	crypto-mac	0.11.0	new_global	
+aarch64-apple-darwin	cryptoki	0.12.1	new_global	
+aarch64-apple-darwin	cryptoki-sys	0.5.0	new_global	
+aarch64-apple-darwin	ctr	0.9.2	new_global	
+aarch64-apple-darwin	dbl	0.3.2	new_global	
+aarch64-apple-darwin	der	0.7.10	new_global	alloc,oid,pem,std,zeroize
+aarch64-apple-darwin	der-parser	10.0.0	new_global	default,std
+aarch64-apple-darwin	der_derive	0.8.0	new_global	
+aarch64-apple-darwin	dunce	1.0.5	new_active_previously_global	
+aarch64-apple-darwin	eax	0.5.0	new_global	alloc,default,getrandom
+aarch64-apple-darwin	flagset	0.4.7	new_global	
+aarch64-apple-darwin	funty	2.0.0	new_global	
+aarch64-apple-darwin	hash32	0.2.1	new_global	
+aarch64-apple-darwin	heapless	0.7.17	new_global	atomic-polyfill,cas,default
+aarch64-apple-darwin	hmac	0.12.1	new_active_previously_global	
+aarch64-apple-darwin	inout	0.1.4	new_active_previously_global	block-padding
+aarch64-apple-darwin	iso7816	0.1.4	new_global	
+aarch64-apple-darwin	iso7816-tlv	0.4.4	new_global	
+aarch64-apple-darwin	libloading	0.8.9	new_active_previously_global	
+aarch64-apple-darwin	libz-sys	1.1.33	new_global	
+aarch64-apple-darwin	md-5	0.10.6	new_active_previously_global	default,std
+aarch64-apple-darwin	md-5	0.11.0	new_global	alloc,default,oid
+aarch64-apple-darwin	md4	0.11.0	new_global	alloc,default,oid
+aarch64-apple-darwin	minimal-lexical	0.2.1	new_global	std
+aarch64-apple-darwin	nom	7.1.3	new_global	alloc,default,std
+aarch64-apple-darwin	num-bigint-dig	0.8.6	new_global	i128,prime,rand,u64_digit,zeroize
+aarch64-apple-darwin	num-derive	0.5.1	new_global	
+aarch64-apple-darwin	num-iter	0.1.46	new_active_previously_global	i128,std
+aarch64-apple-darwin	oid	0.2.1	new_global	default,serde,serde_support,std
+aarch64-apple-darwin	pem-rfc7468	0.7.0	new_global	alloc
+aarch64-apple-darwin	picky	7.0.0-rc.31	new_global	default,http_signature,http_trait_impl,jose,pkcs12,x509
+aarch64-apple-darwin	picky-asn1	0.10.3	new_global	time,time_conversion,zeroize
+aarch64-apple-darwin	picky-asn1-der	0.5.9	new_global	
+aarch64-apple-darwin	picky-asn1-x509	0.16.2	new_global	crypto-bigint,legacy,pkcs12,pkcs7,widestring,zeroize
+aarch64-apple-darwin	picky-krb	0.13.3	new_global	
+aarch64-apple-darwin	pin-utils	0.1.1	new_global	
+aarch64-apple-darwin	pkcs1	0.7.5	new_global	alloc,pem,pkcs8,std,zeroize
+aarch64-apple-darwin	pkcs8	0.10.2	new_global	alloc,pem,std
+aarch64-apple-darwin	pkg-config	0.3.34	new_active_previously_global	
+aarch64-apple-darwin	radium	0.7.0	new_global	
+aarch64-apple-darwin	rc2	0.9.0	new_global	
+aarch64-apple-darwin	rc4	0.2.0	new_global	
+aarch64-apple-darwin	rsa	0.9.10	new_global	default,pem,std,u64_digit
+aarch64-apple-darwin	rusticata-macros	4.1.0	new_global	
+aarch64-apple-darwin	safe_arch	0.7.4	new_global	bytemuck,default
+aarch64-apple-darwin	secrecy	0.10.3	new_global	
+aarch64-apple-darwin	signature	2.2.0	new_global	alloc,digest,rand_core,std
+aarch64-apple-darwin	spki	0.7.3	new_global	alloc,pem,std
+aarch64-apple-darwin	sspi	0.24.0	new_global	aws-lc-rs,default,scard
+aarch64-apple-darwin	synstructure	0.13.2	new_global	default,proc-macro
+aarch64-apple-darwin	tap	1.0.1	new_global	
+aarch64-apple-darwin	time-macros	0.2.32	new_global	formatting
+aarch64-apple-darwin	tls_codec	0.4.2	new_global	derive,std,tls_codec_derive
+aarch64-apple-darwin	tls_codec_derive	0.4.2	new_global	default,std
+aarch64-apple-darwin	tokio-stream	0.1.19	new_global	default,time
+aarch64-apple-darwin	vcpkg	0.2.15	new_global	
+aarch64-apple-darwin	wide	0.7.33	new_global	default,std
+aarch64-apple-darwin	widestring	1.2.1	new_global	alloc,default,std
+aarch64-apple-darwin	winscard	0.5.0	new_global	
+aarch64-apple-darwin	wyz	0.5.1	new_global	
+aarch64-apple-darwin	x25519-dalek	3.0.0	new_global	default,precomputed-tables,static_secrets,zeroize
+aarch64-apple-darwin	x509-cert	0.3.2	new_global	std
+aarch64-apple-darwin	yuv	0.8.23	new_global	avx,default,rdm,rdp,sse
+aarch64-apple-darwin	aead	0.6.1	features_added	alloc,getrandom
+aarch64-apple-darwin	aes-gcm	0.11.1	features_added	alloc,default,getrandom
+aarch64-apple-darwin	cbc	0.2.1	features_added	alloc
+aarch64-apple-darwin	cipher	0.5.2	features_added	alloc
+aarch64-apple-darwin	const-oid	0.10.3	features_added	db
+aarch64-apple-darwin	crypto-common	0.1.7	features_added	getrandom,rand_core
+aarch64-apple-darwin	der	0.8.3	features_added	derive,flagset
+aarch64-apple-darwin	digest	0.10.7	features_added	const-oid,oid
+aarch64-apple-darwin	displaydoc	0.2.7	features_added	default,std
+aarch64-apple-darwin	ed25519-dalek	3.0.0	features_added	hazmat
+aarch64-apple-darwin	flate2	1.1.11	features_added	any_c_zlib,any_zlib,libz-sys,zlib
+aarch64-apple-darwin	futures-executor	0.3.34	features_added	default
+aarch64-apple-darwin	lazy_static	1.5.1	features_added	spin,spin_no_std
+aarch64-apple-darwin	num-integer	0.1.47	features_added	default
+aarch64-apple-darwin	rsa	0.10.0	features_added	hazmat
+aarch64-apple-darwin	rustls	0.23.49	features_added	aws-lc-rs,aws_lc_rs,log,logging
+aarch64-apple-darwin	rustls-webpki	0.103.17	features_added	aws-lc-rs
+aarch64-apple-darwin	time	0.3.55	features_added	formatting,wasm-bindgen
+aarch64-apple-darwin	tokio	1.54.2	features_added	rt-multi-thread
+aarch64-apple-darwin	tokio-util	0.7.20	features_added	compat,futures-io
+aarch64-apple-darwin	tracing	0.1.45	features_added	max_level_info,release_max_level_info
+aarch64-apple-darwin	zeroize	1.9.2	features_added	derive
+x86_64-unknown-linux-gnu	aead	0.5.2	new_global	alloc,getrandom,rand_core
+x86_64-unknown-linux-gnu	aes-kw	0.3.1	new_global	default,oid
+x86_64-unknown-linux-gnu	asn1-rs	0.7.2	new_global	default,std
+x86_64-unknown-linux-gnu	asn1-rs-derive	0.6.0	new_global	
+x86_64-unknown-linux-gnu	asn1-rs-impl	0.2.0	new_global	
+x86_64-unknown-linux-gnu	async_io_stream	0.3.3	new_global	
+x86_64-unknown-linux-gnu	aws-lc-rs	1.20.0	new_global	aws-lc-sys,prebuilt-nasm
+x86_64-unknown-linux-gnu	aws-lc-sys	0.48.0	new_global	prebuilt-nasm
+x86_64-unknown-linux-gnu	bitvec	1.1.1	new_global	alloc,atomic,default,std
+x86_64-unknown-linux-gnu	cmac	0.7.2	new_global	
+x86_64-unknown-linux-gnu	cmake	0.1.58	new_global	
+x86_64-unknown-linux-gnu	const-oid	0.9.6	new_global	
+x86_64-unknown-linux-gnu	crypto-mac	0.11.0	new_global	
+x86_64-unknown-linux-gnu	cryptoki	0.12.1	new_global	
+x86_64-unknown-linux-gnu	cryptoki-sys	0.5.0	new_global	
+x86_64-unknown-linux-gnu	ctr	0.9.2	new_global	
+x86_64-unknown-linux-gnu	dbl	0.3.2	new_global	
+x86_64-unknown-linux-gnu	der	0.7.10	new_global	alloc,oid,pem,std,zeroize
+x86_64-unknown-linux-gnu	der-parser	10.0.0	new_global	default,std
+x86_64-unknown-linux-gnu	der_derive	0.8.0	new_global	
+x86_64-unknown-linux-gnu	dunce	1.0.5	new_active_previously_global	
+x86_64-unknown-linux-gnu	eax	0.5.0	new_global	alloc,default,getrandom
+x86_64-unknown-linux-gnu	flagset	0.4.7	new_global	
+x86_64-unknown-linux-gnu	funty	2.0.0	new_global	
+x86_64-unknown-linux-gnu	hash32	0.2.1	new_global	
+x86_64-unknown-linux-gnu	heapless	0.7.17	new_global	atomic-polyfill,cas,default
+x86_64-unknown-linux-gnu	iso7816	0.1.4	new_global	
+x86_64-unknown-linux-gnu	iso7816-tlv	0.4.4	new_global	
+x86_64-unknown-linux-gnu	libz-sys	1.1.33	new_global	
+x86_64-unknown-linux-gnu	md-5	0.11.0	new_global	alloc,default,oid
+x86_64-unknown-linux-gnu	md4	0.11.0	new_global	alloc,default,oid
+x86_64-unknown-linux-gnu	minimal-lexical	0.2.1	new_global	std
+x86_64-unknown-linux-gnu	nom	7.1.3	new_global	alloc,default,std
+x86_64-unknown-linux-gnu	num-bigint-dig	0.8.6	new_global	i128,prime,rand,u64_digit,zeroize
+x86_64-unknown-linux-gnu	num-derive	0.5.1	new_global	
+x86_64-unknown-linux-gnu	oid	0.2.1	new_global	default,serde,serde_support,std
+x86_64-unknown-linux-gnu	pem-rfc7468	0.7.0	new_global	alloc
+x86_64-unknown-linux-gnu	picky	7.0.0-rc.31	new_global	default,http_signature,http_trait_impl,jose,pkcs12,x509
+x86_64-unknown-linux-gnu	picky-asn1	0.10.3	new_global	time,time_conversion,zeroize
+x86_64-unknown-linux-gnu	picky-asn1-der	0.5.9	new_global	
+x86_64-unknown-linux-gnu	picky-asn1-x509	0.16.2	new_global	crypto-bigint,legacy,pkcs12,pkcs7,widestring,zeroize
+x86_64-unknown-linux-gnu	picky-krb	0.13.3	new_global	
+x86_64-unknown-linux-gnu	pkcs1	0.7.5	new_global	alloc,pem,pkcs8,std,zeroize
+x86_64-unknown-linux-gnu	pkcs8	0.10.2	new_global	alloc,pem,std
+x86_64-unknown-linux-gnu	radium	0.7.0	new_global	
+x86_64-unknown-linux-gnu	rc2	0.9.0	new_global	
+x86_64-unknown-linux-gnu	rc4	0.2.0	new_global	
+x86_64-unknown-linux-gnu	rsa	0.9.10	new_global	default,pem,std,u64_digit
+x86_64-unknown-linux-gnu	rusticata-macros	4.1.0	new_global	
+x86_64-unknown-linux-gnu	safe_arch	0.7.4	new_global	bytemuck,default
+x86_64-unknown-linux-gnu	secrecy	0.10.3	new_global	
+x86_64-unknown-linux-gnu	signature	2.2.0	new_global	alloc,digest,rand_core,std
+x86_64-unknown-linux-gnu	spki	0.7.3	new_global	alloc,pem,std
+x86_64-unknown-linux-gnu	sspi	0.24.0	new_global	aws-lc-rs,default,scard
+x86_64-unknown-linux-gnu	synstructure	0.13.2	new_global	default,proc-macro
+x86_64-unknown-linux-gnu	tap	1.0.1	new_global	
+x86_64-unknown-linux-gnu	time-macros	0.2.32	new_global	formatting
+x86_64-unknown-linux-gnu	tls_codec	0.4.2	new_global	derive,std,tls_codec_derive
+x86_64-unknown-linux-gnu	tls_codec_derive	0.4.2	new_global	default,std
+x86_64-unknown-linux-gnu	tokio-stream	0.1.19	new_global	default,time
+x86_64-unknown-linux-gnu	vcpkg	0.2.15	new_global	
+x86_64-unknown-linux-gnu	wide	0.7.33	new_global	default,std
+x86_64-unknown-linux-gnu	widestring	1.2.1	new_global	alloc,default,std
+x86_64-unknown-linux-gnu	winscard	0.5.0	new_global	
+x86_64-unknown-linux-gnu	wyz	0.5.1	new_global	
+x86_64-unknown-linux-gnu	x25519-dalek	3.0.0	new_global	default,precomputed-tables,static_secrets,zeroize
+x86_64-unknown-linux-gnu	x509-cert	0.3.2	new_global	std
+x86_64-unknown-linux-gnu	yuv	0.8.23	new_global	avx,default,rdm,rdp,sse
+x86_64-unknown-linux-gnu	aead	0.6.1	features_added	alloc,getrandom
+x86_64-unknown-linux-gnu	aes-gcm	0.11.1	features_added	alloc,default,getrandom
+x86_64-unknown-linux-gnu	cbc	0.2.1	features_added	alloc
+x86_64-unknown-linux-gnu	cipher	0.5.2	features_added	alloc
+x86_64-unknown-linux-gnu	const-oid	0.10.3	features_added	db
+x86_64-unknown-linux-gnu	crypto-common	0.1.7	features_added	getrandom,rand_core
+x86_64-unknown-linux-gnu	der	0.8.3	features_added	derive,flagset
+x86_64-unknown-linux-gnu	digest	0.10.7	features_added	const-oid,oid
+x86_64-unknown-linux-gnu	displaydoc	0.2.7	features_added	default,std
+x86_64-unknown-linux-gnu	ed25519-dalek	3.0.0	features_added	hazmat
+x86_64-unknown-linux-gnu	flate2	1.1.11	features_added	any_c_zlib,any_zlib,libz-sys,zlib
+x86_64-unknown-linux-gnu	futures-executor	0.3.34	features_added	default
+x86_64-unknown-linux-gnu	lazy_static	1.5.1	features_added	spin,spin_no_std
+x86_64-unknown-linux-gnu	num-integer	0.1.47	features_added	default
+x86_64-unknown-linux-gnu	rsa	0.10.0	features_added	hazmat
+x86_64-unknown-linux-gnu	rustls	0.23.49	features_added	aws-lc-rs,aws_lc_rs,log,logging
+x86_64-unknown-linux-gnu	rustls-webpki	0.103.17	features_added	aws-lc-rs
+x86_64-unknown-linux-gnu	time	0.3.55	features_added	formatting,wasm-bindgen
+x86_64-unknown-linux-gnu	tokio	1.54.2	features_added	rt-multi-thread
+x86_64-unknown-linux-gnu	tokio-util	0.7.20	features_added	compat,futures-io
+x86_64-unknown-linux-gnu	tracing	0.1.45	features_added	max_level_info,release_max_level_info
+x86_64-unknown-linux-gnu	zeroize	1.9.2	features_added	derive

@@ -1,7 +1,8 @@
 //! Device-local non-SSH protocol templates. Loading is inert; only validates
 //! a bounded document and pure typed fields. No credential, executable path,
 //! arbitrary runner arguments, device enumeration/open, network or launch.
-//! RDP/VNC remain external launcher modes, not embedded protocol clients.
+//! External RDP/VNC remain launcher modes; V3 strict VNC stores only inert
+//! identity metadata for a separate TLS-first review; V4 adds inert strict RDP.
 use super::{
     Group, GroupId, Organization, Organizer, ProfileId, RECENT_LIMIT, lower_hex, ordinary_path,
     query_contains_password, writer_lock,
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     io::{self, Error, ErrorKind, Write},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -26,6 +28,8 @@ const SCHEMA: &str = "nexaterm-native-protocol-templates";
 const FILE: &str = "protocol-templates.json";
 const VERSION: u32 = 1;
 const ORGANIZED_VERSION: u32 = 2;
+const STRICT_VNC_VERSION: u32 = 3;
+const STRICT_RDP_VERSION: u32 = 4;
 const SEARCH_LIMIT: usize = 50;
 const MAX_BYTES: u64 = 1024 * 1024;
 pub const MAX_TEMPLATES: usize = 128;
@@ -81,6 +85,8 @@ pub enum ProtocolKind {
     Serial,
     Rdp,
     Vnc,
+    StrictVnc,
+    StrictRdp,
 }
 impl ProtocolKind {
     pub fn label(self) -> &'static str {
@@ -89,6 +95,8 @@ impl ProtocolKind {
             Self::Serial => "串口",
             Self::Rdp => "RDP（外部）",
             Self::Vnc => "VNC（外部）",
+            Self::StrictVnc => "VNC（严格 TLS，原生）",
+            Self::StrictRdp => "RDP（严格 NLA，原生）",
         }
     }
 }
@@ -147,6 +155,20 @@ enum Binding {
         port: u16,
         desired_runner: Option<RunnerKind>,
     },
+    StrictVnc {
+        endpoint: String,
+        san: String,
+        ca_sha256: String,
+        access: StrictVncAccess,
+    },
+    StrictRdp {
+        endpoint: String,
+        san: String,
+        ca_sha256: String,
+        leaf_sha256: String,
+        access: StrictRdpAccess,
+        resolution: StrictRdpResolution,
+    },
 }
 
 impl Binding {
@@ -156,6 +178,8 @@ impl Binding {
             Self::Serial { .. } => ProtocolKind::Serial,
             Self::Rdp { .. } => ProtocolKind::Rdp,
             Self::Vnc { .. } => ProtocolKind::Vnc,
+            Self::StrictVnc { .. } => ProtocolKind::StrictVnc,
+            Self::StrictRdp { .. } => ProtocolKind::StrictRdp,
         }
     }
     fn from_telnet(config: &TelnetConfig) -> Self {
@@ -237,6 +261,29 @@ impl Binding {
                 config.validate().map_err(|_| invalid())?;
                 Ok(ProtocolDraft::Serial(config))
             }
+            Self::StrictVnc {
+                endpoint,
+                san,
+                ca_sha256,
+                access,
+            } => Ok(ProtocolDraft::StrictVnc(StrictVncDraft::new(
+                endpoint, san, ca_sha256, *access,
+            )?)),
+            Self::StrictRdp {
+                endpoint,
+                san,
+                ca_sha256,
+                leaf_sha256,
+                access,
+                resolution,
+            } => Ok(ProtocolDraft::StrictRdp(StrictRdpDraft::new(
+                endpoint,
+                san,
+                ca_sha256,
+                leaf_sha256,
+                *access,
+                *resolution,
+            )?)),
             Self::Rdp {
                 host,
                 port,
@@ -299,6 +346,158 @@ impl ExternalDraft {
     }
 }
 
+/// The strict route is always RFB 3.8 / VeNCrypt X509Vnc with a fresh
+/// post-TLS prompt. No serialized auth mode, credential, certificate or path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrictVncAccess {
+    ViewOnly,
+    Interactive,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct StrictVncDraft {
+    endpoint: SocketAddr,
+    san: String,
+    ca_sha256: String,
+    access: StrictVncAccess,
+}
+impl StrictVncDraft {
+    fn new(
+        endpoint: &str,
+        san: &str,
+        ca_sha256: &str,
+        access: StrictVncAccess,
+    ) -> io::Result<Self> {
+        let address: SocketAddr = endpoint.parse().map_err(|_| invalid())?;
+        let ip = address.ip();
+        if address.to_string() != endpoint
+            || address.port() == 0
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+            || matches!(address, SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() || v6.flowinfo() != 0 || v6.scope_id() != 0)
+            || san.is_empty()
+            || san.len() > 253
+            || !lower_hex(ca_sha256, 64)
+        {
+            return Err(invalid());
+        }
+        use rustls::pki_types::ServerName;
+        let name = ServerName::try_from(san.to_owned()).map_err(|_| invalid())?;
+        match &name {
+            ServerName::IpAddress(addr) if IpAddr::from(*addr) == ip && name.to_str() == san => {}
+            ServerName::DnsName(_)
+                if name.to_str() == san
+                    && !san.bytes().any(|b| b.is_ascii_uppercase())
+                    && !san.ends_with('.') => {}
+            _ => return Err(invalid()),
+        }
+        Ok(Self {
+            endpoint: address,
+            san: san.to_owned(),
+            ca_sha256: ca_sha256.to_owned(),
+            access,
+        })
+    }
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+    pub fn san(&self) -> &str {
+        &self.san
+    }
+    pub fn ca_sha256(&self) -> &str {
+        &self.ca_sha256
+    }
+    pub fn access(&self) -> StrictVncAccess {
+        self.access
+    }
+}
+
+/// Strict RDP metadata has no authentication or connection authority. NLA,
+/// fresh TLS review and ephemeral credentials remain separate launch gates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrictRdpAccess {
+    ViewOnly,
+    Interactive,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum StrictRdpResolution {
+    #[serde(rename = "1024x768")]
+    Xga,
+    #[serde(rename = "1280x720")]
+    Hd,
+    #[serde(rename = "1920x1080")]
+    FullHd,
+}
+impl StrictRdpResolution {
+    pub fn dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Xga => (1024, 768),
+            Self::Hd => (1280, 720),
+            Self::FullHd => (1920, 1080),
+        }
+    }
+}
+#[derive(Clone, Eq, PartialEq)]
+pub struct StrictRdpDraft {
+    endpoint: SocketAddr,
+    san: String,
+    ca_sha256: String,
+    leaf_sha256: String,
+    access: StrictRdpAccess,
+    resolution: StrictRdpResolution,
+}
+impl StrictRdpDraft {
+    fn new(
+        endpoint: &str,
+        san: &str,
+        ca_sha256: &str,
+        leaf_sha256: &str,
+        access: StrictRdpAccess,
+        resolution: StrictRdpResolution,
+    ) -> io::Result<Self> {
+        // Reuse the exact numeric endpoint, canonical SAN and CA hash checks
+        // already used by strict VNC; RDP additionally excludes link-local
+        // IPv6 and requires a reviewed nonzero leaf pin.
+        let identity = StrictVncDraft::new(endpoint, san, ca_sha256, StrictVncAccess::ViewOnly)?;
+        if matches!(identity.endpoint.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+            || !lower_hex(leaf_sha256, 64)
+            || leaf_sha256.bytes().all(|b| b == b'0')
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            endpoint: identity.endpoint,
+            san: identity.san,
+            ca_sha256: identity.ca_sha256,
+            leaf_sha256: leaf_sha256.to_owned(),
+            access,
+            resolution,
+        })
+    }
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+    pub fn san(&self) -> &str {
+        &self.san
+    }
+    pub fn ca_sha256(&self) -> &str {
+        &self.ca_sha256
+    }
+    pub fn leaf_sha256(&self) -> &str {
+        &self.leaf_sha256
+    }
+    pub fn access(&self) -> StrictRdpAccess {
+        self.access
+    }
+    pub fn resolution(&self) -> StrictRdpResolution {
+        self.resolution
+    }
+}
+
 /// Inert typed values for separate, fresh protocol-specific launch review.
 /// Telnet still requires plaintext and measured viewport approval; serial
 /// still requires explicit current device selection; external desktop still
@@ -307,6 +506,8 @@ pub enum ProtocolDraft {
     Telnet(TelnetConfig),
     Serial(SerialConfig),
     External(ExternalDraft),
+    StrictVnc(StrictVncDraft),
+    StrictRdp(StrictRdpDraft),
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -341,6 +542,46 @@ impl Spec {
 /// Explicit Save input; never runtime approval. Do not put secrets in labels.
 pub struct ProtocolInput(Spec);
 impl ProtocolInput {
+    /// Inert Save input; requires an explicit V3 migration before persistence.
+    pub fn strict_vnc(
+        label: &str,
+        endpoint: &str,
+        san: &str,
+        ca_sha256: &str,
+        access: StrictVncAccess,
+    ) -> io::Result<Self> {
+        Ok(Self(Spec::new(
+            label,
+            Binding::StrictVnc {
+                endpoint: endpoint.to_owned(),
+                san: san.to_owned(),
+                ca_sha256: ca_sha256.to_owned(),
+                access,
+            },
+        )?))
+    }
+    /// Inert Save input; requires a separate explicit V4 migration.
+    pub fn strict_rdp(
+        label: &str,
+        endpoint: &str,
+        san: &str,
+        ca_sha256: &str,
+        leaf_sha256: &str,
+        access: StrictRdpAccess,
+        resolution: StrictRdpResolution,
+    ) -> io::Result<Self> {
+        Ok(Self(Spec::new(
+            label,
+            Binding::StrictRdp {
+                endpoint: endpoint.to_owned(),
+                san: san.to_owned(),
+                ca_sha256: ca_sha256.to_owned(),
+                leaf_sha256: leaf_sha256.to_owned(),
+                access,
+                resolution,
+            },
+        )?))
+    }
     pub fn telnet(label: &str, config: &TelnetConfig) -> io::Result<Self> {
         Ok(Self(Spec::new(label, Binding::from_telnet(config))?))
     }
@@ -421,6 +662,7 @@ struct OrganizedDocument {
 #[serde(untagged)]
 enum Document {
     V1(LegacyDocument),
+    // V2–V4 share exact organizer wire fields; version is checked below.
     V2(OrganizedDocument),
 }
 
@@ -488,18 +730,27 @@ impl Document {
         d
     }
     fn validate(&mut self) -> io::Result<()> {
-        let (schema, version, expected, platform, revision) = match self {
-            Self::V1(d) => (&d.schema, d.version, VERSION, d.platform, &d.revision),
+        let (schema, version, supported, platform, revision) = match self {
+            Self::V1(d) => (
+                &d.schema,
+                d.version,
+                d.version == VERSION,
+                d.platform,
+                &d.revision,
+            ),
             Self::V2(d) => (
                 &d.schema,
                 d.version,
-                ORGANIZED_VERSION,
+                matches!(
+                    d.version,
+                    ORGANIZED_VERSION | STRICT_VNC_VERSION | STRICT_RDP_VERSION
+                ),
                 d.platform,
                 &d.revision,
             ),
         };
         if schema != SCHEMA
-            || version != expected
+            || !supported
             || Platform::current().ok() != Some(platform)
             || !lower_hex(revision, 32)
             || self.templates().len() > MAX_TEMPLATES
@@ -510,6 +761,12 @@ impl Document {
         let mut labels = BTreeSet::new();
         for row in self.templates() {
             row.validate().map_err(|_| bad())?;
+            if (row.kind() == ProtocolKind::StrictVnc
+                && !matches!(version, STRICT_VNC_VERSION | STRICT_RDP_VERSION))
+                || (row.kind() == ProtocolKind::StrictRdp && version != STRICT_RDP_VERSION)
+            {
+                return Err(bad());
+            }
             if !ids.insert(row.id()) || !labels.insert(row.label()) {
                 return Err(bad());
             }
@@ -626,6 +883,42 @@ impl ProtocolStore {
     }
     fn organizer(&self) -> Option<&Organizer> {
         self.doc.as_ref().and_then(Document::organizer)
+    }
+    /// Capability of the loaded catalog snapshot only. An absent file or a
+    /// legacy document does not support strict VNC; reading this flag never creates or upgrades it.
+    /// Writes still require the complete document CAS.
+    pub fn strict_vnc_v3(&self) -> bool {
+        matches!(&self.doc, Some(Document::V2(d)) if matches!(d.version, STRICT_VNC_VERSION | STRICT_RDP_VERSION))
+    }
+    /// Explicit irreversible format upgrade only; no record creation or launch.
+    /// Existing IDs, catalog identity, groups, favorites and recent order remain.
+    /// Old readers reject V3, so callers must obtain explicit user approval.
+    pub fn migrate_strict_vnc_v3(&mut self) -> io::Result<()> {
+        // V4 also supports strict VNC; the old upgrade cannot demote it.
+        if self.strict_rdp_v4() {
+            return self.verify();
+        }
+        let mut next = self.edit_document()?;
+        next.organized_mut().version = STRICT_VNC_VERSION;
+        self.commit(next)
+    }
+    /// Loaded V4 capability only, independent of platform preview support.
+    pub fn strict_rdp_v4(&self) -> bool {
+        matches!(&self.doc, Some(Document::V2(d)) if d.version == STRICT_RDP_VERSION)
+    }
+    /// Explicit V3 -> V4 upgrade. Old readers reject V4, including when empty.
+    /// Never implicitly upgrades, creates a row, or changes organizer identity.
+    pub fn migrate_strict_rdp_v4(&mut self) -> io::Result<()> {
+        self.verify()?;
+        if self.strict_rdp_v4() {
+            return Ok(());
+        }
+        if !matches!(&self.doc, Some(Document::V2(d)) if d.version == STRICT_VNC_VERSION) {
+            return Err(invalid());
+        }
+        let mut next = self.edit_document()?;
+        next.organized_mut().version = STRICT_RDP_VERSION;
+        self.commit(next)
     }
     pub fn create(&mut self, input: ProtocolInput) -> io::Result<ProtocolTemplate> {
         self.create_in_group(input, None)
@@ -873,6 +1166,12 @@ impl ProtocolStore {
                     },
                     format!("{}:{}", c.host(), c.port()),
                 ),
+                Ok(ProtocolDraft::StrictVnc(c)) => {
+                    ("vnc strict tls 原生", c.endpoint().to_string())
+                }
+                Ok(ProtocolDraft::StrictRdp(c)) => {
+                    ("rdp strict nla tls 原生", c.endpoint().to_string())
+                }
                 Err(_) => continue,
             };
             let mut entry = ProtocolSearchEntry {
@@ -1013,24 +1312,35 @@ impl PreparedProtocolTemplate {
     pub fn draft(&self) -> &ProtocolDraft {
         &self.draft
     }
-    pub fn confirm_current(self) -> io::Result<ProtocolDraft> {
+    /// Point-in-time exact document guard. Retain the same move-only ticket
+    /// across a reviewed asynchronous operation; never reload it on failure.
+    pub fn verify_current(&self) -> io::Result<()> {
         if read(&self.path)?.as_ref() != Some(&self.doc) {
             return Err(stale());
         }
+        Ok(())
+    }
+    pub fn confirm_current(self) -> io::Result<ProtocolDraft> {
+        self.verify_current()?;
         Ok(self.draft)
     }
 
     /// Resolve the same exact final catalog guard and optionally return an
-    /// inert, move-only V2 usage ticket. The ticket says which saved record
+    /// inert, move-only V2/V3/V4 usage ticket. The ticket says which saved record
     /// was reviewed, **not** that a device or connection has started. The
     /// actual owner must retain it only for a successfully admitted launch
     /// and consume it solely after the correct real readiness receipt.
-    /// Legacy V1 never creates a usage ticket and is not upgraded here.
+    /// Legacy V1 and strict desktops never create a usage ticket here; no upgrade.
     pub fn confirm_for_launch(self) -> io::Result<(ProtocolDraft, Option<ProtocolUsageTicket>)> {
-        if read(&self.path)?.as_ref() != Some(&self.doc) {
-            return Err(stale());
-        }
+        self.verify_current()?;
         let ticket = match self.doc {
+            _ if matches!(
+                self.row.kind(),
+                ProtocolKind::StrictVnc | ProtocolKind::StrictRdp
+            ) =>
+            {
+                None
+            }
             Document::V1(_) => None,
             Document::V2(doc) => Some(ProtocolUsageTicket {
                 path: self.path,
@@ -1039,6 +1349,87 @@ impl PreparedProtocolTemplate {
             }),
         };
         Ok((self.draft, ticket))
+    }
+
+    /// Capture a separate inert strict-desktop usage authority. Keep the
+    /// original prepared guard for subsequent setup checks. The caller may
+    /// retain this ticket only with the exact admitted owner and consume it
+    /// after an authenticated complete first frame, never merely on dialing
+    /// or lane insertion. No upgrade, connect, or metadata write occurs here.
+    pub fn prepare_strict_desktop_usage(&self) -> io::Result<StrictDesktopUsageTicket> {
+        self.verify_current()?;
+        let Document::V2(doc) = &self.doc else {
+            return Err(invalid());
+        };
+        if !strict_usage_version(self.row.kind(), doc.version)
+            || !doc.templates.contains(self.row.as_ref())
+        {
+            return Err(invalid());
+        }
+        Ok(StrictDesktopUsageTicket {
+            path: self.path.clone(),
+            doc: doc.clone(),
+            row: (*self.row).clone(),
+        })
+    }
+}
+
+fn strict_usage_version(kind: ProtocolKind, version: u32) -> bool {
+    match kind {
+        ProtocolKind::StrictVnc => matches!(version, STRICT_VNC_VERSION | STRICT_RDP_VERSION),
+        ProtocolKind::StrictRdp => version == STRICT_RDP_VERSION,
+        _ => false,
+    }
+}
+
+/// Observed by the transport/desktop lane, not generated or independently
+/// proven by the catalog. An authenticated connection alone, external client
+/// handoff, or a lane without a complete current frame is insufficient.
+/// Callers must bind the observation to the exact admitted live owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StrictDesktopUsageEvidence {
+    RdpAuthenticatedFirstFrameAdmitted,
+    VncAuthenticatedFirstFrameAdmitted,
+}
+
+/// Move-only, non-serializable authority for one strict saved record and the
+/// exact whole catalog captured during review. No public constructor, launch
+/// operation, reload or retry. Duplicate authorities from one snapshot become
+/// stale after the first successful metadata revision.
+pub struct StrictDesktopUsageTicket {
+    path: PathBuf,
+    doc: OrganizedDocument,
+    row: ProtocolTemplate,
+}
+
+impl StrictDesktopUsageTicket {
+    /// Consume one actual, owner-bound authenticated complete-frame receipt.
+    /// Wrong-kind evidence cannot write. The caller must not retry a stale or
+    /// durability-uncertain result with a fresh ticket.
+    pub fn commit_after_receipt(self, evidence: StrictDesktopUsageEvidence) -> io::Result<()> {
+        let kind = self.row.kind();
+        if !strict_usage_version(kind, self.doc.version)
+            || !self.doc.templates.contains(&self.row)
+            || !matches!(
+                (kind, evidence),
+                (
+                    ProtocolKind::StrictRdp,
+                    StrictDesktopUsageEvidence::RdpAuthenticatedFirstFrameAdmitted
+                ) | (
+                    ProtocolKind::StrictVnc,
+                    StrictDesktopUsageEvidence::VncAuthenticatedFirstFrameAdmitted
+                )
+            )
+        {
+            return Err(invalid());
+        }
+        let mut next = self.doc.clone();
+        next.organizer.mark_connected(&metadata_key(&self.row))?;
+        let mut store = ProtocolStore {
+            path: self.path,
+            doc: Some(Document::V2(self.doc)),
+        };
+        store.commit(Document::V2(next))
     }
 }
 
@@ -1104,7 +1495,7 @@ impl ProtocolUsageTicket {
 }
 
 /// Atomically record a bounded batch of externally observed actual usage
-/// receipts from the *same* captured V2 path and document. This preserves
+/// receipts from the *same* captured V2/V3 path and document. This preserves
 /// concurrent ready events without letting the first metadata revision
 /// invalidate the rest of one same-snapshot batch. Different documents or
 /// mismatched protocol evidence reject the entire batch. No implicit upgrade,
@@ -1183,6 +1574,555 @@ mod tests {
         } else {
             RunnerKind::LinuxFreeRdpX11
         }
+    }
+
+    const STRICT_CA: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    fn strict_input(label: &str) -> ProtocolInput {
+        ProtocolInput::strict_vnc(
+            label,
+            "192.0.2.7:5900",
+            "vnc.example.invalid",
+            STRICT_CA,
+            StrictVncAccess::ViewOnly,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn strict_vnc_exact_canonical_metadata_only() {
+        for (endpoint, san, hash) in [
+            ("192.0.2.7:05900", "vnc.example.invalid", STRICT_CA),
+            ("192.0.2.7:0", "vnc.example.invalid", STRICT_CA),
+            ("0.0.0.0:5900", "vnc.example.invalid", STRICT_CA),
+            ("224.0.0.1:5900", "vnc.example.invalid", STRICT_CA),
+            ("255.255.255.255:5900", "vnc.example.invalid", STRICT_CA),
+            ("[::ffff:192.0.2.7]:5900", "vnc.example.invalid", STRICT_CA),
+            ("[fe80::1%3]:5900", "vnc.example.invalid", STRICT_CA),
+            ("[2001:0db8::1]:5900", "vnc.example.invalid", STRICT_CA),
+            ("host.invalid:5900", "host.invalid", STRICT_CA),
+            ("192.0.2.7:5900", "192.0.2.8", STRICT_CA),
+            ("192.0.2.7:5900", "VNC.example.invalid", STRICT_CA),
+            ("192.0.2.7:5900", "vnc.example.invalid.", STRICT_CA),
+            ("192.0.2.7:5900", "*.example.invalid", STRICT_CA),
+            ("192.0.2.7:5900", "vnc.example.invalid", "BAD"),
+        ] {
+            assert!(
+                ProtocolInput::strict_vnc(
+                    "fixture",
+                    endpoint,
+                    san,
+                    hash,
+                    StrictVncAccess::ViewOnly
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            ProtocolInput::strict_vnc(
+                "fixture",
+                "192.0.2.7:5900",
+                "vnc.example.invalid",
+                &STRICT_CA.to_ascii_uppercase(),
+                StrictVncAccess::ViewOnly
+            )
+            .is_err()
+        );
+        assert!(
+            ProtocolInput::strict_vnc(
+                "fixture",
+                "[2001:db8::1]:5900",
+                "2001:db8::1",
+                STRICT_CA,
+                StrictVncAccess::Interactive
+            )
+            .is_ok()
+        );
+        assert!(
+            ProtocolInput::strict_vnc(
+                "fixture",
+                "192.0.2.7:5900",
+                "192.0.2.7",
+                STRICT_CA,
+                StrictVncAccess::ViewOnly
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn strict_vnc_explicit_upgrade_preserves_external_rows_and_organizer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let external = store
+            .create(
+                ProtocolInput::external("external", Protocol::Vnc, "192.0.2.7", 5900, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let v1 = fs::read(&path).unwrap();
+        assert!(store.create(strict_input("strict")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), v1);
+        assert!(store.replace(&external, strict_input("strict")).is_err());
+        store.reload().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), v1);
+        let group = store
+            .save_group(None, None, "VNC group", "#123456")
+            .unwrap();
+        store.set_favorite(&external, false, true).unwrap();
+        let v2 = fs::read(&path).unwrap();
+        let doc2: serde_json::Value = serde_json::from_slice(&v2).unwrap();
+        assert_eq!(doc2["version"], 2);
+        assert!(store.create(strict_input("strict")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), v2);
+        let stale_prepared = store.prepare(&external).unwrap();
+        let mut stale_store = ProtocolStore::at(path.clone()).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        assert!(stale_prepared.confirm_current().is_err());
+        assert!(stale_store.migrate_strict_vnc_v3().is_err());
+        let v3 = fs::read(&path).unwrap();
+        let doc3: serde_json::Value = serde_json::from_slice(&v3).unwrap();
+        assert_eq!(doc3["version"], 3);
+        for key in ["templates", "catalog_id", "organizer"] {
+            assert_eq!(doc3[key], doc2[key]);
+        }
+        store.migrate_strict_vnc_v3().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), v3);
+        let group_path = store.group_path(&group).unwrap();
+        let row = store
+            .create_in_group(strict_input("strict"), Some(&group_path))
+            .unwrap();
+        assert_eq!(row.kind(), ProtocolKind::StrictVnc);
+        let (draft, ticket) = store.prepare(&row).unwrap().confirm_for_launch().unwrap();
+        assert!(ticket.is_none());
+        let ProtocolDraft::StrictVnc(draft) = draft else {
+            panic!("strict route lost")
+        };
+        assert_eq!(draft.endpoint().to_string(), "192.0.2.7:5900");
+        assert_eq!(draft.san(), "vnc.example.invalid");
+        assert_eq!(draft.ca_sha256(), STRICT_CA);
+        assert_eq!(draft.access(), StrictVncAccess::ViewOnly);
+        assert!(matches!(external.preview(), Ok(ProtocolDraft::External(_))));
+        assert_eq!(
+            store.organization(&row).unwrap().group.as_ref(),
+            Some(&group)
+        );
+        assert!(
+            store
+                .replace(
+                    &row,
+                    ProtocolInput::external("strict", Protocol::Vnc, "192.0.2.7", 5900, None)
+                        .unwrap()
+                )
+                .is_err()
+        );
+        let old = store.prepare(&row).unwrap();
+        assert!(old.verify_current().is_ok());
+        assert!(old.verify_current().is_ok()); // borrowed, same retained snapshot
+        let updated = store.replace(&row, strict_input("renamed")).unwrap();
+        assert!(old.verify_current().is_err());
+        let back = store.replace(&updated, strict_input("strict")).unwrap();
+        assert!(row == back);
+        assert!(old.verify_current().is_err());
+        assert!(old.confirm_current().is_err());
+        store.reload().unwrap();
+        assert_eq!(store.templates().len(), 2);
+        assert!(
+            store
+                .connection_search("strict tls")
+                .iter()
+                .any(|item| item.template == row)
+        );
+    }
+
+    #[test]
+    fn strict_vnc_v1_direct_migration_preserves_record_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let row = store
+            .create(ProtocolInput::telnet("legacy", &telnet_fixture()).unwrap())
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        let old: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        assert_eq!(old["version"], 1);
+        let prepared = store.prepare(&row).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        let new: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(new["version"], 3);
+        assert_eq!(old["templates"], new["templates"]);
+        assert!(prepared.confirm_current().is_err());
+        assert!(store.templates()[0] == row);
+    }
+
+    #[test]
+    fn strict_vnc_old_or_malformed_wire_is_rejected_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        let row = store.create(strict_input("strict")).unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let binding = &original["templates"][0]["spec"]["binding"];
+        assert_eq!(binding.as_object().unwrap().len(), 5);
+        for field in [
+            "password",
+            "credential_ref",
+            "ca_path",
+            "ca_der",
+            "runner",
+            "auto_connect",
+            "auth_mode",
+        ] {
+            let mut doc = original.clone();
+            doc["templates"][0]["spec"]["binding"][field] = "unsupported".into();
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(ProtocolStore::at(path.clone()).is_err());
+            assert!(store.remove(&row).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        for version in [1, 2, 5] {
+            let mut doc = original.clone();
+            doc["version"] = version.into();
+            if version == 1 {
+                let obj = doc.as_object_mut().unwrap();
+                obj.remove("catalog_id");
+                obj.remove("organizer");
+            }
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(ProtocolStore::at(path.clone()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    const STRICT_LEAF: &str = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    fn strict_rdp_input(label: &str) -> ProtocolInput {
+        ProtocolInput::strict_rdp(
+            label,
+            "192.0.2.8:3389",
+            "rdp.example.invalid",
+            STRICT_CA,
+            STRICT_LEAF,
+            StrictRdpAccess::ViewOnly,
+            StrictRdpResolution::Hd,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn strict_desktop_usage_separate_exact_version_and_receipt() {
+        use StrictDesktopUsageEvidence::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        let external = store
+            .create(
+                ProtocolInput::external("external", Protocol::Rdp, "192.0.2.8", 3389, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let serial = store
+            .create(ProtocolInput::serial("serial", &serial_fixture()).unwrap())
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(
+            store
+                .prepare(&external)
+                .unwrap()
+                .prepare_strict_desktop_usage()
+                .is_err()
+        );
+        assert!(
+            store
+                .prepare(&serial)
+                .unwrap()
+                .prepare_strict_desktop_usage()
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let group = store.save_group(None, None, "fixture", "#123456").unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        let vnc = store.create(strict_input("vnc")).unwrap();
+        let before = fs::read(&path).unwrap();
+        let prepared = store.prepare(&vnc).unwrap();
+        let v3_ticket = prepared.prepare_strict_desktop_usage().unwrap();
+        assert!(
+            prepared
+                .prepare_strict_desktop_usage()
+                .unwrap()
+                .commit_after_receipt(RdpAuthenticatedFirstFrameAdmitted)
+                .is_err()
+        );
+        drop(prepared.prepare_strict_desktop_usage().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(store.organization(&vnc).unwrap().recent.is_none());
+        assert!(
+            store
+                .prepare(&vnc)
+                .unwrap()
+                .confirm_for_launch()
+                .unwrap()
+                .1
+                .is_none()
+        );
+        v3_ticket
+            .commit_after_receipt(VncAuthenticatedFirstFrameAdmitted)
+            .unwrap();
+        store.reload().unwrap();
+        assert!(store.strict_vnc_v3() && !store.strict_rdp_v4());
+        assert!(store.organization(&vnc).unwrap().recent.is_some());
+        let v3_ticket = store
+            .prepare(&vnc)
+            .unwrap()
+            .prepare_strict_desktop_usage()
+            .unwrap();
+        store.migrate_strict_rdp_v4().unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(
+            v3_ticket
+                .commit_after_receipt(VncAuthenticatedFirstFrameAdmitted)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let group_path = store.group_path(&group).unwrap();
+        let rdp = store
+            .create_in_group(strict_rdp_input("rdp"), Some(&group_path))
+            .unwrap();
+        store.set_favorite(&rdp, false, true).unwrap();
+        let before = fs::read(&path).unwrap();
+        let prepared = store.prepare(&rdp).unwrap();
+        assert!(
+            prepared
+                .prepare_strict_desktop_usage()
+                .unwrap()
+                .commit_after_receipt(VncAuthenticatedFirstFrameAdmitted)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let stale = prepared.prepare_strict_desktop_usage().unwrap();
+        let edited = store.replace(&rdp, strict_rdp_input("renamed")).unwrap();
+        let original = store.replace(&edited, strict_rdp_input("rdp")).unwrap();
+        assert!(rdp == original);
+        let before = fs::read(&path).unwrap();
+        assert!(prepared.prepare_strict_desktop_usage().is_err());
+        assert!(
+            stale
+                .commit_after_receipt(RdpAuthenticatedFirstFrameAdmitted)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let prepared = store.prepare(&rdp).unwrap();
+        let first = prepared.prepare_strict_desktop_usage().unwrap();
+        let duplicate = prepared.prepare_strict_desktop_usage().unwrap();
+        assert!(store.organization(&rdp).unwrap().recent.is_none());
+        first
+            .commit_after_receipt(RdpAuthenticatedFirstFrameAdmitted)
+            .unwrap();
+        let after = fs::read(&path).unwrap();
+        assert!(
+            duplicate
+                .commit_after_receipt(RdpAuthenticatedFirstFrameAdmitted)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), after);
+        store.reload().unwrap();
+        assert!(store.organization(&rdp).unwrap().recent.is_some());
+        assert!(store.organization(&rdp).unwrap().favorite);
+        assert!(store.templates().contains(&rdp));
+        assert!(store.organization(&external).unwrap().recent.is_none());
+        assert!(store.organization(&serial).unwrap().recent.is_none());
+        let vnc_ticket = store
+            .prepare(&vnc)
+            .unwrap()
+            .prepare_strict_desktop_usage()
+            .unwrap();
+        vnc_ticket
+            .commit_after_receipt(VncAuthenticatedFirstFrameAdmitted)
+            .unwrap();
+        store.reload().unwrap();
+        assert!(store.organization(&vnc).unwrap().recent.is_some());
+    }
+
+    #[test]
+    fn strict_rdp_v4_explicit_cas_preserves_vnc_and_external() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        assert!(store.migrate_strict_rdp_v4().is_err());
+        assert!(!path.exists());
+        let external = store
+            .create(
+                ProtocolInput::external("external", Protocol::Rdp, "192.0.2.8", 3389, None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let v1 = fs::read(&path).unwrap();
+        assert!(store.migrate_strict_rdp_v4().is_err());
+        assert!(store.create(strict_rdp_input("rdp")).is_err());
+        store.reload().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), v1);
+        let group = store.save_group(None, None, "fixture", "#123456").unwrap();
+        let v2 = fs::read(&path).unwrap();
+        assert!(store.migrate_strict_rdp_v4().is_err());
+        store.reload().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), v2);
+        store.migrate_strict_vnc_v3().unwrap();
+        let vnc = store.create(strict_input("vnc")).unwrap();
+        let path_group = store.group_path(&group).unwrap();
+        store.assign_group(&vnc, None, Some(&path_group)).unwrap();
+        store.set_favorite(&vnc, false, true).unwrap();
+        let v3 = fs::read(&path).unwrap();
+        let doc3: serde_json::Value = serde_json::from_slice(&v3).unwrap();
+        let prepared = store.prepare(&vnc).unwrap();
+        let mut stale_store = ProtocolStore::at(path.clone()).unwrap();
+        assert!(store.create(strict_rdp_input("rdp")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), v3);
+        store.migrate_strict_rdp_v4().unwrap();
+        assert!(prepared.confirm_current().is_err());
+        assert!(stale_store.migrate_strict_rdp_v4().is_err());
+        assert!(stale_store.migrate_strict_vnc_v3().is_err());
+        let v4 = fs::read(&path).unwrap();
+        let doc4: serde_json::Value = serde_json::from_slice(&v4).unwrap();
+        assert_eq!(doc4["version"], 4);
+        for key in ["templates", "catalog_id", "organizer"] {
+            assert_eq!(doc3[key], doc4[key]);
+        }
+        store.migrate_strict_vnc_v3().unwrap();
+        store.migrate_strict_rdp_v4().unwrap();
+        store.reload().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), v4);
+        assert!(store.strict_vnc_v3() && store.strict_rdp_v4());
+        assert!(matches!(external.preview(), Ok(ProtocolDraft::External(_))));
+        assert!(store.organization(&vnc).unwrap().favorite);
+        // V3 strict VNC authoring still works inside V4.
+        let extra = store.create(strict_input("extra")).unwrap();
+        let edited = store.replace(&extra, strict_input("edited")).unwrap();
+        store
+            .duplicate_in_group(&edited, None, edited.duplicate_input("copy").unwrap())
+            .unwrap();
+        let rdp = store
+            .create_in_group(strict_rdp_input("rdp"), Some(&path_group))
+            .unwrap();
+        let (draft, ticket) = store.prepare(&rdp).unwrap().confirm_for_launch().unwrap();
+        assert!(ticket.is_none());
+        let ProtocolDraft::StrictRdp(draft) = draft else {
+            panic!("inert kind lost")
+        };
+        assert_eq!(draft.endpoint().to_string(), "192.0.2.8:3389");
+        assert_eq!(draft.san(), "rdp.example.invalid");
+        assert_eq!(draft.ca_sha256(), STRICT_CA);
+        assert_eq!(draft.leaf_sha256(), STRICT_LEAF);
+        assert_eq!(draft.resolution().dimensions(), (1280, 720));
+        assert_eq!(draft.access(), StrictRdpAccess::ViewOnly);
+        assert!(
+            store
+                .replace(&external, strict_rdp_input("converted"))
+                .is_err()
+        );
+        assert!(
+            store
+                .duplicate_in_group(&rdp, Some(&path_group), strict_input("converted"))
+                .is_err()
+        );
+        assert!(store.create(strict_rdp_input("rdp")).is_err());
+        let ticket = store.prepare(&rdp).unwrap();
+        let changed = store.replace(&rdp, strict_rdp_input("new")).unwrap();
+        let back = store.replace(&changed, strict_rdp_input("rdp")).unwrap();
+        assert!(back == rdp);
+        assert!(ticket.verify_current().is_err());
+        store
+            .duplicate_in_group(
+                &back,
+                Some(&path_group),
+                back.duplicate_input("rdp copy").unwrap(),
+            )
+            .unwrap();
+        assert!(
+            store
+                .connection_search("rdp strict")
+                .iter()
+                .any(|r| r.template == back)
+        );
+    }
+
+    #[test]
+    fn strict_rdp_rejects_unreviewable_wire_and_preserves_empty_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let mut store = ProtocolStore::at(path.clone()).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        store.migrate_strict_rdp_v4().unwrap();
+        let empty = fs::read(&path).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), empty);
+        let row = store.create(strict_rdp_input("rdp")).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let binding = &original["templates"][0]["spec"]["binding"];
+        assert_eq!(binding.as_object().unwrap().len(), 7);
+        for (field, value) in [
+            ("endpoint", "[fe80::1]:3389"),
+            ("endpoint", "[fe80::1%3]:3389"),
+            ("endpoint", "[::ffff:192.0.2.8]:3389"),
+            ("endpoint", "0.0.0.0:3389"),
+            ("endpoint", "192.0.2.8:03389"),
+            ("endpoint", "192.0.2.8:0"),
+            ("endpoint", "255.255.255.255:3389"),
+            ("endpoint", "224.0.0.1:3389"),
+            ("endpoint", "server.invalid:3389"),
+            ("san", "192.0.2.9"),
+            ("san", "*.example.invalid"),
+            ("san", "RDP.example.invalid"),
+            ("san", "rdp.example.invalid."),
+            ("ca_sha256", "BAD"),
+            (
+                "leaf_sha256",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            ("leaf_sha256", "BAD"),
+            ("resolution", "800x600"),
+            ("access", "unknown"),
+            ("username", "unsupported"),
+            ("domain", "unsupported"),
+            ("password", "unsupported"),
+            ("ca_path", "unsupported"),
+            ("ca_der", "unsupported"),
+            ("runner", "unsupported"),
+            ("raw", "unsupported"),
+            ("auto_connect", "unsupported"),
+        ] {
+            let mut doc = original.clone();
+            doc["templates"][0]["spec"]["binding"][field] = value.into();
+            let bad_bytes = serde_json::to_vec(&doc).unwrap();
+            fs::write(&path, &bad_bytes).unwrap();
+            assert!(ProtocolStore::at(path.clone()).is_err(), "{field}: {value}");
+            assert!(store.remove(&row).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad_bytes);
+        }
+        for version in [1, 2, 3, 5] {
+            let mut doc = original.clone();
+            doc["version"] = version.into();
+            if version == 1 {
+                doc.as_object_mut().unwrap().remove("catalog_id");
+                doc.as_object_mut().unwrap().remove("organizer");
+            }
+            let bad_bytes = serde_json::to_vec(&doc).unwrap();
+            fs::write(&path, &bad_bytes).unwrap();
+            assert!(ProtocolStore::at(path.clone()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad_bytes);
+        }
+        fs::write(&path, bytes).unwrap();
+        store.reload().unwrap();
+        store.remove(&row).unwrap();
+        store.migrate_strict_vnc_v3().unwrap();
+        store.reload().unwrap();
+        assert!(store.strict_rdp_v4() && store.templates().is_empty());
     }
 
     #[test]

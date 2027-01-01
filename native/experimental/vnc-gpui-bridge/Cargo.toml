@@ -1,0 +1,21 @@
+[package]
+name = "nexaterm-vnc-gpui-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = []
+# Host must still install an explicit reviewed Connect action and lifecycle.
+reviewed-direct-dial = ["nexaterm-vnc-session-adapter/reviewed-direct-dial"]
+
+[dependencies]
+# Same exact desktop GPUI/image identities as the reviewed native lock.
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }
+image = { version = "=0.25.10", default-features = false }
+smallvec = "=1.16.6"
+# Standalone reviewed source only; never publish this mutable path dependency.
+nexaterm-vnc-session-adapter = { path = "../vnc-strict-probe" }
