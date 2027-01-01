@@ -31,6 +31,7 @@ impl Workspace {
             pane.update(cx, |pane, cx| {
                 pane.cancel_pending_jump(cx);
                 pane.cancel_pending_advanced(cx);
+                pane.cancel_pending_mixed_ui(cx);
                 pane.cancel_pending_x11(cx);
             });
         }

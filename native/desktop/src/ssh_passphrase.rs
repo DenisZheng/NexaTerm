@@ -10,7 +10,10 @@ use gpui_kit::{
 };
 use session_core::{AttemptInputs, KeyPassphrase, PaneStatus, SshPassword, proxy::ProxyCredential};
 
-use super::{SshView, ssh_advanced_ui::AdvancedAuthReview, ssh_restore::RestoreProof};
+use super::{
+    SshView, ssh_advanced_ui::AdvancedAuthReview, ssh_mixed_ui::MixedAuthReview,
+    ssh_restore::RestoreProof,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PromptTicket {
@@ -25,6 +28,7 @@ pub(super) struct AuthPrompt {
     scope: FocusHandle,
     ticket: PromptTicket,
     advanced: Option<AdvancedAuthReview>,
+    mixed: Option<MixedAuthReview>,
     _lifecycle: Vec<Subscription>,
 }
 impl AuthPrompt {
@@ -77,12 +81,13 @@ impl SshView {
         {
             return;
         }
-        if self.session.is_restore_controlled()
+        if self.mixed.is_none()
+            && self.session.is_restore_controlled()
             && self.verified_restore_viewport(proof, window, cx).is_none()
         {
             return;
         }
-        let advanced = if self.session.is_saved_advanced() {
+        let advanced = if self.mixed.is_none() && self.session.is_saved_advanced() {
             let Some(review) = self.advanced_auth_review(proof, window, cx) else {
                 self.notice = Some(crate::localization::tr(
                     cx,
@@ -101,6 +106,22 @@ impl SshView {
         if only_proxy && !needs_proxy {
             return;
         }
+        let mixed = if self.mixed.is_some() {
+            if needs_proxy || only_proxy {
+                return;
+            }
+            let Some(review) = self.mixed_auth_review(proof, window, cx) else {
+                self.notice = Some(crate::localization::tr(
+                    cx,
+                    crate::localization::UiMessage::AdvancedSshReviewRefused,
+                ));
+                cx.notify();
+                return;
+            };
+            Some(review)
+        } else {
+            None
+        };
         let proxy_user = needs_proxy.then(|| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -171,19 +192,34 @@ impl SshView {
             scope,
             ticket,
             advanced,
+            mixed,
             _lifecycle: lifecycle,
         });
         first.focus_handle(cx).focus(window, cx);
+        if self.mixed.is_some() {
+            self.start_polling(window, cx);
+        }
         cx.notify();
     }
 
     pub(crate) fn clear_auth_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prompt) = self.auth_prompt.take() {
+            if prompt.mixed.is_some() {
+                self.cancel_pending_mixed_ui(cx);
+            }
             // set_value 重置撤销历史和输入法暂存；replace_all 会保留历史。
             for field in prompt.fields() {
                 field.update(cx, |input, cx| input.set_value("", window, cx));
             }
             cx.notify();
+        }
+    }
+
+    pub(super) fn poll_mixed_auth_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(review) = self.auth_prompt.as_ref().and_then(|prompt| prompt.mixed)
+            && !self.mixed_auth_lifetime_current(review, window, cx)
+        {
+            self.clear_auth_prompt(window, cx);
         }
     }
 
@@ -223,7 +259,7 @@ impl SshView {
             self.dismiss_matching_prompt(ticket, window, cx);
             return;
         }
-        let restored = if self.session.is_restore_controlled() {
+        let restored = if self.mixed.is_none() && self.session.is_restore_controlled() {
             let Some(viewport) = self.verified_restore_viewport(proof, window, cx) else {
                 self.clear_auth_prompt(window, cx);
                 self.notice = Some("恢复窗格布局或连接配置已变化，未发送认证信息。");
@@ -238,7 +274,21 @@ impl SshView {
         } else {
             None
         };
-        if self.session.is_saved_advanced()
+        if self.mixed.is_some()
+            && !prompt
+                .mixed
+                .is_some_and(|review| self.mixed_auth_scope_current(review, proof, window, cx))
+        {
+            self.clear_auth_prompt(window, cx);
+            self.notice = Some(crate::localization::tr(
+                cx,
+                crate::localization::UiMessage::AdvancedSshReviewRefused,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.mixed.is_none()
+            && self.session.is_saved_advanced()
             && !prompt
                 .advanced
                 .as_ref()
@@ -297,8 +347,14 @@ impl SshView {
             .auth_prompt
             .as_mut()
             .and_then(|prompt| prompt.advanced.take());
+        let mixed = self
+            .auth_prompt
+            .as_mut()
+            .and_then(|prompt| prompt.mixed.take());
         self.clear_auth_prompt(window, cx);
-        let started = if self.session.is_saved_advanced() {
+        let started = if self.mixed.is_some() {
+            mixed.is_some_and(|review| self.retry_mixed_ui(review, proof, window, cx, inputs))
+        } else if self.session.is_saved_advanced() {
             advanced.is_some_and(|review| {
                 self.retry_advanced_ui(ticket.generation, review, proof, window, cx, inputs)
             })

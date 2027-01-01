@@ -49,12 +49,32 @@ The second tab must be visible, measured and explicitly confirmed before any
 connection. Authentication/IME/close and stale profile guards remain in force;
 ordinary saved shortcut behavior is unchanged.
 
-Advanced rows remain visible with an explicit unavailable label in pair, quad,
-grow and group-batch pickers. They cannot become a new selection or default
-batch recipient, and callback/core validation still refuses an unsupported
-launch. A previously selected advanced row remains removable in the pair or
-batch selection; it cannot launch. Mixed advanced layouts and group-batch
-admission require separate independent typed per-pane/worker route work.
+Pair selection now supports two distinct saved direct SSH rows when at
+least one has advanced settings. The exact picker ticket, ordered rows and
+whole catalog produce an inert pair; the picker does not open either transport.
+Both panes start parked. Focus the intended pane, inspect its frozen endpoint,
+fingerprint/auth method/encoding and advanced settings (if present), then
+explicitly review and connect that pane. The sibling stays parked until its own
+review. Ordinary-only pair selection retains the previous behavior.
+
+Each mixed slot retains its exact pair tab/view/ordered owners, core layout ID
+and slot, measured visible canvas stamp and bounds epoch. Reconnect and
+credential attempts require fresh per-slot review of the current catalog and
+actual canvas. Password/passphrase prompts are masked one-shot overlays,
+separate from the terminal grid's layout; focusing out, resize, hidden pane,
+stale catalog/scope or close revokes the review and clears the input. No proxy,
+jump or vault route enters this pair path. No ordinary fallback, credentials
+shared between panes, or auto-start when selecting the pair. Mixed panes do
+not expose the legacy saved-origin snapshot/duplication route; reorder/prune
+or move to a new layout requires re-selection to reconnect. Normal inline
+password prompts are unchanged.
+
+Quad, grow and group-batch pickers retain explicit unsupported advanced
+labels and cannot launch new advanced selections. Existing connected
+single-tab advanced shortcut behavior remains unchanged. The mixed pair
+source and model checks require root warm compilation/regression; actual GPUI
+focus, resize, platform keyboard/IME and live SSH end-to-end are not yet
+verified.
 
 ### Explicit saved no-auth single-proxy extension
 

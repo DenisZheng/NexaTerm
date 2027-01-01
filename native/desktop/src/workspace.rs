@@ -33,6 +33,8 @@ mod jump_ui;
 mod local_forward_ui;
 mod local_profiles_ui;
 mod macros_ui;
+mod mixed_saved_ui;
+pub(crate) use mixed_saved_ui::MixedPairWitness;
 mod monitor;
 mod move_split;
 mod multi_exec;

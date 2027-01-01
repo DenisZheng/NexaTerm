@@ -1141,7 +1141,9 @@ impl Workspace {
             .position(|item| item.id == selected.id)
         {
             draft.selected.remove(index);
-        } else if selected.profile.advanced_options().is_some() {
+        } else if selected.profile.advanced_options().is_some()
+            && matches!(draft.mode, SplitMode::Quad)
+        {
             self.profiles.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
         } else if draft.selected.len() < draft.mode.count() {
             draft.selected.push(selected.clone());
@@ -1167,10 +1169,10 @@ impl Workspace {
         else {
             return;
         };
-        if expected
+        let has_advanced = expected
             .iter()
-            .any(|row| row.profile.advanced_options().is_some())
-        {
+            .any(|row| row.profile.advanced_options().is_some());
+        if has_advanced && matches!(draft.mode, SplitMode::Quad) {
             self.profiles.message = Some(tr(cx, M::AdvancedSshMultiPaneUnsupported).into());
             cx.notify();
             return;
@@ -1178,6 +1180,20 @@ impl Workspace {
         let Some(store) = &self.profiles.store else {
             return;
         };
+        if has_advanced {
+            // The actual mixed plan is an exact reviewed catalog snapshot,
+            // not raw Targets. Its members are installed parked and remain
+            // separately reviewed. Never fall back to the ordinary path.
+            let result = store
+                .review_mixed_saved_layout(expected)
+                .and_then(|plan| self.open_parked_mixed_pair(plan, window, cx));
+            match result {
+                Ok(()) => self.profiles.message = None,
+                Err(error) => self.profiles.message = Some(error.to_string()),
+            }
+            cx.notify();
+            return;
+        }
         if let Err(error) = store.verify_records(expected) {
             self.profiles.message = Some(error.to_string());
             cx.notify();
@@ -2064,15 +2080,27 @@ impl Workspace {
                             Button::new("profile-split-confirm")
                                 .small()
                                 .label(match draft.mode {
+                                    SplitMode::Pair
+                                        if expected.iter().any(|row| {
+                                            row.profile.advanced_options().is_some()
+                                        }) =>
+                                    {
+                                        crate::ssh_view::mixed_text(
+                                            cx,
+                                            "打开双窗格（分别审核）",
+                                            "Open pair (review each pane)",
+                                        )
+                                    }
                                     SplitMode::Pair => tr(cx, M::ConnectPair),
                                     SplitMode::Quad => tr(cx, M::ConnectQuad),
                                 })
                                 .disabled(
                                     expected.len() != count
                                         || !self.can_choose_split()
-                                        || expected
-                                            .iter()
-                                            .any(|row| row.profile.advanced_options().is_some()),
+                                        || (matches!(draft.mode, SplitMode::Quad)
+                                            && expected.iter().any(|row| {
+                                                row.profile.advanced_options().is_some()
+                                            })),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_profile_split(&confirm_ticket, &expected, window, cx);
@@ -2155,7 +2183,8 @@ impl Workspace {
                             Some(i) => format!("{} · {}", PANE_LABELS[i], profile.profile.label),
                             None => profile.profile.label.clone(),
                         };
-                        let unsupported = profile.profile.advanced_options().is_some();
+                        let unsupported = matches!(draft.mode, SplitMode::Quad)
+                            && profile.profile.advanced_options().is_some();
                         return div().child(
                             Button::new(("profile-split-choice", index))
                                 .small()
@@ -2163,6 +2192,15 @@ impl Workspace {
                                     format!(
                                         "{label} · {}",
                                         tr(cx, M::AdvancedSshMultiPaneUnsupported)
+                                    )
+                                } else if profile.profile.advanced_options().is_some() {
+                                    format!(
+                                        "{label} · {}",
+                                        crate::ssh_view::mixed_text(
+                                            cx,
+                                            "高级 SSH（独立审核）",
+                                            "Advanced SSH (separate review)"
+                                        )
                                     )
                                 } else {
                                     label
@@ -2191,6 +2229,56 @@ mod split_draft_tests {
         JumpChoice, Profile, ProfileAuth, ProfileStore, Rc, SplitDraft, SplitMode,
         eligible_jump_parent, preserved_jump_id, verify_jump_choice,
     };
+
+    #[test]
+    fn mixed_pair_picker_requires_exact_ticket_order_and_direct_rows() {
+        use session_core::{ssh_advanced::AdvancedOptions, terminal_encoding::TerminalEncoding};
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::at(temp.path().join("profiles.json")).unwrap();
+        let rows = [false, true].map(|advanced| {
+            let id = store
+                .insert_with_id(Profile {
+                    label: if advanced { "advanced" } else { "ordinary" }.into(),
+                    address: "fixture.invalid:22".into(),
+                    user: "fixture".into(),
+                    auth: ProfileAuth::Password,
+                    identity: None,
+                    host_key: session_core::Fingerprint::Sha256([3; 32]).to_string(),
+                    proxy: None,
+                    jump_profile_id: None,
+                    vault_password_ref: None,
+                    advanced: advanced.then(|| {
+                        Box::new(
+                            AdvancedOptions::new(30_000, 45_000, 20_000, TerminalEncoding::Utf8)
+                                .unwrap(),
+                        )
+                    }),
+                    initial_dir: None,
+                })
+                .unwrap();
+            store.get_by_id(&id).unwrap().clone()
+        });
+        let ticket = Rc::new(());
+        let draft = SplitDraft {
+            mode: SplitMode::Pair,
+            ticket: ticket.clone(),
+            selected: rows.to_vec(),
+        };
+        assert!(draft.matches(&ticket, &rows));
+        assert!(!draft.matches(&Rc::new(()), &rows));
+        assert!(!draft.matches(&ticket, &[rows[1].clone(), rows[0].clone()]));
+        let plan = store.review_mixed_saved_layout(&rows).unwrap();
+        assert!(plan.slots()[0].row() == &rows[0]);
+        assert!(plan.slots()[1].row() == &rows[1]);
+        assert_eq!(plan.slots()[0].slot(), 0);
+        assert_eq!(plan.slots()[1].slot(), 1);
+        assert_eq!(plan.slots()[0].layout_id(), plan.slots()[1].layout_id());
+        assert!(
+            store
+                .review_mixed_saved_layout(&[rows[0].clone(), rows[0].clone()])
+                .is_err()
+        );
+    }
 
     #[test]
     fn split_confirmation_rejects_stale_mode_order_and_reopened_picker() {

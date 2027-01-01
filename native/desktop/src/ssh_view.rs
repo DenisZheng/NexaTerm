@@ -29,6 +29,10 @@ use ssh_jump::JumpLink;
 #[path = "ssh_advanced_ui.rs"]
 mod ssh_advanced_ui;
 use ssh_advanced_ui::AdvancedLink;
+#[path = "ssh_mixed_ui.rs"]
+mod ssh_mixed_ui;
+use ssh_mixed_ui::MixedLink;
+pub(crate) use ssh_mixed_ui::mixed_text;
 #[path = "ssh_vault.rs"]
 mod ssh_vault;
 use ssh_vault::VaultLink;
@@ -175,6 +179,7 @@ pub struct SshView {
     restore: Option<RestoreLink>,
     jump: Option<Box<JumpLink>>,
     advanced: Option<Box<AdvancedLink>>,
+    mixed: Option<Box<MixedLink>>,
     vault: Option<Box<VaultLink>>,
     telnet: Option<Box<TelnetLink>>,
     reviewed_serial: Option<Box<SerialReviewLink>>,
@@ -463,6 +468,7 @@ impl SshView {
             restore: None,
             jump: None,
             advanced: None,
+            mixed: None,
             vault: None,
             telnet: None,
             reviewed_serial: None,
@@ -546,6 +552,7 @@ impl SshView {
         self.invalidate_select_all();
         self.cancel_pending_jump(cx);
         self.cancel_pending_advanced(cx);
+        self.cancel_pending_mixed_ui(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
         self.cancel_pending_reviewed_local(cx);
@@ -1050,6 +1057,7 @@ impl SshView {
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.check_pending_geometry_layout(window);
+        self.poll_mixed_auth_prompt(window, cx);
         // The reviewed worker owns size admission. While waiting for its
         // exact receipt and visible frame, poll for data but post no ordinary
         // size watch value derived from an older or mismatched painted grid.
@@ -1096,6 +1104,7 @@ impl SshView {
                 .is_some_and(|s| s.outcome.is_none())
             || self.pending_display.is_some()
             || self.geometry_pending()
+            || (self.mixed.is_some() && self.auth_prompt.is_some())
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1372,7 +1381,9 @@ impl Render for SshView {
         let restore_proof = self.restore_render(window, cx);
         let jump_proof = self.jump_render(window, cx);
         let advanced_proof = self.advanced_render(window, cx);
-        let auth_proof = restore_proof.or(advanced_proof);
+        let mixed_proof = self.mixed_render(window, cx);
+        let mixed_measurement_epoch = self.mixed_measurement_epoch(mixed_proof);
+        let auth_proof = restore_proof.or(advanced_proof).or(mixed_proof);
         let vault_proof = self.vault_render(window, cx);
         let telnet_proof = self.telnet_render(window, cx);
         let reviewed_local_proof = self.reviewed_local_render(window, cx);
@@ -1382,6 +1393,7 @@ impl Render for SshView {
             .restore_canvas(restore_proof)
             .or_else(|| self.jump_canvas(jump_proof))
             .or_else(|| self.advanced_canvas(advanced_proof))
+            .or_else(|| self.mixed_canvas(mixed_proof))
             .or_else(|| self.vault_canvas(vault_proof))
             .or_else(|| self.telnet_canvas(telnet_proof))
             .or_else(|| self.reviewed_local_canvas(reviewed_local_proof))
@@ -1443,6 +1455,12 @@ impl Render for SshView {
             PaneStatus::Closed(None) if self.session.is_saved_vault() => {
                 "SSH 凭据库：已关闭/取消，请重新选择凭据".into()
             }
+            PaneStatus::Closed(_) if self.mixed.is_some() => mixed_text(
+                cx,
+                "SSH：混合窗格等待独立审核",
+                "SSH: pane awaits independent review",
+            )
+            .into(),
             PaneStatus::Closed(None) if self.session.pending_saved_advanced() => {
                 tr(cx, M::AdvancedSshWaiting).into()
             }
@@ -1475,7 +1493,9 @@ impl Render for SshView {
             .foreground(rgb(terminal_foreground()).into())
             .hover(rgb(TERMINAL_LINE).into())
             .active(rgb(TERMINAL_LINE).into());
-        let action = if self.session.pending_saved_x11() {
+        let action = if self.mixed.is_some() && state.can_reconnect() {
+            self.mixed_action(mixed_proof, cx)
+        } else if self.session.pending_saved_x11() {
             self.x11_connect_button(x11_proof, cx)
         } else if let Some(review_id) = self.session.pending_reviewed_local_review() {
             let generation = self.session.generation();
@@ -1607,7 +1627,9 @@ impl Render for SshView {
                         },
                     )
                     .disabled(
-                        (self.session.is_restore_controlled() || self.session.is_saved_advanced())
+                        (self.session.is_restore_controlled()
+                            || self.session.is_saved_advanced()
+                            || self.mixed.is_some())
                             && auth_proof.is_none(),
                     )
                     .on_click(cx.listener(move |pane, _, window, cx| {
@@ -1658,7 +1680,8 @@ impl Render for SshView {
             status
         };
         let cancel_restored_auth = ((self.session.is_restore_controlled()
-            || self.session.is_saved_advanced())
+            || self.session.is_saved_advanced()
+            || self.mixed.is_some())
             && state.awaits_secret()
             && self.auth_prompt.is_none())
         .then(|| {
@@ -1802,6 +1825,29 @@ impl Render for SshView {
             .ime_marked()
             .map(|marked| (self.session.frame().cursor_cell, marked.text));
 
+        let mixed_auth_overlay = if self.mixed.is_some() {
+            self.render_auth_prompt(auth_proof, cx).map(|prompt| {
+                div()
+                    .id(("ssh-mixed-auth-overlay", cx.entity_id()))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(rgb(TERMINAL_LINE))
+                    .p_2()
+                    .overflow_y_scroll()
+                    .occlude()
+                    .child(prompt)
+            })
+        } else {
+            None
+        };
+        let inline_auth = if self.mixed.is_none() {
+            self.render_auth_prompt(auth_proof, cx)
+        } else {
+            None
+        };
         let surface = terminal_frame_surface(shown);
         let surface = if let Some(scope) = self.reviewed_local_focus_scope() {
             surface.track_focus(&scope)
@@ -1841,13 +1887,18 @@ impl Render for SshView {
             )
             .children(self.special_key_banner(cx))
             .children(self.jump_review_panel())
-            .children(self.advanced_review_panel(cx))
+            .children(if self.mixed.is_none() {
+                self.advanced_review_panel(cx)
+            } else {
+                None
+            })
+            .children(self.mixed_review_panel(cx))
             .children(self.vault_review_panel())
             .children(self.telnet_review_panel())
             .children(self.reviewed_serial_review_panel())
             .children(self.reviewed_local_review_panel(window, cx, reviewed_local_proof))
             .children(self.x11_review_panel())
-            .children(self.render_auth_prompt(auth_proof, cx))
+            .children(inline_auth)
             .child(
                 div()
                     .relative()
@@ -1906,6 +1957,11 @@ impl Render for SshView {
                                         }
                                         if let Some((stamp, proof)) = &admission_canvas {
                                             stamp.measure(*proof, bounds.size, shown_geometry);
+                                        }
+                                        if let Some((measured, proof)) = &mixed_measurement_epoch {
+                                            measured.set(
+                                                prepaint_epoch.get().map(|epoch| (*proof, epoch)),
+                                            );
                                         }
                                     },
                                     move |bounds, (), window, _cx| {
@@ -2131,7 +2187,8 @@ impl Render for SshView {
                             .occlude(true),
                     )
                     .children(live_search_panel)
-                    .children(all_selection_panel),
+                    .children(all_selection_panel)
+                    .children(mixed_auth_overlay),
             )
     }
 }
