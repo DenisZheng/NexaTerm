@@ -11,3 +11,22 @@
 Tauri 主线默认恢复工作区结构，自动重新打开终端默认关闭。当前原生提供手动保存/恢复、明确持久开启的下次启动断开布局恢复和本次显式开启的防抖自动快照；持久自动记录激活、退出时精确完成最终快照、非 SSH 标签恢复、恢复旧远端目录、自动重连偏好尚待后续对齐。突然退出、关闭窗口或崩溃时最后尚未完成的防抖快照可能未记录；只恢复最近已完成的快照。未来版本仍不能在未经授权的状态下恢复网络/命令或秘密。
 
 测试：持久化核心回读、备份、CAS、clear、目标变更和缺失、同一连接占多个槽位、比例与不完整 quad、恶意字段/版本/上限及符号链接；实际 TCP fixture 验证 parked 构造的 inert poll、拒绝早于有效布局/失效代次/重复入队、单次密码、主机指纹旋转在读取私钥之前拒绝。UI 层的纯状态测试验证 canvas 代次、单在途 ledger、防抖和停止时的单版本写入。Windows/macOS 原生窗口、实际焦点/鼠标、GPUI 布局与中文 IME 仍需实机验证；headless 测试不代替这些验收。
+
+### Isolated cross-process/actor persistence fixture
+
+The synthetic desktop test
+`snapshot_crash_before_submit_preserves_a_then_normal_close_drains_b_and_verifies_disk`
+uses only a unique temporary catalog and two numeric loopback listeners.
+A child test process prepares B against confirmed A without dispatching the
+write; the parent waits for a readiness marker then forcibly terminates the
+child. A freshly reopened workspace must retain A byte-for-byte. Startup
+verification plus the actual parked PaneSession remains generation zero,
+closed without any accepted loopback socket. Blank capture admission is
+rejected. A separate normal-close actor uses the real recording job and
+receipt mapper, holding the accepted checkpoint before CAS and after
+publication until its exact receipt is released. Close must wait both times,
+submit exactly one final write based on actual B, preserve previous A,
+verify fresh B clean-exit readback, and create only an inert parked B on
+startup. The production lock-admission boundary has independent core tests;
+this fixture does not claim a native GPUI window-close, focus/dirty-dialog or
+OS crash-during-publication test.

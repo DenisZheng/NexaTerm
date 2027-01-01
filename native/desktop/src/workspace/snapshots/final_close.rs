@@ -659,4 +659,336 @@ mod tests {
             Outcome::RejectedBeforeWrite
         ));
     }
+
+    // No GPUI window is created here. The fixture uses the production
+    // recorder, exact disk CAS, actual receipt mapper, close ledger, and
+    // startup review/parked PaneSession. Child termination tests the real
+    // process boundary before any uncommitted B job is dispatched.
+    const FIXTURE_PREFIX: &str = "nexaterm-close-fixture-";
+    const FIXTURE_ROOT: &str = "NEXATERM_CLOSE_FIXTURE_ROOT";
+    const FIXTURE_TOKEN: &str = "NEXATERM_CLOSE_FIXTURE_TOKEN";
+
+    fn fixture_snapshot(
+        profiles: &session_core::profiles::ProfileStore,
+        label: &str,
+    ) -> WorkspaceSnapshot {
+        let rows = profiles.search_records(label);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].profile.label, label);
+        WorkspaceSnapshot {
+            capture: Capture::Checkpoint,
+            tabs: vec![StoredTab {
+                layout: Layout::Single,
+                panes: vec![StoredPane::from_saved(rows[0], 0, None).unwrap()],
+                active_slot: 0,
+            }],
+            active_tab: Some(0),
+            omitted_tabs: 0,
+            files_visible: false,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    #[ignore = "child only; launched by the isolated crash fixture"]
+    fn snapshot_crash_prepared_child() {
+        use session_core::profiles::ProfileStore;
+        use std::{fs, path::PathBuf, time::Duration};
+        let root_arg = std::env::var_os(FIXTURE_ROOT);
+        let token_arg = std::env::var(FIXTURE_TOKEN);
+        if root_arg.is_none() && token_arg.is_err() {
+            // A blanket --ignored invocation is not the child protocol.
+            return;
+        }
+        let root = PathBuf::from(root_arg.expect("fixture-only child root"));
+        let token = token_arg.expect("fixture-only child token");
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(root.parent(), Some(temp.as_path()));
+        assert!(token.starts_with(FIXTURE_PREFIX));
+        assert_eq!(
+            root.file_name().and_then(|n| n.to_str()),
+            Some(token.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("fixture-token")).unwrap(),
+            token
+        );
+
+        let profiles = ProfileStore::at(root.join("profiles.json")).unwrap();
+        let store = profiles.workspace_snapshot_store().unwrap();
+        let confirmed = store.load().unwrap().unwrap();
+        let old = fixture_snapshot(&profiles, "fixture-alpha");
+        let proposal = fixture_snapshot(&profiles, "fixture-beta");
+        assert_eq!(confirmed.current.as_ref(), Some(&old));
+        assert_ne!(old, proposal);
+        let policy = profiles.workspace_policy_store().unwrap();
+        let authority = policy.recording_authority().unwrap().unwrap();
+        let _unsubmitted = authority.prepare(&confirmed, proposal).unwrap();
+        // Preparation alone must not change the file. Mark readiness only
+        // after the real production job has been prepared, then never
+        // execute it. The parent forcibly terminates this process.
+        assert_eq!(store.load().unwrap(), Some(confirmed));
+        use std::io::Write;
+        let mut ready = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join("fixture-prepared"))
+            .unwrap();
+        ready.write_all(token.as_bytes()).unwrap();
+        ready.sync_all().unwrap();
+        drop(ready);
+        // Bounded orphan prevention if the parent itself is interrupted.
+        std::thread::sleep(Duration::from_secs(30));
+        panic!("parent did not terminate the prepared fixture");
+    }
+
+    fn verify_parked_startup(
+        root: &std::path::Path,
+        confirmed: &LoadedWorkspace,
+        endpoint: &std::net::TcpListener,
+    ) {
+        use session_core::{PaneSession, PaneStatus, profiles::ProfileStore};
+        use terminal_runtime::Viewport;
+        let profiles = ProfileStore::at(root.join("profiles.json")).unwrap();
+        let StartupPlan::Ready(prepared) = profiles.prepare_startup_restore().unwrap() else {
+            panic!("fully saved synthetic layout must have an inert startup plan");
+        };
+        let (approved, mut targets, loaded, _) = prepared.verify(&profiles).unwrap().into_parts();
+        assert_eq!(&loaded, confirmed);
+        assert_eq!(approved.tabs.len(), 1);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].len(), 1);
+        let target = targets.pop().unwrap().pop().unwrap();
+        assert_eq!(target.address, endpoint.local_addr().unwrap().to_string());
+        let mut pane = PaneSession::new_parked_ssh(target);
+        assert!(pane.is_restore_controlled());
+        for _ in 0..3 {
+            pane.poll(Some(Viewport::new(80, 24)));
+            assert_eq!(pane.generation(), 0);
+            assert_eq!(pane.status(), &PaneStatus::Closed(None));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            endpoint.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn snapshot_crash_before_submit_preserves_a_then_normal_close_drains_b_and_verifies_disk() {
+        use session_core::profiles::workspace_snapshot::startup_policy::WorkspacePolicy;
+        use session_core::profiles::{Profile, ProfileAuth, ProfileStore};
+        use std::{
+            fs,
+            net::TcpListener,
+            process::{Child, Command, Stdio},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+
+        // This fixture owns both synthetic numeric loopback endpoints; no
+        // service or real profile/credential is used.
+        let alpha = TcpListener::bind("127.0.0.1:0").unwrap();
+        let beta = TcpListener::bind("127.0.0.1:0").unwrap();
+        alpha.set_nonblocking(true).unwrap();
+        beta.set_nonblocking(true).unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix(FIXTURE_PREFIX)
+            .tempdir()
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let token = root.file_name().unwrap().to_str().unwrap();
+        fs::write(root.join("fixture-token"), token).unwrap();
+        let mut profiles = ProfileStore::at(root.join("profiles.json")).unwrap();
+        for (label, endpoint) in [("fixture-alpha", &alpha), ("fixture-beta", &beta)] {
+            profiles
+                .insert_with_id(Profile {
+                    label: label.into(),
+                    address: endpoint.local_addr().unwrap().to_string(),
+                    user: "fixture".into(),
+                    auth: ProfileAuth::Password,
+                    identity: None,
+                    host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+                    proxy: None,
+                    jump_profile_id: None,
+                    vault_password_ref: None,
+                    advanced: None,
+                    initial_dir: None,
+                })
+                .unwrap();
+        }
+        let store = profiles.workspace_snapshot_store().unwrap();
+        let a = fixture_snapshot(&profiles, "fixture-alpha");
+        let b = fixture_snapshot(&profiles, "fixture-beta");
+        let baseline = store.save(None, a.clone()).unwrap();
+        let mut policy = profiles.workspace_policy_store().unwrap();
+        policy
+            .save(WorkspacePolicy {
+                restore_parked_on_launch: true,
+                record_layouts: true,
+            })
+            .unwrap();
+        let original = fs::read(root.join("workspace.json")).unwrap();
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if self.0.try_wait().ok().flatten().is_none() {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+        // Harness test names omit the crate name prefix from module_path!.
+        let module = module_path!().split_once("::").unwrap().1;
+        let child_test = format!("{module}::snapshot_crash_prepared_child");
+        let mut child = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .arg("--ignored")
+                .arg("--exact")
+                .arg(child_test)
+                .env(FIXTURE_ROOT, &root)
+                .env(FIXTURE_TOKEN, token)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if fs::read_to_string(root.join("fixture-prepared"))
+                .ok()
+                .as_deref()
+                == Some(token)
+            {
+                break;
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "fixture child exited before B prepare"
+            );
+            assert!(Instant::now() < deadline, "fixture child did not prepare B");
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.0.kill().unwrap();
+        assert!(!child.0.wait().unwrap().success());
+        assert_eq!(fs::read(root.join("workspace.json")).unwrap(), original);
+        assert_eq!(store.load().unwrap(), Some(baseline.clone()));
+        verify_parked_startup(&root, &baseline, &alpha);
+
+        let authority = policy.recording_authority().unwrap().unwrap();
+        let mut blank = a.clone();
+        blank.tabs.clear();
+        blank.active_tab = None;
+        blank.omitted_tabs = 2;
+        assert!(authority.prepare(&baseline, blank).is_err());
+        assert_eq!(fs::read(root.join("workspace.json")).unwrap(), original);
+
+        // Real asynchronous actor control: the accepted desktop ticket is
+        // pending while this worker waits to enter the production CAS. Once
+        // it publishes B, hold its actual receipt separately; close must
+        // still wait even if the new file already exists.
+        let checkpoint = SnapshotTicket {
+            id: 20,
+            kind: WriteKind::Checkpoint,
+            expected: baseline.clone(),
+            capture: b.clone(),
+        };
+        let job = authority
+            .prepare(&checkpoint.expected, checkpoint.capture.clone())
+            .unwrap();
+        let (start_tx, start_rx) = mpsc::sync_channel(1);
+        let (published_tx, published_rx) = mpsc::sync_channel(1);
+        let (deliver_tx, deliver_rx) = mpsc::sync_channel(1);
+        let (send, receiver) = mpsc::sync_channel(1);
+        let actor = thread::spawn(move || {
+            start_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let result = job.execute();
+            published_tx.send(()).unwrap();
+            deliver_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            send.send(result).unwrap();
+        });
+        let pending = PendingCheckpoint {
+            ticket: checkpoint.clone(),
+            receiver,
+        };
+        let mut clean = b.clone();
+        clean.capture = Capture::CleanExit;
+        let frozen = Freeze {
+            scope: 41u64,
+            capture: Some(clean.clone()),
+        };
+        let mut ledger = CloseSnapshotLedger::new(
+            frozen.clone(),
+            baseline.clone(),
+            21,
+            true,
+            Prior::Accepted(checkpoint.clone()),
+        )
+        .unwrap();
+        assert_eq!(ledger.advance(&frozen, true), Action::AwaitReceipt);
+        assert!(ledger.return_to_workspace().is_none());
+        assert!(ledger.verify_exit(&frozen, true, Some(&baseline)).is_none());
+        assert!(matches!(
+            pending.receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        assert_eq!(store.load().unwrap(), Some(baseline.clone()));
+        start_tx.send(()).unwrap();
+        published_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let checkpoint_disk = store.load().unwrap().unwrap();
+        assert_eq!(checkpoint_disk.current.as_ref(), Some(&b));
+        assert_eq!(checkpoint_disk.previous.as_ref(), Some(&a));
+        assert_eq!(ledger.advance(&frozen, true), Action::AwaitReceipt);
+        assert!(
+            ledger
+                .verify_exit(&frozen, true, Some(&checkpoint_disk))
+                .is_none()
+        );
+
+        deliver_tx.send(()).unwrap();
+        let receipt = pending
+            .receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        actor.join().unwrap();
+        assert_eq!(receipt.confirmed_for(&b), Some(&checkpoint_disk));
+        assert!(ledger.receive(&pending.ticket, result_for_ledger(receipt)));
+        let Action::SubmitFinal(final_ticket) = ledger.advance(&frozen, true) else {
+            panic!("exact terminal checkpoint receipt must enable one final submission");
+        };
+        assert_eq!(final_ticket.expected, checkpoint_disk);
+        assert_eq!(final_ticket.capture, clean);
+        assert_eq!(ledger.advance(&frozen, true), Action::AwaitReceipt);
+
+        let final_job = authority
+            .prepare(&final_ticket.expected, final_ticket.capture.clone())
+            .unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let actor = thread::spawn(move || tx.send(final_job.execute()).unwrap());
+        let outcome = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        actor.join().unwrap();
+        let final_disk = store.load().unwrap().unwrap();
+        assert_eq!(outcome.confirmed_for(&clean), Some(&final_disk));
+        assert_eq!(final_disk.current.as_ref(), Some(&clean));
+        assert_eq!(final_disk.previous.as_ref(), Some(&a));
+        assert!(ledger.receive(&final_ticket, result_for_ledger(outcome)));
+        assert_eq!(ledger.advance(&frozen, true), Action::VerifyConfirmed);
+        assert_eq!(
+            ledger.verify_exit(&frozen, true, Some(&final_disk)),
+            Some(crate::workspace::snapshot_close_ledger::Exit::Confirmed)
+        );
+        assert_eq!(ledger.advance(&frozen, true), Action::Finished);
+        verify_parked_startup(&root, &final_disk, &beta);
+        assert_eq!(
+            alpha.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            beta.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 }
