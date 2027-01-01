@@ -207,19 +207,20 @@ mod ppk_runtime;
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Existing tracked Tauri fixtures; do not duplicate their key material.
-    const CLEAR: &str = include_str!("../../../../src-tauri/src/terminal/fixtures/id_ed25519.ppk");
-    const ENC: &str =
-        include_str!("../../../../src-tauri/src/terminal/fixtures/id_ed25519_enc.ppk");
-    const RSA: &str = include_str!("../../../../src-tauri/src/terminal/fixtures/id_rsa_3072.ppk2");
-
     #[test]
     fn valid_ppk_v2_v3_and_bom_crlf() {
-        assert!(load_ppk(CLEAR, None).is_ok());
-        assert!(load_ppk(RSA, None).is_ok());
-        assert!(load_ppk(&format!("\u{feff}{}", CLEAR.replace('\n', "\r\n")), None).is_ok());
+        let (clear, _, expected_ed) =
+            ppk_runtime::ed25519_pair_with_shape(ppk_runtime::Ed25519SeedShape::HighBit);
+        let (rsa, expected_rsa) = ppk_runtime::clear_rsa_v2();
+        let ed = load_ppk(&clear, None).ok().unwrap();
+        let legacy = load_ppk(&rsa, None).ok().unwrap();
+        assert_eq!(ed.public_key().to_bytes().unwrap(), expected_ed);
+        assert_eq!(legacy.public_key().to_bytes().unwrap(), expected_rsa);
+        let bom_crlf = zeroize::Zeroizing::new(format!("\u{feff}{}", clear.replace('\n', "\r\n")));
+        let converted = load_ppk(&bom_crlf, None).ok().unwrap();
+        assert_eq!(converted.public_key().to_bytes().unwrap(), expected_ed);
         assert!(matches!(
-            load_ppk(CLEAR, KeyPassphrase::new("unused".into())),
+            load_ppk(&clear, KeyPassphrase::new("unused".into())),
             Err(StartError::Failed(_))
         ));
     }
@@ -260,22 +261,19 @@ mod tests {
     }
 
     #[test]
-    fn pinned_decoder_fails_closed_for_putty_fixed_width_leading_zero_seed() {
-        // Known ssh-key rc.10 limitation: it reads a fixed 32-byte PuTTY
-        // seed as a signed mpint and rejects an unnecessary sign pad. This
-        // seed is actually a byte string, so its initial zero is meaningful.
-        // Invert to a positive test when adopting the fixed upstream parser.
-        let (clear, encrypted, _) =
+    fn putty_fixed_width_leading_zero_seed_roundtrips_with_fixed_upstream() {
+        let (clear, encrypted, expected) =
             ppk_runtime::ed25519_pair_with_shape(ppk_runtime::Ed25519SeedShape::LeadingZero);
-        assert!(matches!(load_ppk(&clear, None), Err(StartError::Failed(_))));
+        let clear = load_ppk(&clear, None).ok().expect("valid fixed-width seed");
         assert!(matches!(
             load_ppk(&encrypted, None),
             Err(StartError::PassphraseRequired)
         ));
-        assert!(matches!(
-            load_ppk(&encrypted, KeyPassphrase::new("123".into())),
-            Err(StartError::Failed(_))
-        ));
+        let encrypted = load_ppk(&encrypted, KeyPassphrase::new("123".into()))
+            .ok()
+            .expect("valid encrypted fixed-width seed");
+        assert_eq!(clear.public_key().to_bytes().unwrap(), expected);
+        assert_eq!(encrypted.public_key().to_bytes().unwrap(), expected);
     }
 
     #[test]
@@ -313,10 +311,24 @@ mod tests {
     #[test]
     #[ignore = "full upstream Argon2 fixture is slow in debug; run explicitly"]
     fn upstream_encrypted_ppk_sample_loads() {
-        let encrypted = load_ppk(ENC, KeyPassphrase::new("123".into()))
+        // Keep this exact independent upstream sample test. The isolated
+        // source-only harness does not contain the historical key files;
+        // require them at runtime only if this ignored test is explicitly
+        // selected. Missing inputs fail, never skip or substitute a sample.
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../src-tauri/src/terminal/fixtures");
+        let enc = zeroize::Zeroizing::new(
+            std::fs::read_to_string(fixture.join("id_ed25519_enc.ppk"))
+                .expect("historical encrypted upstream fixture required"),
+        );
+        let clear_fixture = zeroize::Zeroizing::new(
+            std::fs::read_to_string(fixture.join("id_ed25519.ppk"))
+                .expect("historical clear upstream fixture required"),
+        );
+        let encrypted = load_ppk(&enc, KeyPassphrase::new("123".into()))
             .ok()
             .unwrap();
-        let clear = load_ppk(CLEAR, None).ok().unwrap();
+        let clear = load_ppk(&clear_fixture, None).ok().unwrap();
         assert_eq!(
             encrypted.public_key().to_bytes().unwrap(),
             clear.public_key().to_bytes().unwrap()
@@ -325,43 +337,59 @@ mod tests {
 
     #[test]
     fn invalid_fields_and_costs_are_rejected_even_before_prompt() {
+        let (_, enc) = ppk_runtime::ed25519_pair();
+        let salt_line = enc
+            .lines()
+            .find(|line| line.starts_with("Argon2-Salt: "))
+            .unwrap();
         for (old, new) in [
             ("File-3:", "File-9:"),
             ("ssh-ed25519", "ssh-dss"),
             ("aes256-cbc", "aes128-cbc"),
             ("Argon2id", "Argon3"),
-            ("Argon2-Memory: 8192", "Argon2-Memory: 4294967295"),
-            ("Argon2-Memory: 8192", "Argon2-Memory: 65536"),
-            ("Argon2-Passes: 34", "Argon2-Passes: 0"),
-            ("Argon2-Passes: 34", "Argon2-Passes: 65"),
+            ("Argon2-Memory: 64", "Argon2-Memory: 4294967295"),
+            ("Argon2-Memory: 64", "Argon2-Memory: 65537"),
+            ("Argon2-Passes: 2", "Argon2-Passes: 0"),
+            ("Argon2-Passes: 2", "Argon2-Passes: 65"),
             ("Argon2-Parallelism: 1", "Argon2-Parallelism: 5"),
             ("Argon2-Parallelism: 1", "Argon2-Parallelism: 0"),
-            (
-                "Argon2-Salt: 63d1d43f7bf7700720496646a2f5ec17",
-                "Argon2-Salt: 1234",
-            ),
+            (salt_line, "Argon2-Salt: 1234"),
             ("Public-Lines: 2", "Public-Lines: 2000000"),
             ("Private-Lines: 1", "Private-Lines: 2000000"),
-            (
-                "Argon2-Memory: 8192",
-                "Argon2-Memory: 8192\nArgon2-Memory: 8192",
-            ),
+            ("Argon2-Memory: 64", "Argon2-Memory: 64\nArgon2-Memory: 64"),
             ("Private-MAC: ", "Private-MAC: 00"),
         ] {
-            let text = ENC.replace(old, new);
-            assert_ne!(text, ENC);
+            let text = zeroize::Zeroizing::new(enc.replace(old, new));
+            assert!(
+                text.as_str() != enc.as_str(),
+                "fixture mutation must change the envelope"
+            );
             assert!(matches!(load_ppk(&text, None), Err(StartError::Failed(_))));
         }
+        let excessive_work = zeroize::Zeroizing::new(
+            enc.replace("Argon2-Memory: 64", "Argon2-Memory: 65536")
+                .replace("Argon2-Passes: 2", "Argon2-Passes: 9"),
+        );
         assert!(matches!(
-            load_ppk(&format!("{ENC}Encryption: none\n"), None),
+            load_ppk(&excessive_work, None),
             Err(StartError::Failed(_))
         ));
         assert!(matches!(
-            load_ppk(&format!("{ENC}{}", "x".repeat(MAX_PPK_BYTES)), None),
+            load_ppk(
+                &zeroize::Zeroizing::new(format!("{}Encryption: none\n", enc.as_str())),
+                None
+            ),
             Err(StartError::Failed(_))
         ));
         assert!(matches!(
-            load_ppk(&format!(" {ENC}"), None),
+            load_ppk(
+                &zeroize::Zeroizing::new(format!("{}{}", enc.as_str(), "x".repeat(MAX_PPK_BYTES))),
+                None
+            ),
+            Err(StartError::Failed(_))
+        ));
+        assert!(matches!(
+            load_ppk(&zeroize::Zeroizing::new(format!(" {}", enc.as_str())), None),
             Err(StartError::Failed(_))
         ));
     }

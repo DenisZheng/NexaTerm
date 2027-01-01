@@ -66,10 +66,11 @@ impl server::Handler for Handler {
     async fn channel_open_session(
         &mut self,
         _: Channel<Msg>,
+        _reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.counts.session.fetch_add(1, Ordering::SeqCst);
-        Ok(false)
+        Ok(())
     }
 
     async fn channel_open_direct_tcpip(
@@ -79,8 +80,9 @@ impl server::Handler for Handler {
         port: u32,
         _originator: &str,
         _originator_port: u32,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.counts.direct.fetch_add(1, Ordering::SeqCst);
         self.counts
             .targets
@@ -95,10 +97,11 @@ impl server::Handler for Handler {
                 && !(self.aliases && matches!(host, "::1" | "fixture.invalid")))
             || port != u32::from(self.expected.port())
         {
-            return Ok(false);
+            return Ok(());
         }
         let counts = self.counts.clone();
         let expected = self.expected;
+        reply.accept().await;
         tokio::spawn(async move {
             // Explicit fixture endpoint only. No arbitrary external target.
             if let Ok(mut socket) = TcpStream::connect(expected).await {
@@ -107,7 +110,7 @@ impl server::Handler for Handler {
                 let _ = copy_bidirectional(&mut socket, &mut stream).await;
             }
         });
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -165,10 +168,9 @@ impl Fixture {
         let ssh = ssh_listener.local_addr().unwrap();
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let pin = host_key.public_key().fingerprint(HashAlg::Sha256);
-        let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![host_key];
+        let cfg = Arc::new(cfg);
         let counts = Arc::new(Counts::default());
         let server_counts = counts.clone();
         let server = tokio::spawn(async move {

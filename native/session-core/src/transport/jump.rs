@@ -112,11 +112,10 @@ pub(super) async fn connect(
             let _ = timeout(CLOSE_LIMIT, channel.close()).await;
             return Err("跳板连接已取消。".into());
         }
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(15)),
-            nodelay: true,
-            ..Default::default()
-        });
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(15));
+        config.nodelay = true;
+        let config = Arc::new(config);
         let rejected = Arc::new(Mutex::new(None));
         let pin = Pin {
             expected: target.host_key,

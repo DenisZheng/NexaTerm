@@ -10,8 +10,8 @@ use russh::{
     Channel, ChannelMsg, Disconnect, MethodKind,
     client::{self, AuthResult},
     keys::{
-        HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key,
-        ssh_key::{Kdf, PublicKey},
+        HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
+        ssh_key::Kdf,
     },
 };
 use terminal_runtime::{Frame, Terminal, Viewport};
@@ -55,13 +55,30 @@ struct Pin {
     x11: Option<x11_transport::IncomingDispatch>,
 }
 
+impl Pin {
+    async fn accepts_rekey(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+        previous: &PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, russh::Error> {
+        if presented != previous {
+            return Ok(false);
+        }
+        <Self as client::Handler>::check_server_key(self, presented).await
+    }
+}
+
 impl client::Handler for Pin {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        key: &PublicKey,
+        presented: &PublicKeyOrCertificate,
     ) -> std::result::Result<bool, Self::Error> {
+        // This application pins a bare public key, not a CA or certificate.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            return Ok(false);
+        };
         let actual = key.fingerprint(HashAlg::Sha256);
         if self.expected == actual {
             Ok(true)
@@ -71,19 +88,28 @@ impl client::Handler for Pin {
         }
     }
 
+    async fn check_server_key_rekey(
+        &mut self,
+        identity: client::RekeyServerKey<'_>,
+    ) -> std::result::Result<bool, Self::Error> {
+        // Reject rotation, never silently convert a certificate to a bare key.
+        self.accepts_rekey(identity.presented, identity.previous)
+            .await
+    }
+
     async fn server_channel_open_x11(
         &mut self,
         channel: Channel<client::Msg>,
         _originator_address: &str,
         _originator_port: u32,
-        session: &mut client::Session,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
     ) -> std::result::Result<(), Self::Error> {
-        // Ignore untrusted originator metadata. All non-X11 reviewed routes
-        // reject immediately; core checks active grant/lease before queueing.
-        match &self.x11 {
-            Some(dispatch) => dispatch.offer(channel, session),
-            None => session.close(channel.id()),
+        // 0.67 rejects by default if the open handle is dropped.
+        if let Some(dispatch) = &self.x11 {
+            dispatch.offer(channel, reply).await;
         }
+        Ok(())
     }
 
     async fn server_channel_open_forwarded_tcpip(
@@ -93,15 +119,16 @@ impl client::Handler for Pin {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
-        session: &mut client::Session,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
     ) -> std::result::Result<(), Self::Error> {
-        // russh 0.61.1 emits channel-open-confirmation before invoking this
-        // callback. Invalid/unregistered channels must therefore be closed
-        // here synchronously, before any local TCP connection can occur.
-        match &self.remote_forward {
-            Some(dispatch) => dispatch.offer(channel, connected_address, connected_port, session),
-            None => session.close(channel.id()),
+        // Accept only the exact active registration and bounded queue slot.
+        if let Some(dispatch) = &self.remote_forward {
+            dispatch
+                .offer(channel, connected_address, connected_port, reply)
+                .await;
         }
+        Ok(())
     }
 }
 
@@ -457,11 +484,10 @@ fn accepts_advanced_common(
         && validate_attempt_inputs(target, inputs).is_ok()
 }
 fn pinned_client_config(keepalive: Duration) -> Arc<client::Config> {
-    Arc::new(client::Config {
-        keepalive_interval: Some(keepalive),
-        nodelay: true,
-        ..Default::default()
-    })
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(keepalive);
+    config.nodelay = true;
+    Arc::new(config)
 }
 
 // Shared pinned handshake only. Legacy, proxy, and reviewed routes retain
@@ -1199,6 +1225,171 @@ async fn pump(
 #[cfg(test)]
 mod auth_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn original_pin_rejects_changed_rekey_even_if_previous_was_different() {
+        use russh::client::Handler as _;
+        let a = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let b = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let mut pin = Pin {
+            expected: a.public_key().fingerprint(HashAlg::Sha256),
+            rejected: Arc::new(Mutex::new(None)),
+            remote_forward: None,
+            x11: None,
+        };
+        let a = PublicKeyOrCertificate::from(a.public_key().clone());
+        let b = PublicKeyOrCertificate::from(b.public_key().clone());
+        assert!(pin.check_server_key(&a).await.unwrap());
+        assert!(!pin.check_server_key(&b).await.unwrap());
+        for (presented, previous, expected) in [(&a, &a, true), (&b, &a, false), (&b, &b, false)] {
+            assert_eq!(
+                pin.accepts_rekey(presented, previous).await.unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_x25519_rekey_survives_and_unsolicited_opens_are_rejected() {
+        use russh::server;
+        struct ObservedPin {
+            pin: Pin,
+            rekeys: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl client::Handler for ObservedPin {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                identity: &PublicKeyOrCertificate,
+            ) -> std::result::Result<bool, Self::Error> {
+                self.pin.check_server_key(identity).await
+            }
+            async fn check_server_key_rekey(
+                &mut self,
+                identity: client::RekeyServerKey<'_>,
+            ) -> std::result::Result<bool, Self::Error> {
+                let accepted = self.pin.check_server_key_rekey(identity).await?;
+                if accepted {
+                    self.rekeys.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(accepted)
+            }
+            async fn server_channel_open_x11(
+                &mut self,
+                channel: Channel<client::Msg>,
+                origin: &str,
+                port: u32,
+                reply: client::ChannelOpenHandle,
+                session: &mut client::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                self.pin
+                    .server_channel_open_x11(channel, origin, port, reply, session)
+                    .await
+            }
+            async fn server_channel_open_forwarded_tcpip(
+                &mut self,
+                channel: Channel<client::Msg>,
+                address: &str,
+                port: u32,
+                origin: &str,
+                origin_port: u32,
+                reply: client::ChannelOpenHandle,
+                session: &mut client::Session,
+            ) -> std::result::Result<(), Self::Error> {
+                self.pin
+                    .server_channel_open_forwarded_tcpip(
+                        channel,
+                        address,
+                        port,
+                        origin,
+                        origin_port,
+                        reply,
+                        session,
+                    )
+                    .await
+            }
+        }
+        struct Peer;
+        impl server::Handler for Peer {
+            type Error = russh::Error;
+            async fn auth_none(
+                &mut self,
+                user: &str,
+            ) -> std::result::Result<server::Auth, Self::Error> {
+                // In-memory fixture only; production authentication is unchanged.
+                Ok(if user == "fixture" {
+                    server::Auth::Accept
+                } else {
+                    server::Auth::reject()
+                })
+            }
+        }
+        let key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+        let fingerprint = key.public_key().fingerprint(HashAlg::Sha256);
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        config.methods = russh::MethodSet::from(&[MethodKind::None][..]);
+        config.preferred.kex = std::borrow::Cow::Borrowed(&[russh::kex::CURVE25519]);
+        let (client_stream, server_stream) = tokio::io::duplex(1024 * 1024);
+        let (tx, rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            if let Ok(session) = server::run_stream(Arc::new(config), server_stream, Peer).await {
+                let _ = tx.send(session.handle());
+                let _ = session.await;
+            }
+        });
+        timeout(Duration::from_secs(10), async {
+            let mut config = client::Config::default();
+            config.preferred.kex = std::borrow::Cow::Borrowed(&[russh::kex::CURVE25519]);
+            let rekeys = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut client = client::connect_stream(
+                Arc::new(config),
+                client_stream,
+                ObservedPin {
+                    pin: Pin {
+                        expected: fingerprint,
+                        rejected: Arc::new(Mutex::new(None)),
+                        remote_forward: None,
+                        x11: None,
+                    },
+                    rekeys: rekeys.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            let peer = rx.await.unwrap();
+            assert!(client.authenticate_none("fixture").await.unwrap().success());
+            client.rekey_soon().await.unwrap();
+            while rekeys.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.send_ping().await.unwrap();
+            let rejected = |result| {
+                assert!(matches!(
+                    result,
+                    Err(russh::Error::ChannelOpenFailure(
+                        russh::ChannelOpenFailure::AdministrativelyProhibited
+                    ))
+                ))
+            };
+            rejected(peer.channel_open_session().await);
+            rejected(peer.channel_open_agent().await);
+            rejected(
+                peer.channel_open_forwarded_tcpip("127.0.0.1", 1234, "fixture.invalid", 1234)
+                    .await,
+            );
+            rejected(peer.channel_open_x11("fixture.invalid", 1234).await);
+            client.send_ping().await.unwrap();
+            client
+                .disconnect(Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+    }
 
     #[test]
     fn explicit_keepalive_uses_actual_pinned_client_config_without_changing_legacy_default() {

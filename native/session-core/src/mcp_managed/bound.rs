@@ -1530,10 +1530,12 @@ mod tests {
             async fn channel_open_session(
                 &mut self,
                 channel: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
                 _: &mut Session,
-            ) -> Result<bool, Self::Error> {
+            ) -> Result<(), Self::Error> {
                 self.pending.insert(channel.id(), channel);
-                Ok(true)
+                reply.accept().await;
+                Ok(())
             }
             async fn pty_request(
                 &mut self,
@@ -1637,10 +1639,9 @@ mod tests {
             host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
             proxy: None,
         };
-        let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![host_key];
+        let cfg = Arc::new(cfg);
         let fixed = Arc::new(
             format!(
                 "sh -c '{}'",

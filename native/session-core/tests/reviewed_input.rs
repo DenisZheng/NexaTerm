@@ -35,8 +35,12 @@ struct Peer {
 }
 impl server::Handler for Peer {
     type Error = russh::Error;
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        Ok(if user == "fixture" && key == &self.key {
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(if user == "fixture" && key.public_key == &self.key {
             Auth::Accept
         } else {
             Auth::reject()
@@ -45,10 +49,12 @@ impl server::Handler for Peer {
     async fn channel_open_session(
         &mut self,
         channel: Channel<server::Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channel = Some(channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
     async fn pty_request(
         &mut self,
@@ -133,12 +139,11 @@ impl Fixture {
             host_key: host.public_key().fingerprint(HashAlg::Sha256),
             proxy: None,
         };
-        let cfg = Arc::new(server::Config {
-            keys: vec![host],
-            window_size: window,
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![host];
+        cfg.window_size = window;
+        cfg.auth_rejection_time = Duration::ZERO;
+        let cfg = Arc::new(cfg);
         let (seen, events) = mpsc::unbounded_channel();
         let resize_count = Arc::new(AtomicUsize::new(0));
         let counter = resize_count.clone();

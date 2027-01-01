@@ -133,23 +133,33 @@ impl server::Handler for Peer {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        Ok(if user == "fixture" && key == &self.user {
+        Ok(if user == "fixture" && key.public_key == &self.user {
             Auth::Accept
         } else {
             Auth::reject()
         })
     }
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        self.auth_publickey_offered(user, key).await
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(if user == "fixture" && key.public_key == &self.user {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
     }
     async fn channel_open_session(
         &mut self,
         _: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(true)
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
     }
     async fn pty_request(
         &mut self,
@@ -221,10 +231,9 @@ async fn ssh_one_exact_window_change_and_frame_receipt_without_input() {
     let (seen, mut rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let cfg = Arc::new(server::Config {
-            keys: vec![host],
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![host];
+        let cfg = Arc::new(cfg);
         let session = server::run_stream(cfg, stream, Peer { user: public, seen })
             .await
             .unwrap();

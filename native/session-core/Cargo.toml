@@ -7,13 +7,18 @@ publish.workspace = true
 [dependencies]
 portable-pty = "=0.9.0"
 serialport = "=4.10.1"
-russh = { version = "=0.61.1", default-features = false, features = ["ring", "flate2", "rsa"] }
+# Preserve the previously compiled algorithms with explicit feature gates.
+russh = { version = "=0.67.1", default-features = false, features = [
+  "ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+  "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa",
+  "key-encryption", "hash-sha1",
+] }
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "fs", "io-util"] }
 terminal-runtime = { path = "../terminal-runtime" }
 
 russh-sftp = "=2.4.0"
-# Same ssh-key identity already pinned by russh; enable only the PPK decoder.
-ssh-key = { version = "=0.7.0-rc.10", default-features = false, features = ["ppk"] }
+# Same ssh-key identity as russh; fixed-width PuTTY Ed25519 decoder.
+ssh-key = { version = "=0.7.1", default-features = false, features = ["ppk"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -44,7 +49,7 @@ base64 = "=0.22.1"
 # Existing lockfile crypto versions; explicit zeroization features for native vault.
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "zeroize"] }
 argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] }
-# russh 0.61.1 Debug can print the encoded USERAUTH_REQUEST.
+# Preserve the native workspace restriction on sensitive protocol logging.
 # Keep Debug/Trace compiled out for the native workspace in both profiles.
 log = { version = "0.4", features = ["max_level_info", "release_max_level_info"] }
 

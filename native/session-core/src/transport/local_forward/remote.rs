@@ -89,34 +89,36 @@ impl RemoteDispatch {
         )
     }
 
-    pub(crate) fn offer(
+    pub(crate) async fn offer(
         &self,
         channel: SshChannel,
         connected_address: &str,
         connected_port: u32,
-        session: &mut client::Session,
-    ) -> Result<(), russh::Error> {
-        // Exact canonical wire address, exact port, only after registration
-        // success and before stop. Never trust originator metadata or use it
-        // as a destination. No blocking queue operation in the SSH handler.
+        reply: client::ChannelOpenHandle,
+    ) {
+        // Dropping reply rejects the channel before confirmation. Reserve
+        // both the relay lease and queue slot before explicit acceptance.
         if !self.active.load(Ordering::Acquire)
             || self.cancel.is_cancelled()
             || connected_address != self.address
             || connected_port != self.port
         {
-            return session.close(channel.id());
+            return;
         }
         let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
-            return session.close(channel.id());
+            return;
         };
-        let incoming = Incoming {
+        let Ok(slot) = self.sender.try_reserve() else {
+            return;
+        };
+        if !self.active.load(Ordering::Acquire) || self.cancel.is_cancelled() {
+            return;
+        }
+        reply.accept().await;
+        slot.send(Incoming {
             channel,
             _permit: permit,
-        };
-        if let Err(error) = self.sender.try_send(incoming) {
-            return session.close(error.into_inner().channel.id());
-        }
-        Ok(())
+        });
     }
 }
 

@@ -8,7 +8,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac, digest::KeyInit};
 use sha1::{Digest, Sha1};
 use sha2_fixture::Sha256;
-use ssh_key::{Algorithm, Cipher, EcdsaCurve, Mpint, PrivateKey, private::RsaKeypair};
+use ssh_key::{
+    Algorithm, Cipher, EcdsaCurve, Mpint, PrivateKey, encoding::Encode, private::RsaKeypair,
+};
 use std::fmt::Write as _;
 use zeroize::Zeroizing;
 
@@ -51,13 +53,15 @@ fn ppk(key: &PrivateKey, version: u8, encrypted: bool) -> Zeroizing<String> {
         }
         Algorithm::Ecdsa { .. } => {
             let scalar = key.key_data().ecdsa().unwrap().private_key_bytes();
-            let mp = Mpint::from_positive_bytes(scalar);
-            ssh_field(&mut private, mp.as_bytes());
+            Mpint::from_bytes(scalar)
+                .unwrap()
+                .encode(&mut *private)
+                .unwrap();
         }
         Algorithm::Rsa { .. } => {
             let rsa = key.key_data().rsa().unwrap().private();
             for component in [rsa.d(), rsa.p(), rsa.q(), rsa.iqmp()] {
-                ssh_field(&mut private, component.as_bytes());
+                component.encode(&mut *private).unwrap();
             }
         }
         _ => panic!("unsupported synthetic fixture algorithm"),
@@ -190,4 +194,11 @@ pub fn encrypted_rsa_v2() -> (Zeroizing<String>, Vec<u8>) {
     let pair = RsaKeypair::random(&mut rand::rng(), 2048).unwrap();
     let key = PrivateKey::new(pair.into(), TEST_COMMENT).unwrap();
     (ppk(&key, 2, true), key.public_key().to_bytes().unwrap())
+}
+
+/// Fresh 3072-bit clear RSA V2, matching the historical fixture's size.
+pub fn clear_rsa_v2() -> (Zeroizing<String>, Vec<u8>) {
+    let pair = RsaKeypair::random(&mut rand::rng(), 3072).unwrap();
+    let key = PrivateKey::new(pair.into(), TEST_COMMENT).unwrap();
+    (ppk(&key, 2, false), key.public_key().to_bytes().unwrap())
 }

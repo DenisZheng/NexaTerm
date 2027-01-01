@@ -107,22 +107,19 @@ pub(super) struct IncomingDispatch {
     sender: mpsc::Sender<Incoming>,
 }
 impl IncomingDispatch {
-    pub(super) fn offer(
-        &self,
-        channel: SshChannel,
-        session: &mut client::Session,
-    ) -> Result<(), russh::Error> {
-        // russh 0.61.1 has sent OPEN_CONFIRMATION immediately before this
-        // callback. Synchronous refusal must issue CLOSE while the exact
-        // channel ID is available, not just drop/await a background queue.
-        let lease = match self.core.try_channel() {
-            Ok(l) => l,
-            Err(_) => return session.close(channel.id()),
+    pub(super) async fn offer(&self, channel: SshChannel, reply: client::ChannelOpenHandle) {
+        // Drop the open handle on any inactive/revoked/overflow grant.
+        let Ok(lease) = self.core.try_channel() else {
+            return;
         };
-        if let Err(error) = self.sender.try_send(Incoming { channel, lease }) {
-            return session.close(error.into_inner().channel.id());
+        let Ok(slot) = self.sender.try_reserve() else {
+            return;
+        };
+        if lease.ensure_current().is_err() {
+            return;
         }
-        Ok(())
+        reply.accept().await;
+        slot.send(Incoming { channel, lease });
     }
 }
 
@@ -141,7 +138,7 @@ impl Pending {
     }
     // Caller has freshly pinned the SSH host, completed chosen auth and
     // received the PTY's success on this same terminal channel. The request
-    // sends fake cookie only. russh takes an owned String (0.61.1 has no
+    // sends fake cookie only. russh takes an owned String (0.67.1 has no
     // zeroizing request API); its request serialization does not log the
     // value at info/error. Workspace compiles Debug/Trace out. No real cookie
     // is ever passed into russh request parameters or retained in this route.
@@ -310,10 +307,12 @@ mod tests {
         async fn channel_open_session(
             &mut self,
             channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
             _: &mut server::Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
             self.channels.push(channel);
-            Ok(true)
+            reply.accept().await;
+            Ok(())
         }
         async fn pty_request(
             &mut self,
@@ -434,12 +433,11 @@ mod tests {
                 shell: shell.clone(),
                 channels: Vec::new(),
             };
-            let config = Arc::new(server::Config {
-                keys: vec![key],
-                methods: MethodSet::from(&[MethodKind::Password][..]),
-                auth_rejection_time: Duration::ZERO,
-                ..Default::default()
-            });
+            let mut config = server::Config::default();
+            config.keys = vec![key];
+            config.methods = MethodSet::from(&[MethodKind::Password][..]);
+            config.auth_rejection_time = Duration::ZERO;
+            let config = Arc::new(config);
             let (client_stream, server_stream) = duplex(1024 * 1024);
             let (handle_tx, handle_rx) = oneshot::channel();
             let server = tokio::spawn(async move {
@@ -505,6 +503,21 @@ mod tests {
             .unwrap()
             .unwrap()
         }
+        async fn reject_incoming(&self) {
+            let result = timeout(
+                TEST_LIMIT,
+                self.handle
+                    .channel_open_x11("untrusted.origin.invalid", 12345),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                Err(russh::Error::ChannelOpenFailure(
+                    russh::ChannelOpenFailure::AdministrativelyProhibited
+                ))
+            ));
+        }
         async fn request(&mut self) -> Request {
             timeout(TEST_LIMIT, self.requests.recv())
                 .await
@@ -555,10 +568,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_ssh_unsolicited_x11_explicitly_closed_without_provider() {
+    async fn ordinary_ssh_unsolicited_x11_rejected_before_confirmation_without_provider() {
         let fixture = Fixture::new(Mode::Accept, false).await;
-        let mut channel = fixture.open_incoming().await;
-        explicit_close(&mut channel).await;
+        fixture.reject_incoming().await;
         fixture.provider_not_used();
         assert_eq!(fixture.auth.load(Ordering::SeqCst), 1);
         disconnect(fixture.client.as_ref().unwrap()).await;
@@ -573,9 +585,8 @@ mod tests {
         assert_eq!(fixture.shell.load(Ordering::SeqCst), 0);
         let fake = decode_fake(&request);
         // Early incoming, even after server has seen the fake cookie but
-        // before its positive request reply, must be explicitly closed.
-        let mut early = fixture.open_incoming().await;
-        explicit_close(&mut early).await;
+        // before its positive request reply, must be rejected before confirmation.
+        fixture.reject_incoming().await;
         fixture.provider_not_used();
         fixture.handle.channel_success(request.id).await.unwrap();
         let (client, result) = timeout(TEST_LIMIT, open).await.unwrap().unwrap();
@@ -620,8 +631,7 @@ mod tests {
         explicit_close(&mut valid).await;
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
-        let mut late = fixture.open_incoming().await;
-        explicit_close(&mut late).await;
+        fixture.reject_incoming().await;
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
         disconnect(&client).await;
     }
@@ -635,8 +645,7 @@ mod tests {
         assert!(matches!(result, Err(StartError::Failed(_))));
         assert_eq!(fixture.shell.load(Ordering::SeqCst), 0);
         fixture.provider_not_used();
-        let mut late = fixture.open_incoming().await;
-        explicit_close(&mut late).await;
+        fixture.reject_incoming().await;
         fixture.provider_not_used();
         disconnect(&client).await;
     }
@@ -653,8 +662,7 @@ mod tests {
         // Even if the trusted peer's late wire ACK arrives, reviewed owner is
         // consumed/revoked and no incoming channel can start local acquisition.
         let _ = fixture.handle.channel_success(request.id).await;
-        let mut late = fixture.open_incoming().await;
-        explicit_close(&mut late).await;
+        fixture.reject_incoming().await;
         fixture.provider_not_used();
         assert_eq!(fixture.shell.load(Ordering::SeqCst), 0);
         disconnect(&client).await;
@@ -742,12 +750,11 @@ mod tests {
             shell: shell.clone(),
             channels: Vec::new(),
         };
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            methods: MethodSet::from(&[MethodKind::Password][..]),
-            auth_rejection_time: Duration::ZERO,
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        config.methods = MethodSet::from(&[MethodKind::Password][..]);
+        config.auth_rejection_time = Duration::ZERO;
+        let config = Arc::new(config);
         let (client_stream, server_stream) = duplex(1024 * 1024);
         let server = tokio::spawn(async move {
             if let Ok(session) = server::run_stream(config, server_stream, peer).await {

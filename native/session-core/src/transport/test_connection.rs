@@ -10,7 +10,7 @@ use crate::{
 };
 use russh::{
     Disconnect, client,
-    keys::{HashAlg, ssh_key::PublicKey},
+    keys::{HashAlg, PublicKeyOrCertificate},
 };
 use std::{
     io,
@@ -97,16 +97,20 @@ struct ProxyLoginRoute {
 struct Observe(Arc<Mutex<Option<Fingerprint>>>);
 impl client::Handler for Observe {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
-        *self.0.lock().expect("host observation") = Some(key.fingerprint(HashAlg::Sha256));
+    async fn check_server_key(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        if let PublicKeyOrCertificate::PublicKey { key, .. } = presented {
+            *self.0.lock().expect("host observation") = Some(key.fingerprint(HashAlg::Sha256));
+        }
         Ok(false) // ANY observed key rejected; no bypass/no auth.
     }
 }
 fn config() -> Arc<client::Config> {
-    Arc::new(client::Config {
-        nodelay: true,
-        ..Default::default()
-    })
+    let mut config = client::Config::default();
+    config.nodelay = true;
+    Arc::new(config)
 }
 async fn stream(
     address: &str,

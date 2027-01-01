@@ -83,7 +83,8 @@ struct Counts {
     direct: AtomicUsize,
     forwarded: AtomicUsize,
     destination: AtomicUsize,
-    pre_ack_closed: AtomicUsize,
+    pre_ack_confirmed: AtomicUsize,
+    pre_ack_removed: AtomicUsize,
     registrations: Mutex<Vec<(String, u32)>>,
     cancellations: Mutex<Vec<(String, u32)>>,
 }
@@ -132,10 +133,11 @@ impl server::Handler for Handler {
     async fn channel_open_session(
         &mut self,
         _: Channel<Msg>,
+        _reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.counts.session.fetch_add(1, Ordering::SeqCst);
-        Ok(false)
+        Ok(())
     }
 
     async fn channel_open_direct_tcpip(
@@ -145,20 +147,22 @@ impl server::Handler for Handler {
         _: u32,
         _: &str,
         _: u32,
+        _reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.counts.direct.fetch_add(1, Ordering::SeqCst);
-        Ok(false)
+        Ok(())
     }
 
-    async fn channel_close(
+    async fn channel_open_confirmation(
         &mut self,
         channel: ChannelId,
+        _: u32,
+        _: u32,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
         if self.pre_ack_id == Some(channel) {
-            self.counts.pre_ack_closed.fetch_add(1, Ordering::SeqCst);
-            self.pre_ack_id = None;
+            self.counts.pre_ack_confirmed.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -184,8 +188,9 @@ impl server::Handler for Handler {
         if self.behavior.pre_ack {
             // Send an exact channel before returning the global request ACK.
             // No local destination may be opened for this pre-registration channel.
-            self.pre_ack_id =
-                Some(session.channel_open_forwarded_tcpip(address, *port, "127.0.0.1", 12345)?);
+            let early = session.channel_open_forwarded_tcpip(address, *port, "127.0.0.1", 12345)?;
+            assert!(session.max_packet_size(&early) > 0);
+            self.pre_ack_id = Some(early);
         }
         if !self.behavior.register_delay.is_zero() {
             sleep(self.behavior.register_delay).await;
@@ -232,8 +237,16 @@ impl server::Handler for Handler {
         &mut self,
         address: &str,
         port: u32,
-        _: &mut Session,
+        session: &mut Session,
     ) -> Result<bool, Self::Error> {
+        if let Some(id) = self.pre_ack_id.take() {
+            // A channel opened by the synchronous Session API has no
+            // waiter for OPEN_FAILURE; verify the pending record vanished
+            // and that no OPEN_CONFIRMATION callback ever ran.
+            assert_eq!(session.max_packet_size(&id), 0);
+            assert_eq!(self.counts.pre_ack_confirmed.load(Ordering::SeqCst), 0);
+            self.counts.pre_ack_removed.fetch_add(1, Ordering::SeqCst);
+        }
         self.counts
             .cancellations
             .lock()
@@ -312,10 +325,9 @@ impl Fixture {
         let ssh = ssh_listener.local_addr().unwrap();
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let pin = key.public_key().fingerprint(HashAlg::Sha256);
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        let config = Arc::new(config);
         let (handles, handle) = mpsc::unbounded_channel();
         let ssh_task = tokio::spawn(async move {
             let mut sessions = JoinSet::new();
@@ -538,15 +550,9 @@ async fn remote_pre_ack_and_wrong_endpoint_channels_never_dial_local_target() {
     let (store, row) = fixture.profile(fixture.pin);
     let task = LocalForward::start_remote(&store, &row, fixture.spec(), Some(password())).unwrap();
     wait_state(&task, |s| matches!(s, LocalForwardState::Running { .. })).await;
-    // The exact early channel was emitted and server received Close; zero
-    // local dials alone would not prove that this pre-ACK path ran.
-    timeout(WAIT, async {
-        while fixture.counts.pre_ack_closed.load(Ordering::SeqCst) != 1 {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    // At cancel ACK the fixture checks the pre-ACK channel was never
+    // confirmed and its earlier, demonstrably present pending row is gone.
+    assert_eq!(fixture.counts.pre_ack_confirmed.load(Ordering::SeqCst), 0);
     let handle = fixture.server_handle().await;
     let port = u32::from(fixture.listen.port());
     for (address, bad_port) in [
@@ -557,16 +563,18 @@ async fn remote_pre_ack_and_wrong_endpoint_channels_never_dial_local_target() {
         ("127.0.0.1", port + 1),
         ("127.0.0.1", 65536),
     ] {
-        // This russh version ACKs the channel before handler; the client then
-        // closes it immediately without any local payload or destination dial.
-        let channel = timeout(
+        let result = timeout(
             WAIT,
             handle.channel_open_forwarded_tcpip(address, bad_port, "192.0.2.1", 4444),
         )
         .await
-        .unwrap()
         .unwrap();
-        closed_channel(channel).await;
+        assert!(matches!(
+            result,
+            Err(russh::Error::ChannelOpenFailure(
+                russh::ChannelOpenFailure::AdministrativelyProhibited
+            ))
+        ));
     }
     assert_eq!(fixture.counts.destination.load(Ordering::SeqCst), 0);
     // An exact registered channel still works, originator address supplied
@@ -588,6 +596,8 @@ async fn remote_pre_ack_and_wrong_endpoint_channels_never_dial_local_target() {
         wait_state(&task, LocalForwardState::terminal).await,
         LocalForwardState::Stopped
     );
+    assert_eq!(fixture.counts.pre_ack_removed.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.counts.pre_ack_confirmed.load(Ordering::SeqCst), 0);
     assert_eq!(
         *fixture.counts.cancellations.lock().unwrap(),
         [fixture.exact_request()]
@@ -619,9 +629,13 @@ async fn remote_capacity_closes_overflow_and_drop_cancels_all() {
             "127.0.0.1",
             1234,
         )
-        .await
-        .unwrap();
-    closed_channel(extra).await;
+        .await;
+    assert!(matches!(
+        extra,
+        Err(russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::AdministrativelyProhibited
+        ))
+    ));
     assert_eq!(
         fixture.counts.destination.load(Ordering::SeqCst),
         MAX_RELAYS
@@ -791,7 +805,7 @@ async fn remote_after_cancel_started_closes_late_channels_without_local_dial() {
     task.stop();
     // Even if the server queues a late channel while processing cancel, the
     // client endpoint authorization is retired immediately. It may get a
-    // protocol open confirmation/close or be disconnected.
+    // protocol open rejection or be disconnected.
     if let Ok(Ok(channel)) = timeout(
         WAIT,
         handle.channel_open_forwarded_tcpip(

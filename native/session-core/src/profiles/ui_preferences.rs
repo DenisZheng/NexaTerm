@@ -452,6 +452,8 @@ mod tests {
         assert!(UiPreferencesStore::at(path.clone()).is_err());
         assert_eq!(std::fs::read(other).unwrap(), b"untouched");
         std::fs::remove_file(&path).unwrap();
+        // Use the POSIX utility rather than Apple-unavailable rustix::mknodat.
+        // Test-only absolute executable, no shell or user-controlled arguments.
         let status = std::process::Command::new("/usr/bin/mkfifo")
             .args(["-m", "600"])
             .arg(&path)

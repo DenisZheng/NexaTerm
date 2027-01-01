@@ -116,18 +116,22 @@ impl server::Handler for Peer {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
         let _ = self.seen.send(Seen::Auth);
-        Ok(if user == "fixture" && key == &self.user_key {
+        Ok(if user == "fixture" && key.public_key == &self.user_key {
             Auth::Accept
         } else {
             Auth::reject()
         })
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        Ok(if user == "fixture" && key == &self.user_key {
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(if user == "fixture" && key.public_key == &self.user_key {
             Auth::Accept
         } else {
             Auth::reject()
@@ -137,12 +141,14 @@ impl server::Handler for Peer {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.channel_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.channels.insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn subsystem_request(
@@ -650,10 +656,9 @@ impl Fixture {
             host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
             proxy: None,
         };
-        let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![host_key];
+        let cfg = Arc::new(cfg);
         let (seen, events) = mpsc::unbounded_channel();
         let remote = Arc::new(files::Remote::default());
         let channel_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -663,12 +668,10 @@ impl Fixture {
             for generation in 0..attempts {
                 let (stream, _) = listener.accept().await.unwrap();
                 let session_cfg = if generation > 0 && rotate_host_key {
-                    Arc::new(server::Config {
-                        keys: vec![
-                            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap(),
-                        ],
-                        ..Default::default()
-                    })
+                    let mut config = server::Config::default();
+                    config.keys =
+                        vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()];
+                    Arc::new(config)
                 } else {
                     cfg.clone()
                 };
@@ -2760,10 +2763,9 @@ impl MultiExecFixture {
             host_key: host_key.public_key().fingerprint(HashAlg::Sha256),
             proxy: None,
         };
-        let cfg = Arc::new(server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut cfg = server::Config::default();
+        cfg.keys = vec![host_key];
+        let cfg = Arc::new(cfg);
         let channels = std::array::from_fn::<_, 3, _>(|_| mpsc::unbounded_channel());
         let [(a_tx, a_rx), (b_tx, b_rx), (new_a_tx, new_a_rx)] = channels;
         let task = tokio::spawn(async move {
@@ -3574,10 +3576,6 @@ async fn detailed_monitor_reads_synthetic_sections_on_same_authenticated_connect
 #[path = "support/ppk_runtime.rs"]
 mod ppk_runtime;
 
-// Existing tracked Tauri fixtures, not newly copied key files.
-const PPK_CLEAR: &str = include_str!("../../../src-tauri/src/terminal/fixtures/id_ed25519.ppk");
-const PPK_RSA_V2: &str = include_str!("../../../src-tauri/src/terminal/fixtures/id_rsa_3072.ppk2");
-
 async fn wait_ppk_pane(
     pane: &mut PaneSession,
     size: Viewport,
@@ -3602,7 +3600,9 @@ async fn wait_ppk_pane(
 #[tokio::test]
 async fn ppk_v2_rsa_and_v3_ed25519_authenticate_on_actual_ssh() {
     let size = Viewport::new(80, 24);
-    for text in [PPK_RSA_V2, PPK_CLEAR] {
+    let (clear, _) = ppk_runtime::ed25519_pair();
+    let (rsa, _) = ppk_runtime::clear_rsa_v2();
+    for text in [rsa.as_str(), clear.as_str()] {
         let mut fixture = Fixture::with_ppk(1, false, text, text).await;
         let mut pane = PaneSession::new(fixture.target.clone());
         wait_ppk_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
@@ -4540,19 +4540,23 @@ impl server::Handler for JumpPeer {
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
-        key: &PublicKey,
+        key: server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
         self.counts
             .auth
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(if user == "jumper" && key == &self.key {
+        Ok(if user == "jumper" && key.public_key == &self.key {
             Auth::Accept
         } else {
             Auth::reject()
         })
     }
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
-        Ok(if user == "jumper" && key == &self.key {
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(if user == "jumper" && key.public_key == &self.key {
             Auth::Accept
         } else {
             Auth::reject()
@@ -4561,12 +4565,13 @@ impl server::Handler for JumpPeer {
     async fn channel_open_session(
         &mut self,
         _: Channel<Msg>,
+        _reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.counts
             .session
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(false)
+        Ok(())
     }
     async fn channel_open_direct_tcpip(
         &mut self,
@@ -4575,22 +4580,24 @@ impl server::Handler for JumpPeer {
         port: u32,
         _origin: &str,
         _origin_port: u32,
+        reply: server::ChannelOpenHandle,
         _: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         self.counts
             .direct
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.deny || host != self.expected_host || port != u32::from(self.child.port()) {
-            return Ok(false);
+            return Ok(());
         }
         let target = self.child;
+        reply.accept().await;
         tokio::spawn(async move {
             if let Ok(mut socket) = tokio::net::TcpStream::connect(target).await {
                 let mut stream = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
             }
         });
-        Ok(true)
+        Ok(())
     }
 }
 struct JumpFixture {
@@ -4621,10 +4628,9 @@ impl JumpFixture {
             proxy: None,
         };
         let counts = Arc::new(JumpCounts::default());
-        let config = Arc::new(server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.keys = vec![host_key];
+        let config = Arc::new(config);
         let handler = JumpPeer {
             key: user_key,
             counts: counts.clone(),

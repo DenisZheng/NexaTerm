@@ -124,10 +124,9 @@ async fn connect_inner(
         remote_forward: None,
         x11: None,
     };
-    let config = Arc::new(client::Config {
-        nodelay: true,
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.nodelay = true;
+    let config = Arc::new(config);
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(CancelledBeforeAuth),
@@ -263,10 +262,12 @@ mod tests {
         async fn channel_open_session(
             &mut self,
             channel: Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
             _: &mut server::Session,
-        ) -> Result<bool, Self::Error> {
+        ) -> Result<(), Self::Error> {
             self.channel = Some(channel);
-            Ok(true)
+            reply.accept().await;
+            Ok(())
         }
         async fn pty_request(
             &mut self,
@@ -415,12 +416,11 @@ mod tests {
                 gate,
                 channel: None,
             };
-            let cfg = Arc::new(server::Config {
-                keys: vec![key],
-                methods: MethodSet::from(&[MethodKind::Password][..]),
-                auth_rejection_time: Duration::ZERO,
-                ..Default::default()
-            });
+            let mut cfg = server::Config::default();
+            cfg.keys = vec![key];
+            cfg.methods = MethodSet::from(&[MethodKind::Password][..]);
+            cfg.auth_rejection_time = Duration::ZERO;
+            let cfg = Arc::new(cfg);
             let server = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 if let Ok(session) = server::run_stream(cfg, stream, peer).await {

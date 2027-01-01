@@ -446,6 +446,12 @@ pub struct ChannelLease {
     _permit: OwnedSemaphorePermit,
 }
 impl ChannelLease {
+    /// Recheck the owner immediately before admitting the SSH channel.
+    /// The relay still rechecks after admission, before local resource access.
+    pub(crate) fn ensure_current(&self) -> Result<(), X11Error> {
+        self.state.ensure_active()
+    }
+
     /// Auth first, then acquire local resource, then rewrite, then relay.
     /// `remote` is the one incoming SSH X11 channel stream. Transport must
     /// also explicitly close the matching SSH channel on return (stream
@@ -728,7 +734,9 @@ mod tests {
         drop(leases.pop());
         assert_eq!(owner.active_channels(), MAX_CHANNELS - 1);
         let parked = dispatch.try_channel().unwrap();
+        assert_eq!(parked.ensure_current(), Ok(()));
         owner.revoke();
+        assert_eq!(parked.ensure_current(), Err(X11Error::Revoked));
         let calls = Arc::new(AtomicUsize::new(0));
         let (_remote, server) = duplex(64);
         assert_eq!(
