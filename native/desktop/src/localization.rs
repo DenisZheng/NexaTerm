@@ -957,6 +957,8 @@ messages! {
     HistoryRecordChanged => ("Record changed; select again.", "记录已变化，请重新选择。"),
     HistoryReload => ("Reload history", "重新读取历史"),
     HistoryReveal => ("View plaintext…", "查看明文…"),
+    HistoryNewSnippetPolicy => ("New local plaintext draft only. Enter a name and explicitly Save; no previous recipient, CR, copying or sending. Do not save passwords or tokens.", "仅创建新的本地明文草稿。请填写名称并明确保存；不继承历史目标、不追加回车、不复制或发送。不要保存密码或令牌。"),
+    HistoryNewSnippetTooLong => ("This history command exceeds the snippet limit. No truncation.", "此历史命令超出片段长度上限；不会截断。"),
     MacroAck => ("Acknowledge old receipt/write uncertainty (no retry)", "知悉旧回执/写入不确定（不重试）"),
     MacroAppend => ("Add manual step (do not send)", "添加手工步骤（不发送）"),
     MacroAuthored => ("Manual/edited · does not mean sent", "手工/已编辑 · 不代表已发送"),

@@ -7,3 +7,17 @@
 ## GPUI explicit sender and management
 - MultiExec and command-library one-shot review both have a distinct **confirm admission and save local plaintext history** button. The ordinary confirmation never opens the history store. The opt-in route writes only after actual queue receipts and filters all non-queued targets; a history write failure never changes the queue receipt or retries the command.
 - The command-library history pane lists at most 200 recent attempts without showing command text until an explicit click. It can delete an exact reviewed row or clear the exact reviewed catalog; a fresh panel/review token and the disk CAS reject stale callbacks, including reopen and external changes. The full history remains local plaintext; users must never record passwords or tokens. No automatic PTY capture, clipboard export, replay, or execution from history.
+
+## History to new snippet draft
+
+Tauri baseline 98fb921 WorkspaceShell.tsx:5737–5770 implements history
+insert/run and save as snippet. This slice adds the last action through a
+revealed exact local history row only: the current presentation token and
+full row are checked again against a fresh disk read, consumed once, and
+only original command text is transferred to a new unsaved snippet editor.
+Title and other metadata remain empty, no history destination or append-CR
+is carried to the editor, and no transport, clipboard, or save operation
+occurs. The user must name the new plaintext snippet and explicitly Save.
+Overlong commands are refused, not truncated. Ordinary PTY input capture and
+direct history replay remain unsupported; no source text or operating
+history files are read without the explicit history panel.

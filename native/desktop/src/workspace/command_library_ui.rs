@@ -489,6 +489,38 @@ impl LibraryView {
         self.title.read(cx).focus_handle(cx).focus(window, cx);
         self.changed(cx);
     }
+    /// The history panel has already consumed its exact current reveal and
+    /// re-read the row. This creates a new unsaved snippet, not a send or
+    /// clipboard action. Leave old target/admission metadata in history.
+    fn seed_history_snippet(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live(window, cx)
+            || self.editor.is_some()
+            || self.ai_seeded
+            || self.store.is_none()
+            || text.chars().count() > session_core::command_library::MAX_COMMAND_CHARS
+            || CommandText::new(&text, false).is_none()
+        {
+            return;
+        }
+        self.edit(None, window, cx);
+        if self.editor.is_none() {
+            return;
+        }
+        // Do not carry an old sender target into a conversion flow. A
+        // future send needs a new ordinary reviewed library presentation.
+        self.send_target = None;
+        self.command
+            .update(cx, |state, cx| state.set_value(text.as_str(), window, cx));
+        self.group
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let shown = self.command.read(cx).value().to_string();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.original_command = Some((shown, text));
+        }
+        self.notice = Some(tr(cx, M::HistoryNewSnippetPolicy));
+        self.changed(cx);
+    }
+
     fn seed_ai(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.editor.is_some()
             || self.store.is_none()
