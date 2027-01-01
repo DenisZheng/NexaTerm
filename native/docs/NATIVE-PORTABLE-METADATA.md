@@ -1,4 +1,4 @@
-# Native portable connection metadata (local core, V1)
+# Native portable connection metadata (local core, V1/V2)
 
 This module is a separate allowlisted, versioned review format, not a Tauri sync
 payload or a copy of the native catalog. It has no UI, file picker, network
@@ -48,7 +48,7 @@ adapter, auto-sync, application launch, or key/credential migration.
 
 ## Portable schema and conflicts
 
-Format string: `nexaterm-native-portable-metadata`, version 1. Strict DTO,
+Format string: `nexaterm-native-portable-metadata`, version 1 or 2. Strict DTO,
 document-local ordinal row/group aliases, independent capture nonce and source
 revision. The format has no native profile/group/catalog IDs, timestamps,
 recents, identity paths, Vault references, passwords, API keys, jump IDs, proxy
@@ -59,6 +59,27 @@ favorite flag, theme/recent-limit preference are allowable. Unknown fields and
 malformed groups fail closed. Explicit source selections include ancestor
 groups. Limits include native catalog byte ceiling, 10,000 rows, 1,024 groups,
 32 hierarchy levels, bounded text/fields and no control/bidi override characters.
+
+Metadata V2 is emitted only if the explicit selection includes at least one
+saved advanced direct SSH policy. V1 rows retain the exact old field allowlist,
+including absence of `advanced`; V1 explicitly refuses a present advanced
+field (even null). A V1 compatibility export request refuses selected advanced
+rows as a typed error, without stripping them. V2 optional row `advanced`
+must be a complete validated object: connect_timeout_ms, auth_timeout_ms,
+keepalive_interval_ms and terminal_encoding. Ranges and canonical supported
+labels are the native AdvancedOptions constructor/strict serde contract.
+Explicit null, unknown/invalid fields, ISO-2022-JP, V2 with no advanced rows,
+and advanced policy with proxy, jump or Vault-bound route/auth are refused.
+The metadata version is independent from the unchanged authenticated
+envelope and WebDAV backup manifest/namespace versions. Local and WebDAV
+flows share the same immutable portable DTO and existing encryption.
+Export review, import list and each import row decision show all four exact
+values; import preserves the typed object, does not read a key or connect.
+Same address/user with different advanced policy (including presence vs
+absence) is a blocked conflict on source or target, never an exact match or
+ordinary downgrade. Same policy/name/pin exact match remains blocked as an
+existing row; a distinct label/same policy still needs explicit duplicate
+approval. Existing native row and local identity are not overwritten.
 
 Vault-bound and routed source rows are visible but cannot be applied; target
 matches protected by Vault, proxy, or jump are blocked. Direct prompt-password

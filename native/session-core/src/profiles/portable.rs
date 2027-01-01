@@ -4,8 +4,10 @@
 use super::{
     Catalog, DiskDocument, Fingerprint, GroupId, ID_VERSION, MAX_BYTES, PreviewTheme, Profile,
     ProfileAuth, ProfileId, ProfileStore, RECENT_LIMIT, RECENT_LIMITS, SavedProfile,
-    VAULT_ID_VERSION, invalid, lower_hex, ordinary_path, read_profiles, valid_address, writer_lock,
+    VAULT_ID_VERSION, advance_catalog_revisions, invalid, lower_hex, ordinary_path,
+    present_advanced, read_profiles, valid_address, writer_lock,
 };
+use crate::ssh_advanced::AdvancedOptions;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +25,7 @@ pub mod local_file;
 
 const FORMAT: &str = "nexaterm-native-portable-metadata";
 const VERSION: u16 = 1;
+const ADVANCED_VERSION: u16 = 2;
 const MAX_ROWS: usize = 10_000;
 const MAX_GROUPS: usize = 1024;
 const MAX_GROUP_DEPTH: usize = 32;
@@ -94,6 +97,18 @@ pub struct PortableRow {
     pub group: Option<u32>,
     pub favorite: bool,
     pub remote_initial_dir: Option<String>,
+    /// V2 only. Null is not an explicit validated advanced policy.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_advanced"
+    )]
+    pub advanced: Option<Box<AdvancedOptions>>,
+}
+impl PortableRow {
+    pub fn advanced_options(&self) -> Option<AdvancedOptions> {
+        self.advanced.as_deref().copied()
+    }
 }
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +165,9 @@ impl PlaintextForSealing {
     }
 }
 impl PortableDocument {
+    pub fn version(&self) -> u16 {
+        self.0.version
+    }
     pub fn capture(&self) -> &str {
         &self.0.capture
     }
@@ -239,14 +257,24 @@ fn row_valid(row: &PortableRow) -> bool {
             .remote_initial_dir
             .as_deref()
             .is_none_or(valid_remote_dir)
+        && (row.advanced.is_none()
+            || (row.route == RouteHint::Direct
+                && row.auth != AuthHint::VaultBoundNeedsManualRebind))
         && !(row.auth == AuthHint::VaultBoundNeedsManualRebind && row.route != RouteHint::Direct)
         && !(row.route == RouteHint::JumpBlocked
             && row.auth != AuthHint::PrivateKeyNeedsLocalSelection)
 }
 impl Wire {
     fn validate(&self) -> Result<(), PortableError> {
-        if self.format != FORMAT || self.version != VERSION {
+        if self.format != FORMAT || !matches!(self.version, VERSION | ADVANCED_VERSION) {
             return Err(PortableError::UnsupportedVersion);
+        }
+        let has_advanced = self.rows.iter().any(|row| row.advanced.is_some());
+        if self.version == VERSION && has_advanced {
+            return Err(PortableError::UnsupportedVersion);
+        }
+        if self.version == ADVANCED_VERSION && !has_advanced {
+            return Err(PortableError::InvalidDocument);
         }
         if !lower_hex(&self.capture, 32) || self.source_revision == 0 {
             return Err(PortableError::InvalidDocument);
@@ -337,6 +365,23 @@ impl ProfileStore {
         &self,
         selection: ExportSelection,
     ) -> Result<ExportReview, PortableError> {
+        self.review_portable_export_impl(selection, true)
+    }
+
+    /// Explicit compatibility request for a V1-only reader. Selected
+    /// advanced settings must not be stripped to create a V1 document.
+    pub fn review_portable_export_v1(
+        &self,
+        selection: ExportSelection,
+    ) -> Result<ExportReview, PortableError> {
+        self.review_portable_export_impl(selection, false)
+    }
+
+    fn review_portable_export_impl(
+        &self,
+        selection: ExportSelection,
+        allow_advanced: bool,
+    ) -> Result<ExportReview, PortableError> {
         let catalog = exact_v6(self)?;
         let profile_ids: BTreeSet<_> = selection.profiles.iter().collect();
         let explicit_groups: BTreeSet<_> = selection.groups.iter().collect();
@@ -357,9 +402,16 @@ impl ProfileStore {
         }
         // Portable v1 cannot represent the exact advanced policy. Refuse
         // the entire explicit selection before encoding/sealing/upload.
-        if let Some(row) = profiles.iter().find(|row| row.profile.advanced.is_some()) {
+        if !allow_advanced
+            && let Some(row) = profiles.iter().find(|row| row.profile.advanced.is_some())
+        {
             return Err(PortableError::AdvancedProfile(row.id.clone()));
         }
+        let version = if profiles.iter().any(|row| row.profile.advanced.is_some()) {
+            ADVANCED_VERSION
+        } else {
+            VERSION
+        };
         let mut group_ids: BTreeSet<GroupId> = BTreeSet::new();
         for id in explicit_groups.into_iter().cloned().chain(
             profiles
@@ -467,6 +519,7 @@ impl ProfileStore {
                     .include_remote_dirs
                     .then(|| profile.initial_dir.clone())
                     .flatten(),
+                advanced: profile.advanced.clone(),
             };
             if !row_valid(&row) {
                 return Err(PortableError::UnsafeProfile(saved.id.clone()));
@@ -488,7 +541,7 @@ impl ProfileStore {
         }
         let wire = Wire {
             format: FORMAT.into(),
-            version: VERSION,
+            version,
             capture: format!("{:032x}", rand::random::<u128>()),
             source_revision: catalog.catalog_revision.ok_or(PortableError::NeedV6)?,
             rows,
@@ -533,6 +586,7 @@ pub enum Conflict {
     SameName,
     SameTarget,
     ProtectedTarget,
+    AdvancedPolicyConflict,
     HostPinConflict,
     SourceTargetDuplicate,
     SourcePinConflict,
@@ -552,6 +606,7 @@ impl RowReview {
                     | Conflict::VaultBound
                     | Conflict::ExistingExact
                     | Conflict::ProtectedTarget
+                    | Conflict::AdvancedPolicyConflict
                     | Conflict::HostPinConflict
                     | Conflict::SourcePinConflict
             )
@@ -613,12 +668,20 @@ fn review_rows(wire: &Wire, catalog: &Catalog) -> Vec<RowReview> {
     }
     let mut source_hosts: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut source_targets: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut source_advanced: BTreeMap<(&str, &str), Option<AdvancedOptions>> = BTreeMap::new();
+    let mut source_advanced_conflict = BTreeSet::new();
     for row in &wire.rows {
         source_hosts
             .entry(&row.address)
             .or_default()
             .insert(&row.host_key);
         *source_targets.entry((&row.address, &row.user)).or_default() += 1;
+        let key = (row.address.as_str(), row.user.as_str());
+        if let Some(previous) = source_advanced.insert(key, row.advanced_options())
+            && previous != row.advanced_options()
+        {
+            source_advanced_conflict.insert(key);
+        }
     }
     wire.rows
         .iter()
@@ -642,15 +705,30 @@ fn review_rows(wire: &Wire, catalog: &Catalog) -> Vec<RowReview> {
             if let Some(targets) = existing_targets.get(&(row.address.clone(), row.user.clone())) {
                 conflicts.push(Conflict::SameTarget);
                 if targets.iter().any(|saved| {
-                    saved.profile.advanced.is_some()
+                    (saved.profile.advanced.is_some() && row.advanced.is_none())
                         || saved.profile.vault_password_ref.is_some()
                         || saved.profile.proxy.is_some()
                         || saved.profile.jump_profile_id.is_some()
                 }) {
                     conflicts.push(Conflict::ProtectedTarget);
                 }
+                if targets
+                    .iter()
+                    .any(|saved| saved.profile.advanced_options() != row.advanced_options())
+                {
+                    conflicts.push(Conflict::AdvancedPolicyConflict);
+                }
                 if targets.iter().any(|saved| {
-                    saved.profile.advanced.is_none()
+                    saved.profile.advanced_options() == row.advanced_options()
+                        && (row.advanced.is_none()
+                            || matches!(
+                                (saved.profile.auth, row.auth),
+                                (ProfileAuth::Password, AuthHint::PromptPassword)
+                                    | (
+                                        ProfileAuth::PrivateKey,
+                                        AuthHint::PrivateKeyNeedsLocalSelection
+                                    )
+                            ))
                         && saved.profile.label == row.label
                         && canonical_pin(&saved.profile.host_key).as_deref()
                             == Some(row.host_key.as_str())
@@ -663,6 +741,11 @@ fn review_rows(wire: &Wire, catalog: &Catalog) -> Vec<RowReview> {
                 .is_some_and(|pins| pins.len() > 1)
             {
                 conflicts.push(Conflict::SourcePinConflict);
+            }
+            if source_advanced_conflict.contains(&(row.address.as_str(), row.user.as_str()))
+                && !conflicts.contains(&Conflict::AdvancedPolicyConflict)
+            {
+                conflicts.push(Conflict::AdvancedPolicyConflict);
             }
             if source_targets
                 .get(&(row.address.as_str(), row.user.as_str()))
@@ -810,7 +893,7 @@ impl ImportReview {
                 proxy: None,
                 jump_profile_id: None,
                 vault_password_ref: None,
-                advanced: None,
+                advanced: row.advanced.clone(),
                 initial_dir: row.remote_initial_dir.clone(),
             };
             if profile.validate().is_err() {
@@ -956,7 +1039,7 @@ impl ProfileStore {
             return Err(PortableError::StaleCatalog);
         }
         let ImportPlan {
-            next,
+            mut next,
             rows,
             groups,
             persisted,
@@ -979,6 +1062,7 @@ impl ProfileStore {
             ) {
                 return Err(PortableError::StaleCatalog);
             }
+            advance_catalog_revisions(&self.doc, &mut next).map_err(store_error)?;
             self.doc = persist_new_catalog(&self.path, next).map_err(store_error)?;
             self.persisted = true;
         }
@@ -1098,10 +1182,15 @@ mod tests {
         let id = target.insert_with_id(profile).unwrap();
         target.enable_vault_bindings().unwrap();
         assert!(
-            matches!(target.review_portable_export(all(&target)), Err(PortableError::AdvancedProfile(found)) if found == id)
+            matches!(target.review_portable_export_v1(all(&target)), Err(PortableError::AdvancedProfile(found)) if found == id)
         );
         let rows = review_rows(&document.0, &target.doc);
         assert!(rows[0].conflicts.contains(&Conflict::ProtectedTarget));
+        assert!(
+            rows[0]
+                .conflicts
+                .contains(&Conflict::AdvancedPolicyConflict)
+        );
         assert!(!rows[0].conflicts.contains(&Conflict::ExistingExact));
     }
     fn exported(store: &ProfileStore) -> PortableDocument {
@@ -1142,6 +1231,294 @@ mod tests {
             .find(|r| r.label == label)
             .unwrap();
         (row, &review.rows()[(row.row - 1) as usize])
+    }
+
+    #[test]
+    fn portable_v2_exact_advanced_roundtrip_encrypted_and_missing_catalog() {
+        use crate::terminal_encoding::TerminalEncoding;
+        use encrypted::{BackupPassword, SealedPortableMetadata, UntrustedPortableEnvelope};
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = store(&dir, "source-v2.json");
+        let ordinary_id = source
+            .insert_with_id(prompt("Ordinary", "ordinary.example:22", "ops"))
+            .unwrap();
+        let policy = AdvancedOptions::new(12000, 34000, 25000, TerminalEncoding::Big5).unwrap();
+        let mut advanced = key(
+            "Advanced",
+            "advanced.example:2200",
+            dir.path().join("SYNTHETIC-LOCAL-KEY-NOT-EXPORTED"),
+        );
+        advanced.advanced = Some(Box::new(policy));
+        advanced.initial_dir = Some("/fixture".into());
+        let advanced_id = source.insert_with_id(advanced).unwrap();
+        source.enable_vault_bindings().unwrap();
+        let ordinary = source
+            .confirm_portable_export(
+                source
+                    .review_portable_export(ExportSelection {
+                        profiles: vec![ordinary_id],
+                        groups: vec![],
+                        include_remote_dirs: false,
+                        include_theme: false,
+                        include_recent_limit: false,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(ordinary.version(), VERSION);
+        let v1 = ordinary.encode_for_sealing().unwrap();
+        let v1_json: serde_json::Value = serde_json::from_slice(v1.as_bytes()).unwrap();
+        assert!(v1_json["rows"][0].get("advanced").is_none());
+        assert!(
+            !std::str::from_utf8(v1.as_bytes())
+                .unwrap()
+                .contains("advanced")
+        );
+        assert_eq!(imported(&v1).version(), VERSION);
+
+        let document = exported(&source);
+        assert_eq!(document.version(), ADVANCED_VERSION);
+        let row = document
+            .rows()
+            .iter()
+            .find(|row| row.label == "Advanced")
+            .unwrap();
+        assert_eq!(row.advanced_options(), Some(policy));
+        assert_eq!(row.remote_initial_dir.as_deref(), Some("/fixture"));
+        let wire = document.encode_for_sealing().unwrap();
+        let wire_json: serde_json::Value = serde_json::from_slice(wire.as_bytes()).unwrap();
+        assert_eq!(
+            wire_json["rows"][0]["advanced"],
+            serde_json::json!({
+                "connect_timeout_ms":12000,"auth_timeout_ms":34000,"keepalive_interval_ms":25000,"terminal_encoding":"big5"
+            })
+        );
+        assert!(wire_json["rows"][1].get("advanced").is_none());
+        let text = std::str::from_utf8(wire.as_bytes()).unwrap();
+        assert!(!text.contains("SYNTHETIC-LOCAL-KEY-NOT-EXPORTED"));
+        assert!(!text.contains(advanced_id.as_str()));
+        assert_eq!(imported(&wire).rows()[0].advanced_options(), Some(policy));
+
+        let password =
+            || BackupPassword::from_string("synthetic fixture encryption only".into()).unwrap();
+        let sealed = SealedPortableMetadata::seal(imported(&wire), password()).unwrap();
+        assert!(
+            !sealed
+                .as_bytes()
+                .windows(b"advanced.example".len())
+                .any(|v| v == b"advanced.example")
+        );
+        let unlocked = UntrustedPortableEnvelope::from_untrusted_bytes(sealed.as_bytes())
+            .unwrap()
+            .unlock(password())
+            .unwrap();
+        assert_eq!(unlocked.version(), ADVANCED_VERSION);
+        assert_eq!(unlocked.rows()[0].advanced_options(), Some(policy));
+
+        let mut target = store(&dir, "missing-v2.json");
+        let review = target.review_portable_import(unlocked).unwrap();
+        let (row, info) = by_label(&review, "Advanced");
+        assert!(!info.blocked() && info.local_key_required);
+        assert_eq!(row.advanced_options(), Some(policy));
+        let path = dir.path().join("independently-selected-key");
+        let mut chosen = selection(vec![decision(row, "Advanced copy", Some(path.clone()))]);
+        chosen.initialize_missing_catalog = true;
+        let plan = review.prepare(chosen).unwrap();
+        assert!(!target.path.exists());
+        let receipt = target.apply_portable_import(plan).unwrap();
+        let id = &receipt.profiles[0].1;
+        assert_ne!(id, &advanced_id);
+        let reopened = ProfileStore::at(target.path.clone()).unwrap();
+        let row = reopened.get_by_id(id).unwrap();
+        assert_eq!(row.profile.advanced_options(), Some(policy));
+        assert!(row.profile.target().is_err());
+        assert_eq!(row.profile.identity.as_ref(), Some(&path));
+        assert_eq!(reopened.doc.jump_route_revision, Some(1));
+        assert_eq!(
+            reopened.review_saved_advanced(row).unwrap().options(),
+            policy
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn portable_v2_strict_version_fields_and_unsupported_route_refuse() {
+        use crate::terminal_encoding::TerminalEncoding;
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = store(&dir, "source-v2-strict.json");
+        let mut profile = prompt("A", "a.example:22", "ops");
+        profile.advanced = Some(Box::new(
+            AdvancedOptions::new(30000, 45000, 20000, TerminalEncoding::Gbk).unwrap(),
+        ));
+        source.insert(profile).unwrap();
+        source.enable_vault_bindings().unwrap();
+        let bytes = encoded(&source);
+        let base: serde_json::Value = serde_json::from_slice(bytes.as_bytes()).unwrap();
+        let invalid = |value: &serde_json::Value| {
+            assert!(
+                PortableDocument::parse_untrusted_metadata(&serde_json::to_vec(value).unwrap())
+                    .is_err()
+            );
+        };
+        let mut wrong = base.clone();
+        wrong["version"] = serde_json::json!(1);
+        assert!(matches!(
+            PortableDocument::parse_untrusted_metadata(&serde_json::to_vec(&wrong).unwrap()),
+            Err(PortableError::UnsupportedVersion)
+        ));
+        wrong["rows"][0]["advanced"] = serde_json::Value::Null;
+        invalid(&wrong); // even explicit null prohibited in V1
+        wrong["version"] = serde_json::json!(2);
+        invalid(&wrong); // V2 null also not an explicit policy
+        wrong["rows"][0].as_object_mut().unwrap().remove("advanced");
+        invalid(&wrong); // V2 only if some explicit advanced row
+        for (field, value) in [
+            ("connect_timeout_ms", serde_json::json!(999)),
+            ("auth_timeout_ms", serde_json::json!(300001)),
+            ("keepalive_interval_ms", serde_json::json!(4999)),
+            ("terminal_encoding", serde_json::json!("GBK")),
+            ("terminal_encoding", serde_json::json!("iso-2022-jp")),
+            ("secret", serde_json::json!("not-allowed")),
+        ] {
+            let mut bad = base.clone();
+            bad["rows"][0]["advanced"][field] = value;
+            invalid(&bad);
+        }
+        let mut missing = base.clone();
+        missing["rows"][0]["advanced"]
+            .as_object_mut()
+            .unwrap()
+            .remove("auth_timeout_ms");
+        invalid(&missing);
+        for (field, value) in [
+            ("route", serde_json::json!("proxy_blocked")),
+            ("route", serde_json::json!("jump_blocked")),
+            ("auth", serde_json::json!("vault_bound_needs_manual_rebind")),
+            ("unknown", serde_json::json!(true)),
+        ] {
+            let mut bad = base.clone();
+            bad["rows"][0][field] = value;
+            invalid(&bad);
+        }
+    }
+
+    #[test]
+    fn portable_v2_different_advanced_policy_conflict_and_exact_cas() {
+        use crate::terminal_encoding::TerminalEncoding;
+        let dir = tempfile::tempdir().unwrap();
+        let one = AdvancedOptions::new(30000, 45000, 20000, TerminalEncoding::Gbk).unwrap();
+        let two = AdvancedOptions::new(30000, 45000, 20000, TerminalEncoding::Utf8).unwrap();
+        let mut source = store(&dir, "source-policy.json");
+        let mut profile = prompt("Same", "same.example:22", "ops");
+        profile.advanced = Some(Box::new(one));
+        let id = source.insert_with_id(profile.clone()).unwrap();
+        source.enable_vault_bindings().unwrap();
+        let bytes = encoded(&source);
+        let stale_export = source.review_portable_export(all(&source)).unwrap();
+        let old = get_row(&source, &id);
+        let mut changed = old.profile.clone();
+        changed.advanced = Some(Box::new(two));
+        source.save_with_advanced_options(&old, changed).unwrap();
+        source
+            .save_with_advanced_options(&get_row(&source, &id), old.profile)
+            .unwrap();
+        assert!(matches!(
+            source.confirm_portable_export(stale_export),
+            Err(PortableError::StaleCatalog)
+        ));
+
+        let mut target = store(&dir, "target-policy.json");
+        profile.advanced = Some(Box::new(two));
+        let target_id = target.insert_with_id(profile.clone()).unwrap();
+        target.enable_vault_bindings().unwrap();
+        let before = fs::read(&target.path).unwrap();
+        let review = target.review_portable_import(imported(&bytes)).unwrap();
+        let row = &review.document().rows()[0];
+        assert!(
+            review.rows()[0]
+                .conflicts
+                .contains(&Conflict::AdvancedPolicyConflict)
+        );
+        assert!(
+            !review.rows()[0]
+                .conflicts
+                .contains(&Conflict::ExistingExact)
+        );
+        let mut alias = decision(row, "Alias", None);
+        alias.accept_duplicate_target = true;
+        assert!(matches!(
+            review.prepare(selection(vec![alias])),
+            Err(PortableError::Conflict(_))
+        ));
+        assert_eq!(fs::read(&target.path).unwrap(), before);
+        assert_eq!(
+            get_row(&target, &target_id).profile.advanced_options(),
+            Some(two)
+        );
+
+        profile.advanced = Some(Box::new(one));
+        target
+            .save_with_advanced_options(&get_row(&target, &target_id), profile)
+            .unwrap();
+        let review = target.review_portable_import(imported(&bytes)).unwrap();
+        assert!(
+            review.rows()[0]
+                .conflicts
+                .contains(&Conflict::ExistingExact)
+        );
+        assert!(
+            !review.rows()[0]
+                .conflicts
+                .contains(&Conflict::AdvancedPolicyConflict)
+        );
+
+        // Same exact policy with different label can be a separately accepted alias.
+        let mut renamed = get_row(&target, &target_id).profile.clone();
+        renamed.label = "Renamed".into();
+        target.save(&get_row(&target, &target_id), renamed).unwrap();
+        let review = target.review_portable_import(imported(&bytes)).unwrap();
+        assert!(!review.rows()[0].blocked() && review.rows()[0].duplicate_target());
+        let mut alias = decision(&review.document().rows()[0], "Alias", None);
+        alias.accept_duplicate_target = true;
+        let plan = review.prepare(selection(vec![alias])).unwrap();
+        target
+            .set_favorite(&get_row(&target, &target_id), false, true)
+            .unwrap();
+        let before = fs::read(&target.path).unwrap();
+        assert!(matches!(
+            target.apply_portable_import(plan),
+            Err(PortableError::StaleCatalog)
+        ));
+        assert_eq!(fs::read(&target.path).unwrap(), before);
+
+        let review = target.review_portable_import(imported(&bytes)).unwrap();
+        let mut alias = decision(&review.document().rows()[0], "Alias", None);
+        alias.accept_duplicate_target = true;
+        let receipt = target
+            .apply_portable_import(review.prepare(selection(vec![alias])).unwrap())
+            .unwrap();
+        assert_eq!(
+            get_row(&target, &receipt.profiles[0].1)
+                .profile
+                .advanced_options(),
+            Some(one)
+        );
+
+        // A V2 document containing different policies for one target cannot
+        // be silently reduced to either policy on an empty target.
+        let mut duplicate = prompt("Different", "same.example:22", "ops");
+        duplicate.advanced = Some(Box::new(two));
+        source.insert(duplicate).unwrap();
+        let mixed = exported(&source);
+        let fresh = store(&dir, "empty-for-conflict.json");
+        let review = fresh.review_portable_import(mixed).unwrap();
+        assert!(
+            review
+                .rows()
+                .iter()
+                .all(|row| row.blocked()
+                    && row.conflicts.contains(&Conflict::AdvancedPolicyConflict))
+        );
     }
 
     #[test]

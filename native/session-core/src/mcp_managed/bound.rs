@@ -576,6 +576,8 @@ mod tests {
                     22,
                     "fixture".into(),
                 )
+                .unwrap()
+                .with_organizer("Synthetic Group".into(), true)
                 .unwrap(),
             ])
             .unwrap(),
@@ -1072,6 +1074,10 @@ mod tests {
         let initial = send(endpoint, &rpc(None, &init)).await;
         let (response_head, body) = response(&initial);
         assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(body).unwrap()["result"]["serverInfo"]["name"],
+            "nexaterm-native-mcp-loopback"
+        );
+        assert_eq!(
             serde_json::from_slice::<serde_json::Value>(body).unwrap()["result"]["protocolVersion"],
             crate::mcp_protocol::PROTOCOL_VERSION
         );
@@ -1094,6 +1100,33 @@ mod tests {
         assert!(payload.contains("fixture-a"));
         assert!(payload.contains("fixture.invalid"));
         assert!(!payload.contains("private_key"));
+        assert!(!payload.contains("UNSELECTED"));
+        let row: serde_json::Value =
+            serde_json::from_str(
+                serde_json::from_str::<serde_json::Value>(payload).unwrap()["result"]["content"][0]
+                    ["text"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(row["connections"][0]["group"], "Synthetic Group");
+        assert_eq!(row["connections"][0]["is_favorite"], true);
+        let status = send(endpoint, &rpc(Some(&id), br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_nexaterm_mcp_status","arguments":{}}}"#)).await;
+        let value: serde_json::Value = serde_json::from_slice(response(&status).1).unwrap();
+        let content: serde_json::Value =
+            serde_json::from_str(value["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(content["status"]["transport_bound"], true);
+        assert_eq!(content["status"]["listener_enabled"], true);
+        assert_eq!(content["status"]["loopback_only"], true);
+        assert_eq!(content["status"]["fixture_scope"], false);
+        assert_eq!(content["status"]["offline_snapshot"], false);
+        assert_eq!(content["status"]["remote_enabled"], false);
+        assert_eq!(content["status"]["ssh_operations_enabled"], false);
+        let search = send(endpoint, &rpc(Some(&id), br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_connections","arguments":{"query":"synthetic group"}}}"#)).await;
+        let value: serde_json::Value = serde_json::from_slice(response(&search).1).unwrap();
+        let content: serde_json::Value =
+            serde_json::from_str(value["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(content["connections"], row["connections"]);
         let tools = send(
             endpoint,
             &rpc(
@@ -1105,7 +1138,28 @@ mod tests {
         let payload = std::str::from_utf8(response(&tools).1).unwrap();
         assert!(payload.contains("list_connections"));
         assert!(!payload.contains("execute_command"));
-        assert!(!payload.contains("upload_file"));
+        for forbidden in [
+            "test_connection",
+            "server_monitor",
+            "execute_command",
+            "upload_file",
+            "download_file",
+            "upload_directory",
+            "download_directory",
+            "execute_script",
+        ] {
+            assert!(!payload.contains(forbidden));
+            let body = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":forbidden,"method":"tools/call","params":{"name":forbidden,"arguments":{"connection_id":"fixture-a"}}})).unwrap();
+            let denied = send(endpoint, &rpc(Some(&id), &body)).await;
+            let denied: serde_json::Value = serde_json::from_slice(response(&denied).1).unwrap();
+            assert_eq!(denied["result"]["isError"], true);
+        }
+        // Revocation cannot return cached status even to a previously
+        // admitted/initialized old bearer.
+        let successor = service.rotate(1, true).unwrap();
+        let stale = send(endpoint, &rpc(Some(&id), br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_nexaterm_mcp_status","arguments":{}}}"#)).await;
+        assert!(stale.is_empty());
+        drop(successor);
         service.stop().await.unwrap();
     }
     #[tokio::test]

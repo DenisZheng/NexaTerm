@@ -84,6 +84,12 @@ impl PolicyError {
         }
     }
 }
+/// Only this module can authorize an enriched managed snapshot after
+/// the actual own transport bind. Policy-only grants cannot mint it.
+pub(crate) struct BoundGrantAdmission {
+    _private: (),
+}
+
 /// Exact reviewed target: numeric IPv4 loopback only, intended recipient
 /// label for human review (not proof of OS process identity), and the complete
 /// immutable projection already shown by SnapshotReview. No general address
@@ -141,10 +147,13 @@ impl ManagedReview {
         {
             return Err(PolicyError::WrongOwner);
         }
-        let (grant, grant_owner) = self
-            .snapshot
-            .approve(true)
-            .map_err(|_| PolicyError::InvalidReview)?;
+        let (grant, grant_owner) = if transport.is_some() {
+            self.snapshot
+                .approve_bound(BoundGrantAdmission { _private: () })
+        } else {
+            self.snapshot.approve(true)
+        }
+        .map_err(|_| PolicyError::InvalidReview)?;
         let (token, digest) = fresh_bearer()?;
         let state = LeaseState {
             generation: 1,
@@ -469,6 +478,17 @@ impl RequestPermit {
     }
     pub fn cancellation(&self) -> CancellationToken {
         self.cancel.clone()
+    }
+}
+/// Frame-scoped evidence of a real ready owned socket. Only this module
+/// can construct the witness, after exact permit admission and identity
+/// comparison. No caller / JSON flag / policy-only gateway may mint it.
+pub(crate) struct BoundFrame<'a> {
+    life: &'a bound::TransportLife,
+}
+impl BoundFrame<'_> {
+    pub(crate) fn ready(&self) -> bool {
+        self.life.is_ready()
     }
 }
 impl Drop for RequestPermit {
@@ -917,16 +937,16 @@ impl Gateway {
         if body.len() != permit.body_len {
             return Err(PolicyError::InvalidBody);
         }
+        let bound_frame = permit
+            ._connection
+            .bound
+            .as_ref()
+            .zip(self.control.transport.as_ref())
+            .filter(|(actual, expected)| Arc::ptr_eq(actual, expected) && actual.is_ready())
+            .map(|(actual, _)| BoundFrame { life: actual });
         let data = match &permit.route {
             Route::Health => {
-                let transport_bound = permit
-                    ._connection
-                    .bound
-                    .as_ref()
-                    .zip(self.control.transport.as_ref())
-                    .is_some_and(|(actual, expected)| {
-                        Arc::ptr_eq(actual, expected) && actual.is_ready()
-                    });
+                let transport_bound = bound_frame.as_ref().is_some_and(BoundFrame::ready);
                 ResponseData { status: StatusCode::OK,
                     body: serde_json::to_vec(&json!({"policy_authorized": true, "generation": state.generation, "transport_bound": transport_bound})).map_err(|_|PolicyError::Unavailable)?,
                     session_id: None }
@@ -936,7 +956,7 @@ impl Gateway {
                     return Err(PolicyError::SessionUnavailable);
                 }
                 let mut protocol = Session::managed(self.control.grant.clone());
-                let response = protocol.managed_frame(body);
+                let response = protocol.managed_frame(body, bound_frame.as_ref());
                 if protocol.negotiated() {
                     let seq = state
                         .next_session
@@ -967,7 +987,10 @@ impl Gateway {
                     .as_mut()
                     .filter(|s| s.id == *id)
                     .ok_or(PolicyError::SessionUnavailable)?;
-                ResponseData::rpc(session.protocol.managed_frame(body), None)
+                ResponseData::rpc(
+                    session.protocol.managed_frame(body, bound_frame.as_ref()),
+                    None,
+                )
             }
             Route::Delete(id) => {
                 if !state.session.as_ref().is_some_and(|s| s.id == *id) {
@@ -1101,6 +1124,10 @@ mod tests {
         assert_eq!(
             value["result"]["protocolVersion"],
             mcp_protocol::PROTOCOL_VERSION
+        );
+        assert_eq!(
+            value["result"]["serverInfo"]["name"],
+            "nexaterm-native-mcp-fixture"
         );
         let id = r.session_id().unwrap().unwrap().to_owned();
         assert_eq!(id.len(), SESSION_ID_LEN);
@@ -1289,6 +1316,40 @@ mod tests {
         ));
         assert!(!g.status().unwrap().busy);
         assert!(!g.status().unwrap().session_present);
+    }
+    #[test]
+    fn policy_snapshot_never_attests_actual_transport_or_organizer_grant() {
+        let (_owner, g, t) = setup();
+        let id = start(&g, &t);
+        let r = post(
+            &g,
+            &t,
+            Some(&id),
+            &call(2, "get_mxterm_mcp_status", json!({})),
+        );
+        let root = result_body(&r);
+        let payload: Value =
+            serde_json::from_str(root["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["status"]["transport_bound"], false);
+        assert_eq!(payload["status"]["listener_enabled"], false);
+        assert_eq!(payload["status"]["fixture_scope"], true);
+        assert_eq!(payload["status"]["ssh_operations_enabled"], false);
+        let projection = ConnectionProjection::new(
+            "test".into(),
+            "Synthetic".into(),
+            "fixture.invalid".into(),
+            22,
+            "fixture".into(),
+        )
+        .unwrap()
+        .with_organizer("Synthetic Group".into(), true)
+        .unwrap();
+        let snapshot = SnapshotReview::new(vec![projection]).unwrap();
+        let reviewed = ManagedReview::new(port(), "synthetic".into(), snapshot).unwrap();
+        assert!(matches!(
+            reviewed.approve(true),
+            Err(PolicyError::InvalidReview)
+        ));
     }
     #[test]
     fn strict_session_init_only_then_exact_id_and_actual_v1_codec() {

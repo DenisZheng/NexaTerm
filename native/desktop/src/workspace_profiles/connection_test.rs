@@ -234,12 +234,12 @@ impl Workspace {
         let Some(context) = self.profile_test_context(window) else {
             return;
         };
-        let Some(current) = self
-            .profiles
-            .form
-            .as_ref()
-            .filter(|f| Rc::ptr_eq(&f.ticket, form) && f.mobaxterm.is_none())
-        else {
+        let Some(current) = self.profiles.form.as_ref().filter(|f| {
+            Rc::ptr_eq(&f.ticket, form)
+                && f.mobaxterm.is_none()
+                && f.advanced.is_none()
+                && f.advanced_edit.is_none()
+        }) else {
             return;
         };
         let reviewed = Reviewed::from_form(mode, current, cx);
@@ -284,6 +284,8 @@ impl Workspace {
             && self.profiles.form.as_ref().is_some_and(|form| {
                 Rc::ptr_eq(&form.ticket, &draft.form)
                     && form.mobaxterm.is_none()
+                    && form.advanced.is_none()
+                    && form.advanced_edit.is_none()
                     && Reviewed::from_form(draft.reviewed.mode(), form, cx) == draft.reviewed
             })
     }

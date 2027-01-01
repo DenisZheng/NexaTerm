@@ -206,6 +206,41 @@ fn portable_error(error: PortableError, locale: Locale) -> &'static str {
         _ => UiMessage::PortableUnprocessed.text(locale),
     }
 }
+fn advanced_summary(row: &session_core::profiles::portable::PortableRow, locale: Locale) -> String {
+    advanced_policy_summary(row.advanced_options(), locale)
+}
+fn advanced_policy_summary(
+    options: Option<session_core::ssh_advanced::AdvancedOptions>,
+    locale: Locale,
+) -> String {
+    options.map_or_else(
+        || UiMessage::PortableLegacyPolicy.text(locale).to_owned(),
+        |options| {
+            format!(
+                "{}: {} · {}: {} ms · {}: {} ms · {}: {} ms",
+                UiMessage::AdvancedSshEncoding.text(locale),
+                options.encoding().label(),
+                UiMessage::AdvancedSshConnectTimeout.text(locale),
+                options.connect_timeout().as_millis(),
+                UiMessage::AdvancedSshAuthTimeout.text(locale),
+                options.auth_timeout().as_millis(),
+                UiMessage::AdvancedSshKeepalive.text(locale),
+                options.keepalive_interval().as_millis(),
+            )
+        },
+    )
+}
+fn metadata_version(
+    doc: &session_core::profiles::portable::PortableDocument,
+    locale: Locale,
+) -> String {
+    format!(
+        "{} v{}",
+        UiMessage::PortableMetadataVersion.text(locale),
+        doc.version()
+    )
+}
+
 fn conflict_text(c: Conflict, locale: Locale) -> &'static str {
     match c {
         Conflict::RouteBlocked => UiMessage::PortableRouteBlocked.text(locale),
@@ -214,6 +249,7 @@ fn conflict_text(c: Conflict, locale: Locale) -> &'static str {
         Conflict::SameName => UiMessage::PortableSameName.text(locale),
         Conflict::SameTarget => UiMessage::PortableSameTarget.text(locale),
         Conflict::ProtectedTarget => UiMessage::PortableProtectedTarget.text(locale),
+        Conflict::AdvancedPolicyConflict => UiMessage::PortableAdvancedConflict.text(locale),
         Conflict::HostPinConflict => UiMessage::PortableHostPinConflict.text(locale),
         Conflict::SourceTargetDuplicate => UiMessage::PortableSourceTargetDuplicate.text(locale),
         Conflict::SourcePinConflict => UiMessage::PortableSourcePinConflict.text(locale),
@@ -1656,6 +1692,7 @@ impl Workspace {
         let remote = d.ticket.clone();
         let seal = d.ticket.clone();
         let base = base
+            .child(div().text_xs().child(metadata_version(doc, locale)))
             .child(
                 div().text_xs().child(
                     PortableText::SourceReview([
@@ -1702,6 +1739,7 @@ impl Workspace {
                                 .text(locale),
                             )
                             .child(row.host_key.clone())
+                            .child(advanced_summary(row, locale))
                             .children(row.remote_initial_dir.iter().map(|p| {
                                 div().child(PortableText::RemoteDir([p.to_string()]).text(locale))
                             }))
@@ -1777,6 +1815,7 @@ impl Workspace {
         let total = doc.rows().len() + doc.groups().len();
         let base = base
             .child(div().text_xs().child(d.source.clone()))
+            .child(div().text_xs().child(metadata_version(doc, locale)))
             .child(
                 div().text_xs().child(
                     PortableText::SourceSettings([
@@ -1838,6 +1877,7 @@ impl Workspace {
                             .text(locale),
                         )
                         .child(row.host_key.clone())
+                        .child(advanced_summary(row, locale))
                         .child(format!(
                             "{} {}",
                             if chosen {
@@ -2085,6 +2125,14 @@ impl Workspace {
                 .text(locale),
             ),
         )
+        .child(div().text_xs().child(advanced_summary(row, locale)))
+        .when(row.advanced.is_some(), |panel| {
+            panel.child(
+                div()
+                    .text_xs()
+                    .child(UiMessage::PortableAdvancedPreserved.text(locale)),
+            )
+        })
         .child(
             div()
                 .text_xs()
@@ -2254,6 +2302,26 @@ mod tests {
         assert!(state.take_metadata_upgrade(&fresh).is_none());
         store.enable_reviewed_portable_metadata(*review).unwrap();
         assert_eq!(store.vault_catalog_revision(), Some(1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn portable_advanced_preview_contains_all_exact_values_in_both_locales() {
+        use session_core::{ssh_advanced::AdvancedOptions, terminal_encoding::TerminalEncoding};
+        let options = AdvancedOptions::new(12345, 45678, 56789, TerminalEncoding::Gb18030).unwrap();
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            let text = advanced_policy_summary(Some(options), locale);
+            for value in ["12345 ms", "45678 ms", "56789 ms", "gb18030"] {
+                assert!(text.contains(value));
+            }
+            assert_eq!(
+                advanced_policy_summary(None, locale),
+                UiMessage::PortableLegacyPolicy.text(locale)
+            );
+            assert_ne!(
+                conflict_text(Conflict::AdvancedPolicyConflict, locale),
+                conflict_text(Conflict::SameTarget, locale)
+            );
+        }
     }
 
     #[::core::prelude::v1::test]

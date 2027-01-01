@@ -367,9 +367,14 @@ impl Workspace {
                     .snapshot_profile_store()
                     .and_then(|profiles| profiles.workspace_policy_store())
                     .ok();
-                self.ui_settings_dialog =
-                    super::startup_settings::WorkspaceStartupDialog::open(store, window, cx)
-                        .map(UiSettingsDialog::WorkspaceStartup);
+                let record_retirement = self.snapshot_policy_retirement(store.as_ref());
+                self.ui_settings_dialog = super::startup_settings::WorkspaceStartupDialog::open(
+                    store,
+                    record_retirement,
+                    window,
+                    cx,
+                )
+                .map(UiSettingsDialog::WorkspaceStartup);
                 self.ui_settings_dialog.is_some()
             }
         }

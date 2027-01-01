@@ -46,6 +46,12 @@ pub struct ConnectionProjection {
     port: u16,
     username: String,
     redacted: bool,
+    // Only selected managed catalog rows may add this explicitly shown
+    // organizer metadata. Offline V1 and synthetic fixture rows omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_favorite: Option<bool>,
 }
 impl ConnectionProjection {
     pub fn new(
@@ -73,7 +79,21 @@ impl ConnectionProjection {
             port,
             username,
             redacted: true,
+            group: None,
+            is_favorite: None,
         })
+    }
+    pub(crate) fn with_organizer(
+        mut self,
+        group: String,
+        favorite: bool,
+    ) -> Result<Self, ReviewError> {
+        if !group.is_empty() && !valid_text(&group, 128) {
+            return Err(ReviewError::InvalidProjection);
+        }
+        self.group = Some(group);
+        self.is_favorite = Some(favorite);
+        Ok(self)
     }
 }
 fn valid_id(s: &str) -> bool {
@@ -131,9 +151,34 @@ impl SnapshotReview {
     pub fn preview(&self) -> &str {
         &self.preview
     }
+    pub(crate) fn has_organizer(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.group.is_some() || row.is_favorite.is_some())
+    }
     /// No approval means no grant. The owner must be kept alive by the
     /// trusted caller; dropping or revoking it invalidates the grant.
     pub fn approve(
+        self,
+        explicitly_approved: bool,
+    ) -> Result<(SnapshotGrant, GrantOwner), ReviewError> {
+        if !explicitly_approved {
+            return Err(ReviewError::Declined);
+        }
+        if self.has_organizer() {
+            return Err(ReviewError::InvalidProjection);
+        }
+        self.approve_inner(true)
+    }
+    // Actual bound manager calls this only with its private post-bind
+    // TransportLife marker. It does not widen a previously approved grant.
+    pub(crate) fn approve_bound(
+        self,
+        _admission: crate::mcp_managed::BoundGrantAdmission,
+    ) -> Result<(SnapshotGrant, GrantOwner), ReviewError> {
+        self.approve_inner(true)
+    }
+    fn approve_inner(
         self,
         explicitly_approved: bool,
     ) -> Result<(SnapshotGrant, GrantOwner), ReviewError> {
@@ -336,11 +381,16 @@ impl Session {
     pub(crate) fn negotiated(&self) -> bool {
         matches!(self.state, State::AwaitInitialized | State::Ready)
     }
-    pub(crate) fn managed_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn managed_frame(
+        &mut self,
+        frame: &[u8],
+        bound: Option<&crate::mcp_managed::BoundFrame<'_>>,
+    ) -> Option<Vec<u8>> {
         if !self.managed_policy || self.state == State::Closed || frame.len() > MAX_FRAME {
             return None;
         }
-        self.reply(frame).map(|reply| self.encode(reply))
+        self.reply_with_transport(frame, bound.is_some_and(|proof| proof.ready()))
+            .map(|reply| self.encode(reply))
     }
     fn active_rows(&self) -> Option<&[ConnectionProjection]> {
         self.grant
@@ -349,6 +399,9 @@ impl Session {
             .map(|g| g.rows.as_slice())
     }
     fn reply(&mut self, frame: &[u8]) -> Option<Reply> {
+        self.reply_with_transport(frame, false)
+    }
+    fn reply_with_transport(&mut self, frame: &[u8], transport_bound: bool) -> Option<Reply> {
         let parsed = match serde_json::from_slice::<StrictValue>(frame) {
             Ok(value) => value.0,
             Err(error) => {
@@ -419,7 +472,7 @@ impl Session {
                 rpc_ok(
                     echo,
                     json!({"protocolVersion":PROTOCOL_VERSION,
-                    "serverInfo":{"name":if self.offline_export{"nexaterm-native-mcp-offline-snapshot"}else{"nexaterm-native-mcp-fixture"},"version":"0.1.0"},
+                    "serverInfo":{"name":if self.offline_export{"nexaterm-native-mcp-offline-snapshot"}else if transport_bound{"nexaterm-native-mcp-loopback"}else{"nexaterm-native-mcp-fixture"},"version":"0.1.0"},
                     "capabilities":{"tools":{}}}),
                 )
             }
@@ -447,12 +500,12 @@ impl Session {
                     });
                 }
             }
-            "tools/call" => return Some(self.call(echo, params)),
+            "tools/call" => return Some(self.call(echo, params, transport_bound)),
             _ => rpc_error(echo, -32601, "method not found"),
         };
         Some(Reply::plain(answer))
     }
-    fn call(&self, id: Value, params: Option<&Value>) -> Reply {
+    fn call(&self, id: Value, params: Option<&Value>, transport_bound: bool) -> Reply {
         let Some(p) = params
             .and_then(Value::as_object)
             .filter(|p| exact_keys(p, &["name", "arguments"]))
@@ -480,22 +533,35 @@ impl Session {
             let active = rows.is_some();
             let names = tool_names(active);
             let summary = rows.map(|r| json!({"connections":r.len()}));
+            let mut status = json!({
+                "enabled":true,"expose_connections":active,"ssh_operations_enabled":false,
+                "allow_dangerous_commands":false,"stdio_only":!self.managed_policy,"remote_enabled":false,
+                "tools":names,"read_only_snapshot":true,
+                "fixture_scope":!self.offline_export && !transport_bound,"offline_snapshot":self.offline_export
+            });
+            // Keep existing offline and stdio fixture response shapes.
+            // Bound here means only the actual authenticated numeric IPv4
+            // loopback metadata listener; SSH tools remain unavailable.
+            if self.managed_policy {
+                status["transport_bound"] = transport_bound.into();
+                status["loopback_only"] = transport_bound.into();
+                status["listener_enabled"] = transport_bound.into();
+            }
             return Reply {
-                value: tool_success(
-                    id,
-                    json!({
-                        "status":{"enabled":true,"expose_connections":active,"ssh_operations_enabled":false,
-                        "allow_dangerous_commands":false,"stdio_only":!self.managed_policy,"remote_enabled":false,
-                        "tools":names,"read_only_snapshot":true,"fixture_scope":!self.offline_export,"offline_snapshot":self.offline_export},
-                        "summary":summary
-                    }),
-                ),
+                value: tool_success(id, json!({"status":status,"summary":summary})),
                 requires_grant: active,
             };
         }
         let Some(rows) = rows else {
             return Reply::plain(tool_error(id, "tool unavailable"));
         };
+        if !transport_bound
+            && rows
+                .iter()
+                .any(|row| row.group.is_some() || row.is_favorite.is_some())
+        {
+            return Reply::plain(tool_error(id, "tool unavailable"));
+        }
         let result = match name {
             LIST if args.is_empty() => Some(json!({"connections":rows})),
             SEARCH if exact_keys(args, &["query"]) => {
@@ -508,7 +574,7 @@ impl Session {
                 };
                 let q = q.trim().to_lowercase();
                 Some(json!({"connections":rows.iter().filter(|r|[
-                    r.id.as_str(),r.name.as_str(),r.host.as_str(),r.username.as_str()
+                    r.id.as_str(),r.name.as_str(),r.host.as_str(),r.username.as_str(),r.group.as_deref().unwrap_or_default()
                 ].iter().any(|text|text.to_lowercase().contains(&q))).collect::<Vec<_>>() }))
             }
             GET if exact_keys(args, &["connection_id"]) => {
@@ -753,6 +819,27 @@ mod tests {
         assert!(review.preview().contains("Synthetic A 雪"));
         let (grant, owner) = review.approve(true).unwrap();
         (Session::with_grant(grant), owner)
+    }
+    #[test]
+    fn enriched_projection_never_enters_offline_v1_or_unbound_stdio() {
+        let projection = row("fixture-a", "Synthetic Group Row")
+            .with_organizer("Synthetic Group".into(), true)
+            .unwrap();
+        let snapshot = SnapshotReview::new(vec![projection.clone()]).unwrap();
+        assert!(matches!(
+            snapshot.approve(false),
+            Err(ReviewError::Declined)
+        ));
+        let snapshot = SnapshotReview::new(vec![projection.clone()]).unwrap();
+        assert!(matches!(
+            snapshot.approve(true),
+            Err(ReviewError::InvalidProjection)
+        ));
+        let snapshot = SnapshotReview::new(vec![projection]).unwrap();
+        assert!(matches!(
+            offline_snapshot::OfflineSnapshotReview::new(snapshot, "fixture".into(), 120),
+            Err(offline_snapshot::OfflineError::InvalidReview)
+        ));
     }
     #[test]
     fn exact_approved_snapshot_real_ndjson_selects_only_granted_rows() {

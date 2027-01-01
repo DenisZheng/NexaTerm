@@ -1,5 +1,6 @@
 //! Process display is an immutable launch default. The worker can apply a
-//! same-grid transient visual choice to its own live Terminal.
+//! same-grid transient visual choice to its own live Terminal. Measured
+//! changes to cell geometry require a separate worker resize transaction.
 pub use alacritty_terminal::vte::ansi::CursorShape as RenderCursorShape;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle, Rgb};
 use std::sync::OnceLock;
@@ -147,6 +148,24 @@ impl DisplayConfig {
     pub fn with_measured_geometry(mut self, geometry: CellGeometry) -> Self {
         self.measured_geometry = Some(geometry);
         self
+    }
+
+    /// Preserve visual defaults while changing the measured font size.
+    /// Only the live geometry transaction uses this; the caller must have
+    /// verified the same process-selected face at the new point size.
+    pub(crate) fn with_live_font_geometry(
+        self,
+        font_size: u8,
+        geometry: CellGeometry,
+    ) -> Option<Self> {
+        if !(12..=16).contains(&font_size) || self.measured_geometry.is_none() {
+            return None;
+        }
+        Some(Self {
+            font_size,
+            measured_geometry: Some(geometry),
+            ..self
+        })
     }
 
     pub fn measured_geometry(self) -> Option<CellGeometry> {

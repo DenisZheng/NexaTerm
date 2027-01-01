@@ -979,6 +979,11 @@ impl Workspace {
                 let review = draft.review.document();
                 target_panel(base, &draft.target, locale)
                     .child(
+                        div()
+                            .text_xs()
+                            .child(super::metadata_version(review, locale)),
+                    )
+                    .child(
                         div().text_xs().child(
                             DavText::SourceReview([
                                 review.source_revision().to_string(),

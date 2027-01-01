@@ -15,6 +15,7 @@ use std::{cell::Cell, rc::Rc};
 struct Draft {
     store: Option<WorkspacePolicyStore>,
     restore: bool,
+    record: bool,
     reload_required: bool,
     notice: Option<M>,
 }
@@ -23,10 +24,12 @@ impl Draft {
         let restore = store
             .as_ref()
             .is_some_and(|s| s.settings().restore_parked_on_launch);
+        let record = store.as_ref().is_some_and(|s| s.settings().record_layouts);
         let notice = store.is_none().then_some(M::StartupPolicyUnavailable);
         Self {
             store,
             restore,
+            record,
             reload_required: false,
             notice,
         }
@@ -36,14 +39,20 @@ impl Draft {
     }
     fn dirty(&self) -> bool {
         self.editable()
-            && self
-                .store
-                .as_ref()
-                .is_some_and(|s| s.settings().restore_parked_on_launch != self.restore)
+            && self.store.as_ref().is_some_and(|s| {
+                s.settings().restore_parked_on_launch != self.restore
+                    || s.settings().record_layouts != self.record
+            })
     }
     fn choose(&mut self, restore: bool) {
         if self.editable() {
             self.restore = restore;
+            self.notice = None;
+        }
+    }
+    fn choose_record(&mut self, record: bool) {
+        if self.editable() {
+            self.record = record;
             self.notice = None;
         }
     }
@@ -57,6 +66,7 @@ impl Draft {
             return false;
         }
         self.restore = store.settings().restore_parked_on_launch;
+        self.record = store.settings().record_layouts;
         self.reload_required = false;
         self.notice = Some(M::Reloaded);
         true
@@ -68,10 +78,9 @@ impl Draft {
         let Some(store) = self.store.as_mut() else {
             return false;
         };
-        // Preserve the independent recorder preference exactly. The recorder
-        // activation is not part of this slice.
         let mut settings = store.settings();
         settings.restore_parked_on_launch = self.restore;
+        settings.record_layouts = self.record;
         if store.save(settings).is_err() {
             self.reload_required = true;
             self.notice = Some(M::StartupPolicyUnknown);
@@ -91,6 +100,7 @@ pub(super) struct WorkspaceStartupDialog {
 impl WorkspaceStartupDialog {
     pub(super) fn open(
         store: Option<WorkspacePolicyStore>,
+        record_retirement: Option<Rc<Cell<bool>>>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Self> {
@@ -119,6 +129,7 @@ impl WorkspaceStartupDialog {
                 scope,
                 retired: retired.clone(),
                 draft,
+                record_retirement,
                 _lifecycle: [focus, activation],
             }
         });
@@ -173,6 +184,7 @@ struct Panel {
     scope: FocusHandle,
     retired: Rc<Cell<bool>>,
     draft: Draft,
+    record_retirement: Option<Rc<Cell<bool>>>,
     _lifecycle: [Subscription; 2],
 }
 impl Panel {
@@ -247,10 +259,58 @@ impl Render for Panel {
                             }),
                     ),
             )
+            .child(div().text_sm().child(tr(cx, M::StartupPolicyRecord)))
+            .child(div().text_xs().child(tr(cx, M::StartupPolicyRecordRisk)))
+            .child(div().text_xs().child(format!(
+                "{}: {}",
+                tr(cx, M::StartupPolicyDisk),
+                tr(
+                    cx,
+                    if self.draft.reload_required {
+                        M::StartupPolicyReloadRequired
+                    } else {
+                        self.draft
+                            .store
+                            .as_ref()
+                            .map_or(M::StartupPolicyUnavailable, |store| {
+                                if store.settings().record_layouts {
+                                    M::StartupPolicyRecordOn
+                                } else {
+                                    M::StartupPolicyRecordOff
+                                }
+                            })
+                    }
+                )
+            )))
             .child(
                 div()
-                    .text_xs()
-                    .child(tr(cx, M::StartupPolicyRecordDeferred)),
+                    .flex()
+                    .gap_2()
+                    .children(
+                        [false, true]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, record)| {
+                                Button::new(("workspace-record-toggle", index))
+                                    .small()
+                                    .selected(self.draft.record == record)
+                                    .disabled(!editable)
+                                    .label(tr(
+                                        cx,
+                                        if record {
+                                            M::StartupPolicyRecordOn
+                                        } else {
+                                            M::StartupPolicyRecordOff
+                                        },
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.live(window, cx) {
+                                            this.draft.choose_record(record);
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
             )
             .children(
                 self.draft
@@ -269,7 +329,14 @@ impl Render for Panel {
                             .disabled(!dirty)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.live(window, cx) {
-                                    this.draft.save();
+                                    if this.draft.dirty() {
+                                        // Retire previous policy authority before the exact
+                                        // CAS attempt, including an uncertain save receipt.
+                                        if let Some(retired) = &this.record_retirement {
+                                            retired.set(true);
+                                        }
+                                        this.draft.save();
+                                    }
                                     cx.notify();
                                 }
                             })),
@@ -281,7 +348,20 @@ impl Render for Panel {
                             .disabled(self.draft.store.is_none())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if this.live(window, cx) {
-                                    this.draft.reload();
+                                    let prior = this
+                                        .draft
+                                        .store
+                                        .as_ref()
+                                        .and_then(|s| s.revision())
+                                        .map(str::to_owned);
+                                    let reloaded = this.draft.reload();
+                                    if (!reloaded
+                                        || prior.as_deref()
+                                            != this.draft.store.as_ref().and_then(|s| s.revision()))
+                                        && let Some(retired) = &this.record_retirement
+                                    {
+                                        retired.set(true);
+                                    }
                                     cx.notify();
                                 }
                             })),
@@ -351,6 +431,30 @@ mod tests {
                 restore_parked_on_launch: false,
                 record_layouts: true
             }
+        );
+    }
+    #[::core::prelude::v1::test]
+    fn record_toggle_is_explicit_and_restore_is_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("workspace-policy.json");
+        let mut draft = Draft::new(Some(WorkspacePolicyStore::at(path.clone()).unwrap()));
+        draft.choose_record(true);
+        assert!(!path.exists());
+        assert!(draft.dirty());
+        assert!(draft.save());
+        let actual = WorkspacePolicyStore::at(path.clone()).unwrap().settings();
+        assert!(actual.record_layouts);
+        assert!(!actual.restore_parked_on_launch);
+        draft.choose_record(false);
+        assert!(draft.dirty());
+        assert!(draft.save());
+        assert_eq!(
+            WorkspacePolicyStore::at(path).unwrap().settings(),
+            WorkspacePolicy::default()
         );
     }
 }

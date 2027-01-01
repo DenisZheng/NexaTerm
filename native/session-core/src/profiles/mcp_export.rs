@@ -57,7 +57,7 @@ impl ProfileStore {
         if self.doc != catalog {
             return Err(ExportError::Stale);
         }
-        let snapshot = selected_projection(&catalog, selected)?;
+        let snapshot = selected_projection(&catalog, selected, false)?;
         let disclosure = OfflineSnapshotReview::new(snapshot, recipient, seconds)
             .map_err(ExportError::Snapshot)?;
         Ok(ExportReview {
@@ -70,6 +70,7 @@ impl ProfileStore {
 fn selected_projection(
     catalog: &Catalog,
     selected: &[SavedProfile],
+    managed_organizer: bool,
 ) -> Result<SnapshotReview, ExportError> {
     if selected.is_empty() || selected.len() > MAX_ROWS {
         return Err(ExportError::InvalidSelection);
@@ -85,14 +86,36 @@ fn selected_projection(
                 .address
                 .rsplit_once(':')
                 .ok_or(ExportError::InvalidSelection)?;
-            ConnectionProjection::new(
+            let projection = ConnectionProjection::new(
                 row.id.as_str().into(),
                 row.profile.label.clone(),
                 host.into(),
                 port.parse().map_err(|_| ExportError::InvalidSelection)?,
                 row.profile.user.clone(),
             )
-            .map_err(|_| ExportError::InvalidSelection)
+            .map_err(|_| ExportError::InvalidSelection)?;
+            if !managed_organizer {
+                return Ok(projection);
+            }
+            let organization = catalog.organizer.organization(&row.id);
+            // Tauri group metadata is a single display name. Expose only
+            // the selected row's immediate named group, never sibling names,
+            // internal group IDs, ancestry or recency.
+            let group = match organization.group {
+                Some(id) => {
+                    catalog
+                        .organizer
+                        .group_path(&id)
+                        .map_err(|_| ExportError::InvalidSelection)?
+                        .pop()
+                        .ok_or(ExportError::InvalidSelection)?
+                        .name
+                }
+                None => String::new(),
+            };
+            projection
+                .with_organizer(group, organization.favorite)
+                .map_err(|_| ExportError::InvalidSelection)
         })
         .collect::<Result<Vec<_>, _>>()?;
     SnapshotReview::new(rows).map_err(|_| ExportError::InvalidSelection)
@@ -145,10 +168,11 @@ impl ProfileStore {
         if !self.persisted || !matches!(self.doc.version, ID_VERSION | VAULT_ID_VERSION) {
             return Err(LiveReviewError::NeedSavedCatalog);
         }
-        let snapshot = selected_projection(&self.doc, selected).map_err(|error| match error {
-            ExportError::Stale => LiveReviewError::Stale,
-            _ => LiveReviewError::InvalidSelection,
-        })?;
+        let snapshot =
+            selected_projection(&self.doc, selected, true).map_err(|error| match error {
+                ExportError::Stale => LiveReviewError::Stale,
+                _ => LiveReviewError::InvalidSelection,
+            })?;
         let review = crate::mcp_managed::ManagedReview::new(port, recipient, snapshot)
             .map_err(LiveReviewError::Policy)?;
         Ok(ManagedCatalogReview {
@@ -370,6 +394,56 @@ mod tests {
             Destination::review(&path),
             Err(ExportError::File(BackupFileError::Occupied))
         ));
+    }
+    #[test]
+    fn live_selected_group_favorite_preview_and_offline_v1_stay_separate() {
+        let (_tmp, root, mut store, row) = fixture();
+        let parent = store
+            .save_group(None, None, "UNEXPORTED_PARENT", "#112233")
+            .unwrap();
+        let parent_path = store.group_path(&parent).unwrap();
+        let leaf = store
+            .save_group(None, Some(&parent_path), "Selected Group", "#445566")
+            .unwrap();
+        let leaf_path = store.group_path(&leaf).unwrap();
+        store.assign_group(&row, None, Some(&leaf_path)).unwrap();
+        store.set_favorite(&row, false, true).unwrap();
+        let hidden = store.get_record("UNSELECTED").unwrap().clone();
+        let hidden_group = store
+            .save_group(None, None, "UNEXPORTED_HIDDEN", "#778899")
+            .unwrap();
+        let hidden_path = store.group_path(&hidden_group).unwrap();
+        store
+            .assign_group(&hidden, None, Some(&hidden_path))
+            .unwrap();
+        let live = store
+            .draft_mcp_live(
+                std::slice::from_ref(&row),
+                "synthetic".into(),
+                std::num::NonZeroU16::new(18765).unwrap(),
+            )
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(live.preview()).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["group"], "Selected Group");
+        assert_eq!(rows[0]["is_favorite"], true);
+        assert!(!live.preview().contains("UNEXPORTED"));
+        assert!(!live.preview().contains("UNSELECTED"));
+        let offline = review(&store, &row);
+        let old_rows: serde_json::Value = serde_json::from_str(offline.preview()).unwrap();
+        assert!(old_rows[0].get("group").is_none());
+        assert!(old_rows[0].get("is_favorite").is_none());
+        let dest = root.join("unchanged-format.nxpmcp");
+        let receipt = offline
+            .write(Destination::review(&dest).unwrap(), true)
+            .unwrap();
+        assert!(SelectedOfflineSnapshot::read(&dest, &receipt.file.sha256).is_ok());
+        let e: serde_json::Value = serde_json::from_slice(&std::fs::read(dest).unwrap()).unwrap();
+        assert_eq!(e["version"], 1);
+        assert_eq!(e["rows"], old_rows);
+        let (_review, witness) = live.prepare(true).unwrap();
+        store.set_favorite(&row, true, false).unwrap();
+        assert_eq!(witness.verify(), Err(LiveReviewError::Stale));
     }
     #[test]
     fn live_preview_uses_identical_redaction_and_fresh_exact_catalog_witness() {

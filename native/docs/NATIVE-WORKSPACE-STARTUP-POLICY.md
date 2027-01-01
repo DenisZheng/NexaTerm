@@ -43,3 +43,30 @@ Unknown is authority to retry automatically. Retain actual receipt or
 explicitly reconcile current disk state. The existing manual snapshot
 and clear APIs retain their semantics. This slice neither starts workers
 on launch nor changes final-close/UI behavior.
+
+### Persistent recording desktop arming and preferences
+
+The Workspace startup Preferences category now exposes both independent
+opt-ins, each off by default. Restore still applies only at the next normal
+launch; recording is armed only after a successful explicit current Save
+or an exact nonempty normal parked restore. The latter compares actual
+hydrated layout to the verified current baseline, ignoring only its
+CleanExit/Checkpoint marker. No login, command, process or secret read
+is triggered. Save and record this window only remains an independent
+session authority, without changing the persistent preference.
+
+One accepted background write at a time, 500 ms layout debounce, no blank or
+unsupported-only overwrite. A mixed layout retains its omitted count.
+Further writes are paused while no eligible tabs exist. Policy writes use
+the exact authority core; local Preferences Apply retires the old authority
+even if save is unconfirmed, and observing a changed policy revision also
+retires it. Externally changed policy rejects the next attempted admission.
+Previously accepted work is drained; an exact submitted/confirmed receipt
+updates the baseline. Failure/unknown/disconnection is sticky and blocks
+new recording/manual snapshot saves until explicit acknowledge and
+successful disk reload. Reload confirms only the current disk read, not
+whether an earlier unknown write succeeded; no automatic replay/rearm.
+Stopping this window does not turn off the persisted preference.
+
+Final-window close barrier and final CleanExit capture are separate pending
+work. This slice does not claim close during a pending write is safe.

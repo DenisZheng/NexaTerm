@@ -1,6 +1,8 @@
 //! 每个流独占解析器和网格，只导出有所有权的画面。
 
 pub mod display;
+mod geometry;
+pub use geometry::{GeometryError, GeometryRequest, PreparedGeometry};
 
 mod history;
 pub use history::{

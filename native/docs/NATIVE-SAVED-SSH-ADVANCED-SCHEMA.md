@@ -37,14 +37,15 @@ editor and duplication preserve options; ordinary save/duplicate reject
 accidental stripping. The explicit save_with_advanced_options API provides
 CAS-bound future change/reset.
 
-Portable metadata v1 cannot represent these four values: the entire
-selected-advanced export is refused before encryption or local/WebDAV write.
-Advanced existing same-user/endpoint rows are protected conflicts, not
-ExistingExact against legacy portable documents. Legacy local migration remains
-strict; unsupported Tauri advanced rows remain skipped by the existing
-migration exporter. Neither portable v2 nor migration v2 is implemented here.
+Portable metadata v2 now represents these four values for selected advanced
+rows; explicit portable v1 compatibility export refuses the entire selection.
+Advanced existing same-user/endpoint rows with differing policies are blocked
+conflicts, not ExistingExact against legacy portable documents. Legacy local
+migration remains strict; unsupported Tauri advanced rows remain skipped by
+the existing migration exporter. Migration v2 is not implemented here.
 
-Remaining: dedicated reviewed **GUI** admission/reconnect and profile advanced
-settings editor, typed key/IME integration, portable v2 with explicit preview. See
+Dedicated reviewed GUI admission/reconnect, profile advanced settings editor,
+and typed key/IME integration are described in their own slices. Portable V2
+has an explicit preview; see NATIVE-PORTABLE-METADATA.md. See
 NATIVE-SAVED-SSH-ADVANCED-PANE.md for the actual core route and raw-log fixture. No actual
 remote service, user profile, secret or hardware is used by the schema tests.

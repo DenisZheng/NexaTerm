@@ -32,9 +32,8 @@ Existing ordinary UTF-8 log choice remains the default unchanged. Owner,
 generation and format revalidate before creating the destination; raw byte
 limits can split encoded characters. Nothing is written automatically.
 
-This slice does not add the advanced settings editor or portable backup v2.
-Existing saved advanced rows can launch via the dedicated GUI route; setting
-new options from the native profile form is the next stage. Source-level model
+This slice provides the dedicated connection admission. The advanced settings
+editor and portable backup v2 are separate subsequent slices. Source-level model
 tests exercise current render/stale measurement, explicit log format choice,
 and typed vs existing raw keyboard/IME input. Real GUI, Windows native IME,
 remote SSH, and device acceptance remain separate.

@@ -3,12 +3,16 @@
 use super::*;
 use crate::localization::{UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
-use session_core::profiles::workspace_snapshot::startup_policy::{StartupBlock, StartupPlan};
+use session_core::profiles::workspace_snapshot::startup_policy::{
+    StartupBlock, StartupPlan, WorkspacePolicyStore,
+    recording::{RecordingAuthority, RecordingOutcome, RecordingRejection},
+};
 use session_core::profiles::workspace_snapshot::{
     ApprovedWorkspace, Candidate, Capture, Layout, LoadedWorkspace, Ratio, StoredPane, StoredTab,
     WorkspaceReview, WorkspaceSnapshot, supports_snapshot_target,
 };
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     io,
     rc::Rc,
@@ -31,23 +35,60 @@ pub(super) struct SnapshotPanel {
 
 const CHECKPOINT_DELAY: Duration = Duration::from_millis(500);
 
+enum RecorderAuthority {
+    Session,
+    Policy {
+        authority: RecordingAuthority,
+        revision: String,
+        retired: Rc<Cell<bool>>,
+    },
+}
+struct PendingCheckpoint {
+    submitted: WorkspaceSnapshot,
+    receiver: Receiver<RecordingOutcome>,
+}
+
 pub(super) struct AutoRecorder {
+    token: Rc<()>,
+    authority: RecorderAuthority,
     expected: LoadedWorkspace,
     observed: WorkspaceSnapshot,
     changed_at: Instant,
-    pending: Option<Receiver<io::Result<LoadedWorkspace>>>,
+    pending: Option<PendingCheckpoint>,
     stopping: bool,
+    fault: Option<M>,
+}
+
+fn matches_recorded_layout(saved: &LoadedWorkspace, observed: &WorkspaceSnapshot) -> bool {
+    observed.capture == Capture::Checkpoint
+        && saved.current.as_ref().is_some_and(|current| {
+            current.tabs == observed.tabs
+                && current.active_tab == observed.active_tab
+                && current.omitted_tabs == observed.omitted_tabs
+                && current.files_visible == observed.files_visible
+        })
 }
 
 impl AutoRecorder {
-    fn new(expected: LoadedWorkspace, observed: WorkspaceSnapshot, now: Instant) -> Self {
-        Self {
+    fn new(
+        expected: LoadedWorkspace,
+        observed: WorkspaceSnapshot,
+        now: Instant,
+        authority: RecorderAuthority,
+    ) -> Option<Self> {
+        if observed.tabs.is_empty() || !matches_recorded_layout(&expected, &observed) {
+            return None;
+        }
+        Some(Self {
+            token: Rc::new(()),
+            authority,
             expected,
             observed,
             changed_at: now,
             pending: None,
             stopping: false,
-        }
+            fault: None,
+        })
     }
 
     fn observe(&mut self, snapshot: WorkspaceSnapshot, now: Instant) {
@@ -57,11 +98,34 @@ impl AutoRecorder {
         }
     }
 
+    fn retired(&self) -> bool {
+        matches!(&self.authority, RecorderAuthority::Policy { retired, .. } if retired.get())
+    }
+
     fn due(&self, now: Instant) -> bool {
         !self.stopping
+            && !self.retired()
+            && self.fault.is_none()
             && self.pending.is_none()
-            && self.expected.current.as_ref() != Some(&self.observed)
+            && !self.observed.tabs.is_empty()
+            && !matches_recorded_layout(&self.expected, &self.observed)
             && now.saturating_duration_since(self.changed_at) >= CHECKPOINT_DELAY
+    }
+
+    fn receive(&mut self, result: RecordingOutcome, submitted: &WorkspaceSnapshot) {
+        if let Some(saved) = result.confirmed_for(submitted) {
+            self.expected = saved.clone();
+            return;
+        }
+        self.stopping = true;
+        self.fault = Some(match result {
+            RecordingOutcome::NotAdmitted(
+                RecordingRejection::PolicyLockUnavailable
+                | RecordingRejection::PolicyChangedOrUnreadable,
+            ) => M::RecorderPolicyRejected,
+            RecordingOutcome::NotAdmitted(_) => M::RecorderSnapshotRejected,
+            _ => M::RecorderUnknown,
+        });
     }
 }
 
@@ -285,11 +349,20 @@ impl Workspace {
                     .and_then(|profiles| plan.verify(profiles));
                 match verified {
                     Ok(verified) if self.startup_origin(window, cx) == origin => {
-                        let (approved, targets, _baseline, _policy) = verified.into_parts();
-                        // No recorder is armed in this slice. Existing manual
-                        // recorder remains a separate, explicit per-window action.
+                        let (approved, targets, baseline, policy) = verified.into_parts();
                         self.hydrate_parked(approved, targets, window, cx);
                         self.snapshot_notice = Some(tr(cx, M::StartupRestoredParked).into());
+                        if policy.settings().record_layouts {
+                            match self.capture_workspace(cx) {
+                                Ok(capture) => {
+                                    self.arm_policy_recorder(policy, baseline, capture, cx)
+                                }
+                                Err(_) => {
+                                    self.snapshot_notice =
+                                        Some(tr(cx, M::RecorderArmRejected).into())
+                                }
+                            }
+                        }
                     }
                     Ok(_) => self.snapshot_notice = Some(tr(cx, M::StartupOwnerChanged).into()),
                     Err(error) => {
@@ -322,30 +395,145 @@ impl Workspace {
         }
     }
 
+    fn arm_policy_recorder(
+        &mut self,
+        policy: WorkspacePolicyStore,
+        baseline: LoadedWorkspace,
+        capture: WorkspaceSnapshot,
+        cx: &App,
+    ) {
+        let exact_disk = self
+            .profiles
+            .snapshot_profile_store()
+            .and_then(|s| s.workspace_snapshot_store())
+            .and_then(|s| s.verify_loaded(Some(&baseline)));
+        if exact_disk.is_err() {
+            self.snapshot_notice = Some(tr(cx, M::RecorderArmRejected).into());
+            return;
+        }
+        match policy.recording_authority() {
+            Ok(Some(authority)) => {
+                self.snapshot_recorder = AutoRecorder::new(
+                    baseline,
+                    capture,
+                    Instant::now(),
+                    RecorderAuthority::Policy {
+                        authority,
+                        revision: policy
+                            .revision()
+                            .expect("enabled persisted policy")
+                            .to_owned(),
+                        retired: Rc::new(Cell::new(false)),
+                    },
+                );
+                self.snapshot_notice = Some(
+                    tr(
+                        cx,
+                        if self.snapshot_recorder.is_some() {
+                            M::RecorderPolicyArmed
+                        } else {
+                            M::RecorderArmRejected
+                        },
+                    )
+                    .into(),
+                );
+            }
+            Ok(None) => {}
+            Err(_) => self.snapshot_notice = Some(tr(cx, M::RecorderArmRejected).into()),
+        }
+    }
+
+    /// A settings Apply attempt retires the previous exact policy authority,
+    /// even when its durability is uncertain. Accepted work is still drained.
+    pub(super) fn snapshot_policy_retirement(
+        &self,
+        observed: Option<&WorkspacePolicyStore>,
+    ) -> Option<Rc<Cell<bool>>> {
+        match &self.snapshot_recorder.as_ref()?.authority {
+            RecorderAuthority::Policy {
+                revision, retired, ..
+            } => {
+                if observed.and_then(|s| s.revision()) != Some(revision.as_str()) {
+                    retired.set(true);
+                }
+                Some(retired.clone())
+            }
+            RecorderAuthority::Session => None,
+        }
+    }
+
     pub(super) fn snapshot_recording_button(&self, cx: &Context<Self>) -> Option<Button> {
         let recorder = self.snapshot_recorder.as_ref()?;
+        let token = recorder.token.clone();
+        let reviewed_fault = recorder.fault;
+        let label = if let Some(fault) = recorder.fault {
+            if recorder.pending.is_some() {
+                M::RecorderWaiting
+            } else if fault == M::RecorderUnknown {
+                M::RecorderAcknowledgeUnknown
+            } else {
+                M::RecorderAcknowledge
+            }
+        } else if recorder.stopping || recorder.retired() {
+            M::RecorderWaiting
+        } else if matches!(&recorder.authority, RecorderAuthority::Policy { .. }) {
+            M::RecorderStopPolicy
+        } else {
+            M::RecorderStopSession
+        };
         Some(
             Button::new("snapshot-stop-auto")
                 .small()
                 .ghost()
-                .label(if recorder.stopping {
-                    "等待记录结束…"
+                .label(tr(cx, label))
+                .disabled(if recorder.fault.is_some() {
+                    recorder.pending.is_some()
                 } else {
-                    "停止自动记录"
+                    recorder.stopping || recorder.retired()
                 })
-                .disabled(recorder.stopping)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(recorder) = this.snapshot_recorder.as_mut() {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !window.is_window_active()
+                        || window.has_active_dialog(cx)
+                        || cx.has_active_drag()
+                        || this.closing.is_some()
+                        || this.close_notice.is_some()
+                    {
+                        return;
+                    }
+                    let Some(recorder) = this.snapshot_recorder.as_mut() else {
+                        return;
+                    };
+                    if !Rc::ptr_eq(&recorder.token, &token) || recorder.fault != reviewed_fault {
+                        // An old Stop click must not acknowledge a newly unknown receipt.
+                        return;
+                    }
+                    if recorder.fault.is_some() {
+                        if recorder.pending.is_some() {
+                            return;
+                        }
+                        // Explicit acknowledgement AND fresh read (not automatic
+                        // replay, not an assertion that the old write succeeded).
+                        let result = this
+                            .profiles
+                            .snapshot_profile_store()
+                            .and_then(|s| s.workspace_snapshot_store())
+                            .and_then(|s| s.load());
+                        if result.is_ok() {
+                            this.snapshot_recorder = None;
+                            this.snapshot_notice = Some(tr(cx, M::RecorderReloaded).into());
+                        } else {
+                            this.snapshot_notice = Some(tr(cx, M::RecorderReadFailed).into());
+                        }
+                    } else {
                         recorder.stopping = true;
                         if recorder.pending.is_none() {
                             this.snapshot_recorder = None;
-                            this.snapshot_notice = Some("已停止自动记录。".into());
+                            this.snapshot_notice = Some(tr(cx, M::RecorderStopped).into());
                         } else {
-                            this.snapshot_notice =
-                                Some("等待已提交的本地快照写入结束；不会发起新写入。".into());
+                            this.snapshot_notice = Some(tr(cx, M::RecorderWaiting).into());
                         }
-                        cx.notify();
                     }
+                    cx.notify();
                 })),
         )
     }
@@ -354,36 +542,34 @@ impl Workspace {
         let Some(mut recorder) = self.snapshot_recorder.take() else {
             return;
         };
-        if let Some(receiver) = recorder.pending.as_ref() {
-            match receiver.try_recv() {
-                Ok(Ok(saved)) => {
-                    recorder.expected = saved;
-                    recorder.pending = None;
-                    if recorder.stopping {
-                        self.snapshot_notice = Some("已停止自动记录，最后一份已完成。".into());
-                        cx.notify();
-                        return;
-                    }
-                    self.snapshot_notice = Some("本次自动记录已保存工作区布局。".into());
-                    cx.notify();
+        if recorder.retired() {
+            recorder.stopping = true;
+        }
+        if let Some(pending) = recorder.pending.as_ref() {
+            let result = match pending.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(RecordingOutcome::Unknown),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let pending = recorder.pending.take().expect("accepted checkpoint");
+                recorder.receive(result, &pending.submitted);
+                if let Some(fault) = recorder.fault {
+                    self.snapshot_notice = Some(tr(cx, fault).into());
+                } else {
+                    self.snapshot_notice = Some(tr(cx, M::RecorderSaved).into());
                 }
-                Ok(Err(error)) => {
-                    self.snapshot_notice =
-                        Some(format!("自动记录已停止，写入未确认；请重新读取：{error}"));
-                    cx.notify();
-                    return;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.snapshot_notice =
-                        Some("自动记录已停止，写入结果未知；请重新读取。".into());
-                    cx.notify();
-                    return;
-                }
-                Err(TryRecvError::Empty) => {
-                    // Cannot cancel an accepted filesystem operation. Still observe
-                    // the newest layout on later ticks; never start a second writer.
-                }
+                cx.notify();
             }
+        }
+        if recorder.fault.is_some() {
+            self.snapshot_recorder = Some(recorder);
+            return;
+        }
+        if recorder.stopping && recorder.pending.is_none() {
+            self.snapshot_notice = Some(tr(cx, M::RecorderStopped).into());
+            cx.notify();
+            return;
         }
         if recorder.stopping || self.closing.is_some() || self.close_notice.is_some() {
             self.snapshot_recorder = Some(recorder);
@@ -391,41 +577,78 @@ impl Workspace {
         }
         let snapshot = match self.capture_workspace(cx) {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                // Retain any accepted writer until its outcome is known.
+            Err(_) => {
                 recorder.stopping = true;
-                self.snapshot_notice = Some(format!("自动记录已暂停：{error}"));
-                if recorder.pending.is_some() {
-                    self.snapshot_recorder = Some(recorder);
-                }
+                recorder.fault = Some(M::RecorderCaptureFailed);
+                // Keep accepted writer and its receipt. A later confirmed
+                // receipt must not erase this preexisting sticky fault.
+                self.snapshot_notice = Some(tr(cx, M::RecorderCaptureFailed).into());
+                self.snapshot_recorder = Some(recorder);
                 cx.notify();
                 return;
             }
         };
         let now = Instant::now();
+        if snapshot.tabs.is_empty() && !recorder.observed.tabs.is_empty() {
+            self.snapshot_notice = Some(tr(cx, M::RecorderPausedEmpty).into());
+            cx.notify();
+        } else if !snapshot.tabs.is_empty() && recorder.observed.tabs.is_empty() {
+            self.snapshot_notice = Some(tr(cx, M::RecorderResumed).into());
+            cx.notify();
+        }
         recorder.observe(snapshot, now);
         if recorder.due(now) {
-            let store = match self
-                .profiles
-                .snapshot_profile_store()
-                .and_then(|s| s.workspace_snapshot_store())
-            {
-                Ok(store) => store,
-                Err(error) => {
-                    self.snapshot_notice = Some(format!("自动记录已停止：{error}"));
-                    cx.notify();
-                    return;
-                }
-            };
-            let expected = recorder.expected.clone();
             let snapshot = recorder.observed.clone();
             let (send, recv) = mpsc::sync_channel(1);
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = send.send(store.save(Some(&expected), snapshot));
-                })
-                .detach();
-            recorder.pending = Some(recv);
+            match &recorder.authority {
+                RecorderAuthority::Session => {
+                    let store = match self
+                        .profiles
+                        .snapshot_profile_store()
+                        .and_then(|s| s.workspace_snapshot_store())
+                    {
+                        Ok(store) => store,
+                        Err(_) => {
+                            recorder.fault = Some(M::RecorderSnapshotRejected);
+                            recorder.stopping = true;
+                            self.snapshot_notice = Some(tr(cx, M::RecorderSnapshotRejected).into());
+                            self.snapshot_recorder = Some(recorder);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let expected = recorder.expected.clone();
+                    let submitted = snapshot.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let outcome = match store.save(Some(&expected), submitted) {
+                                Ok(saved) => RecordingOutcome::Recorded(Box::new(saved)),
+                                Err(_) => RecordingOutcome::Unknown,
+                            };
+                            let _ = send.send(outcome);
+                        })
+                        .detach();
+                }
+                RecorderAuthority::Policy { authority, .. } => {
+                    let Ok(job) = authority.prepare(&recorder.expected, snapshot.clone()) else {
+                        recorder.fault = Some(M::RecorderSnapshotRejected);
+                        recorder.stopping = true;
+                        self.snapshot_notice = Some(tr(cx, M::RecorderSnapshotRejected).into());
+                        self.snapshot_recorder = Some(recorder);
+                        cx.notify();
+                        return;
+                    };
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = send.send(job.execute());
+                        })
+                        .detach();
+                }
+            }
+            recorder.pending = Some(PendingCheckpoint {
+                submitted: snapshot,
+                receiver: recv,
+            });
         }
         self.snapshot_recorder = Some(recorder);
     }
@@ -585,13 +808,29 @@ impl Workspace {
             Ok((saved, capture)) => {
                 self.snapshot_panel = None;
                 if auto_record {
-                    self.snapshot_recorder =
-                        Some(AutoRecorder::new(saved, capture, Instant::now()));
-                    self.snapshot_notice =
-                        Some("已保存并启用本次自动记录；仅记录工作区布局。".into());
+                    self.snapshot_recorder = AutoRecorder::new(
+                        saved,
+                        capture,
+                        Instant::now(),
+                        RecorderAuthority::Session,
+                    );
+                    self.snapshot_notice = Some(tr(cx, M::RecorderSessionArmed).into());
                 } else {
-                    self.snapshot_notice =
-                        Some("已保存当前工作区结构；未保存凭据、远端路径、运行会话或传输。".into());
+                    self.snapshot_notice = Some(tr(cx, M::RecorderManualSaved).into());
+                    match self
+                        .profiles
+                        .snapshot_profile_store()
+                        .and_then(|s| s.workspace_policy_store())
+                    {
+                        Ok(policy) if policy.settings().record_layouts => {
+                            self.arm_policy_recorder(policy, saved, capture, cx)
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            self.snapshot_notice =
+                                Some(tr(cx, M::RecorderPolicyUnavailableAfterSave).into())
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -934,7 +1173,7 @@ impl Workspace {
             .child(
                 Button::new("snapshot-save")
                     .small()
-                    .label("确认保存当前布局")
+                    .label(tr(cx, M::RecorderSaveCurrent))
                     .disabled(stale || !panel.capture.as_ref().is_ok_and(|s| !s.tabs.is_empty()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.save_snapshot(&save, false, window, cx)
@@ -943,7 +1182,7 @@ impl Workspace {
             .child(
                 Button::new("snapshot-save-auto")
                     .small()
-                    .label("保存并自动记录本次")
+                    .label(tr(cx, M::RecorderSaveSession))
                     .disabled(stale || !panel.capture.as_ref().is_ok_and(|s| !s.tabs.is_empty()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.save_snapshot(&arm, true, window, cx)
@@ -1082,12 +1321,36 @@ mod tests {
     use super::*;
     use session_core::profiles::workspace_snapshot::WorkspaceSnapshotStore;
 
-    fn snap(omitted: usize) -> WorkspaceSnapshot {
+    fn fixture_snapshot(tmp: &tempfile::TempDir) -> WorkspaceSnapshot {
+        use session_core::profiles::{Profile, ProfileAuth, ProfileStore};
+        let mut profiles =
+            ProfileStore::at(tmp.path().canonicalize().unwrap().join("profiles.json")).unwrap();
+        let id = profiles
+            .insert_with_id(Profile {
+                label: "fixture".into(),
+                address: "fixture.invalid:22".into(),
+                user: "fixture".into(),
+                auth: ProfileAuth::Password,
+                identity: None,
+                host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+                proxy: None,
+                jump_profile_id: None,
+                vault_password_ref: None,
+                advanced: None,
+                initial_dir: None,
+            })
+            .unwrap();
         WorkspaceSnapshot {
             capture: Capture::Checkpoint,
-            tabs: vec![],
-            active_tab: None,
-            omitted_tabs: omitted,
+            tabs: vec![StoredTab {
+                layout: Layout::Single,
+                panes: vec![
+                    StoredPane::from_saved(profiles.get_by_id(&id).unwrap(), 0, None).unwrap(),
+                ],
+                active_slot: 0,
+            }],
+            active_tab: Some(0),
+            omitted_tabs: 0,
             files_visible: false,
         }
     }
@@ -1144,25 +1407,112 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = WorkspaceSnapshotStore::at(tmp.path().join("workspace.json")).unwrap();
         let now = Instant::now();
-        let base = store.save(None, snap(0)).unwrap();
-        let mut r = AutoRecorder::new(base, snap(0), now);
+        let snap = fixture_snapshot(&tmp);
+        let with_omitted = |omitted| WorkspaceSnapshot {
+            omitted_tabs: omitted,
+            ..snap.clone()
+        };
+        let base = store.save(None, snap.clone()).unwrap();
+        let mut r = AutoRecorder::new(base, snap.clone(), now, RecorderAuthority::Session).unwrap();
         assert!(!r.due(now + CHECKPOINT_DELAY));
-        r.observe(snap(1), now);
-        r.observe(snap(2), now + Duration::from_millis(400));
+        r.observe(with_omitted(1), now);
+        r.observe(with_omitted(2), now + Duration::from_millis(400));
         assert!(!r.due(now + CHECKPOINT_DELAY));
         let later = now + Duration::from_millis(900);
         assert!(r.due(later));
         let (send, recv) = mpsc::sync_channel(1);
-        r.pending = Some(recv);
-        r.observe(snap(3), later);
+        r.pending = Some(PendingCheckpoint {
+            submitted: with_omitted(2),
+            receiver: recv,
+        });
+        r.observe(with_omitted(3), later);
         assert!(!r.due(later + CHECKPOINT_DELAY));
-        let saved = store.save(Some(&r.expected), snap(2)).unwrap();
-        send.send(Ok(saved.clone())).unwrap();
-        r.expected = r.pending.take().unwrap().try_recv().unwrap().unwrap();
+        let saved = store.save(Some(&r.expected), with_omitted(2)).unwrap();
+        send.send(RecordingOutcome::Recorded(Box::new(saved.clone())))
+            .unwrap();
+        let pending = r.pending.take().unwrap();
+        r.receive(pending.receiver.try_recv().unwrap(), &pending.submitted);
         assert_eq!(r.expected, saved);
         assert!(r.due(later + CHECKPOINT_DELAY));
         r.stopping = true;
         assert!(!r.due(later + CHECKPOINT_DELAY));
-        assert_eq!(store.load().unwrap().unwrap().current, Some(snap(2)));
+        assert_eq!(
+            store.load().unwrap().unwrap().current,
+            Some(with_omitted(2))
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn exact_parked_baseline_blank_pause_retirement_and_unknown_are_inert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            WorkspaceSnapshotStore::at(tmp.path().canonicalize().unwrap().join("workspace.json"))
+                .unwrap();
+        let snap = fixture_snapshot(&tmp);
+        let baseline = store
+            .save(
+                None,
+                WorkspaceSnapshot {
+                    capture: Capture::CleanExit,
+                    ..snap.clone()
+                },
+            )
+            .unwrap();
+        let mut policy = WorkspacePolicyStore::at(
+            tmp.path()
+                .canonicalize()
+                .unwrap()
+                .join("workspace-policy.json"),
+        )
+        .unwrap();
+        policy
+            .save(
+                session_core::profiles::workspace_snapshot::startup_policy::WorkspacePolicy {
+                    restore_parked_on_launch: true,
+                    record_layouts: true,
+                },
+            )
+            .unwrap();
+        let retired = Rc::new(Cell::new(false));
+        let now = Instant::now();
+        let mut r = AutoRecorder::new(
+            baseline.clone(),
+            snap.clone(),
+            now,
+            RecorderAuthority::Policy {
+                authority: policy.recording_authority().unwrap().unwrap(),
+                revision: policy.revision().unwrap().to_owned(),
+                retired: retired.clone(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !r.due(now + CHECKPOINT_DELAY),
+            "clean marker alone must not rewrite startup"
+        );
+        let blank = WorkspaceSnapshot {
+            tabs: vec![],
+            active_tab: None,
+            omitted_tabs: 2,
+            ..snap.clone()
+        };
+        r.observe(blank.clone(), now);
+        assert!(!r.due(now + CHECKPOINT_DELAY));
+        assert!(
+            AutoRecorder::new(baseline.clone(), blank, now, RecorderAuthority::Session).is_none()
+        );
+        let changed = WorkspaceSnapshot {
+            omitted_tabs: 1,
+            ..snap.clone()
+        };
+        r.observe(changed.clone(), now);
+        assert!(r.due(now + CHECKPOINT_DELAY));
+        retired.set(true);
+        assert!(!r.due(now + CHECKPOINT_DELAY));
+        r.receive(RecordingOutcome::Unknown, &changed);
+        assert_eq!(r.fault, Some(M::RecorderUnknown));
+        assert_eq!(r.expected, baseline);
+        assert!(!r.due(now + CHECKPOINT_DELAY));
+        assert_eq!(store.load().unwrap(), Some(baseline));
     }
 }

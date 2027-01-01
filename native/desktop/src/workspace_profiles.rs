@@ -23,8 +23,12 @@ use crate::{
     localization::{ConnectionText, LanguageRuntime, UiMessage as M, connection_text, tr},
     workspace::Workspace,
 };
+mod advanced_editor;
+mod advanced_policy;
 pub(crate) mod batch_connect;
 mod connection_test;
+use advanced_editor::AdvancedDraft;
+use session_core::ssh_advanced::AdvancedOptions;
 mod mobaxterm_ui;
 mod organizer_ui;
 mod portable_backup_ui;
@@ -104,6 +108,8 @@ struct Form {
     jump: Option<JumpChoice>,
     jump_picker: bool,
     jump_picker_ticket: Rc<()>,
+    advanced: Option<AdvancedOptions>,
+    advanced_edit: Option<AdvancedDraft>,
     group: Option<Vec<session_core::profiles::Group>>,
     mobaxterm: Option<mobaxterm_ui::ImportDraft>,
     _test_edits: Vec<Subscription>,
@@ -160,6 +166,7 @@ impl Form {
             .and_then(|p| p.profile.proxy.as_ref().map(|r| r.auth_mode))
             .unwrap_or_default();
         let jump = preserved_jump_id(expected.as_ref(), None).map(JumpChoice::Unresolved);
+        let advanced = expected.as_ref().and_then(|p| p.profile.advanced_options());
         Self {
             fields,
             expected,
@@ -172,6 +179,8 @@ impl Form {
             jump,
             jump_picker: false,
             jump_picker_ticket: Rc::new(()),
+            advanced,
+            advanced_edit: None,
             group: None,
             mobaxterm: None,
             _test_edits: test_edits,
@@ -192,11 +201,8 @@ impl Form {
             && !self.temporary
             && self.auth == ProfileAuth::PrivateKey
             && self.proxy_kind.is_none()
-            && self
-                .expected
-                .as_ref()
-                .or(self.duplicate.as_ref())
-                .is_none_or(|row| row.profile.advanced.is_none())
+            && self.advanced.is_none()
+            && self.advanced_edit.is_none()
     }
 
     fn profile(&self, cx: &App) -> Profile {
@@ -231,11 +237,7 @@ impl Form {
                 .expected
                 .as_ref()
                 .and_then(|row| row.profile.vault_password_ref.clone()),
-            advanced: self
-                .expected
-                .as_ref()
-                .or(self.duplicate.as_ref())
-                .and_then(|row| row.profile.advanced.clone()),
+            advanced: self.advanced.map(Box::new),
             initial_dir: (!initial_dir.is_empty()).then_some(initial_dir),
         }
     }
@@ -783,7 +785,7 @@ impl Workspace {
             .profiles
             .form
             .as_ref()
-            .is_some_and(|form| form.vault_bound())
+            .is_some_and(|form| form.vault_bound() || form.advanced_edit.is_some())
         {
             return;
         }
@@ -831,12 +833,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .profiles
-            .form
-            .as_ref()
-            .is_some_and(|f| f.mobaxterm.is_some() || f.vault_bound())
-        {
+        if self.profiles.form.as_ref().is_some_and(|f| {
+            f.mobaxterm.is_some()
+                || f.vault_bound()
+                || f.advanced.is_some()
+                || f.advanced_edit.is_some()
+        }) {
             return;
         }
         if self
@@ -871,12 +873,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .profiles
-            .form
-            .as_ref()
-            .is_some_and(|f| f.mobaxterm.is_some() || f.vault_bound())
-        {
+        if self.profiles.form.as_ref().is_some_and(|f| {
+            f.mobaxterm.is_some()
+                || f.vault_bound()
+                || f.advanced.is_some()
+                || f.advanced_edit.is_some()
+        }) {
             return;
         }
         if self.profiles.form.as_ref().is_some_and(|f| {
@@ -994,12 +996,9 @@ impl Workspace {
         if !self.profiles_visible() || (connect && !self.allows_open_connection()) {
             return;
         }
-        if !self
-            .profiles
-            .form
-            .as_ref()
-            .is_some_and(|form| Rc::ptr_eq(&form.ticket, ticket) && !form.temporary)
-        {
+        if !self.profiles.form.as_ref().is_some_and(|form| {
+            Rc::ptr_eq(&form.ticket, ticket) && !form.temporary && form.advanced_edit.is_none()
+        }) {
             return;
         }
         if self
@@ -1047,7 +1046,11 @@ impl Workspace {
                 None
             };
             let id = if let Some(expected) = &form.expected {
-                store.save(expected, profile.clone())?;
+                if expected.profile.advanced_options() != form.advanced {
+                    store.save_with_advanced_options(expected, profile.clone())?;
+                } else {
+                    store.save(expected, profile.clone())?;
+                }
                 expected.id.clone()
             } else if let Some(source) = &form.duplicate {
                 store.duplicate_in_group(source, form.group.as_deref(), profile.clone())?
@@ -1654,7 +1657,7 @@ impl Workspace {
                                     auth_selected && form.auth == ProfileAuth::PrivateKey,
                                     Button::primary,
                                 )
-                                .disabled(form.vault_bound())
+                                .disabled(form.vault_bound() || form.advanced_edit.is_some())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.set_profile_auth(
                                         &key_ticket,
@@ -1672,7 +1675,11 @@ impl Workspace {
                                     auth_selected && form.auth == ProfileAuth::Password,
                                     Button::primary,
                                 )
-                                .disabled(form.jump.is_some() || form.vault_bound())
+                                .disabled(
+                                    form.jump.is_some()
+                                        || form.vault_bound()
+                                        || form.advanced_edit.is_some(),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.set_profile_auth(
                                         &password_ticket,
@@ -1803,6 +1810,9 @@ impl Workspace {
                                         .small()
                                         .label(label)
                                         .when(form.proxy_kind == kind, Button::primary)
+                                        .disabled(
+                                            form.advanced.is_some() || form.advanced_edit.is_some(),
+                                        )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_profile_proxy(&ticket, kind, window, cx)
                                         }))
@@ -1861,8 +1871,15 @@ impl Workspace {
                                 .child(Input::new(field).small())
                         }),
                 )
+                .when(!temporary && !imported, |panel| {
+                    panel.child(self.render_advanced_editor(form, cx))
+                })
                 .when(
-                    !imported && form.jump_profile_id().is_none() && !form.vault_bound(),
+                    !imported
+                        && form.jump_profile_id().is_none()
+                        && !form.vault_bound()
+                        && form.advanced.is_none()
+                        && form.advanced_edit.is_none(),
                     |panel| panel.child(self.render_profile_test(form, cx)),
                 )
                 .child(div().text_xs().child(if form.vault_bound() {
@@ -1882,7 +1899,10 @@ impl Workspace {
                                     .label(tr(cx, M::SaveOnly))
                                     .small()
                                     .when(editing || imported, Button::primary)
-                                    .disabled(imported && !auth_selected)
+                                    .disabled(
+                                        (imported && !auth_selected)
+                                            || form.advanced_edit.is_some(),
+                                    )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.save_profile(&save_ticket, false, window, cx)
                                     })),
@@ -1900,7 +1920,8 @@ impl Workspace {
                                         .disabled(
                                             !self.allows_open_connection()
                                                 || form.jump_profile_id().is_some()
-                                                || form.vault_bound(),
+                                                || form.vault_bound()
+                                                || form.advanced_edit.is_some(),
                                         )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.save_profile(&connect_ticket, true, window, cx)

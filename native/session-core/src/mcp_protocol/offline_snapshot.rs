@@ -94,7 +94,11 @@ impl OfflineSnapshotReview {
         seconds: u16,
     ) -> Result<Self, OfflineError> {
         let ttl = Duration::from_secs(u64::from(seconds));
-        if !recipient_valid(&recipient) || ttl.is_zero() || ttl > GRANT_LIFETIME {
+        if snapshot.has_organizer()
+            || !recipient_valid(&recipient)
+            || ttl.is_zero()
+            || ttl > GRANT_LIFETIME
+        {
             return Err(OfflineError::InvalidReview);
         }
         Ok(Self {
