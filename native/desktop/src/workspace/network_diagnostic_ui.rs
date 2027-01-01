@@ -160,6 +160,30 @@ fn receipt_result_for(
             exit_status,
             stdout,
             stderr,
+        } if expected.kind() == Kind::Http => {
+            let status = if let Some(code) =
+                network_diagnostic::http_status(&stdout, &stderr, exit_status)
+            {
+                match locale {
+                    Locale::English => format!("HTTP HEAD status {code}; no redirects followed"),
+                    Locale::SimplifiedChinese => format!("HTTP HEAD 状态码 {code}；未跟随重定向"),
+                }
+            } else {
+                match locale {
+                    Locale::English => {
+                        format!("HTTP HEAD: no verified status (exit {exit_status})")
+                    }
+                    Locale::SimplifiedChinese => {
+                        format!("HTTP HEAD：无已验证的状态码（退出码 {exit_status}）")
+                    }
+                }
+            };
+            (status, String::new(), String::new())
+        }
+        Outcome::Completed {
+            exit_status,
+            stdout,
+            stderr,
         } => (
             OpsText::DiagnosticExit { exit: exit_status }.text(locale),
             output_preview(&stdout, locale),
@@ -220,6 +244,7 @@ fn kind_label(kind: Kind, locale: Locale) -> &'static str {
         Kind::Tcp => M::OpsTcpPort.text(locale),
         Kind::Dns => "DNS",
         Kind::Trace => M::OpsTraceRoute.text(locale),
+        Kind::Http => "HTTP HEAD",
     }
 }
 fn request_label(r: &Request, locale: Locale) -> String {
@@ -749,7 +774,7 @@ impl Workspace {
                         .gap_1()
                         .child(
                             div().flex().flex_wrap().gap_1().children(
-                                [Kind::Ping, Kind::Tcp, Kind::Dns, Kind::Trace]
+                                [Kind::Ping, Kind::Tcp, Kind::Dns, Kind::Trace, Kind::Http]
                                     .into_iter()
                                     .enumerate()
                                     .map(|(i, kind)| {
@@ -774,6 +799,10 @@ impl Workspace {
                                     }),
                             ),
                         )
+                        .children((d.kind == Kind::Http).then(|| div().text_xs().child(match i18n::active(cx).effective {
+                            Locale::English => "Enter explicit HTTP(S) URL with no credentials, query, fragment or percent escapes. HEAD from this SSH host; status only.",
+                            Locale::SimplifiedChinese => "输入明确的 HTTP(S) URL，不含凭据、查询、片段或百分号转义；从当前 SSH 主机发送 HEAD，仅返回状态码。",
+                        })))
                         .child(Input::new(&d.target).small())
                         .children((d.kind == Kind::Tcp).then(|| Input::new(&d.port).small()))
                         .child(
@@ -805,6 +834,10 @@ impl Workspace {
                                 .child(request_label(&r.request, i18n::active(cx).effective)),
                         )
                         .child(div().text_xs().child(r.request.command_preview()))
+                        .children((r.request.kind() == Kind::Http).then(|| div().text_xs().child(match i18n::active(cx).effective {
+                            Locale::English => "One HEAD request from this reviewed SSH host to the displayed URL. The remote host resolves DNS; no proxy, credentials, redirects, retry, body or headers returned.",
+                            Locale::SimplifiedChinese => "从审核的 SSH 主机向显示的 URL 发送一次 HEAD。由远端解析 DNS；无代理、凭据、重定向、重试，不返回正文或响应头。",
+                        })))
                         .child(
                             Button::new("network-diag-start")
                                 .small()
@@ -1015,5 +1048,67 @@ mod tests {
         assert!(row.status.contains("不代表目标可达"));
         assert!(!row.stdout.contains('\x1b'));
         assert!(row.stderr.contains("截断"));
+    }
+    #[::core::prelude::v1::test]
+    fn http_review_and_receipt_bind_normalized_url_and_hide_raw_data() {
+        let owner = Owner {
+            tab: TabId(1),
+            pane: EntityId::from(2),
+            generation: 4,
+            view: EntityId::from(3),
+            members: vec![(EntityId::from(2), 0)],
+            context: 7,
+            close_epoch: 9,
+            saved: None,
+            label: "fixture".into(),
+        };
+        let request = Request::new(Kind::Http, "http://127.0.0.1:8080/a", None).unwrap();
+        let raw = RawInputs {
+            target: request.target().into(),
+            port: None,
+        };
+        let review = Review {
+            ticket: Rc::new(()),
+            owner: owner.clone(),
+            request: request.clone(),
+            raw: raw.clone(),
+        };
+        assert!(review.allows(&owner, &request, &raw, false));
+        assert!(!review.allows(
+            &owner,
+            &Request::new(Kind::Http, "http://127.0.0.1:8080/b", None).unwrap(),
+            &raw,
+            false
+        ));
+        let build = |stdout: &[u8], stderr: &[u8], exit_status| {
+            receipt_result_for(
+                1,
+                owner.clone(),
+                request.clone(),
+                Receipt {
+                    request: request.clone(),
+                    generation: owner.generation,
+                    observed_elapsed: Duration::ZERO,
+                    outcome: Outcome::Completed {
+                        stdout: stdout.to_vec(),
+                        stderr: stderr.to_vec(),
+                        exit_status,
+                    },
+                },
+                Locale::English,
+            )
+        };
+        let valid = build(b"302\n", b"", 0);
+        assert!(
+            valid.status.contains("status 302")
+                && valid.stdout.is_empty()
+                && valid.stderr.is_empty()
+        );
+        let invalid = build(b"200\nSet-Cookie: private", b"private", 0);
+        assert!(
+            invalid.status.contains("no verified status")
+                && invalid.stdout.is_empty()
+                && invalid.stderr.is_empty()
+        );
     }
 }
