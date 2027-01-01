@@ -1,4 +1,4 @@
-//! Explicit, typed advanced direct SSH profile edit. Draft strings are not
+//! Explicit, typed advanced SSH profile edit. Draft strings are not
 //! a Profile and cannot launch a worker; only a validated Apply changes it.
 use super::*;
 use crate::workspace::ProfileTestContext;
@@ -93,7 +93,7 @@ impl Form {
             && self.mobaxterm.is_none()
             && self.duplicate.is_none()
             && !self.vault_bound()
-            && self.proxy_kind.is_none()
+            && (self.proxy_kind.is_none() || self.proxy_auth_mode == ProxyAuthMode::NoAuth)
             && self.jump.is_none()
     }
 

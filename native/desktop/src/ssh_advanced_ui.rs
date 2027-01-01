@@ -1,4 +1,4 @@
-//! Explicit saved advanced direct SSH review; no generic fallback.
+//! Explicit saved advanced SSH review; no generic fallback.
 use super::*;
 use crate::{
     localization::{UiMessage as M, tr},
@@ -348,6 +348,17 @@ impl SshView {
                     p.user.escape_debug(),
                     p.address.escape_debug()
                 )))
+                .children(p.proxy.as_ref().map(|route| {
+                    div().text_xs().child(format!(
+                        "{} {} · {}",
+                        match route.kind {
+                            session_core::proxy::ProxyKind::HttpConnect => "HTTP CONNECT",
+                            session_core::proxy::ProxyKind::Socks5 => "SOCKS5",
+                        },
+                        route.address.escape_debug(),
+                        tr(cx, M::NoAuth)
+                    ))
+                }))
                 .child(div().text_xs().child(format!(
                     "{}: {}",
                     tr(cx, M::AdvancedSshReviewPin),

@@ -55,3 +55,20 @@ batch recipient, and callback/core validation still refuses an unsupported
 launch. A previously selected advanced row remains removable in the pair or
 batch selection; it cannot launch. Mixed advanced layouts and group-batch
 admission require separate independent typed per-pane/worker route work.
+
+### Explicit saved no-auth single-proxy extension
+
+Select HTTP CONNECT or SOCKS5, enter the proxy endpoint, and select No Auth
+before applying Advanced Settings to a saved SSH profile. The reviewed
+profile panel identifies the exact proxy endpoint/method with the target,
+trusted fingerprint, codec, connect/auth timeouts and keepalive. The pane
+remains parked until the existing measured single-pane admission succeeds.
+A dedicated routed worker consumes the same exact catalog review; route
+failure never retries as direct SSH. SSH credentials remain one-attempt;
+the saved profile contains no proxy credential.
+
+Authenticated proxies with advanced settings, jump/vault compositions,
+mixed advanced layouts using proxies, advanced proxy diagnostics,
+automatic restore/reconnect and portable advanced-proxy export remain
+unsupported. Portable V2 cannot express the combination and rejects it
+rather than discarding its selected route.

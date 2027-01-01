@@ -427,9 +427,25 @@ pub(super) fn accepts_advanced_direct(
     inputs: &AttemptInputs,
     options: crate::ssh_advanced::AdvancedOptions,
 ) -> bool {
-    options.encoding().supported()
-        && target.proxy.is_none()
+    target.proxy.is_none()
         && inputs.proxy.is_none()
+        && accepts_advanced_common(target, inputs, options)
+}
+pub(super) fn accepts_advanced_proxy(
+    target: &Target,
+    inputs: &AttemptInputs,
+    options: crate::ssh_advanced::AdvancedOptions,
+) -> bool {
+    target.proxy.is_some()
+        && crate::proxy::ProxyEndpoint::from_address(&target.address).is_ok()
+        && accepts_advanced_common(target, inputs, options)
+}
+fn accepts_advanced_common(
+    target: &Target,
+    inputs: &AttemptInputs,
+    options: crate::ssh_advanced::AdvancedOptions,
+) -> bool {
+    options.encoding().supported()
         && crate::profiles::valid_address(&target.address)
         && target.host_key.is_sha256()
         && !target.user.is_empty()
@@ -483,26 +499,37 @@ async fn connect_pinned(
         .map_err(StartError::from)
 }
 
-async fn connect_advanced_direct(
+async fn connect_advanced(
     target: Target,
     inputs: AttemptInputs,
     options: crate::ssh_advanced::AdvancedOptions,
+    via_proxy: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<SshClient, StartError> {
-    // Defense in depth even if a future private caller bypasses public API.
-    if !accepts_advanced_direct(&target, &inputs, options) {
-        return Err("高级连接仅支持明确的可信直连 SSH 和已支持的编码；未发起连接。".into());
+    // Explicit route selection, never infer or fall back to a different route.
+    let admitted = if via_proxy {
+        accepts_advanced_proxy(&target, &inputs, options)
+    } else {
+        accepts_advanced_direct(&target, &inputs, options)
+    };
+    if !admitted {
+        return Err("高级 SSH 路由、可信指纹、编码或凭据不匹配；未发起连接。".into());
     }
     if cancel.is_cancelled() {
         return Err("连接已取消。".into());
     }
-    let AttemptInputs { ssh, .. } = inputs;
+    let AttemptInputs { proxy, ssh } = inputs;
+    let handshake_timeout = if via_proxy {
+        "代理连接或 SSH 握手超时，SSH 认证未启动；代理协商可能已发出，未重试。"
+    } else {
+        "SSH 连接或握手超时，未启动认证。"
+    };
     let deadline = tokio::time::Instant::now() + options.connect_timeout();
     let opened = tokio::time::timeout_at(
         deadline,
         connect_pinned(
             &target,
-            None,
+            proxy,
             options.keepalive_interval(),
             None,
             None,
@@ -518,10 +545,10 @@ async fn connect_advanced_direct(
                 connection.disconnect(Disconnect::ByApplication, "", ""),
             )
             .await;
-            return Err("SSH 连接或握手超时，未启动认证。".into());
+            return Err(handshake_timeout.into());
         }
         Ok(Err(error)) => return Err(error),
-        Err(_) => return Err("SSH 连接或握手超时，未启动认证。".into()),
+        Err(_) => return Err(handshake_timeout.into()),
     };
     if cancel.is_cancelled() {
         let _ = timeout(
@@ -568,6 +595,7 @@ async fn connect_advanced_direct(
 pub(super) enum ConnectionRoute {
     Regular(Box<(Target, AttemptInputs, Option<Target>)>),
     AdvancedDirect(Box<(Target, AttemptInputs, crate::ssh_advanced::AdvancedOptions)>),
+    AdvancedProxy(Box<(Target, AttemptInputs, crate::ssh_advanced::AdvancedOptions)>),
     Vault(Box<crate::vault_worker::ReviewedPasswordAttempt>),
     X11(Box<ReviewedX11Attempt>),
 }
@@ -600,7 +628,10 @@ async fn connect(
     ),
     StartError,
 > {
-    let advanced = matches!(&route, ConnectionRoute::AdvancedDirect(_));
+    let advanced = matches!(
+        &route,
+        ConnectionRoute::AdvancedDirect(_) | ConnectionRoute::AdvancedProxy(_)
+    );
     let (connection, permit, x11) = match route {
         ConnectionRoute::Regular(attempt) => {
             let (target, credentials, parent) = *attempt;
@@ -615,7 +646,12 @@ async fn connect(
         }
         ConnectionRoute::AdvancedDirect(attempt) => {
             let (target, inputs, options) = *attempt;
-            let connection = connect_advanced_direct(target, inputs, options, cancel).await?;
+            let connection = connect_advanced(target, inputs, options, false, cancel).await?;
+            (jump::SessionOwner::direct(connection), None, None)
+        }
+        ConnectionRoute::AdvancedProxy(attempt) => {
+            let (target, inputs, options) = *attempt;
+            let connection = connect_advanced(target, inputs, options, true, cancel).await?;
             (jump::SessionOwner::direct(connection), None, None)
         }
         ConnectionRoute::Vault(attempt) => {
@@ -784,13 +820,15 @@ pub(super) async fn run(
 ) -> Status {
     let vault = matches!(&attempt, ConnectionRoute::Vault(_));
     let start_limit = match &attempt {
-        ConnectionRoute::AdvancedDirect(attempt) => {
+        ConnectionRoute::AdvancedDirect(attempt) | ConnectionRoute::AdvancedProxy(attempt) => {
             attempt.2.connect_timeout() + attempt.2.auth_timeout() + START_LIMIT + CLOSE_LIMIT * 3
         }
         _ => START_LIMIT,
     };
     let encoding = match &attempt {
-        ConnectionRoute::AdvancedDirect(attempt) => attempt.2.encoding(),
+        ConnectionRoute::AdvancedDirect(attempt) | ConnectionRoute::AdvancedProxy(attempt) => {
+            attempt.2.encoding()
+        }
         _ => TerminalEncoding::Utf8,
     };
     let mut codec = match PtyCodec::new(encoding) {

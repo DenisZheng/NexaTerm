@@ -47,7 +47,7 @@ pub struct Profile {
     /// Exact native vault password reference; never a plaintext credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_password_ref: Option<Box<crate::vault::SecretRef>>,
-    /// Explicit advanced direct SSH policy; absent preserves original runtime defaults.
+    /// Explicit advanced SSH policy; absent preserves original runtime defaults.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -133,12 +133,15 @@ impl Profile {
             return Err(invalid("请输入有效的代理主机:端口或 [IPv6]:端口。"));
         }
         if self.advanced.is_some()
-            && (self.proxy.is_some()
-                || self.jump_profile_id.is_some()
-                || self.vault_password_ref.is_some())
+            && (self.jump_profile_id.is_some()
+                || self.vault_password_ref.is_some()
+                || self.proxy.as_ref().is_some_and(|route| {
+                    route.auth_mode != crate::proxy::ProxyAuthMode::NoAuth
+                        || crate::proxy::ProxyEndpoint::from_address(&self.address).is_err()
+                }))
         {
             return Err(invalid(
-                "SSH 高级设置目前只支持独立保存的直连 SSH，不能与代理、跳板或凭据库密码组合。",
+                "SSH 高级设置只支持独立保存的直连或单个无认证代理；不支持认证代理、跳板或凭据库密码组合。",
             ));
         }
         if let Some(jump) = &self.jump_profile_id
@@ -2170,6 +2173,10 @@ mod tests {
             address: "proxy.example.invalid:1080".into(),
             auth_mode: crate::proxy::ProxyAuthMode::default(),
         }));
+        assert!(proxied.validate().is_ok());
+        assert!(proxied.target().is_err());
+        assert!(proxied.advanced_diagnostic_target().is_err());
+        proxied.proxy.as_mut().unwrap().auth_mode = crate::proxy::ProxyAuthMode::UserPassword;
         assert!(proxied.validate().is_err());
     }
 

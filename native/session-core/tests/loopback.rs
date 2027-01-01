@@ -4930,3 +4930,323 @@ async fn saved_jump_pane_requires_explicit_viewport_ticket_never_reconnects() {
     jump.done().await;
     jump.assert_counts(1, 1);
 }
+
+#[tokio::test]
+async fn advanced_proxy_noauth_gbk_uses_one_authenticated_pty() {
+    use session_core::{AttemptInputs, terminal_encoding::TerminalText};
+    let mut fixture =
+        Fixture::start_with_shell(false, 1, false, None, None, None, ShellReply::LegacyGbk).await;
+    let (route, worker) =
+        auth_proxy::noauth_http_proxy_fixture(&fixture.target.address, true).await;
+    let mut target = fixture.target.clone();
+    target.proxy = Some(route);
+    let mut conn = Connection::start_proxy_advanced(
+        target,
+        Viewport::new(80, 24),
+        AttemptInputs::new(),
+        gbk_options(),
+    )
+    .unwrap();
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+    assert_eq!(
+        wait_status(&mut conn, |s| *s != Status::Connecting).await,
+        Status::Connected
+    );
+    legacy_frame(&mut conn).await;
+    conn.input(Input::Text(TerminalText::new("你好".into()).unwrap()))
+        .unwrap();
+    assert_eq!(
+        fixture.event().await,
+        Seen::Bytes(vec![0xc4, 0xe3, 0xba, 0xc3])
+    );
+    conn.input(Input::Bytes(b"exit\r".to_vec())).unwrap();
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+    timeout(Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn advanced_proxy_explicit_credentials_pin_first_and_auth_timeout() {
+    use session_core::{AttemptInputs, proxy::ProxyKind};
+    for kind in [ProxyKind::HttpConnect, ProxyKind::Socks5] {
+        let mut fixture = Fixture::with_password(1, false, PasswordReply::Password).await;
+        let (route, worker) =
+            authenticated_proxy_fixture(&fixture.target.address, kind, AuthProxyReply::Accept)
+                .await;
+        let mut target = fixture.target.clone();
+        target.proxy = Some(route);
+        let mut conn = Connection::start_proxy_advanced(
+            target,
+            Viewport::new(80, 24),
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL)),
+            advanced_options(4000, 4000),
+        )
+        .unwrap();
+        assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+        assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+        assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+        assert_eq!(
+            wait_status(&mut conn, |s| *s != Status::Connecting).await,
+            Status::Connected
+        );
+        drop(conn);
+        assert_eq!(fixture.event().await, Seen::Closed);
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut fixture = Fixture::new(false).await;
+        std::fs::remove_file(fixture.identity()).unwrap();
+        let (route, worker) =
+            authenticated_proxy_fixture(&fixture.target.address, kind, AuthProxyReply::Accept)
+                .await;
+        let mut wrong = fixture.target.clone();
+        wrong.proxy = Some(route);
+        wrong.host_key = Fingerprint::Sha256([0; 32]);
+        let mut conn = Connection::start_proxy_advanced(
+            wrong,
+            Viewport::new(80, 24),
+            AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+            advanced_options(4000, 4000),
+        )
+        .unwrap();
+        assert!(
+            matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await, Status::Failed(s) if s.contains("指纹不匹配"))
+        );
+        assert_eq!(fixture.event().await, Seen::Closed);
+        fixture.done_with_all_events_drained().await;
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let mut fixture = Fixture::with_password(1, false, PasswordReply::Delayed).await;
+    let (route, worker) =
+        auth_proxy::noauth_http_proxy_fixture(&fixture.target.address, true).await;
+    let mut target = fixture.target.clone();
+    target.proxy = Some(route);
+    let mut conn = Connection::start_proxy_advanced(
+        target,
+        Viewport::new(80, 24),
+        AttemptInputs::new().with_password(password(PASSWORD_SENTINEL)),
+        advanced_options(4000, 1000),
+    )
+    .unwrap();
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert!(
+        matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await, Status::Failed(s) if s.contains("认证超时") && s.contains("可能已发出") && s.contains("未重试"))
+    );
+    fixture.done().await;
+    timeout(Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn advanced_proxy_preflight_reject_and_deadline_never_dial_direct() {
+    use session_core::{
+        AttemptInputs,
+        proxy::{ProxyAuthMode, ProxyKind, ProxyRoute},
+    };
+    let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = Target {
+        address: destination.local_addr().unwrap().to_string(),
+        user: "fixture".into(),
+        auth: TargetAuth::Password,
+        host_key: Fingerprint::Sha256([0; 32]),
+        proxy: None,
+    };
+    let size = Viewport::new(80, 24);
+    let opts = advanced_options(1000, 4000);
+    assert!(
+        Connection::start_proxy_advanced(target.clone(), size, AttemptInputs::new(), opts).is_err()
+    );
+    target.proxy = Some(ProxyRoute {
+        kind: ProxyKind::HttpConnect,
+        address: proxy.local_addr().unwrap().to_string(),
+        auth_mode: ProxyAuthMode::UserPassword,
+    });
+    assert!(
+        Connection::start_proxy_advanced(target.clone(), size, AttemptInputs::new(), opts).is_err()
+    );
+    target.proxy.as_mut().unwrap().auth_mode = ProxyAuthMode::NoAuth;
+    assert!(
+        Connection::start_proxy_advanced(
+            target.clone(),
+            size,
+            AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+            opts
+        )
+        .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(100), proxy.accept())
+            .await
+            .is_err()
+    );
+    let mut conn = Connection::start_proxy_advanced(
+        target.clone(),
+        size,
+        AttemptInputs::new().with_password(password(PASSWORD_SENTINEL)),
+        opts,
+    )
+    .unwrap();
+    let (_stalled, _) = timeout(Duration::from_secs(2), proxy.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await, Status::Failed(s) if s.contains("SSH 认证未启动") && s.contains("未重试"))
+    );
+    let address = target.address.clone();
+    for (kind, reply) in [
+        (ProxyKind::HttpConnect, AuthProxyReply::Reject),
+        (ProxyKind::Socks5, AuthProxyReply::Downgrade),
+    ] {
+        let (route, worker) = authenticated_proxy_fixture(&address, kind, reply).await;
+        target.proxy = Some(route);
+        let mut conn = Connection::start_proxy_advanced(
+            target.clone(),
+            size,
+            AttemptInputs::new()
+                .with_proxy(synthetic_proxy_credential())
+                .with_password(password(PASSWORD_SENTINEL)),
+            advanced_options(4000, 4000),
+        )
+        .unwrap();
+        assert_eq!(
+            wait_status(&mut conn, |s| *s != Status::Connecting).await,
+            Status::ProxyCredentialRejected
+        );
+        timeout(Duration::from_secs(3), worker)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let (route, worker) = auth_proxy::noauth_http_proxy_fixture(&address, false).await;
+    target.proxy = Some(route);
+    let mut conn = Connection::start_proxy_advanced(
+        target,
+        size,
+        AttemptInputs::new(),
+        advanced_options(4000, 4000),
+    )
+    .unwrap();
+    assert!(
+        matches!(wait_status(&mut conn, |s| *s != Status::Connecting).await, Status::Failed(s) if s.contains("未尝试直连"))
+    );
+    timeout(Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), destination.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(100), proxy.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn saved_advanced_proxy_noauth_exact_catalog_and_visible_pane_admission() {
+    use session_core::{AttemptInputs, profiles::ProfileStore};
+    let mut fixture =
+        Fixture::start_with_shell(false, 1, false, None, None, None, ShellReply::LegacyGbk).await;
+    let (route, worker) =
+        auth_proxy::noauth_http_proxy_fixture(&fixture.target.address, true).await;
+    let (tmp, mut store, direct) = saved_advanced_fixture(&fixture);
+    let mut proxied = direct.profile.clone();
+    proxied.proxy = Some(Box::new(route));
+    assert!(proxied.target().is_err());
+    assert!(session_core::discover_advanced_host(&proxied).is_err());
+    assert!(session_core::verify_advanced_host(&proxied).is_err());
+    assert!(session_core::test_advanced_login_with_inputs(&proxied, AttemptInputs::new()).is_err());
+    store.save(&direct, proxied).unwrap();
+    let mut store = ProfileStore::at(tmp.path().join("profiles.json")).unwrap();
+    let saved = store.get_by_id(&direct.id).unwrap().clone();
+    assert!(saved.profile.proxy.is_some());
+    let mut other = saved.profile.clone();
+    other.label = "other saved fixture".into();
+    other.proxy = None;
+    let other_id = store.insert_with_id(other).unwrap();
+    assert!(
+        store
+            .review_mixed_saved_layout(&[
+                saved.clone(),
+                store.get_by_id(&other_id).unwrap().clone()
+            ])
+            .is_err()
+    );
+    let mut pane =
+        PaneSession::new_parked_saved_advanced(store.review_saved_advanced(&saved).unwrap());
+    let owner = pane.saved_advanced_review_id().unwrap();
+    let size = Viewport::new(80, 24);
+    assert!(!pane.admit_saved_advanced(1, owner, &store, Some(size)));
+    assert!(!pane.admit_saved_advanced(0, owner.wrapping_add(1), &store, Some(size)));
+    assert!(pane.pending_saved_advanced());
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
+
+    let mut changed = saved.profile.clone();
+    changed.label = "review changed".into();
+    store.save(&saved, changed).unwrap();
+    assert!(!pane.admit_saved_advanced(0, owner, &store, Some(size)));
+    assert!(matches!(pane.status(), PaneStatus::Failed(_)));
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
+
+    let current = store.get_by_id(&saved.id).unwrap().clone();
+    let mut unmeasured =
+        PaneSession::new_parked_saved_advanced(store.review_saved_advanced(&current).unwrap());
+    let owner = unmeasured.saved_advanced_review_id().unwrap();
+    assert!(!unmeasured.admit_saved_advanced(0, owner, &store, None));
+    assert!(!unmeasured.admit_saved_advanced(0, owner, &store, Some(size)));
+    assert!(
+        timeout(Duration::from_millis(100), fixture.events.recv())
+            .await
+            .is_err()
+    );
+
+    let mut pane =
+        PaneSession::new_parked_saved_advanced(store.review_saved_advanced(&current).unwrap());
+    let owner = pane.saved_advanced_review_id().unwrap();
+    assert!(pane.admit_saved_advanced(0, owner, &store, Some(size)));
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(80, 24));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert!(pane.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(fixture.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+    timeout(Duration::from_secs(3), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -227,7 +227,7 @@ impl PaneSession {
         }
     }
 
-    /// Inert saved advanced direct SSH. No socket or layout polling may
+    /// Inert saved advanced SSH. No socket or layout polling may
     /// start it until its exact visible pane consumes this review.
     pub fn new_parked_saved_advanced(review: crate::profiles::ReviewedSavedAdvanced) -> Self {
         let mut pane = Self::with_target(None);
@@ -544,7 +544,18 @@ impl PaneSession {
         };
         // Hold exact catalog writer guard through worker admission.
         match store.with_verified_saved_advanced(review, |target, options| {
-            Connection::start_direct_advanced(target, size, inputs, options)
+            // Exact saved row selects the only allowed route. No retries or
+            // fallback to the direct/legacy worker after a route failure.
+            match target.proxy.as_ref().map(|route| route.auth_mode) {
+                None => Connection::start_direct_advanced(target, size, inputs, options),
+                Some(crate::proxy::ProxyAuthMode::NoAuth) => {
+                    Connection::start_proxy_advanced(target, size, inputs, options)
+                }
+                Some(crate::proxy::ProxyAuthMode::UserPassword) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "保存高级 SSH 目前不支持认证代理。",
+                )),
+            }
         }) {
             Ok(connection) => {
                 self.connection = Some(connection);

@@ -392,6 +392,31 @@ impl Connection {
         )
     }
 
+    /// Explicit advanced SSH through exactly one selected HTTP CONNECT or
+    /// SOCKS5 proxy. The caller reviews the endpoint, pin, encoding, timeout,
+    /// proxy authentication mode and one-shot credentials before admission.
+    /// Proxy negotiation precedes SSH pinning; the SSH secret is only used
+    /// after the trusted pin succeeds. No fallback, retry or batch admission.
+    /// Persistence, GUI, diagnostics and restore require separate review.
+    pub fn start_proxy_advanced(
+        target: Target,
+        viewport: Viewport,
+        inputs: AttemptInputs,
+        options: ssh_advanced::AdvancedOptions,
+    ) -> std::io::Result<Self> {
+        if !transport::accepts_advanced_proxy(&target, &inputs, options) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "高级代理连接的路由、可信指纹、编码或凭据不匹配；未启动传输。",
+            ));
+        }
+        Self::start_route_inner(
+            transport::ConnectionRoute::AdvancedProxy(Box::new((target, inputs, options))),
+            viewport,
+            None,
+        )
+    }
+
     /// Explicit single-hop connection from two exact, currently saved rows.
     /// Not a persisted route or password/passphrase-enabled jump chain.
     /// Review both endpoint identities before invoking this API.
@@ -482,10 +507,16 @@ impl Connection {
         viewport: Viewport,
         batch: Option<batch_launch::BatchLaunch>,
     ) -> std::io::Result<Self> {
-        if batch.is_some() && matches!(&route, transport::ConnectionRoute::AdvancedDirect(_)) {
+        if batch.is_some()
+            && matches!(
+                &route,
+                transport::ConnectionRoute::AdvancedDirect(_)
+                    | transport::ConnectionRoute::AdvancedProxy(_)
+            )
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "高级直连不能作为批量或恢复路线启动。",
+                "高级 SSH 不能作为批量或恢复路线启动。",
             ));
         }
         let x11_revocation = match &route {

@@ -308,11 +308,23 @@ fn profile_route_suffix_for(
 ) -> String {
     use session_core::profiles::ui_preferences::Locale;
     if let Some(options) = profile.advanced_options() {
-        return format!(
+        let mut summary = format!(
             " · {} ({})",
             M::AdvancedSshSavedPolicy.text(locale),
             options.encoding().label()
         );
+        if let Some(route) = &profile.proxy {
+            summary.push_str(&format!(
+                " · {} {} ({})",
+                match route.kind {
+                    ProxyKind::HttpConnect => "HTTP CONNECT",
+                    ProxyKind::Socks5 => "SOCKS5",
+                },
+                route.address.escape_debug(),
+                M::NoAuth.text(locale)
+            ));
+        }
+        return summary;
     }
     if profile.jump_profile_id.is_some() {
         return format!(" · {}", M::SingleJumpReview.text(locale));
@@ -1851,6 +1863,9 @@ impl Workspace {
                                         .small()
                                         .label(label)
                                         .when(form.proxy_auth_mode == mode, Button::primary)
+                                        .disabled(
+                                            form.advanced.is_some() || form.advanced_edit.is_some(),
+                                        )
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_profile_proxy_auth_mode(
                                                 &ticket, mode, window, cx,

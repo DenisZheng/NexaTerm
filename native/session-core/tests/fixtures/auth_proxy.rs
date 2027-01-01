@@ -112,3 +112,51 @@ pub async fn authenticated_proxy_fixture_n(
         worker,
     )
 }
+
+/// Exact HTTP CONNECT with no credentials; only the predetermined fixture
+/// endpoint may be opened. Failure must never reach that endpoint.
+#[allow(dead_code)]
+pub async fn noauth_http_proxy_fixture(
+    target: &str,
+    allow: bool,
+) -> (session_core::proxy::ProxyRoute, JoinHandle<()>) {
+    use session_core::proxy::{ProxyAuthMode, ProxyKind, ProxyRoute};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+    let target: std::net::SocketAddrV4 = target.parse().unwrap();
+    assert!(target.ip().is_loopback());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let worker = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            assert!(header.len() < 8192);
+            header.push(client.read_u8().await.unwrap());
+        }
+        assert_eq!(
+            header,
+            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()
+        );
+        if !allow {
+            client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                .await
+                .unwrap();
+            return;
+        }
+        let mut remote = tokio::net::TcpStream::connect(target).await.unwrap();
+        client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let _ = copy_bidirectional(&mut client, &mut remote).await;
+    });
+    (
+        ProxyRoute {
+            kind: ProxyKind::HttpConnect,
+            address,
+            auth_mode: ProxyAuthMode::NoAuth,
+        },
+        worker,
+    )
+}
