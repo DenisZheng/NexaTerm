@@ -483,6 +483,8 @@ pub struct RequestPermit {
     response_deadline: Option<Instant>,
     cancel: CancellationToken,
     _connection: ConnectionEpoch,
+    #[cfg(test)]
+    terminal: Option<Arc<AtomicBool>>,
 }
 impl RequestPermit {
     pub fn expected_body_len(&self) -> usize {
@@ -528,6 +530,10 @@ impl Drop for RequestPermit {
             && state.pending == Some(self.nonce)
         {
             state.pending = None;
+        }
+        #[cfg(test)]
+        if let Some(terminal) = &self.terminal {
+            terminal.store(true, Ordering::Release);
         }
     }
 }
@@ -932,6 +938,8 @@ impl Gateway {
             response_deadline: None,
             cancel: connection.cancel.child_token(),
             _connection: connection,
+            #[cfg(test)]
+            terminal: None,
         })
     }
     fn current(

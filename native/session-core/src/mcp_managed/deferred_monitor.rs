@@ -4,7 +4,10 @@
 //! advertisement. The future actual UI must supply the approved row/pane,
 //! owner, request/result reviews, and cancellation of its own exec task.
 use super::{Gateway, PolicyError, PreparedReply, RequestPermit, ResponseData, Route};
-use crate::{mcp_protocol::DeferredMonitorCall, remote_monitor::mcp_probe::ApprovedSnapshot};
+use crate::{
+    mcp_protocol::{DeferredMonitorCall, RequestKey},
+    remote_monitor::mcp_probe::ApprovedSnapshot,
+};
 use std::{
     sync::{
         Arc,
@@ -14,6 +17,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod request_controller;
 
 const MAX_OPERATION: Duration = Duration::from_secs(45);
 
@@ -75,7 +81,16 @@ impl MonitorGrant {
         // This is the exact request cancellation token retained by the
         // eventual authorized writer (child of accepted connection/epoch).
         // Local UI can cancel only this request; not a new service owner.
+        #[cfg(test)]
+        let terminal = {
+            let terminal = Arc::new(AtomicBool::new(false));
+            permit.terminal = Some(terminal.clone());
+            terminal
+        };
         let binding = Arc::new(Binding {
+            key: call.key().ok_or(PolicyError::InvalidBody)?,
+            #[cfg(test)]
+            terminal,
             generation: permit.generation,
             nonce: permit.nonce,
             session: session.clone(),
@@ -124,6 +139,9 @@ impl MonitorGrant {
 }
 
 struct Binding {
+    key: RequestKey,
+    #[cfg(test)]
+    terminal: Arc<AtomicBool>,
     generation: u64,
     nonce: u64,
     session: String,
@@ -177,7 +195,9 @@ impl MonitorRequest {
             self.binding.deadline,
         )
     }
-    pub(super) fn approved(mut self, snapshot: ApprovedSnapshot) -> bool {
+    // Transport fixture escape hatch only; production must never accept a
+    // detached snapshot. The test-only request controller owns all phases.
+    pub(super) fn fixture_approved_snapshot(mut self, snapshot: ApprovedSnapshot) -> bool {
         if !self.binding.live_at(Instant::now()) {
             return false;
         }
@@ -219,6 +239,7 @@ impl DeferredReply {
             if !Arc::ptr_eq(&self.binding, &decision.binding)
                 || self.binding.generation != self.permit.generation
                 || self.binding.nonce != self.permit.nonce
+                || self.call.key().as_ref() != Some(&self.binding.key)
                 || self.binding.selected != self.call.selected_id()
                 || !state
                     .session

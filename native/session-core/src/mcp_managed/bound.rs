@@ -1315,7 +1315,7 @@ mod tests {
         assert!(service.status().unwrap().busy);
         let approved = synthetic_monitor();
         let shown = approved.json().to_owned();
-        assert!(request.approved(approved));
+        assert!(request.fixture_approved_snapshot(approved));
         let bytes = read_closed(&mut stream).await;
         let value: serde_json::Value = serde_json::from_slice(response(&bytes).1).unwrap();
         assert_eq!(value["id"], "monitor-1");
@@ -1381,7 +1381,7 @@ mod tests {
             time::timeout(TEST_TIMEOUT, cancel.cancelled())
                 .await
                 .unwrap();
-            assert!(!request.approved(synthetic_monitor()));
+            assert!(!request.fixture_approved_snapshot(synthetic_monitor()));
             wait_not_busy(&service).await;
             service.stop().await.unwrap();
         }
@@ -1417,7 +1417,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let cancel = request.cancellation();
-            assert!(request.approved(synthetic_monitor()));
+            assert!(request.fixture_approved_snapshot(synthetic_monitor()));
             time::timeout(TEST_TIMEOUT, gate.entered.notified())
                 .await
                 .unwrap();
@@ -1937,7 +1937,9 @@ mod tests {
                 witness.verify().unwrap();
                 store.verify_records(std::slice::from_ref(&row)).unwrap();
                 let approved = disclosure.approve(true, &pane, &row).unwrap();
-                assert!(request.approved(approved.into_snapshot(&pane, &row).unwrap()));
+                assert!(
+                    request.fixture_approved_snapshot(approved.into_snapshot(&pane, &row).unwrap())
+                );
                 if case == Case::WriterRetirement {
                     time::timeout(TEST_TIMEOUT, gate.entered.notified())
                         .await

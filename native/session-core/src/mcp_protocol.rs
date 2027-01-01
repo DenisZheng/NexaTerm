@@ -354,6 +354,9 @@ pub(super) struct DeferredMonitorCall {
     selected_id: String,
 }
 impl DeferredMonitorCall {
+    pub(super) fn key(&self) -> Option<RequestKey> {
+        request_key(&self.id)
+    }
     pub(super) fn selected_id(&self) -> &str {
         &self.selected_id
     }
