@@ -90,9 +90,9 @@ impl GroupMutation {
         }
     }
 }
-fn path_label(path: Option<&[Group]>) -> String {
+fn path_label(path: Option<&[Group]>, locale: Locale) -> String {
     path.map_or_else(
-        || "未分组（根目录）".into(),
+        || M::ProtocolGroupRoot.text(locale).into(),
         |path| {
             path.iter()
                 .map(|g| g.name.as_str())
@@ -100,6 +100,16 @@ fn path_label(path: Option<&[Group]>) -> String {
                 .join(" / ")
         },
     )
+}
+fn group_delete_review(root: &str, groups: usize, members: usize, locale: Locale) -> String {
+    match locale {
+        Locale::English => format!(
+            "Delete group {root}: {groups} groups (including subgroups); {members} templates move to Ungrouped. No templates or existing connections are deleted."
+        ),
+        Locale::SimplifiedChinese => format!(
+            "删除分组 {root}：{groups} 个分组（含子组）；{members} 个模板移至未分组，不删除模板或已有连接。"
+        ),
+    }
 }
 fn exact_path(store: &ProtocolStore, path: Option<&[Group]>) -> bool {
     path.is_none_or(|path| {
@@ -375,7 +385,7 @@ impl Workspace {
             choices = choices.child(
                 Button::new(("protocol-parent", i))
                     .small()
-                    .label(path_label(path.as_deref()))
+                    .label(path_label(path.as_deref(), active(cx).effective))
                     .selected(current == path.as_deref())
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.choose_group_parent(&panel, &catalog, &ticket, path.clone(), w, cx)
@@ -399,7 +409,7 @@ impl Workspace {
         let mut body = div().flex().flex_col().gap_1().child(
             Button::new("protocol-group-cancel")
                 .small()
-                .label("取消分组操作")
+                .label(tr(cx, M::ProtocolGroupCancel))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if this.catalog_live(&cancel_panel, &cancel_catalog, w, cx)
                         && this.group_draft_matches(&cancel_ticket)
@@ -416,24 +426,27 @@ impl Workspace {
         match draft {
             GroupDraft::Form(f) => {
                 body = body.child(if f.expected.is_some() {
-                    "编辑 / 移动分组"
+                    tr(cx, M::ProtocolGroupEditMove)
                 } else {
-                    "新建分组"
+                    tr(cx, M::ProtocolGroupNew)
                 });
                 if let Some((review, raw)) = &f.review {
                     let (review, raw) = (review.clone(), raw.clone());
                     body = body
                         .child(format!(
-                            "名称：{} · 颜色：{} · 上级：{}",
+                            "{}: {} · {}: {} · {}: {}",
+                            tr(cx, M::ProtocolGroupName),
                             raw.name,
+                            tr(cx, M::ProtocolGroupColor),
                             raw.color,
-                            path_label(raw.parent.as_deref())
+                            tr(cx, M::ProtocolGroupParent),
+                            path_label(raw.parent.as_deref(), active(cx).effective)
                         ))
                         .child(
                             Button::new("protocol-group-save-confirm")
                                 .small()
                                 .primary()
-                                .label("确认保存分组")
+                                .label(tr(cx, M::ProtocolGroupSave))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if !this.catalog_live(&panel, &catalog, w, cx)
                                         || !this.group_draft_matches(&ticket)
@@ -473,11 +486,15 @@ impl Workspace {
                         );
                 } else {
                     body = body
-                        .child("分组名称")
+                        .child(tr(cx, M::ProtocolGroupName))
                         .child(Input::new(&f.name))
-                        .child("颜色（#RRGGBB）")
+                        .child(tr(cx, M::ProtocolGroupColor))
                         .child(Input::new(&f.color))
-                        .child(format!("上级：{}", path_label(f.parent.as_deref())))
+                        .child(format!(
+                            "{}: {}",
+                            tr(cx, M::ProtocolGroupParent),
+                            path_label(f.parent.as_deref(), active(cx).effective)
+                        ))
                         .child(self.parent_choices(
                             p,
                             c,
@@ -489,7 +506,7 @@ impl Workspace {
                         .child(
                             Button::new("protocol-group-review")
                                 .small()
-                                .label("审核分组")
+                                .label(tr(cx, M::ProtocolGroupReview))
                                 .disabled(f.composing(cx) || !valid_group_raw(&f.raw(cx)))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.catalog_live(&panel, &catalog, w, cx)
@@ -519,9 +536,9 @@ impl Workspace {
                     a.row.clone(),
                     a.old.clone(),
                 );
-                body=body.child(format!("移动模板：{}",a.row.label())).child(format!("目标：{}",path_label(parent.as_deref())))
+                body=body.child(format!("{}: {}",tr(cx, M::ProtocolGroupMovingTemplate),a.row.label())).child(format!("{}: {}",tr(cx, M::ProtocolGroupTarget),path_label(parent.as_deref(), active(cx).effective)))
                     .child(self.parent_choices(p,c,store,&a.ticket,(a.parent.as_deref(),None),cx))
-                    .child(Button::new("protocol-group-assign-confirm").small().primary().label("确认移动模板").on_click(cx.listener(move|this,_,w,cx|{
+                    .child(Button::new("protocol-group-assign-confirm").small().primary().label(tr(cx, M::ProtocolGroupMoveConfirm)).on_click(cx.listener(move|this,_,w,cx|{
                         if !this.catalog_live(&panel,&catalog,w,cx)||!this.group_draft_matches(&ticket){return;}
                         if matches!(this.protocol_catalog.as_ref().and_then(|p|p.catalog.as_ref()).and_then(|c|c.group_draft.as_ref()),Some(GroupDraft::Assign(a))if Rc::ptr_eq(&a.revision,&revision)&&a.row==row&&a.old==old&&a.parent==parent){
                             this.start_commit(&panel,&catalog,Mutation::Group(GroupMutation::Assign(row.clone(),old.clone(),parent.clone())),w,cx);
@@ -535,9 +552,9 @@ impl Workspace {
                     .iter()
                     .find(|g| g.id == plan.root)
                     .map_or("?", |g| g.name.as_str());
-                body=body.child(format!("删除分组 {root}：{} 个分组（含子组）；{} 个模板移至未分组，不删除模板或已有连接。",plan.groups.len(),plan.members.len()))
+                body=body.child(group_delete_review(root, plan.groups.len(), plan.members.len(), active(cx).effective))
                     .children(plan.members.iter().map(|(row,_)| div().text_xs().child(row.label().to_owned())))
-                    .child(Button::new("protocol-group-delete-confirm").small().label("确认删除分组并保留模板").on_click(cx.listener(move|this,_,w,cx|{
+                    .child(Button::new("protocol-group-delete-confirm").small().label(tr(cx, M::ProtocolGroupDeleteConfirm)).on_click(cx.listener(move|this,_,w,cx|{
                         if this.catalog_live(&panel,&catalog,w,cx)&&this.group_draft_matches(&ticket)
                             &&matches!(this.protocol_catalog.as_ref().and_then(|p|p.catalog.as_ref()).and_then(|c|c.group_draft.as_ref()),Some(GroupDraft::Delete(_,current))if current==&plan){
                             this.start_commit(&panel,&catalog,Mutation::Group(GroupMutation::Delete(plan.clone())),w,cx);
@@ -558,7 +575,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let Ok(org) = store.organization(row) else {
-            return div().child("模板已变化");
+            return div().child(tr(cx, M::ProtocolRowChanged));
         };
         let parent = org.group.as_ref().and_then(|id| store.group_path(id).ok());
         let query = p.query.read(cx).value().to_string();
@@ -570,29 +587,34 @@ impl Workspace {
                 || {
                     if let Ok(ProtocolDraft::StrictVnc(draft)) = row.preview() {
                         format!(
-                            "{} · {} · {} · SAN: {} · CA DER SHA-256: {} · {}",
-                            row.kind().label(),
+                            "{} · {} · {} · {}: {} · {}: {} · {}",
+                            tr(cx, protocol_kind_message(row.kind())),
                             row.label(),
                             draft.endpoint(),
+                            tr(cx, M::ProtocolSummarySan),
                             draft.san(),
+                            tr(cx, M::ProtocolSummaryCa),
                             draft.ca_sha256(),
-                            if draft.access() == StrictVncAccess::ViewOnly {
-                                "仅查看"
-                            } else {
-                                "交互（连接时另行审核）"
-                            }
+                            tr(
+                                cx,
+                                if draft.access() == StrictVncAccess::ViewOnly {
+                                    M::NativeDesktopViewOnly
+                                } else {
+                                    M::ProtocolOptionInteractive
+                                }
+                            )
                         )
                     } else {
                         row.label().to_owned()
                     }
                 },
-                |r| summary(row.kind(), &r),
+                |r| summary(row.kind(), &r, active(cx).effective),
             ))
-            .child(
-                div()
-                    .text_xs()
-                    .child(format!("分组：{}", path_label(parent.as_deref()))),
-            );
+            .child(div().text_xs().child(format!(
+                "{}: {}",
+                tr(cx, M::ProtocolGroupLabel),
+                path_label(parent.as_deref(), active(cx).effective)
+            )));
         for duplicate in [false, true].into_iter().filter(|_| {
             (row.kind() != ProtocolKind::StrictRdp
                 || (rdp_authoring_supported() && store.strict_rdp_v4()))
@@ -612,7 +634,14 @@ impl Workspace {
                     if duplicate { "duplicate" } else { "edit" },
                 ))
                 .small()
-                .label(if duplicate { "复制" } else { "编辑" })
+                .label(tr(
+                    cx,
+                    if duplicate {
+                        M::ProtocolDuplicate
+                    } else {
+                        M::ProtocolEdit
+                    },
+                ))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if this.idle_catalog(&panel, &catalog, &query, w, cx) {
                         this.open_form(
@@ -640,7 +669,7 @@ impl Workspace {
         item = item.child(
             Button::new(row_id(projection, row, "assign"))
                 .small()
-                .label("移动到分组")
+                .label(tr(cx, M::ProtocolMoveGroup))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     this.open_group_assign(&panel, &catalog, &query_copy, &row_copy, w, cx)
                 })),
@@ -655,7 +684,14 @@ impl Workspace {
         item = item.child(
             Button::new(row_id(projection, row, "favorite"))
                 .small()
-                .label(if old { "取消收藏" } else { "收藏" })
+                .label(tr(
+                    cx,
+                    if old {
+                        M::ProtocolRemoveFavorite
+                    } else {
+                        M::ProtocolAddFavorite
+                    },
+                ))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if this.idle_catalog(&panel, &catalog, &query_copy, w, cx) {
                         this.start_commit(
@@ -672,7 +708,7 @@ impl Workspace {
         item.child(
             Button::new(row_id(projection, row, "delete"))
                 .small()
-                .label("删除模板")
+                .label(tr(cx, M::ProtocolDeleteTemplate))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if this.idle_catalog(&panel, &catalog, &query, w, cx)
                         && let Some(c) = this
@@ -699,7 +735,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let Ok(path) = store.group_path(&group.id) else {
-            return div().child("分组无效");
+            return div().child(tr(cx, M::ProtocolGroupInvalid));
         };
         let query = p.query.read(cx).value().to_string();
         let collapsed = c.collapsed.contains(&group.id);
@@ -747,7 +783,7 @@ impl Workspace {
                 group.id.as_str()
             )))
             .small()
-            .label("新建子组")
+            .label(tr(cx, M::ProtocolGroupNewChild))
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.open_group_form(
                     &panel,
@@ -776,7 +812,7 @@ impl Workspace {
                 group.id.as_str()
             )))
             .small()
-            .label("编辑 / 移动分组")
+            .label(tr(cx, M::ProtocolGroupEditMove))
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.open_group_form(
                     &panel,
@@ -795,7 +831,7 @@ impl Workspace {
                 group.id.as_str()
             )))
             .small()
-            .label("删除分组")
+            .label(tr(cx, M::ProtocolGroupDelete))
             .on_click(cx.listener(move |this, _, w, cx| {
                 this.open_group_delete(&panel, &catalog, &query, &old, w, cx)
             })),
@@ -827,7 +863,7 @@ impl Workspace {
     ) -> Div {
         let query = p.query.read(cx).value().to_string();
         if p.query.read(cx).is_composing() {
-            return div().child("输入中，完成输入后选择。");
+            return div().child(tr(cx, M::ProtocolSearchComposing));
         }
         if !query.trim().is_empty() {
             let rows = store.connection_search(&query);
@@ -835,9 +871,9 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child("搜索结果（最多 50 项）");
+                .child(tr(cx, M::ProtocolSearchResults));
             if rows.is_empty() {
-                result = result.child("没有匹配模板，或搜索内容不受支持。");
+                result = result.child(tr(cx, M::ProtocolSearchEmpty));
             }
             return result.children(
                 rows.iter()
@@ -852,15 +888,15 @@ impl Workspace {
             .child(
                 Button::new("protocol-group-create")
                     .small()
-                    .label("新建根分组")
+                    .label(tr(cx, M::ProtocolGroupNewRoot))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.open_group_form(&panel, &catalog, &query, (None, None), w, cx)
                     })),
             )
-            .child("收藏");
+            .child(tr(cx, M::ProtocolFavorites));
         let (favorites, recent) = store.projections();
         if favorites.is_empty() {
-            body = body.child(div().text_xs().child("尚无收藏模板。"));
+            body = body.child(div().text_xs().child(tr(cx, M::ProtocolFavoritesEmpty)));
         }
         body = body.children(
             favorites
@@ -870,7 +906,7 @@ impl Workspace {
         if !recent.is_empty() {
             // Display only actual recorded metadata. This UI does not write a
             // recent event; runtime usage receipts are a separate stage.
-            body = body.child("最近使用").children(
+            body = body.child(tr(cx, M::ProtocolRecentUse)).children(
                 recent
                     .into_iter()
                     .map(|row| self.render_protocol_row(p, c, store, row, "recent", cx)),
@@ -879,7 +915,7 @@ impl Workspace {
         for group in store.groups().iter().filter(|g| g.parent.is_none()) {
             body = body.child(self.render_protocol_group_node(p, c, store, group, cx));
         }
-        body = body.child("未分组").children(
+        body = body.child(tr(cx, M::ProtocolUngrouped)).children(
             store
                 .templates()
                 .iter()
@@ -887,7 +923,7 @@ impl Workspace {
                 .map(|row| self.render_protocol_row(p, c, store, row, "root", cx)),
         );
         if store.templates().is_empty() {
-            body = body.child("尚无本机协议模板。");
+            body = body.child(tr(cx, M::ProtocolCatalogEmpty));
         }
         body
     }
@@ -895,6 +931,25 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn bilingual_group_delete_review_preserves_counts_and_templates() {
+        for (locale, keep) in [
+            (
+                Locale::English,
+                "No templates or existing connections are deleted",
+            ),
+            (Locale::SimplifiedChinese, "不删除模板或已有连接"),
+        ] {
+            let shown = group_delete_review("fixture 雪", 13, 27, locale);
+            assert!(shown.contains("fixture 雪") && shown.contains("13") && shown.contains("27"));
+            assert!(shown.contains(keep));
+        }
+        assert_eq!(path_label(None, Locale::English), "Ungrouped (root)");
+        assert_eq!(
+            path_label(None, Locale::SimplifiedChinese),
+            "未分组（根目录）"
+        );
+    }
     #[::core::prelude::v1::test]
     fn query_epoch_blocks_aba_composition_and_stale_rows() {
         let a = Rc::new(());

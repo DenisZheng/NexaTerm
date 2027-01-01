@@ -1,12 +1,12 @@
 //! Standalone device-local protocol catalog manager. Metadata only; no launch.
 use super::*;
-use crate::localization::{UiMessage as M, tr};
+use crate::localization::{UiMessage as M, active, tr};
 use gpui_kit::component::{
     WindowExt,
     input::{Input, InputEvent},
 };
 use session_core::{
-    profiles::{Group, GroupId},
+    profiles::{Group, GroupId, ui_preferences::Locale},
     telnet::Config,
     telnet_protocol::{BackspaceMode, EnterMode},
 };
@@ -197,23 +197,85 @@ fn exact_form_review(
         && shown == current
         && actual.is_some_and(|(ticket, raw)| Rc::ptr_eq(ticket, expected) && raw == shown)
 }
-fn options(kind: ProtocolKind) -> &'static [(&'static str, &'static [&'static str])] {
+fn protocol_kind_message(kind: ProtocolKind) -> M {
+    match kind {
+        ProtocolKind::Telnet => M::ProtocolKindTelnet,
+        ProtocolKind::Serial => M::ProtocolKindSerial,
+        ProtocolKind::Rdp => M::ProtocolKindExternalRdp,
+        ProtocolKind::Vnc => M::ProtocolKindExternalVnc,
+        ProtocolKind::StrictVnc => M::ProtocolKindStrictVnc,
+        ProtocolKind::StrictRdp => M::ProtocolKindStrictRdp,
+    }
+}
+// Display only: preserve the same counts and exact positional mapping as RawForm::input.
+fn options(kind: ProtocolKind) -> &'static [(M, &'static [M])] {
     match kind {
         ProtocolKind::Telnet => &[
-            ("Enter", &["CRLF", "CR", "LF"]),
-            ("Backspace", &["DEL", "Ctrl+H"]),
+            (
+                M::ProtocolOptionEnter,
+                &[
+                    M::ProtocolOptionCrlf,
+                    M::ProtocolOptionCr,
+                    M::ProtocolOptionLf,
+                ],
+            ),
+            (
+                M::ProtocolOptionBackspace,
+                &[M::ProtocolOptionDel, M::ProtocolOptionCtrlH],
+            ),
         ],
-        ProtocolKind::StrictVnc => &[("访问权限", &["仅查看", "交互（仍须连接时另行审核）"])],
+        ProtocolKind::StrictVnc => &[(
+            M::ProtocolOptionAccess,
+            &[M::NativeDesktopViewOnly, M::ProtocolOptionInteractive],
+        )],
         ProtocolKind::StrictRdp => &[
-            ("访问权限", &["仅查看", "交互（仍须连接时另行审核）"]),
-            ("固定分辨率", &["1024x768", "1280x720", "1920x1080"]),
+            (
+                M::ProtocolOptionAccess,
+                &[M::NativeDesktopViewOnly, M::ProtocolOptionInteractive],
+            ),
+            (
+                M::ProtocolOptionResolution,
+                &[
+                    M::ProtocolOptionXga,
+                    M::ProtocolOptionHd,
+                    M::ProtocolOptionFullHd,
+                ],
+            ),
         ],
         ProtocolKind::Serial => &[
-            ("数据位", &["8", "7", "6", "5"]),
-            ("校验", &["无", "奇", "偶"]),
-            ("停止位", &["1", "2"]),
-            ("流控", &["无", "软件", "硬件"]),
-            ("退格", &["DEL", "Ctrl+H"]),
+            (
+                M::ProtocolOptionDataBits,
+                &[
+                    M::ProtocolOption8,
+                    M::ProtocolOption7,
+                    M::ProtocolOption6,
+                    M::ProtocolOption5,
+                ],
+            ),
+            (
+                M::ProtocolOptionParity,
+                &[
+                    M::ProtocolOptionNone,
+                    M::ProtocolOptionOdd,
+                    M::ProtocolOptionEven,
+                ],
+            ),
+            (
+                M::ProtocolOptionStopBits,
+                &[M::ProtocolOption1, M::ProtocolOption2],
+            ),
+            (
+                M::ProtocolOptionFlow,
+                &[
+                    M::ProtocolOptionNone,
+                    M::ProtocolOptionSoftware,
+                    M::ProtocolOptionHardware,
+                ],
+            ),
+            (
+                M::ProtocolOptionBackspace,
+                &[M::ProtocolOptionDel, M::ProtocolOptionCtrlH],
+            ),
         ],
         _ => &[],
     }
@@ -240,9 +302,9 @@ fn runner_choices(kind: ProtocolKind) -> Vec<Option<RunnerKind>> {
     }
     result
 }
-fn runner_label(runner: Option<RunnerKind>) -> &'static str {
+fn runner_label(runner: Option<RunnerKind>, locale: Locale) -> &'static str {
     match runner {
-        None => "启动时明确选择",
+        None => M::ProtocolRunnerAtLaunch.text(locale),
         Some(RunnerKind::WindowsMstsc) => "Windows MSTSC",
         Some(RunnerKind::MacWindowsApp) => "macOS Windows App",
         Some(RunnerKind::MacMicrosoftRemoteDesktop) => "macOS Microsoft Remote Desktop",
@@ -338,58 +400,66 @@ fn row_raw(row: &ProtocolTemplate) -> Option<RawForm> {
     }
     Some(raw)
 }
-fn summary(kind: ProtocolKind, raw: &RawForm) -> String {
+fn summary(kind: ProtocolKind, raw: &RawForm, locale: Locale) -> String {
+    let kind_label = protocol_kind_message(kind).text(locale);
+    let san_label = M::ProtocolSummarySan.text(locale);
+    let ca_label = M::ProtocolSummaryCa.text(locale);
+    let leaf_label = M::ProtocolSummaryLeaf.text(locale);
     if kind == ProtocolKind::StrictRdp {
         if let Some(fields) = &raw.strict
             && let Some(access) = options(kind)[0].1.get(raw.options[0])
             && let Some(resolution) = options(kind)[1].1.get(raw.options[1])
         {
             return format!(
-                "{} · {} · {} · SAN: {} · CA DER SHA-256: {} · Leaf DER SHA-256: {} · {} · {}",
-                kind.label(),
+                "{kind_label} · {} · {} · {san_label}: {} · {ca_label}: {} · {leaf_label}: {} · {} · {}",
                 raw.label,
                 raw.primary,
                 fields.san,
                 fields.ca_sha256,
                 raw.number,
-                access,
-                resolution
+                access.text(locale),
+                resolution.text(locale)
             );
         }
-        return "严格 NLA RDP 元数据无效。".into();
+        return M::ProtocolInvalidStrictRdp.text(locale).into();
     }
     if kind == ProtocolKind::StrictVnc {
         if let Some(fields) = &raw.strict
             && let Some(access) = options(kind)[0].1.get(raw.options[0])
         {
             return format!(
-                "{} · {} · {} · SAN: {} · CA DER SHA-256: {} · {}",
-                kind.label(),
+                "{kind_label} · {} · {} · {san_label}: {} · {ca_label}: {} · {}",
                 raw.label,
                 raw.primary,
                 fields.san,
                 fields.ca_sha256,
-                access
+                access.text(locale)
             );
         }
-        return "严格 TLS VNC 元数据无效。".into();
+        return M::ProtocolInvalidStrictVnc.text(locale).into();
     }
     let mut result = format!(
-        "{} · {} · {} · {}",
-        kind.label(),
-        raw.label,
-        raw.primary,
-        raw.number
+        "{kind_label} · {} · {} · {}",
+        raw.label, raw.primary, raw.number
     );
     for (i, (name, values)) in options(kind).iter().enumerate() {
         if let Some(value) = values.get(raw.options[i]) {
-            result.push_str(&format!(" · {name} {value}"));
+            result.push_str(&format!(" · {} {}", name.text(locale), value.text(locale)));
         }
     }
     if matches!(kind, ProtocolKind::Rdp | ProtocolKind::Vnc) {
-        result.push_str(&format!(" · {}", runner_label(raw.runner)));
+        result.push_str(&format!(" · {}", runner_label(raw.runner, locale)));
     }
     result
+}
+fn delete_review(row: &ProtocolTemplate, locale: Locale) -> String {
+    format!(
+        "{} {} · {}? {}",
+        M::ProtocolDeletePrompt.text(locale),
+        protocol_kind_message(row.kind()).text(locale),
+        row.label(),
+        M::ProtocolDeleteMetadataOnly.text(locale)
+    )
 }
 enum Mode {
     Create,
@@ -462,7 +532,7 @@ struct Catalog {
     editor: Option<Editor>,
     group_draft: Option<GroupDraft>,
     collapsed: HashSet<GroupId>,
-    notice: Option<&'static str>,
+    notice: Option<M>,
 }
 enum Mutation {
     Create(ProtocolInput),
@@ -605,7 +675,7 @@ impl Workspace {
                 editor: None,
                 group_draft: None,
                 collapsed: HashSet::new(),
-                notice: (!started).then_some("无法读取协议模板。"),
+                notice: (!started).then_some(M::ProtocolReadNotStarted),
             }),
             _subscriptions: vec![query_subscription, focus_subscription],
         });
@@ -654,7 +724,7 @@ impl Workspace {
                     }
                     Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                         c.pending = None;
-                        c.notice = Some("模板读取失败；保留原文件。");
+                        c.notice = Some(M::ProtocolReadFailed);
                         cx.notify();
                     }
                     Err(TryRecvError::Empty) => {}
@@ -929,7 +999,7 @@ impl Workspace {
                 c.store = store;
                 c.token = Rc::new(());
             } else {
-                c.notice = Some("请关闭目录后重新打开，读取实际最新模板。");
+                c.notice = Some(M::ProtocolReadAgain);
             }
         }
         cx.notify();
@@ -957,17 +1027,15 @@ impl Workspace {
                 .p_2()
                 .text_xs()
                 .child(match c.outcome {
-                    None => "正在写入本机协议模板…请勿关闭窗口。",
-                    Some(Outcome::Saved) => "模板元数据已保存；没有启动连接。",
-                    Some(Outcome::FailedOrUnknown) => {
-                        "保存失败或结果未确认；重新读取核对，不自动重试。"
-                    }
-                    Some(Outcome::NotStarted) => "写入未启动。",
+                    None => tr(cx, M::ProtocolWriting),
+                    Some(Outcome::Saved) => tr(cx, M::ProtocolSaved),
+                    Some(Outcome::FailedOrUnknown) => tr(cx, M::ProtocolFailedOrUnknown),
+                    Some(Outcome::NotStarted) => tr(cx, M::ProtocolWriteNotStarted),
                 })
                 .children(c.outcome.map(|_| {
                     Button::new("protocol-template-ack")
                         .small()
-                        .label("已核对回执")
+                        .label(tr(cx, M::ProtocolReceiptAck))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this
                                 .protocol_template_commit
@@ -1019,16 +1087,18 @@ impl Workspace {
                         }
                     })),
             )
-            .children(c.notice);
+            .children(c.notice.map(|message| tr(cx, message)));
         if self.protocol_template_commit.is_some() {
-            return body.child("等待核对协议模板写入回执。").into_any_element();
+            return body
+                .child(tr(cx, M::ProtocolReceiptWaiting))
+                .into_any_element();
         }
         let Some(store) = &c.store else {
             return body
                 .child(if c.pending.is_some() {
-                    "读取中…"
+                    tr(cx, M::ProtocolReading)
                 } else {
-                    "目录不可用或写入中；请核对回执。"
+                    tr(cx, M::ProtocolUnavailable)
                 })
                 .into_any_element();
         };
@@ -1049,7 +1119,7 @@ impl Workspace {
             body = body.child(
                 Button::new("protocol-editor-cancel")
                     .small()
-                    .label("取消编辑")
+                    .label(tr(cx, M::ProtocolCancelEdit))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if this.catalog_live(&cancelpanel, &cancelcatalog, w, cx)
                             && let Some(c) = this
@@ -1071,16 +1141,16 @@ impl Workspace {
             match editor {
                 Editor::Delete(id, row) => {
                     let (id, row) = (id.clone(), row.clone());
-                    return body.child(format!("删除 {} · {}？仅删除元数据。",row.kind().label(),row.label())).child(Button::new("protocol-delete-confirm").small().label("确认删除").on_click(cx.listener(move|this,_,w,cx|{
+                    return body.child(delete_review(&row, active(cx).effective)).child(Button::new("protocol-delete-confirm").small().label(tr(cx, M::ProtocolDeleteConfirm)).on_click(cx.listener(move|this,_,w,cx|{
                         if this.catalog_live(&panel,&catalog,w,cx)&&matches!(this.protocol_catalog.as_ref().and_then(|p|p.catalog.as_ref()).and_then(|c|c.editor.as_ref()),Some(Editor::Delete(t,r))if Rc::ptr_eq(t,&id)&&r==&row){this.start_commit(&panel,&catalog,Mutation::Remove(row.clone()),w,cx);}
                     }))).into_any_element();
                 }
                 Editor::StrictVncMigration(id) => {
                     let id = id.clone();
                     return body
-                        .child("永久升级本机协议模板目录至 V3？旧版本应用无法读取 V3。保留现有模板 ID、元数据和已有分组/收藏/最近使用记录；无现有目录时新建空 V3。不会建立网络连接或创建 VNC 模板，也不会转换外部 VNC 模板。")
+                        .child(tr(cx, M::ProtocolV3MigrationWarning))
                         .child(Button::new("protocol-v3-migrate-confirm").small().primary()
-                            .label("确认永久升级本机目录")
+                            .label(tr(cx, M::ProtocolV3MigrationConfirm))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if v3_migration_supported()
                                     && this.catalog_live(&panel, &catalog, w, cx)
@@ -1098,9 +1168,9 @@ impl Workspace {
                 Editor::StrictRdpMigration(id) => {
                     let id = id.clone();
                     return body
-                        .child("永久升级本机 V3 协议模板目录至 V4？旧版本应用无法读取 V4（即使没有 RDP 模板）。请先备份原 V3 目录文件；升级保留原模板 ID、元数据、分组、收藏及最近使用记录，不连接网络、不创建模板、不转换外部 RDP。")
+                        .child(tr(cx, M::ProtocolV4MigrationWarning))
                         .child(Button::new("protocol-v4-migrate-confirm").small().primary()
-                            .label("已备份 V3，确认永久升级")
+                            .label(tr(cx, M::ProtocolV4MigrationConfirm))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 if rdp_authoring_supported()
                                     && this.catalog_live(&panel, &catalog, w, cx)
@@ -1116,24 +1186,28 @@ impl Workspace {
                         .into_any_element();
                 }
                 Editor::Form(f) => {
-                    body = body.child(f.kind.label());
+                    body = body.child(tr(cx, protocol_kind_message(f.kind)));
                     if matches!(f.kind, ProtocolKind::StrictVnc | ProtocolKind::StrictRdp) {
                         match &f.mode {
                             Mode::Create => {
                                 body = body.child(if f.kind == ProtocolKind::StrictRdp {
-                                    "新建严格 NLA RDP 模板"
+                                    tr(cx, M::ProtocolNewStrictRdp)
                                 } else {
-                                    "新建严格 TLS VNC 模板"
+                                    tr(cx, M::ProtocolNewStrictVnc)
                                 })
                             }
                             Mode::Edit(row) | Mode::Duplicate(row, _) => {
                                 body = body.child(if matches!(&f.mode, Mode::Edit(_)) {
-                                    "编辑此模板（保留 ID）"
+                                    tr(cx, M::ProtocolEditKeepId)
                                 } else {
-                                    "复制此模板（新 ID，原模板不变）"
+                                    tr(cx, M::ProtocolDuplicateNewId)
                                 });
                                 if let Some(original) = row_raw(row) {
-                                    body = body.child(summary(row.kind(), &original));
+                                    body = body.child(summary(
+                                        row.kind(),
+                                        &original,
+                                        active(cx).effective,
+                                    ));
                                 }
                             }
                         }
@@ -1141,12 +1215,12 @@ impl Workspace {
                     if let Some((review, raw)) = &f.review {
                         let (review, raw, id) = (review.clone(), raw.clone(), f.ticket.clone());
                         return body
-                            .child(summary(f.kind, &raw))
+                            .child(summary(f.kind, &raw, active(cx).effective))
                             .child(
                                 Button::new("protocol-save-confirm")
                                     .small()
                                     .primary()
-                                    .label("确认保存元数据")
+                                    .label(tr(cx, M::ProtocolSaveMetadata))
                                     .on_click(cx.listener(move |this, _, w, cx| {
                                         if !this.catalog_live(&panel, &catalog, w, cx)
                                             || !this.catalog_form_matches(&id)
@@ -1216,34 +1290,35 @@ impl Workspace {
                             .into_any_element();
                     }
                     body = body
-                        .child("名称（勿填秘密）")
+                        .child(tr(cx, M::ProtocolNameNoSecrets))
                         .child(Input::new(&f.label))
                         .child(match f.kind {
-                            ProtocolKind::Serial => "串口名（仅存文字，不打开设备）",
+                            ProtocolKind::Serial => tr(cx, M::ProtocolSerialName),
                             ProtocolKind::StrictVnc | ProtocolKind::StrictRdp => {
-                                "规范数字 IP:端口（IPv6 用方括号；不解析域名）"
+                                tr(cx, M::ProtocolNumericEndpoint)
                             }
-                            _ => "主机名 / IP",
+                            _ => tr(cx, M::ProtocolHostIp),
                         })
                         .child(Input::new(&f.primary));
                     if let Some((san, ca)) = &f.strict {
                         body = body
-                            .child("规范 TLS DNS/IP SAN")
+                            .child(tr(cx, M::ProtocolSan))
                             .child(Input::new(san))
-                            .child("公开 CA DER SHA-256（64 位小写十六进制；勿填证书、路径或口令）")
+                            .child(tr(cx, M::ProtocolCaHash))
                             .child(Input::new(ca))
-                            .child("只保存元数据；连接时仍须手动选择匹配的公开 CA、重新审核。");
+                            .child(tr(cx, M::ProtocolCaReview));
                         if f.kind == ProtocolKind::StrictRdp {
-                            body = body.child("公开服务器叶证书 DER SHA-256（64 位小写十六进制）")
+                            body = body
+                                .child(tr(cx, M::ProtocolLeafHash))
                                 .child(Input::new(&f.number))
-                                .child("仅保存严格 NLA 元数据；用户名、域、密码及证书文件不保存。此模板目前不能直接连接。");
+                                .child(tr(cx, M::ProtocolRdpMetadataOnly));
                         }
                     } else {
                         body = body
                             .child(if f.kind == ProtocolKind::Serial {
-                                "波特率"
+                                tr(cx, M::ProtocolBaud)
                             } else {
-                                "端口"
+                                tr(cx, M::ProtocolPort)
                             })
                             .child(Input::new(&f.number));
                     }
@@ -1254,7 +1329,11 @@ impl Workspace {
                         body = body.child(
                             Button::new(("protocol-option", i))
                                 .small()
-                                .label(format!("{name}：{}", values[f.options[i]]))
+                                .label(format!(
+                                    "{}: {}",
+                                    tr(cx, *name),
+                                    tr(cx, values[f.options[i]])
+                                ))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.catalog_live(&panel, &catalog, w, cx)
                                         && this.catalog_form_matches(&id)
@@ -1277,7 +1356,11 @@ impl Workspace {
                         body = body.child(
                             Button::new("protocol-runner-preference")
                                 .small()
-                                .label(format!("客户端偏好：{}", runner_label(f.runner)))
+                                .label(format!(
+                                    "{}: {}",
+                                    tr(cx, M::ProtocolRunnerPreference),
+                                    runner_label(f.runner, active(cx).effective)
+                                ))
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.catalog_live(&panel, &catalog, w, cx)
                                         && this.catalog_form_matches(&id)
@@ -1301,7 +1384,7 @@ impl Workspace {
                     if matches!(f.kind, ProtocolKind::StrictVnc | ProtocolKind::StrictRdp)
                         && strict_label_conflict(store, &raw, &f.mode)
                     {
-                        body = body.child("名称已存在；请使用新名称。");
+                        body = body.child(tr(cx, M::ProtocolLabelExists));
                     }
                     let input_valid = if f.kind == ProtocolKind::StrictVnc {
                         strict_form_available(store, &raw, &f.mode)
@@ -1314,7 +1397,7 @@ impl Workspace {
                         .child(
                             Button::new("protocol-save-review")
                                 .small()
-                                .label("审核模板")
+                                .label(tr(cx, M::ProtocolReviewTemplate))
                                 .disabled(f.composing(cx) || !input_valid)
                                 .on_click(cx.listener(move |this, _, w, cx| {
                                     if this.catalog_live(&panel, &catalog, w, cx)
@@ -1366,7 +1449,11 @@ impl Workspace {
             body = body.child(
                 Button::new(("protocol-template-create", i))
                     .small()
-                    .label(format!("新建 {}", kind.label()))
+                    .label(format!(
+                        "{} {}",
+                        tr(cx, M::ProtocolNew),
+                        tr(cx, protocol_kind_message(kind))
+                    ))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.open_form(&panel, &catalog, kind, Mode::Create, w, cx)
                     })),
@@ -1379,7 +1466,7 @@ impl Workspace {
                 body = body.child(
                     Button::new("protocol-strict-vnc-create")
                         .small()
-                        .label("新建严格 TLS VNC 模板")
+                        .label(tr(cx, M::ProtocolNewStrictVnc))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if this.idle_catalog(&panel, &catalog, &query, w, cx) {
                                 this.open_form(
@@ -1397,7 +1484,7 @@ impl Workspace {
                 body = body.child(
                     Button::new("protocol-v3-review")
                         .small()
-                        .label("审核 V3 目录升级（严格原生桌面模板前须单独升级）")
+                        .label(tr(cx, M::ProtocolReviewV3))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if this.idle_catalog(&panel, &catalog, &query, w, cx) {
                                 this.open_strict_vnc_migration(&panel, &catalog, w, cx);
@@ -1413,7 +1500,7 @@ impl Workspace {
                 body = body.child(
                     Button::new("protocol-strict-rdp-create")
                         .small()
-                        .label("新建严格 NLA RDP 模板")
+                        .label(tr(cx, M::ProtocolNewStrictRdp))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if this.idle_catalog(&panel, &catalog, &query, w, cx) {
                                 this.open_form(
@@ -1431,7 +1518,7 @@ impl Workspace {
                 body = body.child(
                     Button::new("protocol-v4-review")
                         .small()
-                        .label("审核 V4 目录升级（严格 RDP 前须单独升级）")
+                        .label(tr(cx, M::ProtocolReviewV4))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             if this.idle_catalog(&panel, &catalog, &query, w, cx) {
                                 this.open_strict_rdp_migration(&panel, &catalog, w, cx);
@@ -1564,6 +1651,174 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn bilingual_catalog_summary_retains_exact_strict_metadata_and_option_order() {
+        for locale in [Locale::English, Locale::SimplifiedChinese] {
+            for kind in [ProtocolKind::StrictVnc, ProtocolKind::StrictRdp] {
+                let mut raw = strict_test_raw("fixture 雪");
+                if kind == ProtocolKind::StrictRdp {
+                    raw.primary = "192.0.2.7:3389".into();
+                    raw.number = "1".repeat(64);
+                }
+                for access in 0..2 {
+                    raw.options[0] = access;
+                    let resolution_count = if kind == ProtocolKind::StrictRdp {
+                        3
+                    } else {
+                        1
+                    };
+                    for resolution in 0..resolution_count {
+                        raw.options[1] = resolution;
+                        let before = raw.clone();
+                        assert!(raw.input(kind).is_some());
+                        let shown = summary(kind, &raw, locale);
+                        let fields = raw.strict.as_ref().unwrap();
+                        for exact in [
+                            raw.label.as_str(),
+                            raw.primary.as_str(),
+                            fields.san.as_str(),
+                            fields.ca_sha256.as_str(),
+                            raw.number.as_str(),
+                        ] {
+                            assert!(shown.contains(exact));
+                        }
+                        assert!(shown.contains(protocol_kind_message(kind).text(locale)));
+                        assert!(
+                            shown.contains(
+                                [M::NativeDesktopViewOnly, M::ProtocolOptionInteractive][access]
+                                    .text(locale)
+                            )
+                        );
+                        if kind == ProtocolKind::StrictRdp {
+                            assert!(
+                                shown.contains(["1024x768", "1280x720", "1920x1080"][resolution])
+                            );
+                        }
+                        assert!(raw == before);
+                    }
+                }
+            }
+            let telnet = options(ProtocolKind::Telnet);
+            assert_eq!(
+                telnet[0]
+                    .1
+                    .iter()
+                    .map(|m| m.text(locale))
+                    .collect::<Vec<_>>(),
+                ["CRLF", "CR", "LF"]
+            );
+            assert_eq!(
+                telnet[1]
+                    .1
+                    .iter()
+                    .map(|m| m.text(locale))
+                    .collect::<Vec<_>>(),
+                ["DEL", "Ctrl+H"]
+            );
+            let serial = options(ProtocolKind::Serial);
+            assert_eq!(
+                serial
+                    .iter()
+                    .map(|(_, values)| values.len())
+                    .collect::<Vec<_>>(),
+                [4, 3, 2, 3, 2]
+            );
+            assert_eq!(
+                serial[0]
+                    .1
+                    .iter()
+                    .map(|m| m.text(locale))
+                    .collect::<Vec<_>>(),
+                ["8", "7", "6", "5"]
+            );
+            assert_eq!(
+                serial[2]
+                    .1
+                    .iter()
+                    .map(|m| m.text(locale))
+                    .collect::<Vec<_>>(),
+                ["1", "2"]
+            );
+            assert_eq!(
+                serial[4]
+                    .1
+                    .iter()
+                    .map(|m| m.text(locale))
+                    .collect::<Vec<_>>(),
+                ["DEL", "Ctrl+H"]
+            );
+        }
+        assert_eq!(
+            options(ProtocolKind::Telnet)[0].0.text(Locale::English),
+            "Enter"
+        );
+        assert_eq!(
+            options(ProtocolKind::Telnet)[0]
+                .0
+                .text(Locale::SimplifiedChinese),
+            "回车"
+        );
+        assert_eq!(
+            options(ProtocolKind::Telnet)[1]
+                .0
+                .text(Locale::SimplifiedChinese),
+            "退格"
+        );
+        assert_ne!(
+            runner_label(None, Locale::English),
+            runner_label(None, Locale::SimplifiedChinese)
+        );
+        assert_eq!(
+            runner_label(Some(RunnerKind::TigerVnc), Locale::English),
+            runner_label(Some(RunnerKind::TigerVnc), Locale::SimplifiedChinese)
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn bilingual_catalog_migration_and_receipts_preserve_explicit_safety_warnings() {
+        for (locale, permanent, backup, old, network, no_retry, no_connection, original) in [
+            (
+                Locale::English,
+                "Permanently",
+                "Back up",
+                "Older app versions cannot read",
+                "network",
+                "No automatic retry",
+                "no connection was started",
+                "original stays unchanged",
+            ),
+            (
+                Locale::SimplifiedChinese,
+                "永久",
+                "备份",
+                "旧版本应用无法读取",
+                "网络",
+                "不自动重试",
+                "没有启动连接",
+                "原模板不变",
+            ),
+        ] {
+            for message in [M::ProtocolV3MigrationWarning, M::ProtocolV4MigrationWarning] {
+                let warning = message.text(locale);
+                for required in [permanent, backup, old, network, "ID"] {
+                    assert!(warning.contains(required));
+                }
+            }
+            assert!(M::ProtocolV4MigrationConfirm.text(locale).contains("V3"));
+            assert!(M::ProtocolFailedOrUnknown.text(locale).contains(no_retry));
+            assert!(M::ProtocolSaved.text(locale).contains(no_connection));
+            assert!(M::ProtocolDuplicateNewId.text(locale).contains(original));
+            assert_ne!(
+                M::ProtocolFailedOrUnknown.text(locale),
+                M::ProtocolSaved.text(locale)
+            );
+            assert_ne!(
+                M::ProtocolWriteNotStarted.text(locale),
+                M::ProtocolSaved.text(locale)
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn strict_rdp_authoring_requires_separate_v3_and_v4_and_exact_metadata() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("protocol-templates.json");
@@ -1627,7 +1882,9 @@ mod tests {
         assert!(row_raw(row).as_ref() == Some(&raw));
         assert!(!rdp_form_available(&store, &raw, &Mode::Create));
         assert!(rdp_form_available(&store, &raw, &Mode::Edit(row.clone())));
-        assert!(summary(ProtocolKind::StrictRdp, &raw).contains(&raw.number));
+        assert!(
+            summary(ProtocolKind::StrictRdp, &raw, Locale::SimplifiedChinese).contains(&raw.number)
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -1958,7 +2215,7 @@ mod tests {
         let raw = strict_test_raw("strict");
         assert!(raw.input(ProtocolKind::StrictVnc).is_some());
         assert!(raw.input(ProtocolKind::Vnc).is_none());
-        let shown = summary(ProtocolKind::StrictVnc, &raw);
+        let shown = summary(ProtocolKind::StrictVnc, &raw, Locale::SimplifiedChinese);
         assert!(
             shown.contains("仅查看")
                 && shown.contains("vnc.example.invalid")
