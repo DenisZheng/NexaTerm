@@ -328,6 +328,7 @@ mod batch_plan;
 pub mod command_history;
 pub mod command_library;
 pub mod forward_rules;
+pub mod key_jump_chain;
 pub mod local_shell_templates;
 pub mod mcp_export;
 pub mod portable;
