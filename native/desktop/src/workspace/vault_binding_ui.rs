@@ -2,7 +2,7 @@
 //! no implicit migration or retry. Existing one-shot vault launch stays separate.
 use super::*;
 use crate::localization::{UiMessage, VaultText, active};
-use crate::workspace::ProfileTestContext;
+use crate::workspace::{Close, CloseBlock, ProfileTestContext};
 use session_core::profiles::ui_preferences::Locale;
 use session_core::{
     profiles::{ReviewedVaultUnbind, ReviewedVaultUpgrade, VaultBindingReceipt},
@@ -11,6 +11,39 @@ use session_core::{
 };
 
 const PAGE: usize = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CloseReceiptRefresh {
+    epoch: u64,
+    context: u64,
+    target: Close,
+    reason: CloseBlock,
+}
+
+#[derive(Clone, Copy)]
+struct CatalogRefreshAdmission {
+    expected: Option<CloseReceiptRefresh>,
+    current: Option<CloseReceiptRefresh>,
+    ordinary_scope: bool,
+    panel_current: bool,
+    refresh_required: bool,
+    busy: bool,
+    requires_ack: bool,
+    draft_or_review: bool,
+}
+
+impl CatalogRefreshAdmission {
+    fn refresh(self, reload: impl FnOnce() -> std::io::Result<()>) -> Option<std::io::Result<()>> {
+        if !self.panel_current || self.busy || self.requires_ack || self.draft_or_review {
+            return None;
+        }
+        let permitted = match self.expected {
+            None => self.ordinary_scope,
+            Some(scope) => self.refresh_required && self.current == Some(scope),
+        };
+        permitted.then(reload)
+    }
+}
 struct Pick {
     token: Rc<()>,
     scope: ProfileTestContext,
@@ -511,29 +544,64 @@ impl Workspace {
         }
         cx.notify();
     }
+    // Only the explicitly rendered recovery button may use this narrow
+    // exception. No credential/connection action uses this scope.
+    fn close_receipt_refresh_scope(&self, cx: &App) -> Option<CloseReceiptRefresh> {
+        if !self.vault_other_surfaces_clear()
+            || self.snapshot_final_close.is_some()
+            || self.pane_modal.active()
+        {
+            return None;
+        }
+        let target = self.close_notice?;
+        let reason = self.close_state(target, cx).0?;
+        if !matches!(
+            reason,
+            CloseBlock::RemoteUnknown
+                | CloseBlock::BatchReceipt
+                | CloseBlock::TreeReceipt
+                | CloseBlock::TransferReceipt
+        ) {
+            return None;
+        }
+        Some(CloseReceiptRefresh {
+            epoch: self.close_epoch,
+            context: self.files_context,
+            target,
+            reason,
+        })
+    }
+
     fn refresh_binding_catalog(
         &mut self,
         panel: &Rc<()>,
+        expected: Option<CloseReceiptRefresh>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let locale = active(cx).effective;
-        if self.binding_scope(panel, window, cx).is_none()
-            || self.vault_ui.busy()
-            || self.vault_ui.requires_ack
-            || self.vault_ui.draft.is_some()
-            || self.vault_ui.launch.is_some()
-            || self.vault_ui.connect_pick.is_some()
-            || self.vault_ui.bindings.pick.is_some()
-            || self.vault_ui.bindings.review.is_some()
-        {
+        let admission = CatalogRefreshAdmission {
+            expected,
+            current: self.close_receipt_refresh_scope(cx),
+            ordinary_scope: self.binding_scope(panel, window, cx).is_some(),
+            panel_current: self.vault_panel_current(panel, window, cx),
+            refresh_required: self.vault_ui.bindings.refresh_required,
+            busy: self.vault_ui.busy(),
+            requires_ack: self.vault_ui.requires_ack,
+            draft_or_review: self.vault_ui.draft.is_some()
+                || self.vault_ui.launch.is_some()
+                || self.vault_ui.connect_pick.is_some()
+                || self.vault_ui.bindings.pick.is_some()
+                || self.vault_ui.bindings.review.is_some(),
+        };
+        let Some(result) = admission.refresh(|| {
+            self.profiles
+                .vault_profile_store_mut()
+                .and_then(|store| store.reload_current_catalog())
+        }) else {
             return;
-        }
-        match self
-            .profiles
-            .vault_profile_store_mut()
-            .and_then(|store| store.reload_current_catalog())
-        {
+        };
+        match result {
             Ok(()) => {
                 self.vault_ui.bindings.refresh_required = false;
                 self.vault_ui.bindings.bound_page = 0;
@@ -679,6 +747,7 @@ impl Workspace {
             );
         if state.refresh_required {
             let panel = panel.clone();
+            let expected = self.close_receipt_refresh_scope(cx);
             root = root
                 .child(
                     div()
@@ -691,7 +760,7 @@ impl Workspace {
                         .label(UiMessage::VaultReloadActual.text(locale))
                         .disabled(self.vault_ui.busy() || self.vault_ui.requires_ack)
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.refresh_binding_catalog(&panel, window, cx)
+                            this.refresh_binding_catalog(&panel, expected, window, cx)
                         })),
                 );
             return root.into_any_element();
@@ -703,7 +772,7 @@ impl Workspace {
                 .label(UiMessage::VaultReloadConfig.text(locale))
                 .disabled(!new_allowed || store.is_none())
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.refresh_binding_catalog(&refresh_panel, window, cx)
+                    this.refresh_binding_catalog(&refresh_panel, None, window, cx)
                 })),
         );
         match revision {
@@ -1291,6 +1360,117 @@ mod tests {
         store.reload_verified_vault_binding(&bound).unwrap();
         assert_eq!(store.vault_catalog_revision(), Some(2));
     }
+    #[::core::prelude::v1::test]
+    fn close_receipt_catalog_refresh_is_exact_and_does_not_write_catalog() {
+        let scope = CloseReceiptRefresh {
+            epoch: 3,
+            context: 8,
+            target: Close::Window,
+            reason: CloseBlock::TransferReceipt,
+        };
+        let recovery = CatalogRefreshAdmission {
+            expected: Some(scope),
+            current: Some(scope),
+            ordinary_scope: false,
+            panel_current: true,
+            refresh_required: true,
+            busy: false,
+            requires_ack: false,
+            draft_or_review: false,
+        };
+        let no_reload = || panic!("stale or blocked refresh ran");
+        for stale in [
+            CloseReceiptRefresh { epoch: 4, ..scope },
+            CloseReceiptRefresh {
+                context: 9,
+                ..scope
+            },
+            CloseReceiptRefresh {
+                target: Close::Tab(crate::workspace::TabId(4)),
+                ..scope
+            },
+            CloseReceiptRefresh {
+                reason: CloseBlock::TreeReceipt,
+                ..scope
+            },
+        ] {
+            assert!(
+                CatalogRefreshAdmission {
+                    current: Some(stale),
+                    ..recovery
+                }
+                .refresh(no_reload)
+                .is_none()
+            );
+        }
+        for rejected in [
+            CatalogRefreshAdmission {
+                panel_current: false,
+                ..recovery
+            },
+            CatalogRefreshAdmission {
+                refresh_required: false,
+                ..recovery
+            },
+            CatalogRefreshAdmission {
+                busy: true,
+                ..recovery
+            },
+            CatalogRefreshAdmission {
+                requires_ack: true,
+                ..recovery
+            },
+            CatalogRefreshAdmission {
+                draft_or_review: true,
+                ..recovery
+            },
+            CatalogRefreshAdmission {
+                current: None,
+                ordinary_scope: true,
+                ..recovery
+            },
+            CatalogRefreshAdmission {
+                expected: None,
+                ..recovery
+            },
+        ] {
+            assert!(rejected.refresh(no_reload).is_none());
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("profiles.json");
+        let fixture = |label: &str| Profile {
+            label: label.into(),
+            address: "127.0.0.1:2222".into(),
+            user: "fixture".into(),
+            auth: ProfileAuth::Password,
+            identity: None,
+            host_key: session_core::Fingerprint::Sha256([7; 32]).to_string(),
+            proxy: None,
+            jump_profile_id: None,
+            vault_password_ref: None,
+            advanced: None,
+            initial_dir: None,
+        };
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        store.insert(fixture("first")).unwrap();
+        let mut other = ProfileStore::at(path.clone()).unwrap();
+        other.insert(fixture("second")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.get_record("second").is_none());
+        let mut calls = 0;
+        assert!(matches!(
+            recovery.refresh(|| {
+                calls += 1;
+                store.reload_current_catalog()
+            }),
+            Some(Ok(()))
+        ));
+        assert_eq!(calls, 1);
+        assert!(store.get_record("second") == other.get_record("second"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
     #[::core::prelude::v1::test]
     fn refresh_required_remains_blocking_after_ack_and_review_cancel_is_inert() {
         let mut state = BindingUi {

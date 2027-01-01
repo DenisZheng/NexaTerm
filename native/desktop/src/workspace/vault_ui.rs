@@ -683,12 +683,17 @@ impl Workspace {
         cx.notify();
     }
     fn vault_surface_clear(&self) -> bool {
+        self.vault_other_surfaces_clear() && self.close_notice.is_none() && !self.show_files
+    }
+
+    // Shared with the narrow read-only binding-catalog recovery path. The
+    // ordinary vault surface still additionally rejects close notice and Files.
+    fn vault_other_surfaces_clear(&self) -> bool {
         if self.macro_ui.panel_open() {
             return false;
         }
         !self.launcher_panel_open()
             && self.closing.is_none()
-            && self.close_notice.is_none()
             && !self.ai_ui.panel_open()
             && !self.display_settings.panel_open()
             && !self.scheduled_inventory.panel_open()
@@ -706,7 +711,6 @@ impl Workspace {
             && !self.wsl_selecting()
             && self.grow.is_none()
             && self.moving.is_none()
-            && !self.show_files
             && self.shown_editor.is_none()
             && self.pending_editor.is_none()
             && !self.choosing_transfer_path
