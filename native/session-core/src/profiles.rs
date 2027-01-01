@@ -1496,6 +1496,43 @@ impl ProfileStore {
         })
     }
 
+    /// One-shot runtime-only policy for an ordinary saved authenticated
+    /// proxy route. The exact saved row and catalog remain unchanged.
+    /// A caller must explicitly review the complete route, host pin and
+    /// options, then bind that review to one visible pane. No GUI caller
+    /// is introduced here; it needs a distinct runtime-settings review.
+    pub fn review_ephemeral_advanced_proxy(
+        &self,
+        expected: &SavedProfile,
+        options: AdvancedOptions,
+    ) -> io::Result<ReviewedSavedAdvanced> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新打开。"));
+        };
+        verify_exact_profile(&current, expected)?;
+        let profile = &expected.profile;
+        profile.validate()?;
+        if profile.advanced.is_some()
+            || profile.jump_profile_id.is_some()
+            || profile.vault_password_ref.is_some()
+            || !profile
+                .proxy
+                .as_ref()
+                .is_some_and(|route| route.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
+            || crate::proxy::ProxyEndpoint::from_address(&profile.address).is_err()
+            || !options.encoding().supported()
+        {
+            return Err(invalid("单次高级设置仅支持已保存的普通认证代理 SSH。"));
+        }
+        Ok(ReviewedSavedAdvanced {
+            path: self.path.clone(),
+            catalog: current,
+            target: expected.clone(),
+            options,
+        })
+    }
+
     /// Consume the exact reviewed row under the writer guard. No socket is
     /// opened here; the dedicated PaneSession launch must use both
     /// target and options together. Other routes cannot use checked_target.

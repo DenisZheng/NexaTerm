@@ -31,6 +31,42 @@ pub enum PaneStatus {
     Failed(String),
 }
 
+// The initial proxy-only phase has no SSH secret. Only the precise
+// subsequent SSH prompt, produced after pin verification, permits a
+// matching SSH credential AND a fresh proxy credential for the new attempt.
+fn saved_advanced_inputs_match_prompt(
+    state: &PaneStatus,
+    profile: &crate::profiles::Profile,
+    inputs: &AttemptInputs,
+) -> bool {
+    if let Some(route) = &profile.proxy {
+        if route.validate_credential(inputs.proxy.as_ref()).is_err() {
+            return false;
+        }
+    } else if inputs.proxy.is_some() {
+        return false;
+    }
+    match (state, &inputs.ssh, profile.auth) {
+        (PaneStatus::ProxyCredentialRequired | PaneStatus::ProxyCredentialRejected, None, _) => {
+            profile
+                .proxy
+                .as_ref()
+                .is_some_and(|route| route.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
+        }
+        (
+            PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
+            Some(AttemptSecret::KeyPassphrase(_)),
+            crate::profiles::ProfileAuth::PrivateKey,
+        )
+        | (
+            PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
+            Some(AttemptSecret::Password(_)),
+            crate::profiles::ProfileAuth::Password,
+        ) => true,
+        _ => false,
+    }
+}
+
 impl PaneStatus {
     pub fn can_disconnect(&self) -> bool {
         matches!(
@@ -74,6 +110,7 @@ struct SavedJumpPane {
 // for every generation, including each separately reviewed credential retry.
 struct SavedAdvancedPane {
     target: crate::profiles::SavedProfile,
+    options: crate::ssh_advanced::AdvancedOptions,
     review_id: u128,
     review: Option<crate::profiles::ReviewedSavedAdvanced>,
 }
@@ -235,6 +272,7 @@ impl PaneSession {
         let mut pane = Self::with_target(None);
         pane.saved_advanced = Some(Box::new(SavedAdvancedPane {
             target: review.target().clone(),
+            options: review.options(),
             review_id: rand::random::<u128>(),
             review: Some(review),
         }));
@@ -250,10 +288,11 @@ impl PaneSession {
     ) -> std::io::Result<Self> {
         let row = selected.row();
         let review_id = rand::random::<u128>();
-        let mut pane = if row.profile.advanced_options().is_some() {
+        let mut pane = if let Some(options) = row.profile.advanced_options() {
             let mut pane = Self::with_target(None);
             pane.saved_advanced = Some(Box::new(SavedAdvancedPane {
                 target: row.clone(),
+                options,
                 review_id,
                 review: None,
             }));
@@ -404,6 +443,12 @@ impl PaneSession {
         self.saved_advanced.as_ref().map(|saved| &saved.target)
     }
 
+    /// Runtime policy of this frozen advanced holder. For an ephemeral
+    /// reviewed attempt this is deliberately absent from the saved profile.
+    pub fn saved_advanced_options(&self) -> Option<crate::ssh_advanced::AdvancedOptions> {
+        self.saved_advanced.as_ref().map(|saved| saved.options)
+    }
+
     pub fn saved_advanced_review_id(&self) -> Option<u128> {
         self.saved_advanced.as_ref().map(|saved| saved.review_id)
     }
@@ -499,25 +544,13 @@ impl PaneSession {
             || self.saved_advanced_review_id() != Some(review_id)
             || self.pending_saved_advanced()
             || self.connection.is_some()
-            || inputs.proxy.is_some()
         {
             return false;
         }
         let Some(saved) = self.saved_advanced_profile() else {
             return false;
         };
-        let compatible = matches!(
-            (&self.state, &inputs.ssh, saved.profile.auth),
-            (
-                PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
-                Some(AttemptSecret::KeyPassphrase(_)),
-                crate::profiles::ProfileAuth::PrivateKey
-            ) | (
-                PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
-                Some(AttemptSecret::Password(_)),
-                crate::profiles::ProfileAuth::Password
-            )
-        );
+        let compatible = saved_advanced_inputs_match_prompt(&self.state, &saved.profile, &inputs);
         let Some(size) = viewport.filter(|_| compatible) else {
             return false;
         };
@@ -532,6 +565,7 @@ impl PaneSession {
         inputs: AttemptInputs,
     ) -> bool {
         if self.saved_advanced_profile() != Some(review.target())
+            || self.saved_advanced_options() != Some(review.options())
             || self.target.is_some()
             || self.batch.is_some()
             || self.restore_controlled
@@ -549,23 +583,30 @@ impl PaneSession {
             // Exact saved row selects the only allowed route. No retries or
             // fallback to the direct/legacy worker after a route failure.
             match target.proxy.as_ref().map(|route| route.auth_mode) {
-                None => Connection::start_direct_advanced(target, size, inputs, options),
-                Some(crate::proxy::ProxyAuthMode::NoAuth) => {
-                    Connection::start_proxy_advanced(target, size, inputs, options)
+                None => Connection::start_direct_advanced(target, size, inputs, options).map(Some),
+                Some(crate::proxy::ProxyAuthMode::UserPassword)
+                    if inputs.proxy.is_none() && inputs.ssh.is_none() =>
+                {
+                    // No proxy secret: park for the one-time prompt, without
+                    // opening a worker or socket.
+                    Ok(None)
                 }
-                Some(crate::proxy::ProxyAuthMode::UserPassword) => Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "保存高级 SSH 目前不支持认证代理。",
-                )),
+                Some(_) => {
+                    Connection::start_proxy_advanced(target, size, inputs, options).map(Some)
+                }
             }
         }) {
             Ok(connection) => {
-                self.connection = Some(connection);
+                self.connection = connection;
                 self.generation = next;
                 self.stop_error = None;
                 self.notice = None;
                 self.frame = blank(size);
-                self.state = PaneStatus::Connecting;
+                self.state = if self.connection.is_some() {
+                    PaneStatus::Connecting
+                } else {
+                    PaneStatus::ProxyCredentialRequired
+                };
                 true
             }
             Err(error) => {
@@ -1651,6 +1692,10 @@ impl PaneSession {
             .as_ref()
             .and_then(|t| t.proxy.as_ref())
             .is_some_and(|r| r.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
+            || self
+                .saved_advanced_profile()
+                .and_then(|row| row.profile.proxy.as_ref())
+                .is_some_and(|r| r.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
     }
 
     fn inputs_match_prompt(&self, inputs: &AttemptInputs) -> bool {
@@ -3250,6 +3295,150 @@ mod tests {
         assert!(pane.secret.is_none());
         assert!(pane.connection.is_none());
         assert_eq!(pane.status(), &PaneStatus::PassphraseRequired);
+    }
+
+    #[test]
+    fn ephemeral_advanced_proxy_parked_phase_and_cas_never_open_worker() {
+        use crate::{
+            profiles::{Profile, ProfileAuth, ProfileStore},
+            proxy::{ProxyAuthMode, ProxyCredential, ProxyKind, ProxyRoute},
+            ssh_advanced::AdvancedOptions,
+            terminal_encoding::TerminalEncoding,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut store = ProfileStore::at(path.clone()).unwrap();
+        let options = AdvancedOptions::new(30_000, 45_000, 20_000, TerminalEncoding::Utf8).unwrap();
+        let id = store
+            .insert_with_id(Profile {
+                label: "fixture".into(),
+                address: "127.0.0.1:1".into(),
+                user: "fixture".into(),
+                auth: ProfileAuth::Password,
+                identity: None,
+                host_key: Fingerprint::Sha256([0; 32]).to_string(),
+                proxy: Some(Box::new(ProxyRoute {
+                    kind: ProxyKind::Socks5,
+                    address: "127.0.0.1:2".into(),
+                    auth_mode: ProxyAuthMode::UserPassword,
+                })),
+                jump_profile_id: None,
+                vault_password_ref: None,
+                advanced: None,
+                initial_dir: None,
+            })
+            .unwrap();
+        let row = store.get_by_id(&id).unwrap().clone();
+        let before = std::fs::read(&path).unwrap();
+        assert!(store.review_saved_advanced(&row).is_err());
+        let mut illegal = row.profile.clone();
+        illegal.advanced = Some(Box::new(options));
+        assert!(illegal.validate().is_err());
+        assert!(store.save_with_advanced_options(&row, illegal).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let reviewed = store
+            .review_ephemeral_advanced_proxy(&row, options)
+            .unwrap();
+        let mut pane = PaneSession::new_parked_saved_advanced(reviewed);
+        let review_id = pane.saved_advanced_review_id().unwrap();
+        let size = Viewport::new(80, 24);
+        assert!(pane.requires_proxy_credential());
+        assert!(!pane.poll(Some(size)));
+        assert!(pane.admit_saved_advanced(0, review_id, &store, Some(size)));
+        assert_eq!(pane.generation(), 1);
+        assert_eq!(pane.saved_advanced_options(), Some(options));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(pane.status(), &PaneStatus::ProxyCredentialRequired);
+        assert!(pane.connection.is_none() && pane.secret.is_none());
+        assert!(!pane.poll(Some(size)) && !pane.reconnect());
+        let proxy = || ProxyCredential::new("fixture".into(), "synthetic".into()).unwrap();
+        let password = || SshPassword::new("synthetic".into()).unwrap();
+        let review = || {
+            store
+                .review_ephemeral_advanced_proxy(&row, options)
+                .unwrap()
+        };
+        assert!(!pane.retry_saved_advanced(
+            0,
+            review_id,
+            &store,
+            review(),
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy())
+        ));
+        assert!(
+            !pane.retry_saved_advanced(
+                1,
+                review_id,
+                &store,
+                review(),
+                Some(size),
+                AttemptInputs::new()
+                    .with_proxy(proxy())
+                    .with_password(password())
+            )
+        );
+        assert!(!pane.retry_saved_advanced(
+            1,
+            review_id,
+            &store,
+            review(),
+            None,
+            AttemptInputs::new().with_proxy(proxy())
+        ));
+        // The later pin-proven SSH phase needs fresh credentials for both
+        // roles; this tests the pure matcher (no transport is launched).
+        let later = PaneStatus::PasswordRequired;
+        assert!(!saved_advanced_inputs_match_prompt(
+            &later,
+            &row.profile,
+            &AttemptInputs::new().with_password(password())
+        ));
+        assert!(!saved_advanced_inputs_match_prompt(
+            &later,
+            &row.profile,
+            &AttemptInputs::new().with_proxy(proxy())
+        ));
+        assert!(saved_advanced_inputs_match_prompt(
+            &later,
+            &row.profile,
+            &AttemptInputs::new()
+                .with_proxy(proxy())
+                .with_password(password())
+        ));
+        let alternate =
+            AdvancedOptions::new(31_000, 45_000, 20_000, TerminalEncoding::Utf8).unwrap();
+        let wrong_options = store
+            .review_ephemeral_advanced_proxy(&row, alternate)
+            .unwrap();
+        let mut wrong_pane = PaneSession::new_parked_saved_advanced(review());
+        let wrong_id = wrong_pane.saved_advanced_review_id().unwrap();
+        assert!(wrong_pane.admit_saved_advanced(0, wrong_id, &store, Some(size)));
+        assert!(!wrong_pane.retry_saved_advanced(
+            1,
+            wrong_id,
+            &store,
+            wrong_options,
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy())
+        ));
+        assert!(wrong_pane.connection.is_none());
+        assert_eq!(wrong_pane.generation(), 1);
+        let stale = review();
+        let mut changed = row.profile.clone();
+        changed.label = "renamed".into();
+        store.save(&row, changed).unwrap();
+        // Even valid one-time credentials cannot launch a stale saved row.
+        assert!(!pane.retry_saved_advanced(
+            1,
+            review_id,
+            &store,
+            stale,
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy())
+        ));
+        assert!(pane.connection.is_none() && pane.secret.is_none());
+        assert_eq!(pane.generation(), 1);
     }
 
     #[test]
