@@ -21,7 +21,7 @@ const MAX_FIELD: usize = 4096;
 const PREFIX: &str = "env -u DOCKER_HOST -u DOCKER_CONTEXT LC_ALL=C timeout --kill-after=1s 6s docker --host unix:///var/run/docker.sock";
 const CONTAINERS: &str = r#"ps -a --no-trunc --format '{"ID":{{json .ID}},"Names":{{json .Names}},"Image":{{json .Image}},"State":{{json .State}},"Status":{{json .Status}},"Ports":{{json .Ports}},"CreatedAt":{{json .CreatedAt}},"RunningFor":{{json .RunningFor}}}'"#;
 const IMAGES: &str = r#"images --no-trunc --format '{"ID":{{json .ID}},"Repository":{{json .Repository}},"Tag":{{json .Tag}},"CreatedAt":{{json .CreatedAt}},"CreatedSince":{{json .CreatedSince}},"Size":{{json .Size}}}'"#;
-const NETWORKS: &str = r#"network ls --format '{"ID":{{json .ID}},"Name":{{json .Name}},"Driver":{{json .Driver}},"Scope":{{json .Scope}}}'"#;
+const NETWORKS: &str = r#"network ls --no-trunc --format '{"ID":{{json .ID}},"Name":{{json .Name}},"Driver":{{json .Driver}},"Scope":{{json .Scope}}}'"#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -176,10 +176,18 @@ impl ValidateRow for Image {
             .all(|s| safe_field(s))
     }
 }
+pub(super) fn full_network_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 impl ValidateRow for Network {
     fn valid(&self) -> bool {
-        identifier(&self.id)
+        full_network_id(&self.id)
             && !self.name.is_empty()
+            && !self.driver.is_empty()
+            && !self.scope.is_empty()
             && [&self.name, &self.driver, &self.scope]
                 .iter()
                 .all(|s| safe_field(s))
@@ -212,7 +220,14 @@ pub fn parse(kind: Kind, stdout: &[u8]) -> Result<Rows, ParseError> {
     match kind {
         Kind::Containers => json_lines(stdout).map(Rows::Containers),
         Kind::Images => json_lines(stdout).map(Rows::Images),
-        Kind::Networks => json_lines(stdout).map(Rows::Networks),
+        Kind::Networks => {
+            let rows: Vec<Network> = json_lines(stdout)?;
+            let mut ids = std::collections::HashSet::new();
+            if !rows.iter().all(|row| ids.insert(row.id.as_str())) {
+                return Err(ParseError::InvalidField);
+            }
+            Ok(Rows::Networks(rows))
+        }
     }
 }
 
@@ -304,13 +319,13 @@ mod tests {
     const CONTAINER:&[u8]=br#"{"ID":"0123456789ab","Names":"fixture","Image":"fixture:latest","State":"running","Status":"Up","Ports":"","CreatedAt":"today","RunningFor":"1h"}"#;
     const IMAGE:&[u8]=br#"{"ID":"sha256:0123456789abcdef","Repository":"fixture","Tag":"latest","CreatedAt":"today","CreatedSince":"1h","Size":"12MB"}"#;
     const NETWORK: &[u8] =
-        br#"{"ID":"0123456789ab","Name":"fixture","Driver":"bridge","Scope":"local"}"#;
+        br#"{"ID":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","Name":"fixture","Driver":"bridge","Scope":"local"}"#;
     #[test]
     fn fixed_preview_uses_explicit_local_socket_and_no_mutation() {
         for (kind, sub) in [
             (Kind::Containers, "ps -a --no-trunc"),
             (Kind::Images, "images --no-trunc"),
-            (Kind::Networks, "network ls"),
+            (Kind::Networks, "network ls --no-trunc"),
         ] {
             let command = kind.command_preview();
             assert!(command.starts_with(PREFIX));
@@ -337,6 +352,29 @@ mod tests {
             matches!(parse(Kind::Networks,NETWORK).unwrap(),Rows::Networks(v) if v.len()==1 && v[0].driver=="bridge")
         );
         assert!(parse(Kind::Containers, b"").unwrap().is_empty());
+    }
+    #[test]
+    fn network_full_identity_duplicates_and_short_ids() {
+        let row = String::from_utf8(NETWORK.to_vec()).unwrap();
+        let full = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for bad in ["0123456789ab", "unknown", &"A".repeat(64)] {
+            assert_eq!(
+                parse(Kind::Networks, row.replace(full, bad).as_bytes()).err(),
+                Some(ParseError::InvalidField)
+            );
+        }
+        assert_eq!(
+            parse(
+                Kind::Networks,
+                [NETWORK, b"\n", NETWORK].concat().as_slice()
+            )
+            .err(),
+            Some(ParseError::InvalidField)
+        );
+        let second = row.replace(full, &"a".repeat(64));
+        assert!(
+            matches!(parse(Kind::Networks,format!("{row}\n{second}\n").as_bytes()), Ok(Rows::Networks(v)) if v.len() == 2)
+        );
     }
     #[test]
     fn malformed_partial_or_control_output_is_never_an_empty_success() {

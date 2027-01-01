@@ -1,11 +1,13 @@
-//! Read-only inventory on one explicitly reviewed, already authenticated SSH
-//! pane. No container actions, arbitrary commands, privilege changes or retry.
+//! Explicit inventory and bounded single-container/image operations on one reviewed
+//! authenticated SSH pane. No arbitrary commands, escalation, or retry.
 use super::*;
 use crate::localization::{self as i18n, OpsText, UiMessage as M, tr};
 use gpui_kit::component::WindowExt;
+#[cfg(test)]
+use session_core::docker_inventory::Container;
 use session_core::profiles::ui_preferences::Locale;
 use session_core::{
-    docker_inventory::{Kind, Outcome, Receipt, Rows, Task},
+    docker_inventory::{Kind, Outcome, Receipt, Rows, Task, container_ops as ops},
     network_diagnostic::display_output,
     profiles::SavedProfile,
     remote_exec::Admission,
@@ -69,6 +71,8 @@ struct Panel {
     scope: FocusHandle,
     kind: Kind,
     review: Option<Review>,
+    operation: Option<Rc<OperationReview>>,
+    selection_epoch: Rc<()>,
     notice: Option<&'static str>,
     next_profile_check: Instant,
     _leave: Subscription,
@@ -87,6 +91,73 @@ impl Running {
             self.task.cancel();
             self.cancelled = true;
         }
+    }
+}
+
+impl Panel {
+    fn invalidate_operation(&mut self) {
+        self.operation = None;
+        self.selection_epoch = Rc::new(());
+    }
+}
+
+/// The raw selected row is preserved independently of its escaped preview.
+struct OperationReview {
+    epoch: Rc<()>,
+    receipt: u64,
+    page: usize,
+    index: usize,
+    owner: Owner,
+    core: ops::Review,
+}
+struct OperationRun {
+    id: u64,
+    ticket: Rc<()>,
+    owner: Owner,
+    row: ops::OperationRow,
+    operation: ops::Operation,
+    task: ops::Task,
+    cancelled: bool,
+}
+impl OperationRun {
+    fn cancel(&mut self) {
+        if !self.cancelled {
+            self.task.cancel();
+            self.cancelled = true;
+        }
+    }
+}
+struct OperationResult {
+    id: u64,
+    owner: Owner,
+    row: ops::OperationRow,
+    operation: ops::Operation,
+    receipt: ops::Receipt,
+}
+fn op_label(op: ops::Operation, locale: Locale) -> &'static str {
+    match (op, locale) {
+        (ops::Operation::NetworkInspect, Locale::English) => "Inspect network",
+        (ops::Operation::NetworkInspect, Locale::SimplifiedChinese) => "查看网络详情",
+        (ops::Operation::ImageInspect, Locale::English) => "Inspect image",
+        (ops::Operation::ImageInspect, Locale::SimplifiedChinese) => "查看镜像详情",
+        (ops::Operation::Inspect, Locale::English) => "Inspect summary",
+        (ops::Operation::Inspect, Locale::SimplifiedChinese) => "查看详情摘要",
+        (ops::Operation::Logs { .. }, Locale::English) => "Logs (last 120 lines)",
+        (ops::Operation::Logs { .. }, Locale::SimplifiedChinese) => "日志（最近120行）",
+        (ops::Operation::Start, Locale::English) => "Start",
+        (ops::Operation::Start, Locale::SimplifiedChinese) => "启动",
+        (ops::Operation::Stop, Locale::English) => "Stop",
+        (ops::Operation::Stop, Locale::SimplifiedChinese) => "停止",
+        (ops::Operation::Restart, Locale::English) => "Restart",
+        (ops::Operation::Restart, Locale::SimplifiedChinese) => "重启",
+        (ops::Operation::Remove, Locale::English) => "Remove",
+        (ops::Operation::Remove, Locale::SimplifiedChinese) => "删除",
+    }
+}
+fn op_text(locale: Locale, english: &'static str, chinese: &'static str) -> &'static str {
+    match locale {
+        Locale::English => english,
+        Locale::SimplifiedChinese => chinese,
     }
 }
 
@@ -224,6 +295,231 @@ fn result_row_for(
     result
 }
 
+fn operation_receipt_text(r: &OperationResult, locale: Locale) -> (String, String, String) {
+    if !r.operation.is_read_only_summary() {
+        return (
+            op_text(locale, "Unbound operation unavailable", "未绑定操作不可用").into(),
+            String::new(),
+            String::new(),
+        );
+    }
+    if r.receipt.generation != r.owner.generation
+        || r.receipt.container_id != r.row.id()
+        || r.receipt.operation != r.operation
+    {
+        return (
+            op_text(
+                locale,
+                "Receipt identity mismatch; verify manually",
+                "回执来源不符；请手动核对",
+            )
+            .into(),
+            String::new(),
+            String::new(),
+        );
+    }
+    if let ops::Outcome::ImageReported(summary) = &r.receipt.outcome {
+        if r.operation != ops::Operation::ImageInspect
+            || r.row.kind() != Kind::Images
+            || summary.id != r.row.id()
+        {
+            return (
+                op_text(
+                    locale,
+                    "Receipt identity mismatch; verify manually",
+                    "回执来源不符；请手动核对",
+                )
+                .into(),
+                String::new(),
+                String::new(),
+            );
+        }
+        let text = format!(
+            "ID: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {} bytes",
+            summary.id,
+            op_text(locale, "Architecture", "架构"),
+            summary.architecture,
+            op_text(locale, "OS", "系统"),
+            summary.os,
+            op_text(locale, "Created", "创建"),
+            summary.created,
+            op_text(locale, "Size", "大小"),
+            summary.size
+        );
+        return (
+            op_text(
+                locale,
+                "Reviewed image summary returned",
+                "已返回审核镜像摘要",
+            )
+            .into(),
+            safe_preview_for(
+                &session_core::network_diagnostic::display_output(text.as_bytes()),
+                ERROR_PREVIEW,
+                locale,
+            ),
+            String::new(),
+        );
+    }
+    if let ops::Outcome::NetworkReported(summary) = &r.receipt.outcome {
+        if r.operation != ops::Operation::NetworkInspect
+            || r.row.kind() != Kind::Networks
+            || summary.id != r.row.id()
+        {
+            return (
+                op_text(
+                    locale,
+                    "Receipt identity mismatch; verify manually",
+                    "回执来源不符；请手动核对",
+                )
+                .into(),
+                String::new(),
+                String::new(),
+            );
+        }
+        let text = format!(
+            "ID: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\nIPv6: {}",
+            summary.id,
+            op_text(locale, "Name", "名称"),
+            summary.name,
+            op_text(locale, "Driver", "驱动"),
+            summary.driver,
+            op_text(locale, "Scope", "范围"),
+            summary.scope,
+            op_text(locale, "Internal", "内部"),
+            summary.internal,
+            op_text(locale, "Attachable", "可附加"),
+            summary.attachable,
+            op_text(locale, "Ingress", "入口"),
+            summary.ingress,
+            summary.ipv6
+        );
+        return (
+            op_text(
+                locale,
+                "Reviewed network summary returned",
+                "已返回审核网络摘要",
+            )
+            .into(),
+            safe_preview_for(
+                &session_core::network_diagnostic::display_output(text.as_bytes()),
+                ERROR_PREVIEW,
+                locale,
+            ),
+            String::new(),
+        );
+    }
+    if let ops::Outcome::InspectReported(summary) = &r.receipt.outcome {
+        if r.operation != ops::Operation::Inspect
+            || r.row.kind() != Kind::Containers
+            || summary.id != r.row.id()
+        {
+            return (
+                op_text(
+                    locale,
+                    "Receipt identity mismatch; verify manually",
+                    "回执来源不符；请手动核对",
+                )
+                .into(),
+                String::new(),
+                String::new(),
+            );
+        }
+        let text = format!(
+            "ID: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {} / {}\n{}: {}\n{}: {}\n{}: {}",
+            summary.id,
+            op_text(locale, "Name", "名称"),
+            summary.name,
+            op_text(locale, "Image ID", "镜像 ID"),
+            summary.image_id,
+            op_text(locale, "Status", "状态"),
+            summary.status,
+            op_text(locale, "Running", "运行中"),
+            summary.running,
+            op_text(locale, "Restart policy / retries", "重启策略／重试次数"),
+            summary.restart_policy,
+            summary.max_retries,
+            op_text(locale, "Created", "创建"),
+            summary.created,
+            op_text(locale, "Started", "启动"),
+            summary.started_at,
+            op_text(locale, "Finished", "结束"),
+            summary.finished_at,
+        );
+        return (
+            op_text(locale, "Reviewed summary returned", "已返回审核详情摘要").into(),
+            safe_preview_for(
+                &session_core::network_diagnostic::display_output(text.as_bytes()),
+                ERROR_PREVIEW,
+                locale,
+            ),
+            String::new(),
+        );
+    }
+    let (status, stdout, stderr) = match &r.receipt.outcome {
+        ops::Outcome::InspectReported(_)
+        | ops::Outcome::NetworkReported(_)
+        | ops::Outcome::ImageReported(_) => {
+            unreachable!("handled above")
+        }
+        ops::Outcome::InspectInvalid => (
+            op_text(
+                locale,
+                "Invalid, incomplete or unexpected inspection data",
+                "详情数据无效、不完整或非预期",
+            )
+            .into(),
+            "",
+            "",
+        ),
+        ops::Outcome::LogsReported { .. } | ops::Outcome::CommandReported { .. } => (
+            op_text(
+                locale,
+                "Unexpected operation receipt; unavailable",
+                "非预期操作回执；不可用",
+            )
+            .into(),
+            "",
+            "",
+        ),
+        ops::Outcome::Failed { exit_status, .. } => (
+            format!("{} {exit_status}", op_text(locale, "Exit", "退出码")),
+            "",
+            "",
+        ),
+        ops::Outcome::Rejected => (op_text(locale, "Rejected", "已拒绝").into(), "", ""),
+        ops::Outcome::Incomplete {
+            reason,
+            may_have_run,
+        } => (
+            format!(
+                "{} {reason:?}; {}",
+                op_text(locale, "Incomplete", "回执不完整"),
+                if *may_have_run {
+                    op_text(
+                        locale,
+                        "may have run; verify manually",
+                        "可能已执行；请手动核对",
+                    )
+                } else {
+                    op_text(
+                        locale,
+                        "may_have_run=false",
+                        "may_have_run=false（核心回执）",
+                    )
+                }
+            ),
+            "",
+            "",
+        ),
+    };
+    (
+        status,
+        safe_preview_for(stdout, ERROR_PREVIEW, locale),
+        safe_preview_for(stderr, ERROR_PREVIEW, locale),
+    )
+}
+
 #[derive(Default)]
 pub(super) struct DockerUi {
     panel: Option<Panel>,
@@ -232,10 +528,67 @@ pub(super) struct DockerUi {
     receipts: Vec<ResultRow>,
     selected: Option<u64>,
     next_id: u64,
+    // Exactly one fresh successful inventory source, tied to its admitting
+    // panel ticket. History stays readable but cannot execute operations.
+    operation_source: Option<(Rc<()>, u64)>,
+    operation_run: Option<OperationRun>,
+    operation_receipts: Vec<OperationResult>,
 }
 impl DockerUi {
     pub(super) fn panel_open(&self) -> bool {
         self.panel.is_some() || self.receipt_only.is_some()
+    }
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.operation_run.is_some()
+    }
+    fn operation_row(
+        &self,
+        ticket: &Rc<()>,
+        id: u64,
+        page: usize,
+        index: usize,
+        owner: &Owner,
+    ) -> Option<ops::OperationRow> {
+        if self.selected != Some(id)
+            || !self
+                .operation_source
+                .as_ref()
+                .is_some_and(|(t, source)| Rc::ptr_eq(t, ticket) && *source == id)
+            || index >= ROWS_PER_PAGE
+        {
+            return None;
+        }
+        let receipt = self
+            .receipts
+            .iter()
+            .find(|r| r.id == id && r.page == page && &r.owner == owner)?;
+        let offset = page.checked_mul(ROWS_PER_PAGE)?.checked_add(index)?;
+        match (&receipt.kind, &receipt.rows) {
+            (Kind::Containers, Some(Rows::Containers(rows))) => {
+                let row = rows.get(offset)?;
+                (rows.iter().filter(|r| r.id == row.id).count() == 1)
+                    .then(|| ops::OperationRow::Container(row.clone()))
+            }
+            (Kind::Images, Some(Rows::Images(rows))) => {
+                let row = rows.get(offset)?;
+                // A repeated digest/tag alias is ambiguous. No row operation
+                // even if the other alias is on a different page.
+                (rows.iter().filter(|r| r.id == row.id).count() == 1)
+                    .then(|| ops::OperationRow::Image(row.clone()))
+            }
+            (Kind::Networks, Some(Rows::Networks(rows))) => {
+                let row = rows.get(offset)?;
+                (rows.iter().filter(|r| r.id == row.id).count() == 1
+                    && !rows.iter().any(|r| r.id != row.id && r.name == row.id))
+                .then(|| ops::OperationRow::Network(row.clone()))
+            }
+            _ => None,
+        }
+    }
+    fn invalidate_operation(&mut self) {
+        if let Some(p) = &mut self.panel {
+            p.invalidate_operation();
+        }
     }
     fn push(&mut self, r: ResultRow) {
         let id = r.id;
@@ -418,8 +771,9 @@ impl Workspace {
             && !cx.has_active_drag()
             && self.docker_surface_clear(cx)
             && (self.docker_owner(cx).is_some()
-                || self.docker_inventory.active.is_some()
-                || !self.docker_inventory.receipts.is_empty())
+                || self.docker_inventory.busy()
+                || !self.docker_inventory.receipts.is_empty()
+                || !self.docker_inventory.operation_receipts.is_empty())
     }
     pub(super) fn open_docker_inventory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_open_docker_inventory(window, cx) {
@@ -443,6 +797,7 @@ impl Workspace {
                 .filter(|p| Rc::ptr_eq(&p.ticket, &leave_ticket))
             {
                 p.review = None;
+                p.invalidate_operation();
                 cx.notify();
             }
         });
@@ -452,6 +807,8 @@ impl Workspace {
             scope: scope.clone(),
             kind: Kind::Containers,
             review: None,
+            operation: None,
+            selection_epoch: Rc::new(()),
             notice: None,
             next_profile_check: Instant::now(),
             _leave: leave,
@@ -483,7 +840,7 @@ impl Workspace {
         })
     }
     fn review_docker(&mut self, ticket: &Rc<()>, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.docker_live(ticket, window, cx) || self.docker_inventory.active.is_some() {
+        if !self.docker_live(ticket, window, cx) || self.docker_inventory.busy() {
             return;
         }
         let p = self.docker_inventory.panel.as_ref().unwrap();
@@ -491,6 +848,7 @@ impl Workspace {
             .docker_profile_current(&p.owner)
             .then(|| Review::new(p.owner.clone(), p.kind));
         let p = self.docker_inventory.panel.as_mut().unwrap();
+        p.invalidate_operation();
         p.notice = review.is_none().then_some(tr(cx, M::OpsSavedChanged));
         p.review = review;
         p.next_profile_check = Instant::now() + PROFILE_CHECK_INTERVAL;
@@ -503,7 +861,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.docker_live(ticket, window, cx) || self.docker_inventory.active.is_some() {
+        if !self.docker_live(ticket, window, cx) || self.docker_inventory.busy() {
             return;
         }
         let p = self.docker_inventory.panel.as_ref().unwrap();
@@ -533,6 +891,7 @@ impl Workspace {
         match result {
             Ok(task) => {
                 p.notice = Some(tr(cx, M::DockerSubmitted));
+                self.docker_inventory.operation_source = None;
                 self.docker_inventory.next_id = id;
                 self.docker_inventory.active = Some(Running {
                     id,
@@ -560,6 +919,15 @@ impl Workspace {
             .is_some_and(|p| Rc::ptr_eq(&p.ticket, ticket))
         {
             self.docker_inventory.panel = None;
+            self.docker_inventory.operation_source = None;
+            if let Some(run) = self
+                .docker_inventory
+                .operation_run
+                .as_mut()
+                .filter(|r| Rc::ptr_eq(&r.ticket, ticket))
+            {
+                run.cancel();
+            }
             if let Some(run) = self
                 .docker_inventory
                 .active
@@ -586,9 +954,12 @@ impl Workspace {
         if let Some(run) = &mut self.docker_inventory.active {
             run.cancel();
         }
+        if let Some(run) = &mut self.docker_inventory.operation_run {
+            run.cancel();
+        }
     }
     pub(super) fn poll_docker_inventory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.docker_inventory.panel_open() && self.docker_inventory.active.is_none() {
+        if !self.docker_inventory.panel_open() && !self.docker_inventory.busy() {
             return;
         }
         let owner = self.docker_owner(cx);
@@ -603,7 +974,7 @@ impl Workspace {
             let ticket = p.ticket.clone();
             if invalid || owner.as_ref() != Some(&p.owner) {
                 self.close_docker(&ticket, cx);
-            } else if p.review.is_some() {
+            } else if p.review.is_some() || p.operation.is_some() {
                 let check = Instant::now() >= p.next_profile_check;
                 let profile_ok = !check || self.docker_profile_current(&p.owner);
                 let focused = p.scope.contains_focused(window, cx);
@@ -613,6 +984,7 @@ impl Workspace {
                 }
                 if !profile_ok || !focused {
                     p.review = None;
+                    p.invalidate_operation();
                     cx.notify();
                 }
             }
@@ -640,16 +1012,373 @@ impl Workspace {
             {
                 p.notice = Some(tr(cx, M::DockerReceipt));
             }
-            self.docker_inventory.push(result_row_for(
+            let row = result_row_for(
                 run.id,
                 run.owner,
                 run.kind,
                 receipt,
                 i18n::active(cx).effective,
-            ));
+            );
+            if !run.cancelled
+                && matches!(
+                    &row.rows,
+                    Some(Rows::Containers(_) | Rows::Images(_) | Rows::Networks(_))
+                )
+                && self
+                    .docker_inventory
+                    .panel
+                    .as_ref()
+                    .is_some_and(|p| Rc::ptr_eq(&p.ticket, &run.ticket) && p.owner == row.owner)
+            {
+                self.docker_inventory.operation_source = Some((run.ticket, run.id));
+            }
+            self.docker_inventory.push(row);
+            self.docker_inventory.invalidate_operation();
+            cx.notify();
+        }
+        if let Some(run) = &mut self.docker_inventory.operation_run
+            && !run.cancelled
+            && (invalid || owner.as_ref() != Some(&run.owner))
+        {
+            run.cancel();
+            cx.notify();
+        }
+        if let Some(receipt) = self
+            .docker_inventory
+            .operation_run
+            .as_mut()
+            .and_then(|r| r.task.poll())
+        {
+            let run = self.docker_inventory.operation_run.take().unwrap();
+            self.docker_inventory
+                .operation_receipts
+                .push(OperationResult {
+                    id: run.id,
+                    owner: run.owner,
+                    row: run.row,
+                    operation: run.operation,
+                    receipt,
+                });
+            if self.docker_inventory.operation_receipts.len() > MAX_RECEIPTS {
+                self.docker_inventory.operation_receipts.remove(0);
+            }
             cx.notify();
         }
     }
+    fn review_docker_operation(
+        &mut self,
+        ticket: &Rc<()>,
+        expected: &OperationReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.docker_live(ticket, window, cx) || self.docker_inventory.busy() {
+            return;
+        }
+        let p = self.docker_inventory.panel.as_ref().unwrap();
+        if p.review.is_some()
+            || p.operation.is_some()
+            || p.kind != expected.core.row().kind()
+            || !Rc::ptr_eq(&p.selection_epoch, &expected.epoch)
+            || p.owner != expected.owner
+            || !self.docker_profile_current(&p.owner)
+        {
+            return;
+        }
+        let Some(row) = self.docker_inventory.operation_row(
+            ticket,
+            expected.receipt,
+            expected.page,
+            expected.index,
+            &expected.owner,
+        ) else {
+            return;
+        };
+        if !expected.core.matches_row(&row) {
+            return;
+        }
+        let Ok(core) = ops::Review::new_row(&row, expected.core.operation()) else {
+            return;
+        };
+        let p = self.docker_inventory.panel.as_mut().unwrap();
+        p.invalidate_operation();
+        p.operation = Some(Rc::new(OperationReview {
+            epoch: p.selection_epoch.clone(),
+            receipt: expected.receipt,
+            page: expected.page,
+            index: expected.index,
+            owner: expected.owner.clone(),
+            core,
+        }));
+        p.notice = None;
+        p.next_profile_check = Instant::now() + PROFILE_CHECK_INTERVAL;
+        cx.notify();
+    }
+    fn confirm_docker_operation(
+        &mut self,
+        ticket: &Rc<()>,
+        expected: &Rc<OperationReview>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.docker_live(ticket, window, cx) || self.docker_inventory.busy() {
+            return;
+        }
+        let p = self.docker_inventory.panel.as_ref().unwrap();
+        if !p
+            .operation
+            .as_ref()
+            .is_some_and(|r| Rc::ptr_eq(r, expected))
+            || !Rc::ptr_eq(&p.selection_epoch, &expected.epoch)
+            || p.review.is_some()
+            || p.kind != expected.core.row().kind()
+            || p.owner != expected.owner
+            || !self.docker_profile_current(&p.owner)
+        {
+            return;
+        }
+        let Some(row) = self.docker_inventory.operation_row(
+            ticket,
+            expected.receipt,
+            expected.page,
+            expected.index,
+            &expected.owner,
+        ) else {
+            return;
+        };
+        if !expected.core.matches_row(&row) {
+            return;
+        }
+        let operation = expected.core.operation();
+        let Ok(core) = ops::Review::new_row(&row, operation) else {
+            return;
+        };
+        if core.command_preview() != expected.core.command_preview() {
+            return;
+        }
+        let Some(id) = self.docker_inventory.next_id.checked_add(1) else {
+            return;
+        };
+        let Some(pane) = self.active_pane() else {
+            return;
+        };
+        let owner = p.owner.clone();
+        let result = pane
+            .read(cx)
+            .request_docker_inventory_operation(owner.generation, core, &row);
+        let p = self.docker_inventory.panel.as_mut().unwrap();
+        p.invalidate_operation();
+        // Require an explicit new inventory request even after admission failure.
+        // No retries from the same observation, and no implicit refresh.
+        self.docker_inventory.operation_source = None;
+        match result {
+            Ok(task) => {
+                p.notice = Some(tr(cx, M::DockerSubmitted));
+                self.docker_inventory.next_id = id;
+                self.docker_inventory.operation_run = Some(OperationRun {
+                    id,
+                    ticket: ticket.clone(),
+                    owner,
+                    row,
+                    operation,
+                    task,
+                    cancelled: false,
+                });
+            }
+            Err(ops::StartError::Admission(Admission::Busy)) => {
+                p.notice = Some(tr(cx, M::OpsBusyNoRetry))
+            }
+            Err(_) => p.notice = Some(tr(cx, M::OpsConnectionInvalid)),
+        }
+        cx.notify();
+    }
+    fn render_operation_buttons(
+        &self,
+        receipt: &ResultRow,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = self.docker_inventory.panel.as_ref()?;
+        if self.docker_inventory.busy()
+            || p.review.is_some()
+            || p.operation.is_some()
+            || p.kind != receipt.kind
+            || p.owner != receipt.owner
+        {
+            return None;
+        }
+        let row = self.docker_inventory.operation_row(
+            &p.ticket,
+            receipt.id,
+            receipt.page,
+            index,
+            &p.owner,
+        )?;
+        let locale = i18n::active(cx).effective;
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(
+                    [
+                        ops::Operation::NetworkInspect,
+                        ops::Operation::ImageInspect,
+                        ops::Operation::Inspect,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, operation)| {
+                        let core = ops::Review::new_row(&row, operation).ok()?;
+                        let expected = OperationReview {
+                            epoch: p.selection_epoch.clone(),
+                            receipt: receipt.id,
+                            page: receipt.page,
+                            index,
+                            owner: p.owner.clone(),
+                            core,
+                        };
+                        let ticket = p.ticket.clone();
+                        Some(
+                            Button::new(("docker-container-op", index * 3 + i))
+                                .small()
+                                .label(op_label(operation, locale))
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.review_docker_operation(&ticket, &expected, w, cx)
+                                })),
+                        )
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+    fn render_operation_review(&self, p: &Panel, cx: &Context<Self>) -> Option<AnyElement> {
+        let r = p.operation.as_ref()?.clone();
+        let token = p.ticket.clone();
+        let edit_token = token.clone();
+        let edit_review = r.clone();
+        let locale = i18n::active(cx).effective;
+        let row = r.core.row();
+        let operation = r.core.operation();
+        Some(div().flex().flex_col().gap_1().border_1().border_color(cx.theme().border).p_1()
+            .child(div().text_xs().child(format!("{} · #{} · {} · {}", r.owner.label, r.receipt, op_label(operation, locale), field_for(row.display_name(), locale))))
+            .child(div().text_xs().child(format!("ID: {} · {}: {}", row.id(), if row.kind() == Kind::Images { op_text(locale, "Observed tag", "观察标签") } else if row.kind() == Kind::Networks { op_text(locale, "Observed scope", "观察范围") } else { tr(cx, M::OpsStatus) }, field_for(row.display_state(), locale))))
+            .child(div().text_xs().child(r.core.command_preview()))
+            .child(div().text_xs().child(if operation == ops::Operation::NetworkInspect {
+                op_text(locale, "Read-only network observation. Returned full ID is checked; no refresh or retry.", "只读网络观察；校验返回的完整 ID，不自动刷新或重试。")
+            } else if operation == ops::Operation::Inspect {
+                op_text(locale, "Point-in-time observation of the exact container. No automatic refresh or retry.", "精确容器的单次观察，不自动刷新或重试。")
+            } else if operation == ops::Operation::ImageInspect {
+                op_text(locale, "Read-only image observation. Returned full digest is verified. No automatic refresh or retry.", "只读镜像观察；校验返回的完整摘要，不自动刷新或重试。")
+            } else {
+                op_text(locale,"Unbound operation unavailable.","未绑定操作不可用。")
+            }))
+            .child(div().text_xs().child(match operation {
+                ops::Operation::NetworkInspect => op_text(locale, "Fixed summary only. No raw data, labels, options, IPAM or endpoints.", "仅固定字段摘要，不读取原始响应、标签、选项、IPAM 或端点。"),
+                ops::Operation::ImageInspect => op_text(locale, "Fixed summary only; no config, environment, secrets, raw response or image removal.", "仅固定字段摘要；不读取配置、环境变量、秘密、原始响应，不删除镜像。"),
+                ops::Operation::Inspect => op_text(locale, "Read only; fixed summary fields only. No raw response, environment, command, mounts or labels.", "只读固定字段摘要。不返回原始响应、环境变量、命令、挂载或标签。"),
+                _ => op_text(locale,"Unbound operation unavailable.","未绑定操作不可用。"),
+            }))
+            .child(Button::new("docker-operation-confirm").small().primary()
+                .label(op_text(locale, "Confirm exact inventory operation", "确认此精确库存操作"))
+                .disabled(self.docker_inventory.busy())
+                .on_click(cx.listener(move |this, _, w, cx| this.confirm_docker_operation(&token, &r, w, cx))))
+            .child(Button::new("docker-operation-back").small().ghost().label(tr(cx, M::OpsReturnSelect))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = this.docker_inventory.panel.as_mut().filter(|p| Rc::ptr_eq(&p.ticket, &edit_token) && p.operation.as_ref().is_some_and(|r| Rc::ptr_eq(r, &edit_review))) {
+                        p.invalidate_operation(); cx.notify();
+                    }
+                }))).into_any_element())
+    }
+    fn render_operation_receipts(&self, cx: &Context<Self>) -> AnyElement {
+        let locale = i18n::active(cx).effective;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(self.docker_inventory.operation_run.as_ref().map(|run| {
+                let id = run.id;
+                let owner = run.owner.clone();
+                let ticket = run.ticket.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_1()
+                    .child(div().text_xs().child(format!(
+                        "{} #{id} · {} · {} · {}",
+                        tr(cx, M::OpsTask),
+                        owner.label,
+                        op_label(run.operation, locale),
+                        run.row.id()
+                    )))
+                    .child(
+                        Button::new("docker-operation-cancel")
+                            .small()
+                            .ghost()
+                            .label(if run.cancelled {
+                                tr(cx, M::OpsRevoking)
+                            } else {
+                                tr(cx, M::OpsCancelTask)
+                            })
+                            .disabled(run.cancelled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(run) =
+                                    this.docker_inventory.operation_run.as_mut().filter(|r| {
+                                        r.id == id
+                                            && r.owner == owner
+                                            && Rc::ptr_eq(&r.ticket, &ticket)
+                                    })
+                                {
+                                    run.cancel();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
+            .children(
+                self.docker_inventory
+                    .operation_receipts
+                    .iter()
+                    .rev()
+                    .map(|r| {
+                        let receipt = &r.receipt;
+                        let (status, stdout, stderr) = operation_receipt_text(r, locale);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .p_1()
+                            .child(div().text_xs().child(format!(
+                                "{} #{} · {} · {} · {} · {}",
+                                tr(cx, M::OpsReceipt),
+                                r.id,
+                                r.owner.label,
+                                op_label(r.operation, locale),
+                                field_for(r.row.display_name(), locale),
+                                r.row.id()
+                            )))
+                            .child(
+                                div().text_xs().child(format!(
+                                    "{status} · {} ms",
+                                    receipt.elapsed.as_millis()
+                                )),
+                            )
+                            .children(
+                                (!stdout.is_empty())
+                                    .then(|| div().text_xs().child(format!("stdout:\n{stdout}"))),
+                            )
+                            .children(
+                                (!stderr.is_empty())
+                                    .then(|| div().text_xs().child(format!("stderr:\n{stderr}"))),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_docker_receipts(&self, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -711,6 +1440,7 @@ impl Workspace {
                             .any(|r| r.id == id && r.owner == owner)
                         {
                             this.docker_inventory.selected = Some(id);
+                            this.docker_inventory.invalidate_operation();
                             cx.notify();
                         }
                     }))
@@ -799,7 +1529,8 @@ impl Workspace {
                                     .children(
                                         page_rows_for(rows, page, i18n::active(cx).effective)
                                             .into_iter()
-                                            .map(|fields| {
+                                            .enumerate()
+                                            .map(|(index, fields)| {
                                                 div()
                                                     .flex()
                                                     .flex_col()
@@ -813,6 +1544,9 @@ impl Workspace {
                                                                 .child(format!("{label}：{value}"))
                                                         },
                                                     ))
+                                                    .children(
+                                                        self.render_operation_buttons(r, index, cx),
+                                                    )
                                             }),
                                     )
                             }))
@@ -844,6 +1578,7 @@ impl Workspace {
         } else {
             r.page.saturating_sub(1)
         };
+        self.docker_inventory.invalidate_operation();
         cx.notify();
     }
     pub(super) fn render_docker_inventory(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -862,6 +1597,7 @@ impl Workspace {
                     .child(div().text_sm().child(tr(cx, M::DockerHistory)))
                     .child(div().text_xs().child(tr(cx, M::DockerNoOwner)))
                     .child(self.render_docker_receipts(cx))
+                    .child(self.render_operation_receipts(cx))
                     .child(
                         Button::new("docker-inventory-close-history")
                             .small()
@@ -885,7 +1621,7 @@ impl Workspace {
         let p = self.docker_inventory.panel.as_ref()?;
         let ticket = p.ticket.clone();
         let close = ticket.clone();
-        let busy = self.docker_inventory.active.is_some();
+        let busy = self.docker_inventory.busy();
         Some(
             div()
                 .id("docker-inventory-panel")
@@ -900,7 +1636,7 @@ impl Workspace {
                 .child(div().text_sm().child(tr(cx, M::DockerTitle)))
                 .child(div().text_xs().child(p.owner.label.clone()))
                 .child(div().text_xs().child(tr(cx, M::DockerPolicy)))
-                .children(p.review.is_none().then(|| {
+                .children((p.review.is_none() && p.operation.is_none()).then(|| {
                     div()
                         .flex()
                         .flex_col()
@@ -925,6 +1661,7 @@ impl Workspace {
                                                 {
                                                     p.kind = kind;
                                                     p.review = None;
+                                                    p.invalidate_operation();
                                                     p.notice = None;
                                                     cx.notify();
                                                 }
@@ -992,8 +1729,10 @@ impl Workspace {
                                 })),
                         )
                 }))
+                .children(self.render_operation_review(p, cx))
                 .children(p.notice.map(|not| div().text_xs().child(not)))
                 .child(self.render_docker_receipts(cx))
+                .child(self.render_operation_receipts(cx))
                 .child(
                     Button::new("docker-inventory-close")
                         .small()
@@ -1220,5 +1959,205 @@ mod tests {
         assert!(!a[0][1].1.contains('\u{202e}'));
         assert!(field(&"汉".repeat(1000)).contains("字段截断"));
         assert!(safe_preview(&"汉".repeat(2000), ERROR_PREVIEW).contains("截断"));
+    }
+    fn container_fixture(id: &str) -> Container {
+        Container {
+            id: id.into(),
+            name: "fixture".into(),
+            image: "fixture:test".into(),
+            state: "running".into(),
+            status: "Up".into(),
+            ports: String::new(),
+            created_at: "fixture".into(),
+            running_for: "fixture".into(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn operation_source_is_only_exact_current_panel_receipt_page_row_and_owner() {
+        let o = owner(1);
+        let ticket = Rc::new(());
+        let row = container_fixture(&"a".repeat(64));
+        let mut ui = DockerUi::default();
+        ui.push(result_row(
+            1,
+            o.clone(),
+            Kind::Containers,
+            receipt(
+                Kind::Containers,
+                o.generation,
+                Outcome::Listed {
+                    rows: Rows::Containers(vec![row.clone()]),
+                    stderr: String::new(),
+                },
+            ),
+        ));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.operation_source = Some((ticket.clone(), 1));
+        assert!(
+            ui.operation_row(&ticket, 1, 0, 0, &o)
+                == Some(ops::OperationRow::Container(row.clone()))
+        );
+        assert!(ui.operation_row(&Rc::new(()), 1, 0, 0, &o).is_none());
+        assert!(ui.operation_row(&ticket, 1, 1, 0, &o).is_none());
+        assert!(ui.operation_row(&ticket, 1, 0, ROWS_PER_PAGE, &o).is_none());
+        let mut changed = o.clone();
+        changed.generation += 1;
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &changed).is_none());
+        ui.selected = None;
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.selected = Some(1);
+        ui.receipts[0].rows = Some(Rows::Containers(vec![row.clone(), row.clone()]));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.receipts[0].rows = Some(Rows::Containers(vec![row.clone()]));
+        let review = ops::Review::new(&row, ops::Operation::Inspect).unwrap();
+        let mut modified = row.clone();
+        modified.status = "changed".into();
+        assert!(!review.matches(&modified));
+        ui.operation_source = None;
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        assert_eq!(ui.receipts.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn operation_receipt_suppresses_unbound_and_distinguishes_summary_unknown_source_mismatch() {
+        let o = owner(1);
+        let row = container_fixture(&"b".repeat(64));
+        let mut r = OperationResult {
+            id: 1,
+            owner: o.clone(),
+            row: ops::OperationRow::Container(row.clone()),
+            operation: ops::Operation::Stop,
+            receipt: ops::Receipt {
+                container_id: row.id.clone(),
+                operation: ops::Operation::Stop,
+                generation: o.generation,
+                elapsed: Duration::ZERO,
+                outcome: ops::Outcome::CommandReported {
+                    stdout: "fixture".into(),
+                    stderr: String::new(),
+                },
+            },
+        };
+        let (status, stdout, _) = operation_receipt_text(&r, Locale::English);
+        assert!(status.contains("unavailable"));
+        assert!(stdout.is_empty());
+        r.operation = ops::Operation::Inspect;
+        r.receipt.operation = ops::Operation::Inspect;
+        for outcome in [
+            ops::Outcome::CommandReported {
+                stdout: "fixture-secret".into(),
+                stderr: "fixture-secret".into(),
+            },
+            ops::Outcome::LogsReported {
+                stdout: "fixture-secret".into(),
+                stderr: "fixture-secret".into(),
+            },
+            ops::Outcome::Failed {
+                exit_status: 1,
+                stdout: "fixture-secret".into(),
+                stderr: "fixture-secret".into(),
+            },
+        ] {
+            r.receipt.outcome = outcome;
+            let (status, stdout, stderr) = operation_receipt_text(&r, Locale::English);
+            assert!(!status.contains("fixture-secret"));
+            assert!(stdout.is_empty() && stderr.is_empty());
+        }
+        r.receipt.outcome = ops::Outcome::Incomplete {
+            reason: session_core::remote_exec::IncompleteReason::Cancelled,
+            may_have_run: true,
+        };
+        assert!(
+            operation_receipt_text(&r, Locale::English)
+                .0
+                .contains("may have run")
+        );
+        r.receipt.generation += 1;
+        let (status, stdout, stderr) = operation_receipt_text(&r, Locale::English);
+        assert!(status.contains("identity mismatch"));
+        assert!(stdout.is_empty() && stderr.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn image_operation_source_rejects_aliases_and_stale_identity() {
+        use session_core::docker_inventory::Image;
+        let o = owner(1);
+        let ticket = Rc::new(());
+        let row = Image {
+            id: format!("sha256:{}", "a".repeat(64)),
+            repository: "fixture".into(),
+            tag: "latest".into(),
+            created_at: "fixture".into(),
+            created_since: "fixture".into(),
+            size: "1MB".into(),
+        };
+        let mut ui = DockerUi::default();
+        ui.push(result_row(
+            1,
+            o.clone(),
+            Kind::Images,
+            receipt(
+                Kind::Images,
+                o.generation,
+                Outcome::Listed {
+                    rows: Rows::Images(vec![row.clone()]),
+                    stderr: String::new(),
+                },
+            ),
+        ));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.operation_source = Some((ticket.clone(), 1));
+        let selected = ui.operation_row(&ticket, 1, 0, 0, &o).unwrap();
+        assert!(selected == ops::OperationRow::Image(row.clone()));
+        let review = ops::Review::new_row(&selected, ops::Operation::ImageInspect).unwrap();
+        assert!(ui.operation_row(&Rc::new(()), 1, 0, 0, &o).is_none());
+        let mut changed = row.clone();
+        changed.tag = "other".into();
+        assert!(!review.matches_row(&ops::OperationRow::Image(changed.clone())));
+        ui.receipts[0].rows = Some(Rows::Images(vec![row, changed]));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.operation_source = None;
+        assert_eq!(ui.receipts.len(), 1);
+    }
+    #[::core::prelude::v1::test]
+    fn network_operation_source_rejects_stale_and_ambiguous_identity() {
+        use session_core::docker_inventory::Network;
+        let o = owner(1);
+        let ticket = Rc::new(());
+        let row = Network {
+            id: "a".repeat(64),
+            name: "fixture".into(),
+            driver: "bridge".into(),
+            scope: "local".into(),
+        };
+        let mut ui = DockerUi::default();
+        ui.push(result_row(
+            1,
+            o.clone(),
+            Kind::Networks,
+            receipt(
+                Kind::Networks,
+                o.generation,
+                Outcome::Listed {
+                    rows: Rows::Networks(vec![row.clone()]),
+                    stderr: String::new(),
+                },
+            ),
+        ));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.operation_source = Some((ticket.clone(), 1));
+        let selected = ui.operation_row(&ticket, 1, 0, 0, &o).unwrap();
+        assert!(selected == ops::OperationRow::Network(row.clone()));
+        assert!(ops::Review::new_row(&selected, ops::Operation::NetworkInspect).is_ok());
+        assert!(ops::Review::new_row(&selected, ops::Operation::Remove).is_err());
+        assert!(ui.operation_row(&Rc::new(()), 1, 0, 0, &o).is_none());
+        let mut conflict = row.clone();
+        conflict.id = "b".repeat(64);
+        conflict.name = row.id.clone();
+        ui.receipts[0].rows = Some(Rows::Networks(vec![row.clone(), conflict]));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
+        ui.receipts[0].rows = Some(Rows::Networks(vec![row.clone(), row]));
+        assert!(ui.operation_row(&ticket, 1, 0, 0, &o).is_none());
     }
 }

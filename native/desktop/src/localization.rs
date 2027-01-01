@@ -1123,7 +1123,7 @@ messages! {
     DockerMismatch => ("Receipt source mismatch; no inventory adopted.", "回执来源不一致；不采用任何清单。"),
     DockerNoOwner => ("No reviewable SSH pane; jump routes are not connected to this inventory tool. View original task receipts only.", "当前无可审核 SSH 窗格；跳板路线尚未接入本库存工具。只查看原任务回执。"),
     DockerOutputLimit => ("(total output limit exceeded; partial output not used as inventory)", "（超过总输出上限，部分输出未作为库存）"),
-    DockerPolicy => ("Read-only remote Linux rootful unix:///var/run/docker.sock; rootless, no permission, no Docker and jump routes are unsupported. No privilege escalation or retry. No container commands, labels or logs read; no operation buttons.", "只读远程 Linux rootful unix:///var/run/docker.sock；rootless/无权限/无 Docker/跳板路线不支持，不提权、不重试。不读取容器命令、labels、日志，不提供操作按钮。"),
+    DockerPolicy => ("Remote Linux rootful unix:///var/run/docker.sock only; rootless, no permissions, no Docker and jump routes are unsupported. No escalation, fallback or retry. Inventory is read-only; container operations need a fresh inventory and explicit review followed by confirmation.", "仅远端 Linux rootful unix:///var/run/docker.sock；rootless/无权限/无 Docker/跳板路线不支持。不提权、不回退、不重试。库存为只读；容器操作需要新库存、明确审核及再次确认。"),
     DockerPortsText => ("Ports (plain text)", "端口（纯文本）"),
     DockerReceipt => ("Original task receipt received; see inventory history below.", "已收到原任务回执，见下方库存历史。"),
     DockerRecent => ("Recent inventory receipts (original tasks and connections; not live status)", "最近库存回执（保留原任务及连接，不是实时状态）"),

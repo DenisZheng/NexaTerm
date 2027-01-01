@@ -249,7 +249,7 @@ impl server::Handler for Peer {
                 session.channel_success(id)?;
                 session.data(
                     id,
-                    br#"{"ID":"0123456789ab","Name":"fixture","Driver":"bridge","Scope":"local"}"#
+                    br#"{"ID":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","Name":"fixture","Driver":"bridge","Scope":"local"}"#
                         .as_slice(),
                 )?;
                 session.exit_status_request(id, 0)?;
@@ -4721,7 +4721,10 @@ async fn docker_inventory_actual_reviewed_exec_only_exact_live_pane() {
                     rows: Rows::Networks(rows),
                     ..
                 },
-            ) => assert_eq!(rows[0].driver, "bridge"),
+            ) => {
+                assert_eq!(rows[0].driver, "bridge");
+                assert_eq!(rows[0].id, "0123456789abcdef".repeat(4));
+            }
             _ => panic!("expected typed synthetic inventory"),
         }
         assert!(task.poll().is_none());

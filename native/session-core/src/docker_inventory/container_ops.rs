@@ -1,10 +1,9 @@
 //! Explicit, fixed Docker container operations on the current reviewed SSH
 //! exec lane. A reviewed full immutable Docker ID and observed state are
 //! required. Nothing here discovers a connection or executes on its own.
-use super::{Container, PREFIX, ValidateRow};
+use super::{Container, Image, Kind, Network, PREFIX, ValidateRow, full_network_id};
 use crate::{
     PaneSession,
-    network_diagnostic::display_output,
     remote_exec::{Admission, ExecTask, IncompleteReason, Outcome as ExecOutcome, ReviewedCommand},
 };
 use std::time::{Duration, Instant};
@@ -14,6 +13,9 @@ pub const MAX_LOG_TAIL: u16 = 500;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    Inspect,
+    ImageInspect,
+    NetworkInspect,
     Logs { tail: u16 },
     Start,
     Stop,
@@ -21,14 +23,11 @@ pub enum Operation {
     Remove,
 }
 impl Operation {
-    fn action(self) -> Option<&'static str> {
-        match self {
-            Self::Start => Some("start"),
-            Self::Stop => Some("stop"),
-            Self::Restart => Some("restart"),
-            Self::Remove => Some("rm"),
-            Self::Logs { .. } => None,
-        }
+    pub fn is_read_only_summary(self) -> bool {
+        matches!(
+            self,
+            Self::Inspect | Self::ImageInspect | Self::NetworkInspect
+        )
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,12 +55,42 @@ fn known_state(value: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn allowed(operation: Operation, state: &str) -> bool {
-    match operation {
-        Operation::Logs { tail } => (1..=MAX_LOG_TAIL).contains(&tail),
-        Operation::Start => matches!(state, "created" | "exited"),
-        Operation::Stop | Operation::Restart => state == "running",
-        Operation::Remove => matches!(state, "created" | "exited" | "dead"),
+/// Exact immutable inventory row. The variant is part of review identity:
+/// an image digest must never be reused as a container identifier or name.
+#[derive(Clone, Eq, PartialEq)]
+pub enum OperationRow {
+    Container(Container),
+    Image(Image),
+    Network(Network),
+}
+impl OperationRow {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Container(row) => &row.id,
+            Self::Image(row) => &row.id,
+            Self::Network(row) => &row.id,
+        }
+    }
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Container(_) => Kind::Containers,
+            Self::Image(_) => Kind::Images,
+            Self::Network(_) => Kind::Networks,
+        }
+    }
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Container(row) => &row.name,
+            Self::Image(row) => &row.repository,
+            Self::Network(row) => &row.name,
+        }
+    }
+    pub fn display_state(&self) -> &str {
+        match self {
+            Self::Container(row) => &row.state,
+            Self::Image(row) => &row.tag,
+            Self::Network(row) => &row.scope,
+        }
     }
 }
 
@@ -69,34 +98,60 @@ fn allowed(operation: Operation, state: &str) -> bool {
 /// generation, current receipt/page/ticket and confirmation UI; constructing
 /// a review is inert and cannot admit anything.
 pub struct Review {
-    row: Container,
-    observed: &'static str,
+    row: OperationRow,
     operation: Operation,
 }
 impl Review {
     pub fn new(row: &Container, operation: Operation) -> Result<Self, ReviewError> {
-        if !full_id(&row.id) {
-            return Err(ReviewError::InexactIdentity);
-        }
-        if !row.valid() {
-            return Err(ReviewError::InvalidRow);
-        }
-        if let Operation::Logs { tail } = operation
-            && !(1..=MAX_LOG_TAIL).contains(&tail)
-        {
-            return Err(ReviewError::InvalidTail);
-        }
-        let observed = known_state(&row.state).ok_or(ReviewError::UnsupportedObservedState)?;
-        if !allowed(operation, observed) {
+        Self::new_row(&OperationRow::Container(row.clone()), operation)
+    }
+    pub fn new_row(row: &OperationRow, operation: Operation) -> Result<Self, ReviewError> {
+        if !operation.is_read_only_summary() {
             return Err(ReviewError::UnsupportedObservedState);
         }
+        match row {
+            OperationRow::Container(row) => {
+                if !full_id(&row.id) {
+                    return Err(ReviewError::InexactIdentity);
+                }
+                if !row.valid() {
+                    return Err(ReviewError::InvalidRow);
+                }
+                if operation != Operation::Inspect || known_state(&row.state).is_none() {
+                    return Err(ReviewError::UnsupportedObservedState);
+                }
+            }
+            OperationRow::Image(row) => {
+                // Full content-addressed ID from images --no-trunc. Never
+                // accept a short name, tag, bare hex or alternate spelling.
+                if !row.id.strip_prefix("sha256:").is_some_and(full_id) {
+                    return Err(ReviewError::InexactIdentity);
+                }
+                if !row.valid() {
+                    return Err(ReviewError::InvalidRow);
+                }
+                if operation != Operation::ImageInspect {
+                    return Err(ReviewError::UnsupportedObservedState);
+                }
+            }
+            OperationRow::Network(row) => {
+                if !full_network_id(&row.id) {
+                    return Err(ReviewError::InexactIdentity);
+                }
+                if !row.valid() {
+                    return Err(ReviewError::InvalidRow);
+                }
+                if operation != Operation::NetworkInspect {
+                    return Err(ReviewError::UnsupportedObservedState);
+                }
+            }
+        };
         Ok(Self {
             row: row.clone(),
-            observed,
             operation,
         })
     }
-    pub fn row(&self) -> &Container {
+    pub fn row(&self) -> &OperationRow {
         &self.row
     }
     pub fn operation(&self) -> Operation {
@@ -105,22 +160,25 @@ impl Review {
     /// The exact observed row (not merely its display name or prefix) must
     /// still be the selected current inventory receipt before confirmation.
     pub fn matches(&self, current: &Container) -> bool {
+        self.matches_row(&OperationRow::Container(current.clone()))
+    }
+    pub fn matches_row(&self, current: &OperationRow) -> bool {
         self.row == *current
     }
     pub fn command_preview(&self) -> String {
-        let id = &self.row.id;
-        if let Operation::Logs { tail } = self.operation {
-            return format!("{PREFIX} logs --tail {tail} -- {id}");
+        let id = self.row.id();
+        if self.operation == Operation::ImageInspect {
+            return format!("{PREFIX} image inspect --format '{IMAGE_INSPECT_FORMAT}' -- {id}");
         }
-        // The observed state is a fixed literal and the ID is exactly 64
-        // lowercase hex digits. An independent read-only state check precedes
-        // the one mutating command. This is not a transactional compare-and-
-        // swap with the daemon; the state may change after inspection.
-        let op = self.operation.action().expect("fixed mutating operation");
-        let state = self.observed;
-        format!(
-            "state=$({PREFIX} inspect --format '{{{{.State.Status}}}}' -- {id}) || exit 70; [ \"$state\" = '{state}' ] || exit 71; exec {PREFIX} {op} -- {id}"
-        )
+        if self.operation == Operation::NetworkInspect {
+            return format!("{PREFIX} network inspect --format '{NETWORK_INSPECT_FORMAT}' -- {id}");
+        }
+        if self.operation == Operation::Inspect {
+            return format!(
+                "{PREFIX} inspect --type container --format '{INSPECT_FORMAT}' -- {id}"
+            );
+        }
+        unreachable!("Only a fixed summary operation can be reviewed")
     }
     /// Consumes the exact local reviewed row. Actual source/context freshness
     /// and deliberate approval must be established by the caller before
@@ -131,7 +189,19 @@ impl Review {
         pane: &PaneSession,
         expected_generation: u64,
     ) -> Result<Task, StartError> {
-        if !self.matches(current) {
+        self.start_row(
+            &OperationRow::Container(current.clone()),
+            pane,
+            expected_generation,
+        )
+    }
+    pub fn start_row(
+        self,
+        current: &OperationRow,
+        pane: &PaneSession,
+        expected_generation: u64,
+    ) -> Result<Task, StartError> {
+        if !self.matches_row(current) || !self.operation.is_read_only_summary() {
             return Err(StartError::ChangedRow);
         }
         let command = ReviewedCommand::new(self.command_preview()).expect("fixed bounded command");
@@ -140,7 +210,7 @@ impl Review {
             .exec_reviewed(expected_generation, command)
             .map_err(StartError::Admission)?;
         Ok(Task {
-            id: self.row.id,
+            id: self.row.id().to_owned(),
             operation: self.operation,
             generation: expected_generation,
             started,
@@ -153,7 +223,134 @@ pub enum StartError {
     ChangedRow,
     Admission(Admission),
 }
+// Literal projection: no Config.Env, Labels, commands, mounts, ports,
+// raw JSON or daemon configuration, even on a malformed response.
+const INSPECT_FORMAT: &str = r#"{"id":{{json .Id}},"name":{{json .Name}},"image_id":{{json .Image}},"status":{{json .State.Status}},"running":{{json .State.Running}},"restart_policy":{{json .HostConfig.RestartPolicy.Name}},"max_retries":{{json .HostConfig.RestartPolicy.MaximumRetryCount}},"created":{{json .Created}},"started_at":{{json .State.StartedAt}},"finished_at":{{json .State.FinishedAt}}}"#;
+const MAX_INSPECT_BYTES: usize = 4096;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectSummary {
+    pub id: String,
+    pub name: String,
+    pub image_id: String,
+    pub status: String,
+    pub running: bool,
+    pub restart_policy: String,
+    pub max_retries: u64,
+    pub created: String,
+    pub started_at: String,
+    pub finished_at: String,
+}
+fn parse_inspect(expected_id: &str, bytes: &[u8]) -> Option<InspectSummary> {
+    if bytes.is_empty() || bytes.len() > MAX_INSPECT_BYTES || !full_id(expected_id) {
+        return None;
+    }
+    // Typed deserialization rejects duplicate/missing/unknown fields and trailing
+    // non-whitespace content. Never expose a parse diagnostic containing input.
+    let row: InspectSummary = serde_json::from_slice(bytes).ok()?;
+    if row.id != expected_id
+        || !row.image_id.strip_prefix("sha256:").is_some_and(full_id)
+        || known_state(&row.status).is_none()
+        || !matches!(
+            row.restart_policy.as_str(),
+            "no" | "always" | "unless-stopped" | "on-failure"
+        )
+        || row.max_retries > u64::from(u32::MAX)
+        || !row.name.strip_prefix("/").is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        })
+        || [&row.created, &row.started_at, &row.finished_at]
+            .iter()
+            .any(|value| {
+                !value.bytes().all(|b| {
+                    b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
+                })
+            })
+        || [&row.name, &row.created, &row.started_at, &row.finished_at]
+            .iter()
+            .any(|value| value.is_empty() || value.len() > 256 || !super::safe_field(value))
+    {
+        return None;
+    }
+    Some(row)
+}
+
+// Fixed projection only; never request IPAM, options, labels or endpoints.
+const NETWORK_INSPECT_FORMAT: &str = r#"{"id":{{json .ID}},"name":{{json .Name}},"driver":{{json .Driver}},"scope":{{json .Scope}},"internal":{{json .Internal}},"attachable":{{json .Attachable}},"ingress":{{json .Ingress}},"ipv6":{{json .EnableIPv6}}}"#;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSummary {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: String,
+    pub internal: bool,
+    pub attachable: bool,
+    pub ingress: bool,
+    pub ipv6: bool,
+}
+fn parse_network(expected_id: &str, bytes: &[u8]) -> Option<NetworkSummary> {
+    if bytes.is_empty() || bytes.len() > MAX_INSPECT_BYTES || !full_network_id(expected_id) {
+        return None;
+    }
+    let row: NetworkSummary = serde_json::from_slice(bytes).ok()?;
+    // Docker lookup accepts names when an ID is missing. Verify the returned
+    // identity before displaying any projected fields. This is read-only;
+    // checking identity afterwards cannot make a mutating lookup safe.
+    if row.id != expected_id
+        || [&row.name, &row.driver, &row.scope]
+            .iter()
+            .any(|value| value.is_empty() || value.len() > 256 || !super::safe_field(value))
+    {
+        return None;
+    }
+    Some(row)
+}
+const IMAGE_INSPECT_FORMAT: &str = r#"{"id":{{json .Id}},"architecture":{{json .Architecture}},"os":{{json .Os}},"created":{{json .Created}},"size":{{json .Size}}}"#;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageSummary {
+    pub id: String,
+    pub architecture: String,
+    pub os: String,
+    pub created: String,
+    pub size: u64,
+}
+fn parse_image(expected_id: &str, bytes: &[u8]) -> Option<ImageSummary> {
+    if bytes.is_empty()
+        || bytes.len() > MAX_INSPECT_BYTES
+        || !expected_id.strip_prefix("sha256:").is_some_and(full_id)
+    {
+        return None;
+    }
+    let row: ImageSummary = serde_json::from_slice(bytes).ok()?;
+    if row.id != expected_id
+        || [&row.architecture, &row.os].iter().any(|v| {
+            v.is_empty()
+                || v.len() > 64
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        || row.created.len() > 256
+        || !row
+            .created
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+'))
+    {
+        return None;
+    }
+    Some(row)
+}
 pub enum Outcome {
+    ImageReported(Box<ImageSummary>),
+    NetworkReported(Box<NetworkSummary>),
+    InspectReported(Box<InspectSummary>),
+    InspectInvalid,
     /// Logs are an explicitly bounded read-only output, not live tail/follow.
     LogsReported {
         stdout: String,
@@ -178,40 +375,90 @@ pub enum Outcome {
         may_have_run: bool,
     },
 }
-fn finish(operation: Operation, result: ExecOutcome) -> Outcome {
-    match result {
-        ExecOutcome::Completed {
-            stdout,
-            stderr,
-            exit_status: 0,
-        } => {
-            let stdout = display_output(&stdout);
-            let stderr = display_output(&stderr);
-            if matches!(operation, Operation::Logs { .. }) {
-                Outcome::LogsReported { stdout, stderr }
-            } else {
-                Outcome::CommandReported { stdout, stderr }
-            }
-        }
-        ExecOutcome::Completed {
-            stdout,
-            stderr,
-            exit_status,
-        } => Outcome::Failed {
-            exit_status,
-            stdout: display_output(&stdout),
-            stderr: display_output(&stderr),
-        },
-        ExecOutcome::Rejected => Outcome::Rejected,
-        ExecOutcome::Incomplete {
-            reason,
-            may_have_run,
-        } => Outcome::Incomplete {
-            reason,
-            may_have_run,
-        },
+fn finish(operation: Operation, expected_id: &str, result: ExecOutcome) -> Outcome {
+    if operation == Operation::ImageInspect {
+        return match result {
+            ExecOutcome::Completed {
+                stdout,
+                stderr,
+                exit_status: 0,
+            } if stderr.is_empty() => parse_image(expected_id, &stdout)
+                .map_or(Outcome::InspectInvalid, |summary| {
+                    Outcome::ImageReported(Box::new(summary))
+                }),
+            ExecOutcome::Completed { exit_status: 0, .. } => Outcome::InspectInvalid,
+            ExecOutcome::Completed { exit_status, .. } => Outcome::Failed {
+                exit_status,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            ExecOutcome::Rejected => Outcome::Rejected,
+            ExecOutcome::Incomplete {
+                reason,
+                may_have_run,
+            } => Outcome::Incomplete {
+                reason,
+                may_have_run,
+            },
+        };
     }
+    if operation == Operation::NetworkInspect {
+        return match result {
+            ExecOutcome::Completed {
+                stdout,
+                stderr,
+                exit_status: 0,
+            } if stderr.is_empty() => parse_network(expected_id, &stdout)
+                .map_or(Outcome::InspectInvalid, |summary| {
+                    Outcome::NetworkReported(Box::new(summary))
+                }),
+            ExecOutcome::Completed { exit_status: 0, .. } => Outcome::InspectInvalid,
+            ExecOutcome::Completed { exit_status, .. } => Outcome::Failed {
+                exit_status,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            ExecOutcome::Rejected => Outcome::Rejected,
+            ExecOutcome::Incomplete {
+                reason,
+                may_have_run,
+            } => Outcome::Incomplete {
+                reason,
+                may_have_run,
+            },
+        };
+    }
+    if operation == Operation::Inspect {
+        return match result {
+            ExecOutcome::Completed {
+                stdout,
+                stderr,
+                exit_status: 0,
+            } if stderr.is_empty() => parse_inspect(expected_id, &stdout)
+                .map_or(Outcome::InspectInvalid, |summary| {
+                    Outcome::InspectReported(Box::new(summary))
+                }),
+            ExecOutcome::Completed { exit_status: 0, .. } => Outcome::InspectInvalid,
+            ExecOutcome::Completed { exit_status, .. } => Outcome::Failed {
+                exit_status,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            ExecOutcome::Rejected => Outcome::Rejected,
+            ExecOutcome::Incomplete {
+                reason,
+                may_have_run,
+            } => Outcome::Incomplete {
+                reason,
+                may_have_run,
+            },
+        };
+    }
+    // No supported route emits raw logs or mutation receipts. Suppress any
+    // unexpected operation result instead of reinterpreting unbound output.
+    Outcome::Rejected
 }
+
 pub struct Receipt {
     pub container_id: String,
     pub operation: Operation,
@@ -236,7 +483,7 @@ impl Task {
             operation: self.operation,
             generation: self.generation,
             elapsed: self.started.elapsed(),
-            outcome: finish(self.operation, self.task.poll()?),
+            outcome: finish(self.operation, &self.id, self.task.poll()?),
         })
     }
 }
@@ -260,11 +507,9 @@ mod tests {
     fn exact_full_identity_fixed_remote_command_and_no_user_text_interpolation() {
         let mut source = row("running");
         source.name = "fixture $(bad)".into();
-        let review = Review::new(&source, Operation::Stop).unwrap();
+        let review = Review::new(&source, Operation::Inspect).unwrap();
         let preview = review.command_preview();
-        assert!(preview.contains("inspect --format '{{.State.Status}}' -- "));
-        assert!(preview.contains("[ \"$state\" = 'running' ] || exit 71"));
-        assert!(preview.ends_with(&format!("stop -- {}", source.id)));
+        assert!(preview.ends_with(&source.id));
         assert!(!preview.contains(&source.name));
         assert!(!preview.contains("sudo") && !preview.contains("DOCKER_CONTEXT="));
         let mut current = source.clone();
@@ -280,80 +525,311 @@ mod tests {
             let mut bad = source.clone();
             bad.id = invalid.into();
             assert!(matches!(
-                Review::new(&bad, Operation::Stop),
+                Review::new(&bad, Operation::Inspect),
                 Err(ReviewError::InexactIdentity)
             ));
         }
     }
     #[test]
-    fn logs_bounded_and_observed_state_actions_refused_without_fallback() {
-        let running = row("running");
-        let exited = row("exited");
-        assert!(Review::new(&running, Operation::Start).is_err());
-        assert!(Review::new(&running, Operation::Remove).is_err());
-        assert!(Review::new(&exited, Operation::Stop).is_err());
-        assert!(Review::new(&exited, Operation::Start).is_ok());
-        assert!(Review::new(&exited, Operation::Remove).is_ok());
-        let command = Review::new(
-            &running,
-            Operation::Logs {
-                tail: DEFAULT_LOG_TAIL,
-            },
-        )
-        .unwrap()
-        .command_preview();
+    fn raw_logs_and_all_mutations_are_refused_in_every_observed_state() {
+        for state in [
+            "created",
+            "running",
+            "paused",
+            "restarting",
+            "removing",
+            "exited",
+            "dead",
+            "unknown",
+        ] {
+            let current = row(state);
+            for operation in [
+                Operation::Start,
+                Operation::Stop,
+                Operation::Restart,
+                Operation::Remove,
+                Operation::Logs { tail: 1 },
+                Operation::Logs { tail: MAX_LOG_TAIL },
+                Operation::Logs { tail: 0 },
+            ] {
+                assert!(!operation.is_read_only_summary());
+                assert!(matches!(
+                    Review::new(&current, operation),
+                    Err(ReviewError::UnsupportedObservedState)
+                ));
+                assert!(matches!(
+                    finish(
+                        operation,
+                        &current.id,
+                        ExecOutcome::Completed {
+                            stdout: b"private".to_vec(),
+                            stderr: vec![],
+                            exit_status: 0
+                        }
+                    ),
+                    Outcome::Rejected
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn inspect_exact_projection_and_no_raw_output_on_failure() {
+        let source = row("running");
+        let review = Review::new(&source, Operation::Inspect).unwrap();
+        let command = review.command_preview();
         assert_eq!(
             command,
-            format!("{PREFIX} logs --tail 120 -- {}", running.id)
+            format!(
+                "{PREFIX} inspect --type container --format '{INSPECT_FORMAT}' -- {}",
+                source.id
+            )
         );
-        for tail in [0, MAX_LOG_TAIL + 1, u16::MAX] {
-            assert!(matches!(
-                Review::new(&running, Operation::Logs { tail }),
-                Err(ReviewError::InvalidTail)
-            ));
+        for excluded in [
+            ".Config",
+            ".Mounts",
+            ".NetworkSettings",
+            ".Args",
+            ".Path",
+            ".Labels",
+            ".Env",
+            "sudo",
+        ] {
+            assert!(!command.contains(excluded));
         }
-        assert!(Review::new(&row("unknown"), Operation::Logs { tail: 1 }).is_err());
-    }
-    #[test]
-    fn receipts_never_turn_nonzero_partial_or_unknown_into_success() {
-        let op = Operation::Restart;
+        let value = serde_json::json!({
+            "id":source.id, "name":"/fixture", "image_id":format!("sha256:{}", "a".repeat(64)),
+            "status":"running", "running":true, "restart_policy":"no", "max_retries":0,
+            "created":"2026-01-01T00:00:00Z","started_at":"2026-01-01T00:00:00Z",
+            "finished_at":"0001-01-01T00:00:00Z"
+        });
+        let good = serde_json::to_vec(&value).unwrap();
+        let complete = |bytes: Vec<u8>| ExecOutcome::Completed {
+            stdout: bytes,
+            stderr: vec![],
+            exit_status: 0,
+        };
+        assert!(
+            matches!(finish(Operation::Inspect, &source.id, complete(good.clone())), Outcome::InspectReported(r) if r.id == source.id)
+        );
+        let mut extra = value.clone();
+        extra["Env"] = serde_json::json!(["SECRET=fixture"]);
         assert!(matches!(
             finish(
-                op,
+                Operation::Inspect,
+                &source.id,
+                complete(serde_json::to_vec(&extra).unwrap())
+            ),
+            Outcome::InspectInvalid
+        ));
+        assert!(matches!(
+            finish(Operation::Inspect, &"b".repeat(64), complete(good.clone())),
+            Outcome::InspectInvalid
+        ));
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"SECRET");
+        assert!(matches!(
+            finish(Operation::Inspect, &source.id, complete(trailing)),
+            Outcome::InspectInvalid
+        ));
+        assert!(matches!(
+            finish(
+                Operation::Inspect,
+                &source.id,
+                complete(good[..good.len() - 1].to_vec())
+            ),
+            Outcome::InspectInvalid
+        ));
+        assert!(matches!(
+            finish(
+                Operation::Inspect,
+                &source.id,
+                complete(vec![b'x'; MAX_INSPECT_BYTES + 1])
+            ),
+            Outcome::InspectInvalid
+        ));
+        assert!(matches!(
+            finish(
+                Operation::Inspect,
+                &source.id,
                 ExecOutcome::Completed {
-                    stdout: b"ok".to_vec(),
-                    stderr: vec![],
+                    stdout: good.clone(),
+                    stderr: b"SECRET".to_vec(),
                     exit_status: 0
                 }
             ),
-            Outcome::CommandReported { .. }
+            Outcome::InspectInvalid
         ));
+        assert!(
+            matches!(finish(Operation::Inspect, &source.id, ExecOutcome::Completed {stdout:good, stderr:b"SECRET".to_vec(), exit_status:1}), Outcome::Failed {stdout,stderr,..} if stdout.is_empty() && stderr.is_empty())
+        );
         assert!(matches!(
             finish(
-                op,
-                ExecOutcome::Completed {
-                    stdout: vec![],
-                    stderr: b"fail".to_vec(),
-                    exit_status: 71
+                Operation::Inspect,
+                &source.id,
+                ExecOutcome::Incomplete {
+                    reason: IncompleteReason::Cancelled,
+                    may_have_run: true
                 }
             ),
-            Outcome::Failed {
-                exit_status: 71,
+            Outcome::Incomplete { .. }
+        ));
+        let mut changed = source.clone();
+        changed.status = "changed".into();
+        assert!(!review.matches(&changed));
+    }
+
+    #[test]
+    fn image_inspect_requires_full_digest_and_never_mutates_or_retargets() {
+        let mut row = Image {
+            id: format!("sha256:{}", "a".repeat(64)),
+            repository: "fixture;$(bad)".into(),
+            tag: "latest".into(),
+            created_at: "fixture".into(),
+            created_since: "fixture".into(),
+            size: "1MB".into(),
+        };
+        let exact = OperationRow::Image(row.clone());
+        let review = Review::new_row(&exact, Operation::ImageInspect).unwrap();
+        assert_eq!(
+            review.command_preview(),
+            format!(
+                "{PREFIX} image inspect --format '{IMAGE_INSPECT_FORMAT}' -- {}",
+                row.id
+            )
+        );
+        assert!(!review.command_preview().contains("--force"));
+        assert!(!review.command_preview().contains(&row.repository));
+        assert!(review.matches_row(&exact));
+        row.tag = "changed".into();
+        assert!(!review.matches_row(&OperationRow::Image(row.clone())));
+        assert!(Review::new_row(&exact, Operation::Remove).is_err());
+        assert!(Review::new(&super::tests::row("exited"), Operation::ImageInspect).is_err());
+        for invalid in [
+            "sha256:123abc",
+            "name:tag",
+            "--force",
+            &"a".repeat(64),
+            &format!("sha256:{}", "A".repeat(64)),
+        ] {
+            row.id = invalid.to_owned();
+            assert!(
+                Review::new_row(&OperationRow::Image(row.clone()), Operation::ImageInspect)
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            finish(
+                Operation::ImageInspect,
+                exact.id(),
+                ExecOutcome::Incomplete {
+                    reason: IncompleteReason::Cancelled,
+                    may_have_run: true
+                }
+            ),
+            Outcome::Incomplete {
+                may_have_run: true,
                 ..
             }
         ));
-        assert!(matches!(
-            finish(op, ExecOutcome::Rejected),
-            Outcome::Rejected
-        ));
-        let logs = finish(
-            Operation::Logs { tail: 1 },
-            ExecOutcome::Completed {
-                stdout: b"line\n".to_vec(),
-                stderr: vec![],
-                exit_status: 0,
-            },
+    }
+    #[test]
+    fn image_inspection_matches_full_digest_and_hides_raw_failures() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        let json = format!(
+            r#"{{"id":"{id}","architecture":"amd64","os":"linux","created":"2026-01-01T00:00:00Z","size":123}}"#
         );
-        assert!(matches!(logs, Outcome::LogsReported { stdout, .. } if stdout.contains("line")));
+        let completed = |stdout: String, stderr: &str, exit_status| ExecOutcome::Completed {
+            stdout: stdout.into_bytes(),
+            stderr: stderr.as_bytes().to_vec(),
+            exit_status,
+        };
+        assert!(
+            matches!(finish(Operation::ImageInspect,&id,completed(json.clone(),"",0)),Outcome::ImageReported(v) if v.id == id)
+        );
+        for invalid in [
+            json.replace(&id, &format!("sha256:{}", "b".repeat(64))),
+            json.replace("\"size\":123", "\"size\":123,\"env\":[]"),
+            json[..json.len() - 1].into(),
+        ] {
+            assert!(matches!(
+                finish(Operation::ImageInspect, &id, completed(invalid, "", 0)),
+                Outcome::InspectInvalid
+            ));
+        }
+        assert!(matches!(
+            finish(
+                Operation::ImageInspect,
+                &id,
+                completed(json.clone(), "private", 0)
+            ),
+            Outcome::InspectInvalid
+        ));
+        assert!(
+            matches!(finish(Operation::ImageInspect,&id,completed(json,"private",1)),Outcome::Failed{stdout,stderr,..} if stdout.is_empty() && stderr.is_empty())
+        );
+    }
+    #[test]
+    fn network_inspect_exact_projected_identity_and_no_mutation() {
+        let net = Network {
+            id: "a".repeat(64),
+            name: "fixture".into(),
+            driver: "bridge".into(),
+            scope: "local".into(),
+        };
+        let source = OperationRow::Network(net.clone());
+        let review = Review::new_row(&source, Operation::NetworkInspect).unwrap();
+        assert_eq!(
+            review.command_preview(),
+            format!(
+                "{PREFIX} network inspect --format '{NETWORK_INSPECT_FORMAT}' -- {}",
+                net.id
+            )
+        );
+        assert!(Review::new_row(&source, Operation::Remove).is_err());
+        assert!(Review::new_row(&source, Operation::ImageInspect).is_err());
+        assert!(Review::new_row(&source, Operation::Inspect).is_err());
+        let mut stale = net.clone();
+        stale.name = "changed".into();
+        assert!(!review.matches_row(&OperationRow::Network(stale)));
+        let json = format!(
+            r#"{{"id":"{}","name":"fixture","driver":"bridge","scope":"local","internal":false,"attachable":true,"ingress":false,"ipv6":false}}"#,
+            net.id
+        );
+        let completed = |stdout: String, stderr: &str, exit_status| ExecOutcome::Completed {
+            stdout: stdout.into_bytes(),
+            stderr: stderr.as_bytes().to_vec(),
+            exit_status,
+        };
+        assert!(
+            matches!(finish(Operation::NetworkInspect,&net.id,completed(json.clone(),"",0)), Outcome::NetworkReported(v) if v.id == net.id)
+        );
+        for invalid in [
+            json.replace(&net.id, &"b".repeat(64)),
+            json.replace("fixture", "x\\u001b"),
+            json.replace("\"ipv6\":false", "\"ipv6\":false,\"labels\":{}"),
+            json.replace("\"ipv6\":false", "\"ipv6\":false,\"ipv6\":true"),
+            json[..json.len() - 1].into(),
+        ] {
+            assert!(matches!(
+                finish(
+                    Operation::NetworkInspect,
+                    &net.id,
+                    completed(invalid, "", 0)
+                ),
+                Outcome::InspectInvalid
+            ));
+        }
+        assert!(matches!(
+            finish(
+                Operation::NetworkInspect,
+                &net.id,
+                completed(json.clone(), "private", 0)
+            ),
+            Outcome::InspectInvalid
+        ));
+        assert!(
+            matches!(finish(Operation::NetworkInspect,&net.id,completed(json,"private",1)),Outcome::Failed{stdout,stderr,..} if stdout.is_empty() && stderr.is_empty())
+        );
     }
 }

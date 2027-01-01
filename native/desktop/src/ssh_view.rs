@@ -702,6 +702,25 @@ impl SshView {
         kind.start(&self.session, generation)
     }
 
+    pub(crate) fn request_docker_inventory_operation(
+        &self,
+        generation: u64,
+        review: session_core::docker_inventory::container_ops::Review,
+        row: &session_core::docker_inventory::container_ops::OperationRow,
+    ) -> Result<
+        session_core::docker_inventory::container_ops::Task,
+        session_core::docker_inventory::container_ops::StartError,
+    > {
+        if !self.quick_search_allowed() || !self.docker_inventory_route_supported() {
+            return Err(
+                session_core::docker_inventory::container_ops::StartError::Admission(
+                    session_core::remote_exec::Admission::NotConnected,
+                ),
+            );
+        }
+        review.start_row(row, &self.session, generation)
+    }
+
     pub(crate) fn request_scheduled_inventory(
         &self,
         generation: u64,
