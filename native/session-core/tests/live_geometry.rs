@@ -1,5 +1,6 @@
 //! Isolated process-measured geometry and synthetic loopback protocols.
-//! No actual host, account, OS command or terminal profile is used.
+//! No actual host, account or user shell/profile is used. The optional local
+//! fixture executes only a synthetic Rust child and stty on its isolated slave.
 use russh::{
     Channel, ChannelId, Pty,
     keys::{Algorithm, HashAlg, PrivateKey, PublicKey, ssh_key::LineEnding},
@@ -88,11 +89,14 @@ async fn applied(
     mut task: GeometryTask,
     size: Viewport,
 ) -> GeometryReceipt {
+    let old_revision = pane.frame().display_revision;
     timeout(Duration::from_secs(5), async {
         let mut receipt: Option<GeometryReceipt> = None;
         loop {
-            // Real UI polls its old painted dimensions until a new frame.
-            pane.poll(Some(size));
+            // Keep exercising the old-size barrier until the new worker
+            // frame is observed. If publication beats the receipt, never
+            // repost the obsolete dimensions after consuming that frame.
+            pane.poll((pane.frame().display_revision == old_revision).then_some(size));
             if receipt.is_none() {
                 receipt = task.poll().map(Result::unwrap);
             }
@@ -361,5 +365,179 @@ async fn telnet_unnegotiated_grid_then_one_negotiated_naws() {
         timeout(Duration::from_millis(100), socket.read_exact(&mut byte))
             .await
             .is_err()
+    );
+}
+
+// The existing reviewed-shell fixture runs a Rust test executable with exact
+// argv and a synthetic cwd, not the user's default shell or startup files.
+#[cfg(unix)]
+const LOCAL_GEOMETRY_ARGS: [&str; 4] = [
+    "--exact",
+    "local_pty_geometry_fixture_child",
+    "--ignored",
+    "--nocapture",
+];
+#[cfg(unix)]
+#[test]
+#[ignore = "synthetic child only; runs on the isolated portable-pty slave"]
+fn local_pty_geometry_fixture_child() {
+    use std::io::{Read, Write};
+    if !std::env::args_os()
+        .skip(1)
+        .eq(LOCAL_GEOMETRY_ARGS.iter().map(std::ffi::OsStr::new))
+    {
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(
+        std::fs::read(cwd.join(".geometry-fixture")).unwrap(),
+        b"synthetic local geometry"
+    );
+    assert!(
+        std::process::Command::new("/bin/stty")
+            .args(["-icanon", "-echo", "min", "0", "time", "0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let check = |cols, rows| {
+        let output = std::process::Command::new("/bin/stty")
+            .arg("size")
+            .stdin(std::process::Stdio::inherit())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let dims = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|v| v.parse::<u16>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(dims, [rows, cols]);
+        let mut bytes = [0; 64];
+        assert_eq!(
+            std::io::stdin().read(&mut bytes).unwrap(),
+            0,
+            "unexpected local PTY input"
+        );
+    };
+    let wait = |name| {
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        while !cwd.join(name).exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "local geometry fixture timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    check(12, 4);
+    print!("\r\nold\r\nA甲e\u{301}ZWXYZ\r\nlast");
+    std::io::stdout().flush().unwrap();
+    wait("check-new");
+    check(9, 3);
+    std::fs::write(cwd.join("new-checked"), b"actual PTY and no input").unwrap();
+    wait("check-return");
+    check(12, 4);
+    std::fs::write(cwd.join("return-checked"), b"actual PTY and no input").unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "explicit Unix PTY-capable host; synthetic Rust child only, no user shell"]
+async fn local_pty_measured_geometry_actual_slave_resize_and_no_input() {
+    measured();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join(".geometry-fixture"), b"synthetic local geometry").unwrap();
+    let review = session_core::local_profiles::ShellReview::custom(
+        &std::env::current_exe().unwrap(),
+        LOCAL_GEOMETRY_ARGS.iter().map(|s| (*s).into()).collect(),
+        root,
+    )
+    .unwrap();
+    let mut pane = PaneSession::new_parked_reviewed_local();
+    let nonce = pane.pending_reviewed_local_review().unwrap();
+    assert!(pane.admit_reviewed_local(0, nonce, Some(old()), review.confirm()));
+    ready(&mut pane, old()).await;
+    let before = pane.frame().grid_stamp();
+    // Same actual 90 x 73 logical canvas: 7.5 x 18.25 -> 9.5 x 24.25.
+    let req = GeometryRequest::new(
+        pane.frame().display_revision,
+        old(),
+        16,
+        CellGeometry::new(9.5, 24.25).unwrap(),
+        90.0,
+        73.0,
+    )
+    .unwrap();
+    let target = Viewport::new(9, 3);
+    assert_eq!(req.viewport(), target);
+    let generation = pane.generation();
+    assert!(matches!(
+        pane.request_live_geometry(generation.wrapping_add(1), req),
+        Err(Error::Stale)
+    ));
+    let task = pane.request_live_geometry(generation, req).unwrap();
+    let receipt = applied(&mut pane, task, old()).await;
+    assert_eq!(receipt.generation, generation);
+    assert_eq!(receipt.revision, req.expected_revision() + 1);
+    assert_eq!(receipt.viewport, target);
+    assert_eq!(receipt.font_size, 16);
+    assert_ne!(pane.frame().grid_stamp(), before);
+    let clusters = pane
+        .frame()
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(row, runs)| pane.frame().render_clusters(row, runs).unwrap())
+        .collect::<Vec<_>>();
+    assert!(clusters.iter().any(|c| c.text == "甲" && c.columns == 2));
+    assert!(
+        clusters
+            .iter()
+            .any(|c| c.text == "e\u{301}" && c.columns == 1)
+    );
+    assert!(matches!(
+        pane.request_live_geometry(generation, req),
+        Err(Error::Stale)
+    ));
+    std::fs::write(root.join("check-new"), b"check").unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !root.join("new-checked").exists() {
+            pane.poll(Some(target));
+            assert_eq!(*pane.status(), PaneStatus::Connected);
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Ordinary resize back to the pretransaction dimensions must actually
+    // reach the OS PTY (not be suppressed by the old watch value).
+    timeout(Duration::from_secs(5), async {
+        loop {
+            pane.poll(Some(old()));
+            if pane.frame().grid_dimensions() == (12, 4) {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(pane.frame().display.font_size(), 16);
+    assert_eq!(pane.frame().display_revision, receipt.revision);
+    std::fs::write(root.join("check-return"), b"check").unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !pane.status().can_reconnect() {
+            pane.poll(Some(old()));
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*pane.status(), PaneStatus::Closed(Some(0)));
+    assert_eq!(
+        std::fs::read(root.join("return-checked")).unwrap(),
+        b"actual PTY and no input"
     );
 }

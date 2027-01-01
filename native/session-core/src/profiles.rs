@@ -591,6 +591,54 @@ impl ReviewedSavedAdvanced {
     }
 }
 
+/// A reviewed mixed pair or quad. No connection target escapes; taking the
+/// slots transfers each independent, inert saved identity exactly once.
+pub struct MixedSavedLayout {
+    panes: Vec<MixedSavedSlot>,
+}
+impl MixedSavedLayout {
+    pub fn slots(&self) -> &[MixedSavedSlot] {
+        &self.panes
+    }
+    pub fn into_slots(self) -> Vec<MixedSavedSlot> {
+        self.panes
+    }
+}
+
+/// Frozen selection metadata, not connection authorization or a credential.
+pub struct MixedSavedSlot {
+    path: PathBuf,
+    catalog: std::sync::Arc<Catalog>,
+    row: SavedProfile,
+    layout_id: u128,
+    slot: usize,
+    count: usize,
+}
+impl MixedSavedSlot {
+    pub fn row(&self) -> &SavedProfile {
+        &self.row
+    }
+    pub fn layout_id(&self) -> u128 {
+        self.layout_id
+    }
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+/// Private single-use review, freshly created only after a selected pane's
+/// owner establishes its active measured layout. No public target extraction.
+pub(crate) struct ReviewedMixedSaved {
+    path: PathBuf,
+    catalog: Catalog,
+    row: SavedProfile,
+    layout_id: u128,
+    slot: usize,
+}
+
 /// Non-secret, move-only exact saved single-hop ticket.
 pub struct ReviewedKeyJump {
     path: PathBuf,
@@ -1300,6 +1348,129 @@ impl ProfileStore {
         })
     }
 
+    /// Review every selected row together under the same catalog lock.
+    /// Ordinary-only pair/quad keeps its established launch path. For now
+    /// mixed layouts accept direct saved SSH only, no proxy, jump or vault.
+    pub fn review_mixed_saved_layout(
+        &self,
+        expected: &[SavedProfile],
+    ) -> io::Result<MixedSavedLayout> {
+        if !matches!(expected.len(), 2 | 4)
+            || !expected
+                .iter()
+                .any(|row| row.profile.advanced_options().is_some())
+            || expected
+                .iter()
+                .enumerate()
+                .any(|(i, row)| expected[..i].iter().any(|other| other.id == row.id))
+        {
+            return Err(invalid("请选择含 SSH 高级设置的两个或四个不同保存连接。"));
+        }
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新审核。"));
+        };
+        if self.doc != current {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "连接配置已变化，请重新审核。",
+            ));
+        }
+        for row in expected {
+            verify_exact_profile(&current, row)?;
+            row.profile.validate()?;
+            if row.profile.proxy.is_some()
+                || row.profile.jump_profile_id.is_some()
+                || row.profile.vault_password_ref.is_some()
+            {
+                return Err(invalid("混合高级设置布局目前只支持独立保存的直连 SSH。"));
+            }
+        }
+        let catalog = std::sync::Arc::new(current);
+        let layout_id = rand::random::<u128>();
+        Ok(MixedSavedLayout {
+            panes: expected
+                .iter()
+                .enumerate()
+                .map(|(slot, row)| MixedSavedSlot {
+                    path: self.path.clone(),
+                    catalog: catalog.clone(),
+                    row: row.clone(),
+                    layout_id,
+                    slot,
+                    count: expected.len(),
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn review_mixed_saved_slot(
+        &self,
+        selected: &MixedSavedSlot,
+        initial: bool,
+    ) -> io::Result<ReviewedMixedSaved> {
+        if selected.path != self.path {
+            return Err(invalid("保存连接库已变化，请重新选择。"));
+        }
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新审核。"));
+        };
+        // Before this slot's first attempt, even an edit/revert ABA of the
+        // original selection retires it. After admission, retries may freshly
+        // review the exact same row in the same catalog, as single-tab SSH.
+        if current.catalog_id != selected.catalog.catalog_id
+            || (initial && current != *selected.catalog)
+        {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "保存连接布局已变化，请重新选择。",
+            ));
+        }
+        verify_exact_profile(&current, &selected.row)?;
+        Ok(ReviewedMixedSaved {
+            path: self.path.clone(),
+            catalog: current,
+            row: selected.row.clone(),
+            layout_id: selected.layout_id,
+            slot: selected.slot,
+        })
+    }
+
+    pub(crate) fn with_verified_mixed_saved<T>(
+        &self,
+        selected: &MixedSavedSlot,
+        reviewed: ReviewedMixedSaved,
+        launch: impl FnOnce(Target, Option<AdvancedOptions>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if reviewed.path != self.path
+            || selected.path != self.path
+            || reviewed.layout_id != selected.layout_id
+            || reviewed.slot != selected.slot
+            || reviewed.row != selected.row
+        {
+            return Err(invalid("混合窗格审核身份已变化，请重新审核。"));
+        }
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新审核。"));
+        };
+        if current != reviewed.catalog {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "连接配置已变化，请重新审核。",
+            ));
+        }
+        verify_exact_profile(&current, &reviewed.row)?;
+        let options = reviewed.row.profile.advanced_options();
+        let target = if options.is_some() {
+            reviewed.row.profile.checked_target()?
+        } else {
+            reviewed.row.profile.target()?
+        };
+        launch(target, options)
+    }
+
     pub fn review_saved_advanced(
         &self,
         expected: &SavedProfile,
@@ -1790,6 +1961,110 @@ mod tests {
             advanced: None,
             initial_dir: None,
         }
+    }
+
+    #[test]
+    fn mixed_saved_layout_exact_rows_slots_and_fresh_review_no_raw_fallback() {
+        use crate::{AttemptInputs, PaneSession, PaneStatus, terminal_encoding::TerminalEncoding};
+        use terminal_runtime::Viewport;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::at(dir.path().join("profiles.json")).unwrap();
+        let mut rows = Vec::new();
+        for i in 0..4 {
+            let mut candidate = profile(&format!("fixture-{i}"));
+            if i == 1 || i == 3 {
+                candidate.advanced = Some(Box::new(
+                    AdvancedOptions::new(31_000, 41_000, 21_000, TerminalEncoding::Gbk).unwrap(),
+                ));
+            }
+            let id = store.insert_with_id(candidate).unwrap();
+            rows.push(store.get_by_id(&id).unwrap().clone());
+        }
+        assert!(
+            store
+                .review_mixed_saved_layout(&[rows[0].clone(), rows[2].clone()])
+                .is_err()
+        );
+        assert!(
+            store
+                .review_mixed_saved_layout(&[rows[1].clone(), rows[1].clone()])
+                .is_err()
+        );
+        assert!(store.review_mixed_saved_layout(&rows[..3]).is_err());
+        let quad = store.review_mixed_saved_layout(&rows).unwrap();
+        assert_eq!(quad.slots().len(), 4);
+        assert!(
+            quad.slots()
+                .iter()
+                .enumerate()
+                .all(|(i, slot)| slot.slot() == i
+                    && slot.count() == 4
+                    && slot.layout_id() == quad.slots()[0].layout_id()
+                    && slot.row() == &rows[i])
+        );
+        let reviewed = store.review_mixed_saved_layout(&rows[..2]).unwrap();
+        let mut slots = reviewed.into_slots().into_iter();
+        let mut a = PaneSession::new_parked_mixed_saved(slots.next().unwrap()).unwrap();
+        let mut b = PaneSession::new_parked_mixed_saved(slots.next().unwrap()).unwrap();
+        let size = Viewport::new(80, 24);
+        let other_size = Viewport::new(81, 24);
+        let a_id = a.mixed_saved_review_id().unwrap();
+        let b_id = b.mixed_saved_review_id().unwrap();
+        assert_ne!(a_id, b_id);
+        assert!(a.is_ssh() && b.is_ssh());
+        assert!(!a.is_saved_advanced() && b.is_saved_advanced());
+        assert_eq!(a.status(), &PaneStatus::Closed(None));
+        assert_eq!(b.status(), &PaneStatus::Closed(None));
+        assert!(!a.poll(Some(size)) && !b.poll(Some(size)));
+        assert!(!a.reconnect() && !b.reconnect());
+        assert!(!a.admit_restored(0, crate::batch_launch::BatchLaunch::new(), Some(size)));
+        assert!(!b.reconnect_saved_advanced(
+            0,
+            b.saved_advanced_review_id().unwrap(),
+            &store,
+            store.review_saved_advanced(&rows[1]).unwrap(),
+            Some(size)
+        ));
+        assert!(
+            b.begin_mixed_saved_review(0, a_id, &store, Some(size))
+                .is_none()
+        );
+        assert!(b.begin_mixed_saved_review(0, b_id, &store, None).is_none());
+        let b_fresh = b
+            .begin_mixed_saved_review(0, b_id, &store, Some(size))
+            .unwrap();
+        assert_ne!(b_id, b_fresh);
+        assert!(!a.pending_mixed_saved_review());
+        assert!(!a.admit_mixed_saved(0, b_fresh, &store, Some(size), AttemptInputs::new()));
+        assert!(!b.admit_mixed_saved(1, b_fresh, &store, Some(size), AttemptInputs::new()));
+        assert!(b.pending_mixed_saved_review());
+        assert!(!b.admit_mixed_saved(0, b_fresh, &store, Some(other_size), AttemptInputs::new()));
+        assert!(!b.pending_mixed_saved_review());
+        assert!(!b.admit_mixed_saved(0, b_fresh, &store, Some(size), AttemptInputs::new()));
+        let b_new = b
+            .begin_mixed_saved_review(0, b_fresh, &store, Some(size))
+            .unwrap();
+        assert!(b.cancel_mixed_saved_review());
+        assert!(!b.admit_mixed_saved(0, b_new, &store, Some(size), AttemptInputs::new()));
+        assert!(b.mixed_saved_slot().is_some());
+        assert!(!a.poll(Some(size)) && !b.poll(Some(size)));
+        let a_review = a
+            .begin_mixed_saved_review(0, a_id, &store, Some(size))
+            .unwrap();
+        // Exact-row ABA advances the existing catalog review revision.
+        let mut modified = rows[1].profile.clone();
+        modified.label = "changed-fixture".into();
+        store.save(&rows[1], modified).unwrap();
+        let changed = store.get_by_id(&rows[1].id).unwrap().clone();
+        store.save(&changed, rows[1].profile.clone()).unwrap();
+        assert!(!a.admit_mixed_saved(0, a_review, &store, Some(size), AttemptInputs::new()));
+        assert!(
+            b.begin_mixed_saved_review(0, b_new, &store, Some(size))
+                .is_none()
+        );
+        assert_eq!(a.generation(), 0);
+        assert_eq!(b.generation(), 0);
+        assert!(store.review_mixed_saved_layout(&rows[..2]).is_ok());
     }
 
     #[test]

@@ -76,6 +76,18 @@ struct SavedAdvancedPane {
     review: Option<crate::profiles::ReviewedSavedAdvanced>,
 }
 
+struct MixedSavedPane {
+    selected: crate::profiles::MixedSavedSlot,
+    review_id: u128,
+    pending: Option<MixedSavedReview>,
+}
+
+struct MixedSavedReview {
+    ticket: crate::profiles::ReviewedMixedSaved,
+    size: Viewport,
+    phase: PaneStatus,
+}
+
 struct SavedVaultPane {
     target: crate::profiles::SavedProfile,
     attempt: Option<crate::vault_worker::ReviewedPasswordAttempt>,
@@ -112,6 +124,7 @@ pub struct PaneSession {
     target: Option<Target>,
     saved_jump: Option<Box<SavedJumpPane>>,
     saved_advanced: Option<Box<SavedAdvancedPane>>,
+    mixed_saved: Option<Box<MixedSavedPane>>,
     saved_vault: Option<Box<SavedVaultPane>>,
     #[cfg(target_os = "linux")]
     saved_x11: Option<Box<SavedX11Pane>>,
@@ -227,6 +240,160 @@ impl PaneSession {
         pane
     }
 
+    /// Parking a mixed slot never issues a review or opens a worker.
+    /// Ordinary direct peers retain their legacy input/auth metadata, but
+    /// generic restore, poll, reconnect and retry cannot admit this route.
+    pub fn new_parked_mixed_saved(
+        selected: crate::profiles::MixedSavedSlot,
+    ) -> std::io::Result<Self> {
+        let row = selected.row();
+        let review_id = rand::random::<u128>();
+        let mut pane = if row.profile.advanced_options().is_some() {
+            let mut pane = Self::with_target(None);
+            pane.saved_advanced = Some(Box::new(SavedAdvancedPane {
+                target: row.clone(),
+                review_id,
+                review: None,
+            }));
+            pane
+        } else {
+            Self::new_parked_ssh(row.profile.target()?)
+        };
+        pane.mixed_saved = Some(Box::new(MixedSavedPane {
+            selected,
+            review_id,
+            pending: None,
+        }));
+        pane.state = PaneStatus::Closed(None);
+        Ok(pane)
+    }
+
+    pub fn mixed_saved_slot(&self) -> Option<&crate::profiles::MixedSavedSlot> {
+        self.mixed_saved.as_ref().map(|mixed| &mixed.selected)
+    }
+    pub fn mixed_saved_review_id(&self) -> Option<u128> {
+        self.mixed_saved.as_ref().map(|mixed| mixed.review_id)
+    }
+    pub fn pending_mixed_saved_review(&self) -> bool {
+        self.mixed_saved
+            .as_ref()
+            .is_some_and(|mixed| mixed.pending.is_some())
+    }
+
+    /// The owner must supply the actual current active slot generation and
+    /// measured size. A fresh review rotates the per-pane nonce. Inactive
+    /// slots need no ticket and remain inert for arbitrary time.
+    pub fn begin_mixed_saved_review(
+        &mut self,
+        generation: u64,
+        expected_id: u128,
+        store: &crate::profiles::ProfileStore,
+        viewport: Option<Viewport>,
+    ) -> Option<u128> {
+        let size = viewport?;
+        let mixed = self.mixed_saved.as_mut()?;
+        if self.generation != generation
+            || mixed.review_id != expected_id
+            || mixed.pending.is_some()
+            || self.connection.is_some()
+            || !(self.state.can_reconnect() || self.state.awaits_secret())
+        {
+            return None;
+        }
+        let ticket = store
+            .review_mixed_saved_slot(&mixed.selected, generation == 0)
+            .ok()?;
+        let mut fresh = rand::random::<u128>();
+        while fresh == expected_id {
+            fresh = rand::random::<u128>();
+        }
+        mixed.review_id = fresh;
+        mixed.pending = Some(MixedSavedReview {
+            ticket,
+            size,
+            phase: self.state.clone(),
+        });
+        Some(fresh)
+    }
+
+    /// Cancel only an outstanding slot review; preserve the inert selection.
+    pub fn cancel_mixed_saved_review(&mut self) -> bool {
+        self.mixed_saved
+            .as_mut()
+            .is_some_and(|mixed| mixed.pending.take().is_some())
+    }
+
+    /// Consume the exact current review, rechecking the measured viewport.
+    /// Wrong slot/nonce or generation is inert; a matching but stale layout
+    /// or catalog consumes authorization and never starts a worker.
+    pub fn admit_mixed_saved(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        store: &crate::profiles::ProfileStore,
+        viewport: Option<Viewport>,
+        inputs: AttemptInputs,
+    ) -> bool {
+        if self.generation != generation || self.mixed_saved_review_id() != Some(review_id) {
+            return false;
+        }
+        let Some(mixed) = self.mixed_saved.as_mut() else {
+            return false;
+        };
+        let Some(review) = mixed.pending.take() else {
+            return false;
+        };
+        let auth = mixed.selected.row().profile.auth;
+        let compatible = inputs.proxy.is_none()
+            && matches!(
+                (&self.state, &inputs.ssh, auth),
+                (PaneStatus::Closed(_) | PaneStatus::Failed(_), None, _)
+                    | (
+                        PaneStatus::PassphraseRequired | PaneStatus::PassphraseRejected,
+                        Some(AttemptSecret::KeyPassphrase(_)),
+                        crate::profiles::ProfileAuth::PrivateKey,
+                    )
+                    | (
+                        PaneStatus::PasswordRequired | PaneStatus::PasswordRejected,
+                        Some(AttemptSecret::Password(_)),
+                        crate::profiles::ProfileAuth::Password,
+                    )
+            );
+        if viewport != Some(review.size)
+            || self.state != review.phase
+            || self.connection.is_some()
+            || self.batch.is_some()
+            || !compatible
+        {
+            return false;
+        }
+        let Some(next) = self.generation.checked_add(1) else {
+            return false;
+        };
+        match store.with_verified_mixed_saved(&mixed.selected, review.ticket, |target, options| {
+            match options {
+                Some(options) => {
+                    Connection::start_direct_advanced(target, review.size, inputs, options)
+                }
+                None => Connection::start_with_inputs(target, review.size, inputs),
+            }
+        }) {
+            Ok(connection) => {
+                self.connection = Some(connection);
+                self.generation = next;
+                self.stop_error = None;
+                self.notice = None;
+                self.frame = blank(review.size);
+                self.state = PaneStatus::Connecting;
+                true
+            }
+            Err(error) => {
+                self.state = PaneStatus::Failed(error.to_string());
+                false
+            }
+        }
+    }
+
     pub fn is_saved_advanced(&self) -> bool {
         self.saved_advanced.is_some()
     }
@@ -266,7 +433,10 @@ impl PaneSession {
         store: &crate::profiles::ProfileStore,
         viewport: Option<Viewport>,
     ) -> bool {
-        if self.generation != generation || self.saved_advanced_review_id() != Some(review_id) {
+        if self.mixed_saved.is_some()
+            || self.generation != generation
+            || self.saved_advanced_review_id() != Some(review_id)
+        {
             return false;
         }
         let Some(review) = self
@@ -296,7 +466,8 @@ impl PaneSession {
         review: crate::profiles::ReviewedSavedAdvanced,
         viewport: Option<Viewport>,
     ) -> bool {
-        if self.generation != generation
+        if self.mixed_saved.is_some()
+            || self.generation != generation
             || self.saved_advanced_review_id() != Some(review_id)
             || self.pending_saved_advanced()
             || !self.state.can_reconnect()
@@ -321,7 +492,8 @@ impl PaneSession {
         viewport: Option<Viewport>,
         inputs: AttemptInputs,
     ) -> bool {
-        if self.generation != generation
+        if self.mixed_saved.is_some()
+            || self.generation != generation
             || self.saved_advanced_review_id() != Some(review_id)
             || self.pending_saved_advanced()
             || self.connection.is_some()
@@ -590,7 +762,8 @@ impl PaneSession {
             return false;
         };
         let next = gate.snapshot();
-        if !self.restore_controlled
+        if self.mixed_saved.is_some()
+            || !self.restore_controlled
             || self.generation != expected_generation
             || !self.state.can_reconnect()
             || self.connection.is_some()
@@ -995,6 +1168,7 @@ impl PaneSession {
             target,
             saved_jump: None,
             saved_advanced: None,
+            mixed_saved: None,
             saved_vault: None,
             #[cfg(target_os = "linux")]
             saved_x11: None,
@@ -1567,7 +1741,8 @@ impl PaneSession {
             return false;
         };
         let gate_state = gate.snapshot();
-        if !self.restore_controlled
+        if self.mixed_saved.is_some()
+            || !self.restore_controlled
             || self.generation != generation
             || !self.matches_batch_launch(gate)
             || self.connection.is_some()
@@ -1601,7 +1776,8 @@ impl PaneSession {
     }
 
     pub fn disconnect(&mut self) -> bool {
-        if self.cancel_pending_saved_jump()
+        if self.cancel_mixed_saved_review()
+            || self.cancel_pending_saved_jump()
             || self.cancel_pending_saved_advanced()
             || self.cancel_pending_saved_vault()
             || self.cancel_pending_saved_x11()

@@ -1158,6 +1158,94 @@ fn saved_advanced_fixture(
 }
 
 #[tokio::test]
+async fn mixed_saved_pair_independent_explicit_measured_direct_admission() {
+    use session_core::{
+        AttemptInputs,
+        profiles::{Profile, ProfileAuth},
+        terminal_encoding::TerminalText,
+    };
+    let mut legacy = Fixture::new(false).await;
+    let mut advanced =
+        Fixture::start_with_shell(false, 1, false, None, None, None, ShellReply::LegacyGbk).await;
+    let (_tmp, mut store, row_b) = saved_advanced_fixture(&advanced);
+    let id = store
+        .insert_with_id(Profile {
+            label: "ordinary peer".into(),
+            address: legacy.target.address.clone(),
+            user: legacy.target.user.clone(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(legacy.identity().to_owned()),
+            host_key: legacy.target.host_key.to_string(),
+            proxy: None,
+            jump_profile_id: None,
+            vault_password_ref: None,
+            advanced: None,
+            initial_dir: None,
+        })
+        .unwrap();
+    let row_a = store.get_by_id(&id).unwrap().clone();
+    let plan = store.review_mixed_saved_layout(&[row_a, row_b]).unwrap();
+    let mut slots = plan.into_slots().into_iter();
+    let mut a = PaneSession::new_parked_mixed_saved(slots.next().unwrap()).unwrap();
+    let mut b = PaneSession::new_parked_mixed_saved(slots.next().unwrap()).unwrap();
+    let size_a = Viewport::new(80, 24);
+    let size_b = Viewport::new(90, 26);
+    assert!(!a.poll(Some(size_a)) && !b.poll(Some(size_b)));
+    let a_id = a.mixed_saved_review_id().unwrap();
+    let b_id = b.mixed_saved_review_id().unwrap();
+    let a_review = a
+        .begin_mixed_saved_review(0, a_id, &store, Some(size_a))
+        .unwrap();
+    assert!(!b.admit_mixed_saved(0, a_review, &store, Some(size_b), AttemptInputs::new()));
+    assert!(a.admit_mixed_saved(0, a_review, &store, Some(size_a), AttemptInputs::new()));
+    assert_eq!(legacy.event().await, Seen::Auth);
+    assert_eq!(legacy.event().await, Seen::Pty(80, 24));
+    assert_eq!(legacy.event().await, Seen::Bytes(b"\x1b[1;11R".to_vec()));
+    wait_pane(&mut a, size_a, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(a.generation(), 1);
+    assert!(!b.poll(Some(size_b)));
+    assert_eq!(b.generation(), 0);
+    assert!(
+        timeout(Duration::from_millis(100), advanced.events.recv())
+            .await
+            .is_err()
+    );
+    let b_review = b
+        .begin_mixed_saved_review(0, b_id, &store, Some(size_b))
+        .unwrap();
+    assert!(b.admit_mixed_saved(0, b_review, &store, Some(size_b), AttemptInputs::new()));
+    assert_eq!(advanced.event().await, Seen::Auth);
+    assert_eq!(advanced.event().await, Seen::Pty(90, 26));
+    assert_eq!(advanced.event().await, Seen::Bytes(b"\x1b[1;5R".to_vec()));
+    wait_pane(&mut b, size_b, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(b.generation(), 1);
+    assert!(b.input(Input::Text(TerminalText::new("你好".into()).unwrap())));
+    assert_eq!(
+        advanced.event().await,
+        Seen::Bytes(b"\xc4\xe3\xba\xc3".to_vec())
+    );
+    assert!(a.input(Input::Bytes(b"ordinary".to_vec())));
+    assert_eq!(legacy.event().await, Seen::Bytes(b"ordinary".to_vec()));
+    assert!(a.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(legacy.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut a, size_a, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(legacy.event().await, Seen::Closed);
+    assert_eq!(b.status(), &PaneStatus::Connected);
+    assert!(b.input(Input::Bytes(b"exit\r".to_vec())));
+    assert_eq!(advanced.event().await, Seen::Bytes(b"exit\r".to_vec()));
+    wait_pane(&mut b, size_b, |p| {
+        matches!(p.status(), PaneStatus::Closed(_))
+    })
+    .await;
+    assert_eq!(advanced.event().await, Seen::Closed);
+    legacy.done_with_all_events_drained().await;
+    advanced.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
 async fn saved_advanced_pane_exact_layout_raw_log_gbk_and_reconnect() {
     use session_core::{
         session_log::{DEFAULT_LOG_BYTES, Format, PreparedDestination, State},

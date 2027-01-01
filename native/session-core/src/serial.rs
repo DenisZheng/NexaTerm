@@ -806,4 +806,265 @@ mod tests {
         drop(peer);
         wait(|| matches!(&*connection.status.borrow(), Status::Failed(_)));
     }
+
+    // The measured process default is a OnceLock. Run this fixture in an
+    // isolated test process instead of changing unrelated unit-test defaults.
+    #[cfg(target_os = "linux")]
+    const GEOMETRY_CHILD_ARGS: [&str; 4] = [
+        "--exact",
+        "serial::tests::measured_virtual_serial_geometry_child",
+        "--ignored",
+        "--nocapture",
+    ];
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn measured_virtual_serial_geometry_worker() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(GEOMETRY_CHILD_ARGS)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "geometry child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "isolated measured child; Linux virtual serial PTY and controlled in-memory worker only"]
+    fn measured_virtual_serial_geometry_child() {
+        use crate::live_display::Error;
+        use serialport::{SerialPort, TTYPort};
+        use std::sync::mpsc as sync_mpsc;
+        use terminal_runtime::{
+            GeometryRequest,
+            display::{CellGeometry, CursorMode, DisplayConfig, Scheme, install_process_display},
+        };
+        if !std::env::args_os()
+            .skip(1)
+            .eq(GEOMETRY_CHILD_ARGS.iter().map(std::ffi::OsStr::new))
+        {
+            return;
+        }
+        install_process_display(
+            DisplayConfig::new(12, CursorMode::Block, Scheme::Native)
+                .unwrap()
+                .with_measured_geometry(CellGeometry::new(7.5, 18.25).unwrap()),
+        )
+        .unwrap();
+        let old = Viewport::new(12, 4);
+        let new = Viewport::new(9, 3);
+        let geometry = CellGeometry::new(9.5, 24.25).unwrap();
+        let request = |frame: &Frame| {
+            GeometryRequest::new(frame.display_revision, old, 16, geometry, 90.0, 73.0).unwrap()
+        };
+        let wait = |condition: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !condition() {
+                assert!(
+                    Instant::now() < deadline,
+                    "serial measured fixture timed out"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Same production open + worker pump as the existing virtual serial
+        // fixture. Enumeration only is bypassed for the uniquely created PTY.
+        let (mut peer, slave) = TTYPort::pair().unwrap();
+        let name = slave.name().unwrap();
+        drop(slave);
+        peer.set_timeout(Duration::from_millis(200)).unwrap();
+        let config = SerialConfig {
+            port: name,
+            ..SerialConfig::default()
+        };
+        let mut connection =
+            Connection::spawn_serial(old, move |worker| worker.open_and_pump(config)).unwrap();
+        wait(&mut || *connection.status.borrow() == Status::Connected);
+        peer.write_all("\x1b[6n\r\nold\r\nA甲e\u{301}ZWXYZ\r\nlast\x1b[?1000h".as_bytes())
+            .unwrap();
+        wait(&mut || {
+            connection.frames.borrow().as_ref().is_some_and(|frame| {
+                frame
+                    .rows
+                    .iter()
+                    .flatten()
+                    .any(|run| run.text.contains("last"))
+            })
+        });
+        let before = connection.frames.borrow().as_ref().unwrap().clone();
+        assert_eq!(before.display.font_size(), 12);
+        assert!(!before.remote_mouse);
+        let req = request(&before);
+        assert_eq!(req.viewport(), new);
+        let mut task = connection.request_geometry(7, req).unwrap();
+        let mut receipt = None;
+        let mut visible = None;
+        wait(&mut || {
+            if visible.is_none() {
+                connection.resize(old);
+            }
+            if let Some(frame) = connection.take_update().1
+                && frame.display_revision == before.display_revision + 1
+                && frame.grid_dimensions() == (9, 3)
+            {
+                visible = Some(frame);
+            }
+            if receipt.is_none() {
+                receipt = task.poll().map(Result::unwrap);
+            }
+            receipt.is_some() && visible.is_some()
+        });
+        let receipt = receipt.unwrap();
+        let after = visible.unwrap();
+        assert_eq!(receipt.generation, 7);
+        assert_eq!(receipt.revision, before.display_revision + 1);
+        assert_eq!(receipt.viewport, new);
+        assert_eq!(receipt.geometry, geometry);
+        assert_eq!(receipt.font_size, 16);
+        assert_eq!(after.display_revision, receipt.revision);
+        assert_eq!(after.display.measured_geometry(), Some(geometry));
+        assert_eq!(after.display.font_size(), 16);
+        assert_ne!(after.grid_stamp(), before.grid_stamp());
+        assert!(!after.remote_mouse);
+        let clusters = after
+            .rows
+            .iter()
+            .enumerate()
+            .flat_map(|(row, runs)| after.render_clusters(row, runs).unwrap())
+            .collect::<Vec<_>>();
+        assert!(clusters.iter().any(|c| c.text == "甲" && c.columns == 2));
+        assert!(
+            clusters
+                .iter()
+                .any(|c| c.text == "e\u{301}" && c.columns == 1)
+        );
+        assert!(matches!(
+            connection.request_geometry(7, req),
+            Err(Error::Stale)
+        ));
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            peer.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        connection.resize(old);
+        wait(&mut || {
+            let _ = connection.take_update();
+            connection
+                .frames
+                .borrow()
+                .as_ref()
+                .is_some_and(|f| f.grid_dimensions() == (12, 4))
+        });
+        assert_eq!(
+            connection
+                .frames
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .display
+                .font_size(),
+            16
+        );
+        assert_eq!(
+            connection
+                .frames
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .display_revision,
+            receipt.revision
+        );
+        assert_eq!(
+            peer.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        connection.cancel();
+        wait(&mut || *connection.status.borrow() == Status::Closed(None));
+        assert!(matches!(
+            connection.request_geometry(7, req),
+            Err(Error::Closed)
+        ));
+
+        // Deterministic cancellation and stop at a real serial pump's
+        // pre-admission read boundary. No fake wire, frame or receipt success.
+        struct GatedPort {
+            reached: sync_mpsc::Sender<()>,
+            resume: sync_mpsc::Receiver<()>,
+            bytes: sync_mpsc::Sender<Vec<u8>>,
+        }
+        impl Read for GatedPort {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.reached
+                    .send(())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                self.resume
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        impl Write for GatedPort {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes
+                    .send(bytes.to_vec())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("no serial flush")
+            }
+        }
+        let (reached, entered) = sync_mpsc::channel();
+        let (release, resume) = sync_mpsc::channel();
+        let (wire, bytes) = sync_mpsc::channel();
+        let mut gated = Connection::spawn_serial(old, move |worker| {
+            let mut terminal = Terminal::new(*worker.sizes.borrow_and_update());
+            worker.status.send_replace(Status::Connected);
+            worker.publish_frame(&terminal);
+            let mut port = GatedPort {
+                reached,
+                resume,
+                bytes: wire,
+            };
+            let result = worker.pump(&mut port, &mut terminal, SerialBackspace::Delete);
+            worker.publish_frame(&terminal);
+            result
+        })
+        .unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let original = gated.frames.borrow().as_ref().unwrap().clone();
+        let req = request(&original);
+        let task = gated.request_geometry(9, req).unwrap();
+        // Worker cannot claim until the controlled read resumes.
+        drop(task);
+        release.send(()).unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = gated.take_update();
+        let same = gated.frames.borrow().as_ref().unwrap().clone();
+        assert_eq!(same.display_revision, original.display_revision);
+        assert_eq!(same.grid_dimensions(), original.grid_dimensions());
+        assert_eq!(same.grid_stamp(), original.grid_stamp());
+        assert!(bytes.try_recv().is_err());
+        let mut task = gated.request_geometry(9, req).unwrap();
+        gated.cancel();
+        release.send(()).unwrap();
+        let mut outcome = None;
+        wait(&mut || {
+            if outcome.is_none() {
+                outcome = task.poll();
+            }
+            outcome.is_some() && *gated.status.borrow() == Status::Closed(None)
+        });
+        assert!(matches!(outcome, Some(Err(Error::Closed))));
+        let final_frame = gated.frames.borrow().as_ref().unwrap().clone();
+        assert_eq!(final_frame.display_revision, original.display_revision);
+        assert_eq!(final_frame.grid_dimensions(), original.grid_dimensions());
+        assert_eq!(final_frame.grid_stamp(), original.grid_stamp());
+        assert!(bytes.try_recv().is_err());
+    }
 }

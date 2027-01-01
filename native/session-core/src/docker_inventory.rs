@@ -8,6 +8,8 @@ use crate::{
         Admission, ExecTask, IncompleteReason, MAX_OUTPUT, Outcome as ExecOutcome, ReviewedCommand,
     },
 };
+pub mod container_ops;
+
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
