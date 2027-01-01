@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use session_core::{AttemptInputs, KeyPassphrase, PaneStatus, SshPassword, proxy::ProxyCredential};
 
-use super::{SshView, ssh_restore::RestoreProof};
+use super::{SshView, ssh_advanced_ui::AdvancedAuthReview, ssh_restore::RestoreProof};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PromptTicket {
@@ -24,6 +24,7 @@ pub(super) struct AuthPrompt {
     ssh_field: Option<Entity<InputState>>,
     scope: FocusHandle,
     ticket: PromptTicket,
+    advanced: Option<AdvancedAuthReview>,
     _lifecycle: Vec<Subscription>,
 }
 impl AuthPrompt {
@@ -81,6 +82,19 @@ impl SshView {
         {
             return;
         }
+        let advanced = if self.session.is_saved_advanced() {
+            let Some(review) = self.advanced_auth_review(proof, window, cx) else {
+                self.notice = Some(crate::localization::tr(
+                    cx,
+                    crate::localization::UiMessage::AdvancedSshReviewRefused,
+                ));
+                cx.notify();
+                return;
+            };
+            Some(review)
+        } else {
+            None
+        };
         let password = is_password(self.session.status());
         let needs_proxy = self.session.requires_proxy_credential();
         let only_proxy = proxy_only(self.session.status());
@@ -156,6 +170,7 @@ impl SshView {
             ssh_field,
             scope,
             ticket,
+            advanced,
             _lifecycle: lifecycle,
         });
         first.focus_handle(cx).focus(window, cx);
@@ -223,6 +238,20 @@ impl SshView {
         } else {
             None
         };
+        if self.session.is_saved_advanced()
+            && !prompt
+                .advanced
+                .as_ref()
+                .is_some_and(|review| self.advanced_auth_scope_current(review, proof, window, cx))
+        {
+            self.clear_auth_prompt(window, cx);
+            self.notice = Some(crate::localization::tr(
+                cx,
+                crate::localization::UiMessage::AdvancedSshReviewRefused,
+            ));
+            cx.notify();
+            return;
+        }
         // Never consume an unfinished IME composition. On the initial
         // proxy prompt the SSH field does not exist, so no SSH secret can
         // be supplied before a successful host-key verification.
@@ -264,8 +293,16 @@ impl SshView {
                 inputs = inputs.with_passphrase(phrase);
             }
         }
+        let advanced = self
+            .auth_prompt
+            .as_mut()
+            .and_then(|prompt| prompt.advanced.take());
         self.clear_auth_prompt(window, cx);
-        let started = if let Some((gate, viewport)) = &restored {
+        let started = if self.session.is_saved_advanced() {
+            advanced.is_some_and(|review| {
+                self.retry_advanced_ui(ticket.generation, review, proof, window, cx, inputs)
+            })
+        } else if let Some((gate, viewport)) = &restored {
             self.session.retry_restored_with_inputs(
                 ticket.generation,
                 gate,
@@ -348,7 +385,7 @@ impl SshView {
                             .label(if only_proxy { "通过代理连接" } else if password { "使用密码连接" } else { "解锁并连接" })
                             .small()
                             .primary()
-                            .disabled(empty)
+                            .disabled(empty || (self.session.is_saved_advanced() && proof.is_none()))
                             .on_click(cx.listener(
                                 move |pane, _, window, cx| {
                                     pane.submit_auth_prompt(ticket, proof, window, cx)

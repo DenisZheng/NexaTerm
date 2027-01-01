@@ -1,6 +1,6 @@
 //! Local candidates from an immutable completed AI result. Review before
-//! deliberate copy; no direct command sender, clipboard on selection, API
-//! call, PTY input or command library persistence.
+//! deliberate copy or inert local draft handoff; no clipboard on selection,
+//! API call, PTY input or automatic command library persistence.
 use super::*;
 use crate::localization::{UiMessage, active};
 use session_core::ai_suggestions::{Risk, Suggestions};
@@ -66,6 +66,12 @@ enum HandoffOutcome {
     OpenFailed,
     ClearFailed,
     Opened,
+}
+
+#[derive(Clone, Copy)]
+enum DraftDestination {
+    Sender,
+    Snippet,
 }
 
 /// The old explicit completed receipt can only be cleared after its new
@@ -264,12 +270,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn ai_sender_suggestion(
+    fn ai_handoff_suggestion(
         &mut self,
         panel: &Rc<()>,
         task: TaskId,
         nonce: &Rc<()>,
-        index: usize,
+        destination: (DraftDestination, usize),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -278,7 +284,12 @@ impl Workspace {
         }
         let live = self.ai_live(panel, window, cx);
         let owner = self.ai_owner(cx);
+        let (destination, index) = destination;
         let target = self.active_single_command_target(cx);
+        let available = match destination {
+            DraftDestination::Sender => target.is_some(),
+            DraftDestination::Snippet => self.command_panel.is_none(),
+        };
         let Some(run) = self
             .ai_ui
             .run
@@ -308,41 +319,74 @@ impl Workspace {
             &mut run.suggestion_review,
             nonce,
             actual,
-            live && owner == binding.owner && target.is_some(),
+            live && owner == binding.owner && available,
             Some(&command),
             |text| handoff = Some(text.to_owned()),
         );
         let locale = active(cx).effective;
-        let (Some(target), Some(text)) = (target, handoff.filter(|_| admitted)) else {
+        let Some(text) = handoff.filter(|_| admitted) else {
             if let Some(p) = self.ai_ui.panel.as_mut() {
                 p.notice = Some(UiMessage::AiSuggestionStale.text(locale));
             }
             cx.notify();
             return;
         };
-        // The normal sender excludes an open AI panel. Temporarily park the
+        // The normal destination excludes an open AI panel. Temporarily park the
         // exact panel in this same synchronous UI action; keep worker/run
         // untouched until the actual *new inert modal* has opened. No
         // ordinary-sender gates are bypassed and no task is ever sent here.
         let Some(mut parked) = self.ai_ui.panel.take() else {
             return;
         };
-        let opened = self.open_ai_command_draft(&target, text, window, cx);
+        let failed = match destination {
+            DraftDestination::Sender => UiMessage::AiSuggestionSenderFailed,
+            DraftDestination::Snippet => UiMessage::AiSuggestionSnippetFailed,
+        };
+        let opened = match destination {
+            DraftDestination::Sender => {
+                target.is_some_and(|target| self.open_ai_command_draft(&target, text, window, cx))
+            }
+            DraftDestination::Snippet => {
+                let shown = self.open_ai_snippet_draft(text, window, cx);
+                if shown && self.ai_owner(cx) != owner {
+                    self.discard_uncommitted_ai_snippet_draft(window, cx);
+                    false
+                } else {
+                    shown
+                }
+            }
+        };
         match complete_handoff(opened, || self.ai_ui.worker.clear(task)) {
             HandoffOutcome::Opened => {
                 // User explicitly chose this destination including clearing
                 // the old terminal receipt. Conversation save is separate.
                 self.ai_ui.run = None;
+                if matches!(destination, DraftDestination::Snippet) {
+                    self.advance_files_context();
+                    self.profiles.invalidate_organizer_drag();
+                }
             }
             HandoffOutcome::OpenFailed => {
-                parked.notice = Some(UiMessage::AiSuggestionSenderFailed.text(locale));
+                parked.notice = Some(failed.text(locale));
+                let scope = parked.scope.clone();
                 self.ai_ui.panel = Some(parked);
+                if window.is_window_active()
+                    && !window.has_active_dialog(cx)
+                    && self.ai_owner(cx) == owner
+                {
+                    scope.focus(window, cx);
+                }
             }
             HandoffOutcome::ClearFailed => {
                 // Defensive rollback: no confirmation or selection can
                 // occur during this same synchronous handler.
-                self.close_multi_exec_on_window_close(window, cx);
-                parked.notice = Some(UiMessage::AiSuggestionSenderFailed.text(locale));
+                match destination {
+                    DraftDestination::Sender => self.close_multi_exec_on_window_close(window, cx),
+                    DraftDestination::Snippet => {
+                        self.discard_uncommitted_ai_snippet_draft(window, cx)
+                    }
+                }
+                parked.notice = Some(failed.text(locale));
                 let scope = parked.scope.clone();
                 self.ai_ui.panel = Some(parked);
                 if window.is_window_active()
@@ -451,15 +495,20 @@ impl Workspace {
             let panel = run.panel.clone();
             let panel2 = panel.clone();
             let panel3 = panel.clone();
+            let panel4 = panel.clone();
             let nonce = review.nonce.clone();
             let nonce2 = nonce.clone();
             let nonce3 = nonce.clone();
+            let nonce4 = nonce.clone();
             let source_target = owner_current
                 .then(|| self.active_single_command_target(cx))
                 .flatten();
             let sender_available = source_target.is_some()
                 && self.multi_exec.is_none()
                 && self.multi_exec_receipt.is_none();
+            let snippet_available = owner_current
+                && self.command_panel.is_none()
+                && session_core::command_library::CommandLibrary::ai_draft_eligible(text);
             let task = run.task;
             let index = current.candidate;
             base = base.child(
@@ -478,6 +527,11 @@ impl Workspace {
                         div()
                             .text_xs()
                             .child(UiMessage::AiSuggestionSenderWarning.text(locale)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(UiMessage::AiSuggestionSnippetWarning.text(locale)),
                     )
                     .children(
                         source_target
@@ -506,8 +560,29 @@ impl Workspace {
                                     .label(UiMessage::AiSuggestionSender.text(locale))
                                     .disabled(!sender_available)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.ai_sender_suggestion(
-                                            &panel3, task, &nonce3, index, window, cx,
+                                        this.ai_handoff_suggestion(
+                                            &panel3,
+                                            task,
+                                            &nonce3,
+                                            (DraftDestination::Sender, index),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-suggestion-snippet")
+                                    .small()
+                                    .label(UiMessage::AiSuggestionSnippet.text(locale))
+                                    .disabled(!snippet_available)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.ai_handoff_suggestion(
+                                            &panel4,
+                                            task,
+                                            &nonce4,
+                                            (DraftDestination::Snippet, index),
+                                            window,
+                                            cx,
                                         )
                                     })),
                             )

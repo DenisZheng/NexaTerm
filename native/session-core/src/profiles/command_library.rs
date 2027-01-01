@@ -392,6 +392,20 @@ impl CommandLibrary {
         Ok(found)
     }
 
+    /// The AI-origin draft uses stricter local text admission than ordinary
+    /// user-authored snippets. It is still untrusted shell text, and creating
+    /// it gives no terminal authority. Check again at the storage boundary.
+    pub fn ai_draft_eligible(text: &str) -> bool {
+        checked_text(text, MAX_COMMAND_CHARS, true, true)
+            && crate::ai_suggestions::eligible_draft_text(text)
+    }
+    pub fn create_ai_reviewed(&mut self, input: SnippetInput) -> io::Result<SavedSnippet> {
+        if !Self::ai_draft_eligible(&input.command) {
+            return Err(invalid());
+        }
+        self.create(input)
+    }
+
     pub fn create(&mut self, input: SnippetInput) -> io::Result<SavedSnippet> {
         if self.doc.rows.len() >= MAX_SNIPPETS {
             return Err(capacity());
@@ -580,6 +594,69 @@ mod tests {
             tags: vec![],
             favorite: false,
         }
+    }
+
+    #[test]
+    fn ai_reviewed_creation_rechecks_edited_text_before_any_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = path(&temp);
+        let mut lib = CommandLibrary::at(dest.clone()).unwrap();
+        let candidate = "echo '雪'";
+        assert!(CommandLibrary::ai_draft_eligible(candidate));
+        assert!(!dest.exists());
+        for denied in [
+            "echo a\necho b",
+            "echo a\r",
+            " echo a",
+            "sudo ls",
+            "curl -H 'Authorization: Bearer fixture'",
+        ] {
+            assert!(!CommandLibrary::ai_draft_eligible(denied), "{denied}");
+            assert!(
+                lib.create_ai_reviewed(draft("synthetic", denied, ""))
+                    .is_err()
+            );
+            assert!(!dest.exists());
+        }
+        assert!(lib.create_ai_reviewed(draft("", candidate, "")).is_err());
+        assert!(!dest.exists());
+        let saved = lib
+            .create_ai_reviewed(draft("synthetic", candidate, ""))
+            .unwrap();
+        assert_eq!(saved.content().command, candidate);
+        assert_eq!(saved.content().group, "");
+        assert!(saved.content().tags.is_empty());
+        assert!(saved.content().description.is_none());
+        assert_eq!(saved.use_count(), 0);
+        assert!(!saved.content().favorite);
+        let reopened = CommandLibrary::at(dest).unwrap();
+        assert!(reopened.get(saved.id()) == Some(&saved));
+    }
+
+    #[test]
+    fn ai_reviewed_create_is_whole_catalog_cas_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let dest = path(&temp);
+        let mut lib = CommandLibrary::at(dest.clone()).unwrap();
+        let ordinary = lib
+            .create(draft("same title", "echo a\necho b", ""))
+            .unwrap();
+        let mut external = CommandLibrary::at(dest.clone()).unwrap();
+        let elsewhere = external.create(draft("elsewhere", "ls", "")).unwrap();
+        let before = fs::read(&dest).unwrap();
+        assert!(
+            lib.create_ai_reviewed(draft("same title", "echo test", ""))
+                .is_err()
+        );
+        assert_eq!(fs::read(&dest).unwrap(), before);
+        lib.reload().unwrap();
+        let added = lib
+            .create_ai_reviewed(draft("same title", "echo test", ""))
+            .unwrap();
+        assert_ne!(added.id(), ordinary.id());
+        assert!(lib.get(ordinary.id()) == Some(&ordinary));
+        assert!(lib.get(elsewhere.id()) == Some(&elsewhere));
+        assert_eq!(added.use_count(), 0);
     }
 
     #[test]

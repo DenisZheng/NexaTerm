@@ -68,7 +68,11 @@ impl Workspace {
         // Advanced one-shot/saved jump/X11/vault identities must not be cloned
         // as ordinary direct login. An ordinary saved auth/proxy target still
         // uses its actual existing review/credential route.
-        if !current.is_ssh() || current.is_saved_jump() || current.is_saved_x11() {
+        if !current.is_ssh()
+            || current.is_saved_jump()
+            || current.is_saved_advanced()
+            || current.is_saved_x11()
+        {
             return None;
         }
         let saved = current.saved_origin()?.clone();

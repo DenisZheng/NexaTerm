@@ -26,6 +26,9 @@ pub(crate) use ssh_restore::{RestoreLane, RestoreLink};
 #[path = "ssh_jump.rs"]
 mod ssh_jump;
 use ssh_jump::JumpLink;
+#[path = "ssh_advanced_ui.rs"]
+mod ssh_advanced_ui;
+use ssh_advanced_ui::AdvancedLink;
 #[path = "ssh_vault.rs"]
 mod ssh_vault;
 use ssh_vault::VaultLink;
@@ -73,7 +76,7 @@ use crate::ssh_selection::Selection;
 use crate::{TERMINAL_LINE, render_keyword_rows, terminal_foreground, terminal_frame_surface};
 #[cfg(windows)]
 use crate::{
-    ime_state::{Preedit, committed_bytes},
+    ime_state::Preedit,
     ssh_ime::{TerminalInput, caret_bounds},
 };
 
@@ -171,6 +174,7 @@ pub struct SshView {
     temporary_origin: Option<session_core::profiles::TemporaryOrigin>,
     restore: Option<RestoreLink>,
     jump: Option<Box<JumpLink>>,
+    advanced: Option<Box<AdvancedLink>>,
     vault: Option<Box<VaultLink>>,
     telnet: Option<Box<TelnetLink>>,
     reviewed_serial: Option<Box<SerialReviewLink>>,
@@ -262,6 +266,26 @@ impl SshView {
         );
         view.bind_saved_origin(saved.clone());
         view.jump = Some(Box::new(JumpLink::new(workspace, parent, saved, window)));
+        view
+    }
+
+    pub(crate) fn new_parked_saved_advanced(
+        review: session_core::profiles::ReviewedSavedAdvanced,
+        workspace: WeakEntity<crate::workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = review.target().clone();
+        let mut view = Self::build(
+            PaneSession::new_parked_saved_advanced(review),
+            "",
+            true,
+            Default::default(),
+            window,
+            cx,
+        );
+        view.bind_saved_origin(saved);
+        view.advanced = Some(Box::new(AdvancedLink::new(workspace, window)));
         view
     }
 
@@ -435,6 +459,7 @@ impl SshView {
             temporary_origin: None,
             restore: None,
             jump: None,
+            advanced: None,
             vault: None,
             telnet: None,
             reviewed_serial: None,
@@ -514,6 +539,7 @@ impl SshView {
         self.invalidate_live_search();
         self.invalidate_select_all();
         self.cancel_pending_jump(cx);
+        self.cancel_pending_advanced(cx);
         self.retire_vault_launch(cx);
         self.cancel_pending_telnet(cx);
         self.cancel_pending_reviewed_local(cx);
@@ -546,6 +572,9 @@ impl SshView {
     pub(crate) fn is_saved_jump(&self) -> bool {
         self.session.is_saved_jump()
     }
+    pub(crate) fn is_saved_advanced(&self) -> bool {
+        self.session.is_saved_advanced()
+    }
 
     fn connected_generation(&self) -> Option<u64> {
         (self.session.status() == &PaneStatus::Connected).then(|| self.session.generation())
@@ -554,7 +583,11 @@ impl SshView {
     pub(crate) fn multi_exec_endpoint(&self) -> Option<(u64, &str, &str)> {
         // Advanced owner reviews currently bind only one endpoint, not the
         // entire frozen approved hop chain.
-        if self.is_saved_jump() || self.session.is_saved_vault() || self.is_saved_x11() {
+        if self.is_saved_jump()
+            || self.session.is_saved_advanced()
+            || self.session.is_saved_vault()
+            || self.is_saved_x11()
+        {
             return None;
         }
         let generation = self.connected_generation()?;
@@ -639,6 +672,7 @@ impl SshView {
 
     pub(crate) fn docker_inventory_route_supported(&self) -> bool {
         !self.is_saved_jump()
+            && !self.session.is_saved_advanced()
             && !self.session.is_saved_vault()
             && !self.is_saved_x11()
             && self
@@ -1127,11 +1161,11 @@ impl SshView {
             return;
         }
         let accepted = self.ime.borrow_mut().finish(ticket);
-        if accepted && let Some(bytes) = committed_bytes(text) {
+        if accepted && let Some(input) = committed_input(text, self.session.is_saved_advanced()) {
             self.selection = None;
             self.invalidate_select_all();
             self.notice = None;
-            self.session.input(Input::Bytes(bytes));
+            self.session.input(input);
         }
         cx.notify();
     }
@@ -1172,6 +1206,18 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         if self.is_ssh() {
+            if self
+                .session
+                .saved_advanced_profile()
+                .and_then(|row| row.profile.advanced_options())
+                .is_some_and(|policy| {
+                    policy.encoding() != session_core::terminal_encoding::TerminalEncoding::Utf8
+                })
+            {
+                self.notice = Some(PasteError::LegacyPathUnsupported.message());
+                cx.notify();
+                return;
+            }
             self.submit_paste(Paste::path_token(text), window, cx);
         }
     }
@@ -1253,7 +1299,7 @@ impl SshView {
         {
             return;
         }
-        if let Some(input) = encode(key) {
+        if let Some(input) = encode_for_route(key, self.session.is_saved_advanced()) {
             let cleared = self.selection.take().is_some() | self.invalidate_select_all();
             if self.session.input(input) {
                 if self.notice.take().is_some()
@@ -1283,6 +1329,8 @@ impl Render for SshView {
         };
         let restore_proof = self.restore_render(window, cx);
         let jump_proof = self.jump_render(window, cx);
+        let advanced_proof = self.advanced_render(window, cx);
+        let auth_proof = restore_proof.or(advanced_proof);
         let vault_proof = self.vault_render(window, cx);
         let telnet_proof = self.telnet_render(window, cx);
         let reviewed_local_proof = self.reviewed_local_render(window, cx);
@@ -1291,11 +1339,13 @@ impl Render for SshView {
         let admission_canvas = self
             .restore_canvas(restore_proof)
             .or_else(|| self.jump_canvas(jump_proof))
+            .or_else(|| self.advanced_canvas(advanced_proof))
             .or_else(|| self.vault_canvas(vault_proof))
             .or_else(|| self.telnet_canvas(telnet_proof))
             .or_else(|| self.reviewed_local_canvas(reviewed_local_proof))
             .or_else(|| self.reviewed_serial_canvas(reviewed_serial_proof))
             .or_else(|| self.x11_canvas(x11_proof));
+        use crate::localization::{UiMessage as M, tr};
         let state = self.session.status();
         let local = !self.is_ssh();
         let serial = self.session.is_serial();
@@ -1345,12 +1395,17 @@ impl Render for SshView {
             PaneStatus::Connecting => "SSH：正在连接、校验指纹并登录…".into(),
             PaneStatus::Connected => "SSH：已连接".into(),
             PaneStatus::Disconnecting => "SSH：正在断开…".into(),
-            PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
             PaneStatus::Closed(None) if self.session.pending_saved_vault() => {
                 "SSH 凭据库：等待明确审核，尚未连接".into()
             }
             PaneStatus::Closed(None) if self.session.is_saved_vault() => {
                 "SSH 凭据库：已关闭/取消，请重新选择凭据".into()
+            }
+            PaneStatus::Closed(None) if self.session.pending_saved_advanced() => {
+                tr(cx, M::AdvancedSshWaiting).into()
+            }
+            PaneStatus::Closed(_) if self.session.is_saved_advanced() => {
+                tr(cx, M::AdvancedSshClosed).into()
             }
             PaneStatus::Closed(None) if self.session.pending_saved_jump() => {
                 "SSH 跳板：等待明确审核，尚未连接".into()
@@ -1358,6 +1413,7 @@ impl Render for SshView {
             PaneStatus::Closed(None) if self.session.is_saved_jump() => {
                 "SSH 跳板：已关闭/取消，请重新选择保存连接".into()
             }
+            PaneStatus::Closed(Some(code)) => format!("SSH：已断开（退出码 {code}）"),
             PaneStatus::Closed(None) if self.session.is_restore_controlled() => {
                 "SSH：已恢复布局，等待手动连接".into()
             }
@@ -1455,6 +1511,37 @@ impl Render for SshView {
                         pane.start_reviewed_jump(generation, jump_proof, window, cx)
                     })),
             )
+        } else if self.session.pending_saved_advanced()
+            || (self.session.is_saved_advanced()
+                && state.can_reconnect()
+                && self.session.generation() > 0)
+        {
+            let generation = self.session.generation();
+            let review_id = self
+                .session
+                .saved_advanced_review_id()
+                .expect("advanced route");
+            Some(
+                Button::new("ssh-advanced-review-connect")
+                    .label(tr(
+                        cx,
+                        if self.session.pending_saved_advanced() {
+                            M::AdvancedSshConfirm
+                        } else {
+                            M::AdvancedSshReconnect
+                        },
+                    ))
+                    .disabled(advanced_proof.is_none())
+                    .on_click(cx.listener(move |pane, _, window, cx| {
+                        pane.start_saved_advanced_ui(
+                            generation,
+                            review_id,
+                            advanced_proof,
+                            window,
+                            cx,
+                        )
+                    })),
+            )
         } else if state.awaits_secret() && self.auth_prompt.is_none() {
             let generation = self.session.generation();
             Some(
@@ -1477,9 +1564,12 @@ impl Render for SshView {
                             "输入口令…"
                         },
                     )
-                    .disabled(self.session.is_restore_controlled() && restore_proof.is_none())
+                    .disabled(
+                        (self.session.is_restore_controlled() || self.session.is_saved_advanced())
+                            && auth_proof.is_none(),
+                    )
                     .on_click(cx.listener(move |pane, _, window, cx| {
-                        pane.open_auth_prompt(generation, restore_proof, window, cx)
+                        pane.open_auth_prompt(generation, auth_proof, window, cx)
                     })),
             )
         } else if state.awaits_secret() {
@@ -1525,7 +1615,8 @@ impl Render for SshView {
         } else {
             status
         };
-        let cancel_restored_auth = (self.session.is_restore_controlled()
+        let cancel_restored_auth = ((self.session.is_restore_controlled()
+            || self.session.is_saved_advanced())
             && state.awaits_secret()
             && self.auth_prompt.is_none())
         .then(|| {
@@ -1545,6 +1636,14 @@ impl Render for SshView {
                         cx.notify();
                     }
                 }))
+        });
+        let cancel_advanced = self.session.pending_saved_advanced().then(|| {
+            Button::new("ssh-advanced-review-cancel")
+                .label(tr(cx, M::AdvancedSshCancel))
+                .xsmall()
+                .compact()
+                .flex_none()
+                .on_click(cx.listener(|pane, _, _, cx| pane.cancel_pending_advanced(cx)))
         });
         let cancel_jump = self.session.pending_saved_jump().then(|| {
             Button::new("ssh-saved-jump-cancel")
@@ -1681,6 +1780,7 @@ impl Render for SshView {
                     .children(action)
                     .children(cancel_restored_auth)
                     .children(cancel_jump)
+                    .children(cancel_advanced)
                     .children(cancel_vault)
                     .children(cancel_telnet)
                     .children(cancel_reviewed_local)
@@ -1689,12 +1789,13 @@ impl Render for SshView {
             )
             .children(self.special_key_banner(cx))
             .children(self.jump_review_panel())
+            .children(self.advanced_review_panel(cx))
             .children(self.vault_review_panel())
             .children(self.telnet_review_panel())
             .children(self.reviewed_serial_review_panel())
             .children(self.reviewed_local_review_panel(window, cx, reviewed_local_proof))
             .children(self.x11_review_panel())
-            .children(self.render_auth_prompt(restore_proof, cx))
+            .children(self.render_auth_prompt(auth_proof, cx))
             .child(
                 div()
                     .relative()
@@ -1979,7 +2080,12 @@ fn grid_size_for(size: Size<Pixels>, geometry: CellGeometry) -> Option<Viewport>
     geometry.viewport_for(f32::from(size.width), f32::from(size.height))
 }
 
+#[cfg(test)]
 fn encode(key: &Keystroke) -> Option<Input> {
+    encode_for_route(key, false)
+}
+
+fn encode_for_route(key: &Keystroke, advanced: bool) -> Option<Input> {
     let modifiers = key.modifiers;
     if modifiers.platform || modifiers.alt {
         return None;
@@ -1998,6 +2104,7 @@ fn encode(key: &Keystroke) -> Option<Input> {
         "tab" => b"\t",
         "backspace" => b"\x7f",
         "escape" => b"\x1b",
+        "space" if advanced => return typed_printable(" "),
         "space" => b" ",
         "delete" => b"\x1b[3~",
         "up" => return Some(Input::Cursor(b'A')),
@@ -2013,10 +2120,31 @@ fn encode(key: &Keystroke) -> Option<Input> {
             if text.is_empty() || text.chars().any(char::is_control) {
                 return None;
             }
+            if advanced {
+                return typed_printable(text);
+            }
             text.as_bytes()
         }
     };
     Some(Input::Bytes(text.to_vec()))
+}
+
+fn typed_printable(text: &str) -> Option<Input> {
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    session_core::terminal_encoding::TerminalText::new(text.into())
+        .ok()
+        .map(Input::Text)
+}
+
+#[cfg(any(windows, test))]
+fn committed_input(text: &str, advanced: bool) -> Option<Input> {
+    if advanced {
+        typed_printable(text)
+    } else {
+        crate::ime_state::committed_bytes(text).map(Input::Bytes)
+    }
 }
 
 #[cfg(test)]
@@ -2026,7 +2154,7 @@ mod tests {
     use gpui_kit::Keystroke;
     use session_core::Input;
 
-    use super::{Launch, encode};
+    use super::{Launch, committed_input, encode, encode_for_route};
 
     #[test]
     fn each_key_maps_to_one_expected_input() {
@@ -2043,6 +2171,47 @@ mod tests {
         assert_eq!(encode(&key), Some(Input::Cursor(b'A')));
         key.key = "enter".into();
         assert_eq!(encode(&key), Some(Input::Bytes(vec![b'\r'])));
+    }
+
+    #[test]
+    fn advanced_printable_and_ime_are_typed_but_controls_stay_raw() {
+        use session_core::terminal_encoding::TerminalText;
+        let mut key = Keystroke {
+            key: "a".into(),
+            key_char: Some("你好".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_for_route(&key, true),
+            Some(Input::Text(TerminalText::new("你好".into()).unwrap()))
+        );
+        assert_eq!(
+            encode_for_route(&key, false),
+            Some(Input::Bytes("你好".as_bytes().to_vec()))
+        );
+        key.modifiers.control = true;
+        assert_eq!(encode_for_route(&key, true), Some(Input::Bytes(vec![1])));
+        key.modifiers.control = false;
+        key.key = "space".into();
+        assert_eq!(
+            encode_for_route(&key, true),
+            Some(Input::Text(TerminalText::new(" ".into()).unwrap()))
+        );
+        key.key = "enter".into();
+        assert_eq!(
+            encode_for_route(&key, true),
+            Some(Input::Bytes(vec![b'\r']))
+        );
+        assert_eq!(
+            committed_input("雪", true),
+            Some(Input::Text(TerminalText::new("雪".into()).unwrap()))
+        );
+        assert_eq!(
+            committed_input("雪", false),
+            Some(Input::Bytes("雪".as_bytes().to_vec()))
+        );
+        assert!(committed_input("a\x1b", true).is_none());
+        assert!(committed_input("", true).is_none());
     }
 
     #[test]

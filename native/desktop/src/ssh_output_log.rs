@@ -1,10 +1,14 @@
 //! Explicit receive-only log workflow for one exact pane. Choosing/preparing
 //! never creates a file; the user must review path and risk before start.
 use super::*;
-use crate::workspace::PaneModalToken;
+use crate::{
+    localization::{UiMessage as M, tr},
+    workspace::PaneModalToken,
+};
 use gpui_kit::component::{WindowExt, dialog::DialogId};
 use session_core::session_log::{
-    Admission, Creation, DEFAULT_LOG_BYTES, Owner, PreparedDestination, State, Status, Ticket,
+    Admission, Creation, DEFAULT_LOG_BYTES, Format, Owner, PreparedDestination, State, Status,
+    Ticket,
 };
 
 pub(super) fn receipt_text(status: Status) -> String {
@@ -123,11 +127,13 @@ impl SshView {
         let weak = owner.downgrade();
         let receipt = self.log_status().map(|s| s.ticket);
         let reviewed_owner = self.session.output_log_owner();
+        let format = self.session.output_log_format();
         let child = cx.new(|cx| {
             let sub = cx.observe(&owner, |_, _, cx| cx.notify());
             LogDialog {
                 owner: weak,
                 reviewed_owner,
+                format_choice: LogFormatChoice::new(format),
                 receipt,
                 prepared: None,
                 choosing: false,
@@ -151,9 +157,32 @@ impl SshView {
         cx.notify();
     }
 }
+#[derive(Clone, Copy)]
+struct LogFormatChoice {
+    format: Format,
+    selected: bool,
+}
+impl LogFormatChoice {
+    fn new(format: Format) -> Self {
+        Self {
+            format,
+            selected: format == Format::Utf8,
+        }
+    }
+    fn ready(self, actual: Format) -> bool {
+        self.selected && self.format == actual
+    }
+    fn select_raw(&mut self) {
+        if self.format == Format::RawBytes {
+            self.selected = true;
+        }
+    }
+}
+
 struct LogDialog {
     owner: WeakEntity<SshView>,
     reviewed_owner: Option<Owner>,
+    format_choice: LogFormatChoice,
     receipt: Option<Ticket>,
     prepared: Option<PreparedDestination>,
     choosing: bool,
@@ -177,11 +206,16 @@ impl LogDialog {
                 let p = p.read(cx);
                 p.focus.is_rendered(window)
                     && p.session.output_log_owner() == self.reviewed_owner
+                    && p.session.output_log_format() == self.format_choice.format
                     && p.log_status().is_none()
             })
     }
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.available(window, cx) || self.choosing || !window.is_window_active() {
+        if !self.available(window, cx)
+            || !self.format_choice.ready(self.format_choice.format)
+            || self.choosing
+            || !window.is_window_active()
+        {
             return;
         }
         self.prepared = None;
@@ -190,7 +224,11 @@ impl LogDialog {
         let folder = std::env::home_dir().or_else(|| std::env::current_dir().ok());
         let response = cx.prompt_for_new_path(
             folder.as_deref().unwrap_or(std::path::Path::new("")),
-            Some("nexaterm-session.log"),
+            Some(if self.format_choice.format == Format::RawBytes {
+                "nexaterm-session-raw.bin"
+            } else {
+                "nexaterm-session.log"
+            }),
         );
         let executor = cx.background_executor().clone();
         cx.notify();
@@ -238,7 +276,11 @@ impl LogDialog {
         .detach();
     }
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.available(window, cx) || !window.is_window_active() || self.choosing {
+        if !self.available(window, cx)
+            || !self.format_choice.ready(self.format_choice.format)
+            || !window.is_window_active()
+            || self.choosing
+        {
             return;
         }
         let Some(owner) = self.reviewed_owner else {
@@ -248,17 +290,19 @@ impl LogDialog {
             return;
         };
         let path = prepared.path().to_path_buf();
+        let format = self.format_choice.format;
         let result = self
             .owner
             .update(cx, |p, cx| {
                 if p.session.output_log_owner() != Some(owner)
+                    || p.session.output_log_format() != format
                     || !p.focus.is_rendered(window)
                     || p.log_status().is_some()
                 {
                     return Err(Admission::Stale);
                 }
                 let reviewed = prepared
-                    .review(owner, true, DEFAULT_LOG_BYTES)
+                    .review_with_format(owner, true, DEFAULT_LOG_BYTES, format)
                     .map_err(|_| Admission::Stale)?;
                 let ticket = p.session.start_output_log(reviewed)?;
                 p.output_log_path = Some((ticket, path));
@@ -302,6 +346,9 @@ impl Render for LogDialog {
             })
         });
         let mut body=div().flex().flex_col().gap_2().child("日志只记录开始后收到的终端输出。远端或本地终端可能回显密码、令牌或其他敏感文本；请自行核对保存位置与权限。不记录输入、认证、历史或其他窗格；不会自动启动、覆盖或重试。");
+        if self.format_choice.format == Format::RawBytes {
+            body = body.child(tr(cx, M::AdvancedSshRawLog));
+        }
         if let Some(status) = current {
             body = body
                 .child(path.unwrap_or_else(|| "已选定的新文件".into()))
@@ -339,6 +386,23 @@ impl Render for LogDialog {
         } else if self.receipt.is_some() {
             body = body.child("原回执已变化或窗格已关闭，没有操作新记录。");
         } else {
+            if self.format_choice.format == Format::RawBytes && !self.format_choice.selected {
+                body = body.child(
+                    Button::new("log-select-raw")
+                        .label(tr(cx, M::AdvancedSshRawLogSelect))
+                        .disabled(!available || self.choosing)
+                        .on_click(cx.listener(|d, _, w, cx| {
+                            if d.available(w, cx)
+                                && d.format_choice.format == Format::RawBytes
+                                && !d.choosing
+                                && w.is_window_active()
+                            {
+                                d.format_choice.select_raw();
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             body = body.child(
                 Button::new("log-choose")
                     .label(if self.choosing {
@@ -346,7 +410,7 @@ impl Render for LogDialog {
                     } else {
                         "选择新的日志文件…"
                     })
-                    .disabled(!available || self.choosing)
+                    .disabled(!available || self.choosing || !self.format_choice.selected)
                     .on_click(cx.listener(|d, _, w, cx| d.choose(w, cx))),
             );
             if let Some(prepared) = &self.prepared {
@@ -357,8 +421,12 @@ impl Render for LogDialog {
                     ))
                     .child(
                         Button::new("log-start")
-                            .label("已阅读风险，确认开始记录")
-                            .disabled(!available || self.choosing)
+                            .label(if self.format_choice.format == Format::RawBytes {
+                                tr(cx, M::AdvancedSshRawLogStart)
+                            } else {
+                                "已阅读风险，确认开始记录"
+                            })
+                            .disabled(!available || self.choosing || !self.format_choice.selected)
                             .on_click(cx.listener(|d, _, w, cx| d.start(w, cx))),
                     );
             }
@@ -381,6 +449,18 @@ impl Render for LogDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn raw_log_requires_explicit_choice_and_exact_current_format() {
+        let utf8 = LogFormatChoice::new(Format::Utf8);
+        assert!(utf8.ready(Format::Utf8));
+        assert!(!utf8.ready(Format::RawBytes));
+        let mut raw = LogFormatChoice::new(Format::RawBytes);
+        assert!(!raw.ready(Format::RawBytes));
+        raw.select_raw();
+        assert!(raw.ready(Format::RawBytes));
+        assert!(!raw.ready(Format::Utf8));
+    }
+
     #[::core::prelude::v1::test]
     fn receipt_distinguishes_unknown_creation_and_prefix_failure() {
         let ticket = Ticket {

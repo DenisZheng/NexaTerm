@@ -3,7 +3,7 @@
 use super::{RestoreScope, TerminalTab, Workspace};
 use crate::ssh_view::SshView;
 use gpui_kit::*;
-use session_core::profiles::{ProfileStore, ReviewedKeyJump};
+use session_core::profiles::{ProfileStore, ReviewedKeyJump, ReviewedSavedAdvanced};
 use std::io;
 
 impl Workspace {
@@ -30,9 +30,38 @@ impl Workspace {
         for pane in self.panes() {
             pane.update(cx, |pane, cx| {
                 pane.cancel_pending_jump(cx);
+                pane.cancel_pending_advanced(cx);
                 pane.cancel_pending_x11(cx);
             });
         }
+    }
+
+    pub(crate) fn open_saved_advanced_review(
+        &mut self,
+        review: ReviewedSavedAdvanced,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active()
+            || !self.profiles_visible()
+            || !self.allows_open_connection()
+            || !self.profiles.selection_idle()
+        {
+            return;
+        }
+        self.cancel_pending_jump_reviews(cx);
+        let target = review.target();
+        let title = format!(
+            "{} · SSH · {}",
+            target.profile.label,
+            review.options().encoding().label()
+        );
+        let initial = target.profile.initial_dir.clone();
+        let workspace = cx.weak_entity();
+        let pane = cx.new(|cx| SshView::new_parked_saved_advanced(review, workspace, window, cx));
+        self.add(title, TerminalTab::One(pane.clone()), initial, window, cx);
+        let scope = self.jump_scope(pane.entity_id());
+        pane.update(cx, |pane, cx| pane.bind_advanced_scope(scope, cx));
     }
 
     pub(crate) fn open_saved_jump_review(

@@ -69,6 +69,7 @@ struct Editor {
     conflict: bool,
     favorite: bool,
     original_command: Option<(String, String)>,
+    ai_origin: bool,
 }
 
 // Widget normalization (e.g. CRLF) must not rewrite a saved command when
@@ -82,6 +83,8 @@ fn command_text(current: String, original: Option<&(String, String)>) -> String 
 pub(super) struct LibraryView {
     owner: WeakEntity<Workspace>,
     send_target: Option<SingleCommandTarget>,
+    // Remains inert even if this exact modal is hidden and re-presented.
+    ai_seeded: bool,
     last_send: Option<SendReceipt>,
     store: Option<CommandLibrary>,
     history: Option<HistoryPanel>,
@@ -164,10 +167,63 @@ impl Workspace {
             .take()
             .map(|p| p.view)
             .unwrap_or_else(|| cx.new(|cx| LibraryView::new(owner, window, cx)));
+        let _ = self.present_command_library(view, target, false, window, cx);
+    }
+
+    /// Only a newly prepared local editor may accept the reviewed AI text.
+    /// Opening a hidden ordinary library draft is not an AI handoff.
+    pub(super) fn open_ai_snippet_draft(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.command_panel.is_some()
+            || !self.can_open_command_library(window, cx)
+            || !CommandLibrary::ai_draft_eligible(&text)
+        {
+            return false;
+        }
+        let owner = cx.weak_entity();
+        let view = cx.new(|cx| LibraryView::new(owner, window, cx));
+        let seeded = view.update(cx, |v, cx| v.seed_ai(text, window, cx));
+        if !seeded || !self.can_open_command_library(window, cx) {
+            return false;
+        }
+        // The AI caller retires Files context only after actual presentation
+        // and successful clearing of the old receipt. Failure leaves the
+        // prior owner/revision intact.
+        self.present_command_library(view, None, true, window, cx)
+    }
+
+    pub(super) fn discard_uncommitted_ai_snippet_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .command_panel
+            .as_ref()
+            .is_some_and(|p| p.view.read(cx).ai_seeded)
+            && let Some(p) = self.command_panel.take()
+            && !p.closed.get()
+        {
+            window.close_dialog_by_id(p.dialog, cx);
+        }
+    }
+
+    fn present_command_library(
+        &mut self,
+        view: Entity<LibraryView>,
+        target: Option<SingleCommandTarget>,
+        new_ai: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let closed = Rc::new(Cell::new(false));
         view.update(cx, |v, cx| {
             v.presented = closed.clone();
-            v.send_target = target;
+            v.send_target = if v.ai_seeded { None } else { target };
             v.changed(cx);
         });
         let on_closed = closed.clone();
@@ -194,6 +250,17 @@ impl Workspace {
                 .child(div().h(px(520.)).child(child.clone()))
                 .on_close(move |_, _, _| on_closed.set(true))
         });
+        if new_ai
+            && (closed.get()
+                || !window.is_window_active()
+                || !window.has_active_dialog(cx)
+                || cx.has_active_drag())
+        {
+            if !closed.get() {
+                window.close_dialog_by_id(dialog, cx);
+            }
+            return false;
+        }
         self.command_panel = Some(CommandPanel {
             view,
             dialog,
@@ -201,6 +268,7 @@ impl Workspace {
             reopen_announced: false,
         });
         cx.notify();
+        true
     }
     pub(super) fn poll_command_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
@@ -332,6 +400,7 @@ impl LibraryView {
         Self {
             owner,
             send_target: None,
+            ai_seeded: false,
             last_send: None,
             store,
             history: None,
@@ -415,10 +484,42 @@ impl LibraryView {
             favorite,
             conflict: false,
             original_command,
+            ai_origin: false,
         });
         self.title.read(cx).focus_handle(cx).focus(window, cx);
         self.changed(cx);
     }
+    fn seed_ai(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.editor.is_some()
+            || self.store.is_none()
+            || !CommandLibrary::ai_draft_eligible(&text)
+        {
+            return false;
+        }
+        self.command
+            .update(cx, |i, cx| i.set_value(text.as_str(), window, cx));
+        // All other fields come from a fresh view, never from model text,
+        // existing metadata, selected group, provider or terminal history.
+        if self.command.read(cx).value() != text
+            || !self.title.read(cx).value().is_empty()
+            || !self.description.read(cx).value().is_empty()
+            || !self.group.read(cx).value().is_empty()
+            || !self.tags.read(cx).value().is_empty()
+        {
+            return false;
+        }
+        self.ai_seeded = true;
+        self.editor = Some(Editor {
+            expected: None,
+            conflict: false,
+            favorite: false,
+            original_command: None,
+            ai_origin: true,
+        });
+        self.changed(cx);
+        true
+    }
+
     fn input(&self, cx: &App) -> Option<SnippetInput> {
         let editor = self.editor.as_ref()?;
         Some(SnippetInput {
@@ -469,9 +570,19 @@ impl LibraryView {
         let Some(store) = &mut self.store else {
             return;
         };
-        let result = match &self.editor.as_ref().unwrap().expected {
-            Some(row) => store.update(row, input),
-            None => store.create(input),
+        let editor = self.editor.as_ref().unwrap();
+        let result = if editor.ai_origin {
+            if editor.expected.is_some() || !CommandLibrary::ai_draft_eligible(&input.command) {
+                self.notice = Some(tr(cx, M::AiSuggestionSnippetInvalid));
+                self.changed(cx);
+                return;
+            }
+            store.create_ai_reviewed(input)
+        } else {
+            match &editor.expected {
+                Some(row) => store.update(row, input),
+                None => store.create(input),
+            }
         };
         if result.is_ok() {
             self.scope.focus(window, cx);
@@ -492,6 +603,7 @@ impl LibraryView {
         if self.live(window, cx)
             && self.editor.is_none()
             && CommandText::new(&row.content().command, append_enter).is_some()
+            && !self.ai_seeded
             && let Some(target) = self.send_target.clone()
         {
             self.scope.focus(window, cx);
@@ -509,7 +621,7 @@ impl LibraryView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.send_target.as_ref() != Some(target) {
+        if self.ai_seeded || self.send_target.as_ref() != Some(target) {
             self.notice = Some(tr(cx, M::CommandTargetChanged));
             return;
         }
@@ -678,9 +790,9 @@ impl Render for LibraryView {
                             } else {
                                 tr(cx, M::CommandHistory)
                             })
-                            .disabled(editing)
+                            .disabled(editing || self.ai_seeded)
                             .on_click(cx.listener(|this, _, w, cx| {
-                                if this.live(w, cx) && this.editor.is_none() {
+                                if this.live(w, cx) && this.editor.is_none() && !this.ai_seeded {
                                     let opening = this.history.is_none();
                                     this.scope.focus(w, cx);
                                     this.changed(cx);
@@ -752,6 +864,9 @@ impl Render for LibraryView {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .when(editor.ai_origin, |d| {
+                        d.child(div().text_xs().child(tr(cx, M::AiSuggestionSnippetEditor)))
+                    })
                     .child(Input::new(&self.title))
                     .child(Textarea::new(&self.command))
                     .child(Textarea::new(&self.description))

@@ -1040,7 +1040,7 @@ impl Workspace {
                 form.expected.as_ref().map(|r| &r.id),
                 &profile,
             )?;
-            let target = if connect {
+            let target = if connect && profile.advanced_options().is_none() {
                 Some(profile.target()?)
             } else {
                 profile.validate()?;
@@ -1067,7 +1067,16 @@ impl Workspace {
                     }
                     .into(),
                 );
-                if let Some(target) = target {
+                if connect && saved.profile.advanced_options().is_some() {
+                    match self
+                        .profiles
+                        .snapshot_profile_store()
+                        .and_then(|store| store.review_saved_advanced(&saved))
+                    {
+                        Ok(review) => self.open_saved_advanced_review(review, window, cx),
+                        Err(error) => self.profiles.message = Some(error.to_string()),
+                    }
+                } else if let Some(target) = target {
                     let marker = self.saved_launch_marker();
                     self.open(target, profile.label, profile.initial_dir, window, cx);
                     self.bind_last_saved_launch(marker, &[saved], cx);
@@ -1199,6 +1208,20 @@ impl Workspace {
         }
         self.profiles.pending_delete = None;
         let profile = &expected.profile;
+        if profile.advanced_options().is_some() {
+            match self
+                .profiles
+                .snapshot_profile_store()
+                .and_then(|store| store.review_saved_advanced(expected))
+            {
+                Ok(review) => self.open_saved_advanced_review(review, window, cx),
+                Err(error) => {
+                    self.profiles.message = Some(error.to_string());
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if profile.jump_profile_id.is_some() {
             match self
                 .profiles

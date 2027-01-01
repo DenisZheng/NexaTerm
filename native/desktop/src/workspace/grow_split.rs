@@ -49,6 +49,7 @@ impl Workspace {
             return None;
         };
         if pane.read(cx).is_saved_jump()
+            || pane.read(cx).is_saved_advanced()
             || pane.read(cx).is_saved_vault()
             || pane.read(cx).is_saved_x11()
         {
