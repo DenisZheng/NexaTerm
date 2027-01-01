@@ -298,6 +298,10 @@ impl Terminal {
             .collect()
     }
 
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
     pub fn resize(&mut self, viewport: Viewport) {
         if self.viewport != viewport {
             self.advance_grid_stamp();

@@ -1878,7 +1878,6 @@ impl Workspace {
                     !imported
                         && form.jump_profile_id().is_none()
                         && !form.vault_bound()
-                        && form.advanced.is_none()
                         && form.advanced_edit.is_none(),
                     |panel| panel.child(self.render_profile_test(form, cx)),
                 )

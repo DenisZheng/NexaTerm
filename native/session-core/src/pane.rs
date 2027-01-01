@@ -1835,6 +1835,33 @@ impl PaneSession {
         crate::live_display::request(sender, generation, expected, visual)
     }
 
+    /// Per-pane measured-size review on the same bounded appearance lane.
+    /// Caller owns exact visible pane identity and verified measurement for
+    /// the current canvas; the worker rechecks live revision and viewport.
+    pub fn request_live_geometry(
+        &self,
+        generation: u64,
+        request: terminal_runtime::GeometryRequest,
+    ) -> Result<crate::live_display::GeometryTask, crate::live_display::Error> {
+        use crate::live_display::Error;
+        let viewport = request.expected_viewport();
+        if self.generation != generation
+            || self.frame.display_revision != request.expected_revision()
+            || self.frame.grid_dimensions()
+                != (
+                    usize::from(viewport.columns()),
+                    usize::from(viewport.rows()),
+                )
+        {
+            return Err(Error::Stale);
+        }
+        if self.frame.display.measured_geometry().is_none() {
+            return Err(Error::Unsupported);
+        }
+        self.live_display_connection(generation)?
+            .request_geometry(generation, request)
+    }
+
     /// Eligibility check for the explicit macro UI; does not queue any input.
     pub fn reviewed_input_ready(&self, generation: u64) -> bool {
         self.reviewed_input_connection(generation)
@@ -2774,6 +2801,7 @@ mod tests {
             exec: None,
             reviewed_input: Some(client),
             display_requests: None,
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,
@@ -2826,6 +2854,7 @@ mod tests {
             exec: None,
             reviewed_input: None,
             display_requests: None,
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,

@@ -56,15 +56,16 @@ pub use profiles::command_library;
 pub use profiles::terminal_display;
 pub use transport::local_forward;
 pub use transport::{
-    ReviewedX11Attempt, TestOutcome, TestSecret, TestTask, VaultPasswordOutcome, discover_host,
-    discover_host_routed, discover_host_routed_with_credential, test_login,
-    test_login_through_proxy, test_login_with_inputs, test_saved_vault_password, verify_host,
-    verify_host_routed, verify_host_routed_with_credential,
+    ReviewedX11Attempt, TestOutcome, TestSecret, TestTask, VaultPasswordOutcome,
+    discover_advanced_host, discover_host, discover_host_routed,
+    discover_host_routed_with_credential, test_advanced_login_with_inputs, test_login,
+    test_login_through_proxy, test_login_with_inputs, test_saved_vault_password,
+    verify_advanced_host, verify_host, verify_host_routed, verify_host_routed_with_credential,
 };
 
 use std::{
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 use terminal_runtime::{Frame, MouseInput, MouseKind, Viewport};
@@ -248,6 +249,20 @@ impl Input {
     }
 }
 
+// A geometry commit may have changed the real terminal viewport while the
+// ordinary watch still holds its last consumed value. Preserve pending
+// ordinary-resize pointer gating, otherwise use the authoritative grid.
+pub(crate) fn input_viewport(
+    terminal: &terminal_runtime::Terminal,
+    sizes: &watch::Receiver<Viewport>,
+) -> Viewport {
+    if sizes.has_changed().unwrap_or(false) {
+        *sizes.borrow()
+    } else {
+        terminal.viewport()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
     Full,
@@ -284,6 +299,7 @@ pub struct Connection {
     exec: Option<remote_exec::Client>,
     reviewed_input: Option<reviewed_input::Client>,
     display_requests: Option<mpsc::Sender<live_display::Request>>,
+    geometry_barrier: Mutex<live_display::GeometryBarrier>,
     sizes: watch::Sender<Viewport>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     status: watch::Receiver<Status>,
@@ -300,6 +316,7 @@ pub struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.geometry_barrier.lock().unwrap().cancel();
         self.output_log.close();
         if let Some(revoke) = &self.x11_revocation {
             revoke.revoke();
@@ -559,6 +576,7 @@ impl Connection {
             exec: Some(exec),
             reviewed_input,
             display_requests,
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,
@@ -579,6 +597,7 @@ impl Connection {
 
     // 触发停止，但保留状态接收端以等待该连接的终态。
     pub(crate) fn cancel(&mut self) {
+        self.geometry_barrier.lock().unwrap().cancel();
         self.output_log.close();
         if let Some(revoke) = &self.x11_revocation {
             revoke.revoke();
@@ -598,6 +617,10 @@ impl Connection {
     }
 
     pub fn resize(&self, viewport: Viewport) {
+        let barrier = self.geometry_barrier.lock().unwrap();
+        if barrier.suppress_resize(viewport) {
+            return;
+        }
         self.sizes.send_if_modified(|current| {
             if *current == viewport {
                 false
@@ -609,6 +632,7 @@ impl Connection {
     }
 
     pub fn input(&self, input: Input) -> Result<(), SendError> {
+        let barrier = self.geometry_barrier.lock().unwrap();
         if self.require_connected_input
             && (self.cancel.as_ref().is_none_or(oneshot::Sender::is_closed)
                 || *self.status.borrow() != Status::Connected)
@@ -617,6 +641,13 @@ impl Connection {
         }
         if self.files.is_none() && !local::allows_input(&input) {
             return Err(SendError::Full);
+        }
+        // No new stale hit-test or wheel events enter a geometry transaction.
+        // A real release is still admitted; preflight refuses a held drag.
+        if barrier.busy()
+            && matches!(&input, Input::Mouse(mouse) if mouse.kind != MouseKind::PrimaryUp)
+        {
+            return Ok(());
         }
         self.input.try_send(input).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => SendError::Full,
@@ -672,11 +703,56 @@ impl Connection {
 
     // 只覆盖完整画面。已解析的 SSH 字节始终保留在终端模型中。
     fn take_frame(&mut self) -> Option<Arc<Frame>> {
-        if self.frames.has_changed().unwrap_or(true) {
+        let frame = if self.frames.has_changed().unwrap_or(true) {
             self.frames.borrow_and_update().clone()
         } else {
             None
+        };
+        let mut barrier = self.geometry_barrier.lock().unwrap();
+        if let Some(viewport) = barrier.observe(frame.as_deref()) {
+            // Synchronize the ordinary-size watch with the accepted frame.
+            // Workers skip equal dimensions, so this cannot duplicate wire
+            // resize; a later return to the former size still sends normally.
+            self.sizes.send_if_modified(|current| {
+                if *current == viewport {
+                    false
+                } else {
+                    *current = viewport;
+                    true
+                }
+            });
         }
+        frame
+    }
+
+    pub(crate) fn request_geometry(
+        &self,
+        generation: u64,
+        request: terminal_runtime::GeometryRequest,
+    ) -> Result<live_display::GeometryTask, live_display::Error> {
+        use live_display::Error;
+        if *self.status.borrow() != Status::Connected
+            || self.cancel.as_ref().is_none_or(oneshot::Sender::is_closed)
+        {
+            return Err(Error::Closed);
+        }
+        let sender = self.display_requests.as_ref().ok_or(Error::Unsupported)?;
+        let mut barrier = self.geometry_barrier.lock().unwrap();
+        let frames = self.frames.borrow();
+        let frame = frames.as_ref().ok_or(Error::Stale)?;
+        if frame.display_revision != request.expected_revision()
+            || frame.grid_dimensions()
+                != (
+                    usize::from(request.expected_viewport().columns()),
+                    usize::from(request.expected_viewport().rows()),
+                )
+        {
+            return Err(Error::Stale);
+        }
+        if frame.display.measured_geometry().is_none() {
+            return Err(Error::Unsupported);
+        }
+        barrier.request(sender, generation, request)
     }
 
     pub fn take_update(&mut self) -> (Option<Status>, Option<Arc<Frame>>) {

@@ -231,6 +231,7 @@ impl Connection {
             exec: None,
             reviewed_input: None,
             display_requests: Some(display_requests),
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,
@@ -322,15 +323,18 @@ impl Worker {
             }
             if self.sizes.has_changed().unwrap_or(false) {
                 let viewport = *self.sizes.borrow_and_update();
-                terminal.resize(viewport);
-                dirty = true;
+                if viewport != terminal.viewport() {
+                    terminal.resize(viewport);
+                    dirty = true;
+                }
             }
             if sent == pending.len() {
                 pending.clear();
                 sent = 0;
                 match self.input.try_recv() {
                     Ok(input) => {
-                        match serial_input(input, terminal, *self.sizes.borrow(), backspace) {
+                        let viewport = crate::input_viewport(terminal, &self.sizes);
+                        match serial_input(input, terminal, viewport, backspace) {
                             Ok((bytes, redraw)) => {
                                 pending = bytes;
                                 dirty |= redraw;
@@ -387,9 +391,31 @@ impl Worker {
             }
             if !terminal.synchronizing()
                 && let Ok(request) = self.display.try_recv()
-                && request.apply_serial(terminal, &self.frames)
             {
-                dirty = false;
+                match request {
+                    request @ crate::live_display::Request::Visual(_) => {
+                        if request.apply_serial(terminal, &self.frames) {
+                            dirty = false;
+                        }
+                    }
+                    crate::live_display::Request::Geometry(job) => {
+                        if self.cancelled() {
+                            return Ok(());
+                        }
+                        if !self.input.is_empty() || sent != pending.len() {
+                            job.reject(crate::live_display::Error::Busy);
+                        } else if let Some(admitted) = job.admit(terminal, &self.sizes) {
+                            // Physical serial has no viewport negotiation.
+                            // Only its exact local grid changes; no bytes.
+                            if self.cancelled()
+                                || !admitted.publish_after_resize(&self.frames, true)
+                            {
+                                return Ok(());
+                            }
+                            dirty = false;
+                        }
+                    }
+                }
             }
         }
     }

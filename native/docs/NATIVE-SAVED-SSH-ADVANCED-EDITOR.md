@@ -17,8 +17,9 @@ leaves applied settings unchanged. Scope, exact parent/subdraft token and
 captured applied options are revalidated on edits. Saving/connecting is
 blocked while a subdraft is open. Existing saved row CAS uses the explicit
 advanced policy save API only for a changed value; save+connect still opens
-the separate parked, reviewed advanced SSH admission. No diagnostic probe
-or ordinary connection can start from an uncommitted advanced draft.
+the separate parked, reviewed advanced SSH admission. No ordinary connection or diagnostic probe can start while an advanced
+subdraft is open. The independent explicit diagnostic slice can test the
+validated applied form policy without opening a terminal.
 
 Advanced options require saved direct SSH (independent key/password,
 no proxy/jump/vault). Temporary and Moba import routes do not offer this

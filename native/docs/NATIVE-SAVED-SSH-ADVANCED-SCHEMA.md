@@ -29,7 +29,7 @@ The reviewed single direct saved route freezes the exact row, rechecks it
 under the catalog lock at admission, and supplies the validated target and
 options together. The dedicated core PaneSession route now consumes this ticket; no GUI entry yet. Ordinary target()
 rejects any explicit advanced policy, including UTF-8 advanced; no default
-fallback. Proxy/jump (including a parent), vault, pin-only diagnostics, group
+fallback. Proxy/jump (including a parent), vault, ordinary pin-only diagnostics, group
 and split admission, forwarding, X11, temporary launch and existing workspace
 snapshot routes cannot use it. Old snapshot bindings reject a changed
 advanced row; new capture excludes the whole unsupported tab. Ordinary
@@ -47,5 +47,6 @@ the existing migration exporter. Migration v2 is not implemented here.
 Dedicated reviewed GUI admission/reconnect, profile advanced settings editor,
 and typed key/IME integration are described in their own slices. Portable V2
 has an explicit preview; see NATIVE-PORTABLE-METADATA.md. See
-NATIVE-SAVED-SSH-ADVANCED-PANE.md for the actual core route and raw-log fixture. No actual
+NATIVE-SAVED-SSH-ADVANCED-PANE.md for the actual core route and raw-log fixture;
+NATIVE-SAVED-SSH-ADVANCED-DIAGNOSTICS.md describes the explicit diagnostic route. No actual
 remote service, user profile, secret or hardware is used by the schema tests.

@@ -2606,6 +2606,7 @@ async fn connection_test_observation_pin_and_login_never_open_session_channel() 
     key.done_with_all_events_drained().await;
     connection_test_through_proxy_fixture().await;
     authenticated_saved_proxy_test_api_fixture().await;
+    advanced_direct_diagnostic_fixture().await;
 }
 
 // Three accepted connections with exactly the same host key, port, username
@@ -3396,6 +3397,212 @@ async fn malformed_ppk_cost_is_refused_without_prompt_or_auth() {
         0
     );
     fixture.done_with_all_events_drained().await;
+}
+
+// Same serialized worker-permit fixture as ordinary discover/verify/login.
+// All data is synthetic, loopback only, and no PTY or exec is opened.
+async fn advanced_direct_diagnostic_fixture() {
+    use session_core::profiles::{Profile, ProfileAuth};
+    use session_core::terminal_encoding::TerminalEncoding;
+    use session_core::{
+        AttemptInputs, TestOutcome, discover_advanced_host, test_advanced_login_with_inputs,
+        verify_advanced_host,
+    };
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt;
+
+    let mut fixture = Fixture::with_password(5, false, PasswordReply::Password).await;
+    let pin = fixture.target.host_key;
+    let mut profile = Profile {
+        label: "advanced diagnostic".into(),
+        address: fixture.target.address.clone(),
+        user: fixture.target.user.clone(),
+        auth: ProfileAuth::Password,
+        identity: None,
+        host_key: pin.to_string(),
+        proxy: None,
+        jump_profile_id: None,
+        vault_password_ref: None,
+        advanced: Some(Box::new(gbk_options())),
+        initial_dir: None,
+    };
+    let mut partial = profile.clone();
+    partial.host_key.clear();
+    partial.user.clear();
+    partial.label.clear();
+    assert_eq!(
+        await_connection_test(discover_advanced_host(&partial).unwrap()).await,
+        TestOutcome::ObservedUnverified(pin)
+    );
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(verify_advanced_host(&profile).unwrap()).await,
+        TestOutcome::PinVerified
+    );
+    assert_eq!(fixture.event().await, Seen::Closed);
+    let mut wrong = profile.clone();
+    wrong.host_key = Fingerprint::Sha256([2; 32]).to_string();
+    assert_eq!(
+        await_connection_test(
+            test_advanced_login_with_inputs(
+                &wrong,
+                AttemptInputs::new().with_password(password(PASSWORD_SENTINEL))
+            )
+            .unwrap()
+        )
+        .await,
+        TestOutcome::PinMismatch(pin)
+    );
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(
+            test_advanced_login_with_inputs(&profile, AttemptInputs::new()).unwrap()
+        )
+        .await,
+        TestOutcome::PasswordRequired
+    );
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(
+        await_connection_test(
+            test_advanced_login_with_inputs(
+                &profile,
+                AttemptInputs::new().with_password(password(PASSWORD_SENTINEL))
+            )
+            .unwrap()
+        )
+        .await,
+        TestOutcome::Authenticated
+    );
+    assert_eq!(fixture.event().await, Seen::PasswordAttempt);
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert_eq!(fixture.channel_count.load(Ordering::Relaxed), 0);
+    fixture.done_with_all_events_drained().await;
+
+    let mut key = Fixture::with_attempts(false, 2, false).await;
+    profile.address = key.target.address.clone();
+    profile.user = key.target.user.clone();
+    profile.auth = ProfileAuth::PrivateKey;
+    profile.identity = Some(key.identity().with_file_name("never-read-key"));
+    profile.host_key = Fingerprint::Sha256([3; 32]).to_string();
+    // If key reading preceded pin rejection this would report key failure.
+    assert_eq!(
+        await_connection_test(
+            test_advanced_login_with_inputs(&profile, AttemptInputs::new()).unwrap()
+        )
+        .await,
+        TestOutcome::PinMismatch(key.target.host_key)
+    );
+    assert_eq!(key.event().await, Seen::Closed);
+    profile.identity = Some(key.identity().to_path_buf());
+    profile.host_key = key.target.host_key.to_string();
+    assert_eq!(
+        await_connection_test(
+            test_advanced_login_with_inputs(&profile, AttemptInputs::new()).unwrap()
+        )
+        .await,
+        TestOutcome::Authenticated
+    );
+    assert_eq!(key.event().await, Seen::Auth);
+    assert_eq!(key.event().await, Seen::Closed);
+    assert_eq!(key.channel_count.load(Ordering::Relaxed), 0);
+    key.done_with_all_events_drained().await;
+
+    // A real stalled socket proves connect-specific deadline, before auth.
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        profile.address = listener.local_addr().unwrap().to_string();
+        profile.advanced = Some(Box::new(
+            session_core::ssh_advanced::AdvancedOptions::new(
+                1000,
+                3000,
+                5000,
+                TerminalEncoding::Gbk,
+            )
+            .unwrap(),
+        ));
+        assert!(session_core::test_login_with_inputs(&profile, AttemptInputs::new()).is_err());
+        let mut unsupported = profile.clone();
+        unsupported.proxy = Some(Box::new(session_core::proxy::ProxyRoute {
+            kind: session_core::proxy::ProxyKind::HttpConnect,
+            address: profile.address.clone(),
+            auth_mode: session_core::proxy::ProxyAuthMode::NoAuth,
+        }));
+        assert!(discover_advanced_host(&unsupported).is_err());
+        assert!(verify_advanced_host(&unsupported).is_err());
+        assert!(test_advanced_login_with_inputs(&unsupported, AttemptInputs::new()).is_err());
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        let task = verify_advanced_host(&profile).unwrap();
+        let (mut socket, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        if cancel {
+            task.cancel();
+        }
+        assert_eq!(
+            await_connection_test(task).await,
+            if cancel {
+                TestOutcome::AdvancedCancelledBeforeAuth
+            } else {
+                TestOutcome::AdvancedConnectTimedOut
+            }
+        );
+        let mut bytes = Vec::new();
+        let closed = timeout(Duration::from_secs(3), socket.read_to_end(&mut bytes))
+            .await
+            .unwrap();
+        assert!(
+            closed.is_ok()
+                || closed
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        assert!(bytes.len() < 1024); // client banner only
+    }
+
+    // Actual delayed password submission: exactly one auth attempt and
+    // possible-submission receipt, no channel, retry, or alternative method.
+    for cancel in [false, true] {
+        let mut delayed = Fixture::with_password(1, false, PasswordReply::Delayed).await;
+        profile.address = delayed.target.address.clone();
+        profile.user = delayed.target.user.clone();
+        profile.auth = ProfileAuth::Password;
+        profile.identity = None;
+        profile.host_key = delayed.target.host_key.to_string();
+        profile.advanced = Some(Box::new(
+            session_core::ssh_advanced::AdvancedOptions::new(
+                4000,
+                1000,
+                5000,
+                TerminalEncoding::Gbk,
+            )
+            .unwrap(),
+        ));
+        let task = test_advanced_login_with_inputs(
+            &profile,
+            AttemptInputs::new().with_password(password(PASSWORD_SENTINEL)),
+        )
+        .unwrap();
+        assert_eq!(delayed.event().await, Seen::PasswordAttempt);
+        if cancel {
+            task.cancel();
+        }
+        assert_eq!(
+            await_connection_test(task).await,
+            if cancel {
+                TestOutcome::AdvancedCancelledPossiblySubmitted
+            } else {
+                TestOutcome::AdvancedAuthTimedOutPossiblySubmitted
+            }
+        );
+        assert_eq!(delayed.event().await, Seen::Closed);
+        assert_eq!(delayed.channel_count.load(Ordering::Relaxed), 0);
+        delayed.done_with_all_events_drained().await;
+    }
 }
 
 // In the same serialized connection-test function (shared one-worker permit),

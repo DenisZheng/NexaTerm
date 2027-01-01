@@ -1,11 +1,13 @@
 //! Explicit fingerprint discovery, pin-only and login test for the current form.
 use super::*;
 use crate::workspace::ProfileTestContext;
+use gpui_kit::component::WindowExt;
 use session_core::{
     AttemptInputs, Fingerprint, KeyPassphrase, SshPassword, TestOutcome, TestSecret, TestTask,
-    discover_host_routed_with_credential,
+    discover_advanced_host, discover_host_routed_with_credential,
     proxy::{ProxyCredential, ProxyEndpoint, ProxyError},
-    test_login_with_inputs, verify_host_routed_with_credential,
+    test_advanced_login_with_inputs, test_login_with_inputs, verify_advanced_host,
+    verify_host_routed_with_credential,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,7 +44,6 @@ impl Reviewed {
     fn preflight(&self) -> io::Result<()> {
         // Discovery/verify otherwise bypass Profile::target(): refuse
         // persisted jump routes before creating a direct worker.
-        self.profile.require_no_advanced()?;
         self.profile.require_no_jump()?;
         self.profile.require_no_vault_password()?;
         let invalid = || {
@@ -51,6 +52,9 @@ impl Reviewed {
                 "请输入有效主机地址、代理地址及可信 SHA256 指纹。",
             )
         };
+        if self.profile.advanced_options().is_some() && self.proxy().is_some() {
+            return Err(invalid());
+        }
         if let Some(proxy) = self.proxy() {
             proxy.validate().map_err(|_| invalid())?;
             // Public endpoint constructor checks routed destination syntax;
@@ -78,6 +82,7 @@ impl Reviewed {
                     Err(invalid())
                 }
             }
+            Mode::Login if self.profile.advanced_options().is_some() => self.profile.validate(),
             Mode::Login => self.profile.target().map(|_| ()),
         }
     }
@@ -96,7 +101,11 @@ impl Reviewed {
         }
         match self.mode {
             Mode::Discover if ssh_secret.is_none() => {
-                discover_host_routed_with_credential(self.address(), self.proxy(), proxy_secret)
+                if self.profile.advanced_options().is_some() {
+                    discover_advanced_host(&self.profile)
+                } else {
+                    discover_host_routed_with_credential(self.address(), self.proxy(), proxy_secret)
+                }
             }
             Mode::Verify if ssh_secret.is_none() => {
                 let pin = self.profile.host_key.parse::<Fingerprint>().map_err(|_| {
@@ -105,7 +114,16 @@ impl Reviewed {
                         "请填写从可信渠道核对的 SHA256 主机指纹。",
                     )
                 })?;
-                verify_host_routed_with_credential(self.address(), pin, self.proxy(), proxy_secret)
+                if self.profile.advanced_options().is_some() {
+                    verify_advanced_host(&self.profile)
+                } else {
+                    verify_host_routed_with_credential(
+                        self.address(),
+                        pin,
+                        self.proxy(),
+                        proxy_secret,
+                    )
+                }
             }
             Mode::Login => {
                 let mut inputs = AttemptInputs::new();
@@ -117,7 +135,11 @@ impl Reviewed {
                     Some(TestSecret::Passphrase(secret)) => inputs.with_passphrase(secret),
                     None => inputs,
                 };
-                test_login_with_inputs(&self.profile, inputs)
+                if self.profile.advanced_options().is_some() {
+                    test_advanced_login_with_inputs(&self.profile, inputs)
+                } else {
+                    test_login_with_inputs(&self.profile, inputs)
+                }
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -206,6 +228,7 @@ pub(super) struct TestDraft {
     context: ProfileTestContext,
     reviewed: Reviewed,
     task: Option<TestTask>,
+    cancel_pending: bool,
     outcome: Option<TestOutcome>,
     prompt: Option<SecretPrompt>,
     notice: Option<String>,
@@ -224,6 +247,40 @@ impl Workspace {
         }
     }
 
+    /// Advanced tests are explicitly on the visible applied draft (possibly
+    /// not saved yet), not a substitute ordinary session. Verify any source
+    /// saved row before starting or consuming a one-shot credential.
+    fn advanced_test_origin_current(
+        &self,
+        reviewed: &Reviewed,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if reviewed.profile.advanced_options().is_none() {
+            return true;
+        }
+        if window.has_active_dialog(cx)
+            || cx.has_active_drag()
+            || self.profile_test_context(window).is_none()
+        {
+            return false;
+        }
+        self.profiles.form.as_ref().is_some_and(|form| {
+            form.advanced_edit.is_none()
+                && form
+                    .expected
+                    .as_ref()
+                    .or(form.duplicate.as_ref())
+                    .is_none_or(|row| {
+                        self.profiles.current_profile(&row.id) == Some(row)
+                            && self
+                                .profiles
+                                .verify_profile_selection(std::slice::from_ref(row))
+                                .is_ok()
+                    })
+        })
+    }
+
     fn begin_profile_test(
         &mut self,
         form: &Rc<()>,
@@ -231,19 +288,29 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .profiles
+            .test
+            .as_ref()
+            .is_some_and(|draft| draft.cancel_pending)
+        {
+            return;
+        }
         let Some(context) = self.profile_test_context(window) else {
             return;
         };
         let Some(current) = self.profiles.form.as_ref().filter(|f| {
-            Rc::ptr_eq(&f.ticket, form)
-                && f.mobaxterm.is_none()
-                && f.advanced.is_none()
-                && f.advanced_edit.is_none()
+            Rc::ptr_eq(&f.ticket, form) && f.mobaxterm.is_none() && f.advanced_edit.is_none()
         }) else {
             return;
         };
         let reviewed = Reviewed::from_form(mode, current, cx);
         self.invalidate_profile_test(window, cx);
+        if !self.advanced_test_origin_current(&reviewed, window, cx) {
+            self.profiles.message = Some(tr(cx, M::AdvancedSshReviewRefused).into());
+            cx.notify();
+            return;
+        }
         if let Err(error) = reviewed.preflight() {
             self.profiles.message = Some(error.to_string());
             cx.notify();
@@ -270,6 +337,7 @@ impl Workspace {
             context,
             reviewed,
             task,
+            cancel_pending: false,
             outcome: None,
             prompt,
             notice: None,
@@ -284,7 +352,6 @@ impl Workspace {
             && self.profiles.form.as_ref().is_some_and(|form| {
                 Rc::ptr_eq(&form.ticket, &draft.form)
                     && form.mobaxterm.is_none()
-                    && form.advanced.is_none()
                     && form.advanced_edit.is_none()
                     && Reviewed::from_form(draft.reviewed.mode(), form, cx) == draft.reviewed
             })
@@ -393,7 +460,17 @@ impl Workspace {
             return;
         };
         let current = self.profiles.test.as_ref().expect("current test");
-        let kind = PromptKind::after(&current.reviewed, &result);
+        if !self.advanced_test_origin_current(&current.reviewed, window, cx) {
+            self.invalidate_profile_test(window, cx);
+            self.profiles.message = Some(tr(cx, M::AdvancedSshReviewRefused).into());
+            cx.notify();
+            return;
+        }
+        let kind = if current.cancel_pending {
+            None
+        } else {
+            PromptKind::after(&current.reviewed, &result)
+        };
         // A new UI ticket for each completed worker/prompt. All old button
         // callbacks and focus-out events are rejected after this transition.
         let run = Rc::new(());
@@ -401,6 +478,7 @@ impl Workspace {
         if let Some(draft) = self.profiles.test.as_mut() {
             draft.run = run.clone();
             draft.task = None;
+            draft.cancel_pending = false;
             draft.outcome = Some(result);
             draft.prompt = prompt;
         }
@@ -422,7 +500,9 @@ impl Workspace {
         else {
             return;
         };
-        if !self.test_matches(current, window, cx) {
+        if !self.test_matches(current, window, cx)
+            || !self.advanced_test_origin_current(&current.reviewed, window, cx)
+        {
             self.invalidate_profile_test(window, cx);
             return;
         }
@@ -529,6 +609,18 @@ impl Workspace {
             .as_ref()
             .is_some_and(|d| Rc::ptr_eq(&d.run, run))
         {
+            if let Some(draft) = self.profiles.test.as_mut()
+                && draft.reviewed.profile.advanced_options().is_some()
+                && let Some(task) = draft.task.as_ref()
+            {
+                if !draft.cancel_pending {
+                    task.cancel();
+                    draft.cancel_pending = true;
+                    draft.run = Rc::new(());
+                    cx.notify();
+                }
+                return;
+            }
             self.invalidate_profile_test(window, cx);
             self.profiles.message = Some(tr(cx, M::TestCancelledSentUnknown).into());
             cx.notify();
@@ -536,6 +628,11 @@ impl Workspace {
     }
 
     pub(super) fn render_profile_test(&self, form: &Form, cx: &Context<Self>) -> Div {
+        let cancellation_pending = self
+            .profiles
+            .test
+            .as_ref()
+            .is_some_and(|draft| draft.cancel_pending);
         let discover = form.ticket.clone();
         let verify = discover.clone();
         let login = discover.clone();
@@ -545,6 +642,20 @@ impl Workspace {
             .gap_1()
             .p_1()
             .child(div().text_sm().child(tr(cx, M::TestSshConnection)))
+            .children(form.advanced.map(|options| {
+                div().text_xs().child(format!(
+                    "{} · {}: {} ms · {}: {} ms · {}: {} ms · {}: {}",
+                    tr(cx, M::AdvancedTestNoTerminal),
+                    tr(cx, M::AdvancedSshConnectTimeout),
+                    options.connect_timeout().as_millis(),
+                    tr(cx, M::AdvancedSshAuthTimeout),
+                    options.auth_timeout().as_millis(),
+                    tr(cx, M::AdvancedSshKeepalive),
+                    options.keepalive_interval().as_millis(),
+                    tr(cx, M::AdvancedSshEncoding),
+                    options.encoding().label(),
+                ))
+            }))
             .child(
                 div()
                     .flex()
@@ -555,6 +666,7 @@ impl Workspace {
                             .xsmall()
                             .ghost()
                             .label(tr(cx, M::DiscoverUnverifiedPin))
+                            .disabled(cancellation_pending)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.begin_profile_test(&discover, Mode::Discover, window, cx)
                             })),
@@ -564,6 +676,7 @@ impl Workspace {
                             .xsmall()
                             .ghost()
                             .label(tr(cx, M::VerifyEnteredPin))
+                            .disabled(cancellation_pending)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.begin_profile_test(&verify, Mode::Verify, window, cx)
                             })),
@@ -572,6 +685,7 @@ impl Workspace {
                         Button::new("profile-test-login")
                             .xsmall()
                             .label(tr(cx, M::TestLogin))
+                            .disabled(cancellation_pending)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.begin_profile_test(&login, Mode::Login, window, cx)
                             })),
@@ -586,7 +700,9 @@ impl Workspace {
             return panel;
         };
         let run = draft.run.clone();
-        let status = if draft.task.is_some() {
+        let status = if draft.cancel_pending {
+            tr(cx, M::AdvancedTestCancelling).to_owned()
+        } else if draft.task.is_some() {
             tr(cx, M::Testing).to_owned()
         } else {
             match &draft.outcome {
@@ -613,6 +729,21 @@ impl Workspace {
                 Some(TestOutcome::HandshakeFailed) => tr(cx, M::HandshakeFailed).into(),
                 Some(TestOutcome::AuthFailed(reason)) => reason.clone(),
                 Some(TestOutcome::TimedOut) => tr(cx, M::TestTimedOut).into(),
+                Some(TestOutcome::AdvancedConnectTimedOut) => {
+                    tr(cx, M::AdvancedTestConnectTimedOut).into()
+                }
+                Some(TestOutcome::AdvancedAuthTimedOutBeforeRequest) => {
+                    tr(cx, M::AdvancedTestAuthTimedOutBefore).into()
+                }
+                Some(TestOutcome::AdvancedAuthTimedOutPossiblySubmitted) => {
+                    tr(cx, M::AdvancedTestAuthTimedOutPossibly).into()
+                }
+                Some(TestOutcome::AdvancedCancelledBeforeAuth) => {
+                    tr(cx, M::AdvancedTestCancelledBefore).into()
+                }
+                Some(TestOutcome::AdvancedCancelledPossiblySubmitted) => {
+                    tr(cx, M::AdvancedTestCancelledPossibly).into()
+                }
                 Some(TestOutcome::Cancelled) => tr(cx, M::TestCancelled).into(),
                 Some(TestOutcome::WorkerUnavailable) => tr(cx, M::TestWorkerUnavailable).into(),
                 None if draft.prompt.as_ref().is_some_and(|p| p.kind.proxy) => {
@@ -693,6 +824,7 @@ impl Workspace {
             Button::new("profile-test-cancel")
                 .xsmall()
                 .ghost()
+                .disabled(draft.cancel_pending)
                 .label(if draft.task.is_some() || draft.prompt.is_some() {
                     tr(cx, M::CancelTest)
                 } else {
@@ -735,6 +867,30 @@ mod tests {
             mode,
             profile: profile(auth, proxy),
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn advanced_draft_preflight_observes_partial_pin_and_refuses_unsupported_routes() {
+        use session_core::{ssh_advanced::AdvancedOptions, terminal_encoding::TerminalEncoding};
+        let mut row = profile(ProfileAuth::Password, None);
+        row.advanced = Some(Box::new(
+            AdvancedOptions::new(30000, 45000, 20000, TerminalEncoding::Gbk).unwrap(),
+        ));
+        let mut review = Reviewed {
+            mode: Mode::Login,
+            profile: row.clone(),
+        };
+        assert!(review.preflight().is_ok());
+        assert!(row.target().is_err());
+        review.profile.host_key.clear();
+        review.mode = Mode::Discover;
+        assert!(review.preflight().is_ok());
+        review.mode = Mode::Verify;
+        assert!(review.preflight().is_err());
+        review.profile = row;
+        assert!(review.preflight().is_ok());
+        review.profile.proxy = profile(ProfileAuth::Password, Some(ProxyAuthMode::NoAuth)).proxy;
+        assert!(review.preflight().is_err());
     }
 
     #[::core::prelude::v1::test]
@@ -858,6 +1014,11 @@ mod tests {
                 TestOutcome::TcpFailed,
                 TestOutcome::HandshakeFailed,
                 TestOutcome::TimedOut,
+                TestOutcome::AdvancedConnectTimedOut,
+                TestOutcome::AdvancedAuthTimedOutBeforeRequest,
+                TestOutcome::AdvancedAuthTimedOutPossiblySubmitted,
+                TestOutcome::AdvancedCancelledBeforeAuth,
+                TestOutcome::AdvancedCancelledPossiblySubmitted,
                 TestOutcome::Cancelled,
                 TestOutcome::WorkerUnavailable,
                 TestOutcome::PinVerified,

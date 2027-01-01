@@ -1,4 +1,8 @@
-//! One bounded local terminal appearance request. No remote command or input.
+//! One bounded local terminal appearance lane. Geometry uses an explicit
+//! worker resize; neither operation generates terminal input or remote commands.
+mod geometry;
+pub(crate) use geometry::GeometryBarrier;
+pub use geometry::{GeometryReceipt, GeometryTask};
 use std::sync::Arc;
 use terminal_runtime::{Frame, Terminal, display::VisualSettings};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -48,7 +52,11 @@ impl Task {
         Some(result)
     }
 }
-pub(crate) struct Request {
+pub(crate) enum Request {
+    Visual(VisualRequest),
+    Geometry(geometry::GeometryJob),
+}
+pub(crate) struct VisualRequest {
     generation: u64,
     expected: u64,
     visual: VisualSettings,
@@ -63,12 +71,12 @@ pub(crate) fn request(
     let revision = expected.checked_add(1).ok_or(Error::Stale)?;
     let (reply, receiver) = oneshot::channel();
     sender
-        .try_send(Request {
+        .try_send(Request::Visual(VisualRequest {
             generation,
             expected,
             visual,
             reply,
-        })
+        }))
         .map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => Error::Busy,
             mpsc::error::TrySendError::Closed(_) => Error::Closed,
@@ -81,6 +89,36 @@ pub(crate) fn request(
     })
 }
 impl Request {
+    /// Same-grid worker path; geometry is never implicitly applied.
+    pub(crate) fn apply(
+        self,
+        terminal: &mut Terminal,
+        frames: &watch::Sender<Option<Arc<Frame>>>,
+    ) -> bool {
+        match self {
+            Self::Visual(visual) => visual.apply(terminal, frames),
+            Self::Geometry(job) => {
+                job.reject(Error::Unsupported);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn apply_serial(
+        self,
+        terminal: &mut Terminal,
+        frames: &watch::Sender<Option<Arc<Frame>>>,
+    ) -> bool {
+        match self {
+            Self::Visual(visual) => visual.apply_serial(terminal, frames),
+            Self::Geometry(job) => {
+                job.reject(Error::Unsupported);
+                false
+            }
+        }
+    }
+}
+impl VisualRequest {
     /// Only worker calls this at a nonsynchronized frame boundary.
     /// Publish actual immutable frame before exact success receipt. Dropped
     /// caller before admission produces no change; after admission local style

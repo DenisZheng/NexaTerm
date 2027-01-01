@@ -1,8 +1,12 @@
-use super::{CLOSE_LIMIT, Pin, StartError};
+use super::{
+    AuthBudget, CLOSE_LIMIT, Pin, SshClient, StartError, authenticate_budgeted,
+    pinned_client_config,
+};
 use crate::{
     AttemptInputs, AttemptSecret, Fingerprint, KeyPassphrase, SshPassword, Target, TargetAuth,
     profiles::Profile,
     proxy::{ProxyCredential, ProxyEndpoint, ProxyError, ProxyKind, ProxyRoute, connect_proxy},
+    ssh_advanced::AdvancedOptions,
 };
 use russh::{
     Disconnect, client,
@@ -16,7 +20,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpStream, sync::oneshot, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::oneshot,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 const TEST_LIMIT: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,6 +42,11 @@ pub enum TestOutcome {
     HandshakeFailed,
     AuthFailed(String),
     TimedOut,
+    AdvancedConnectTimedOut,
+    AdvancedAuthTimedOutBeforeRequest,
+    AdvancedAuthTimedOutPossiblySubmitted,
+    AdvancedCancelledBeforeAuth,
+    AdvancedCancelledPossiblySubmitted,
     Cancelled,
     WorkerUnavailable,
 }
@@ -59,6 +72,19 @@ enum Request {
     ),
     Login(Target, AttemptInputs),
     ProxyLogin(Target, Option<AttemptSecret>, Box<ProxyLoginRoute>),
+    AdvancedDiscover(String, AdvancedOptions),
+    AdvancedVerify(String, Fingerprint, AdvancedOptions),
+    AdvancedLogin(Target, AttemptInputs, AdvancedOptions),
+}
+impl Request {
+    fn advanced(&self) -> Option<AdvancedOptions> {
+        match self {
+            Self::AdvancedDiscover(_, options)
+            | Self::AdvancedVerify(_, _, options)
+            | Self::AdvancedLogin(_, _, options) => Some(*options),
+            _ => None,
+        }
+    }
 }
 struct ProxyLoginRoute {
     proxy: ProxyEndpoint,
@@ -114,13 +140,14 @@ async fn discover(
     proxy: Option<ProxyRoute>,
     credential: Option<ProxyCredential>,
     gate: &TestGate,
+    ssh_config: Arc<client::Config>,
 ) -> TestOutcome {
     let s = match stream(&address, proxy.as_ref(), credential, gate).await {
         Ok(s) => s,
         Err(e) => return e,
     };
     let observer = Observe::default();
-    let result = client::connect_stream(config(), s, observer.clone()).await;
+    let result = client::connect_stream(ssh_config, s, observer.clone()).await;
     // false reject means no Handle should be returned. Fail closed if library behavior ever changes.
     if let Ok(c) = result {
         let _ = timeout(CLOSE_LIMIT, c.disconnect(Disconnect::ByApplication, "", "")).await;
@@ -158,6 +185,30 @@ async fn pinned_stream(
     login: Option<(String, TargetAuth, Option<AttemptSecret>)>,
     gate: &TestGate,
 ) -> TestOutcome {
+    let mut client = match open_pinned_stream(s, expected, config()).await {
+        Ok(client) => client,
+        Err(outcome) => return outcome,
+    };
+    let result = if let Some((user, auth, secret)) = login {
+        // Refactor existing authenticate into common authenticate_with_guard, see next section.
+        auth_outcome(
+            super::authenticate_with_guard(&mut client, user, auth, secret, Some(gate)).await,
+        )
+    } else {
+        TestOutcome::PinVerified
+    };
+    let _ = timeout(
+        CLOSE_LIMIT,
+        client.disconnect(Disconnect::ByApplication, "", ""),
+    )
+    .await;
+    result
+}
+async fn open_pinned_stream(
+    stream: TcpStream,
+    expected: Fingerprint,
+    ssh_config: Arc<client::Config>,
+) -> Result<SshClient, TestOutcome> {
     let rejected = Arc::new(Mutex::new(None));
     let pin = Pin {
         expected,
@@ -165,32 +216,115 @@ async fn pinned_stream(
         remote_forward: None,
         x11: None,
     };
-    let mut client = match client::connect_stream(config(), s, pin).await {
-        Ok(c) => c,
-        Err(_) => {
-            return rejected
+    client::connect_stream(ssh_config, stream, pin)
+        .await
+        .map_err(|_| {
+            rejected
                 .lock()
                 .expect("rejected host key")
                 .as_ref()
                 .copied()
-                .map_or(TestOutcome::HandshakeFailed, TestOutcome::PinMismatch);
+                .map_or(TestOutcome::HandshakeFailed, TestOutcome::PinMismatch)
+        })
+}
+
+fn auth_outcome(result: Result<(), StartError>) -> TestOutcome {
+    match result {
+        Ok(()) => TestOutcome::Authenticated,
+        Err(StartError::PasswordRequired) => TestOutcome::PasswordRequired,
+        Err(StartError::PasswordRejected) => TestOutcome::PasswordRejected,
+        Err(StartError::PassphraseRequired) => TestOutcome::PassphraseRequired,
+        Err(StartError::PassphraseRejected) => TestOutcome::PassphraseRejected,
+        Err(StartError::ProxyCredentialRequired) => {
+            TestOutcome::ProxyFailed(ProxyError::CredentialRequired)
         }
+        Err(StartError::ProxyCredentialRejected) => {
+            TestOutcome::ProxyFailed(ProxyError::AuthenticationRejected)
+        }
+        Err(StartError::Failed(error)) => TestOutcome::AuthFailed(error),
+    }
+}
+
+async fn advanced_discover(
+    address: String,
+    options: AdvancedOptions,
+    gate: &TestGate,
+) -> TestOutcome {
+    let deadline = Instant::now() + options.connect_timeout();
+    match timeout_at(
+        deadline,
+        discover(
+            address,
+            None,
+            None,
+            gate,
+            pinned_client_config(options.keepalive_interval()),
+        ),
+    )
+    .await
+    {
+        Ok(result) if Instant::now() < deadline => result,
+        _ => TestOutcome::AdvancedConnectTimedOut,
+    }
+}
+
+async fn advanced_pinned(
+    address: String,
+    expected: Fingerprint,
+    login: Option<(String, TargetAuth, Option<AttemptSecret>)>,
+    options: AdvancedOptions,
+    gate: &TestGate,
+) -> TestOutcome {
+    let deadline = Instant::now() + options.connect_timeout();
+    let opened = timeout_at(deadline, async {
+        let stream = stream(&address, None, None, gate).await?;
+        open_pinned_stream(
+            stream,
+            expected,
+            pinned_client_config(options.keepalive_interval()),
+        )
+        .await
+    })
+    .await;
+    let mut client = match opened {
+        Ok(Ok(client)) if Instant::now() < deadline => client,
+        Ok(Ok(client)) => {
+            let _ = timeout(
+                CLOSE_LIMIT,
+                client.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            return TestOutcome::AdvancedConnectTimedOut;
+        }
+        Ok(Err(outcome)) if Instant::now() < deadline => return outcome,
+        _ => return TestOutcome::AdvancedConnectTimedOut,
     };
-    let result = if let Some((user, auth, secret)) = login {
-        // Refactor existing authenticate into common authenticate_with_guard, see next section.
-        match super::authenticate_with_guard(&mut client, user, auth, secret, Some(gate)).await {
-            Ok(()) => TestOutcome::Authenticated,
-            Err(StartError::PasswordRequired) => TestOutcome::PasswordRequired,
-            Err(StartError::PasswordRejected) => TestOutcome::PasswordRejected,
-            Err(StartError::PassphraseRequired) => TestOutcome::PassphraseRequired,
-            Err(StartError::PassphraseRejected) => TestOutcome::PassphraseRejected,
-            Err(StartError::ProxyCredentialRequired) => {
-                TestOutcome::ProxyFailed(ProxyError::CredentialRequired)
-            }
-            Err(StartError::ProxyCredentialRejected) => {
-                TestOutcome::ProxyFailed(ProxyError::AuthenticationRejected)
-            }
-            Err(StartError::Failed(e)) => TestOutcome::AuthFailed(e),
+    let result = if gate.token.is_cancelled() {
+        TestOutcome::AdvancedCancelledBeforeAuth
+    } else if let Some((user, auth, secret)) = login {
+        if !gate.enter_advanced_auth_phase() {
+            let _ = timeout(
+                CLOSE_LIMIT,
+                client.disconnect(Disconnect::ByApplication, "", ""),
+            )
+            .await;
+            return TestOutcome::AdvancedCancelledBeforeAuth;
+        }
+        // Fresh pin has succeeded. Budget covers key loading/decryption
+        // and actual auth submission; no PTY or other channels are opened.
+        let budget = AuthBudget {
+            deadline: Instant::now() + options.auth_timeout(),
+            submitted: AtomicBool::new(false),
+        };
+        let authenticated = timeout_at(
+            budget.deadline,
+            authenticate_budgeted(&mut client, user, auth, secret, Some(gate), Some(&budget)),
+        )
+        .await;
+        match authenticated {
+            _ if gate.cancelled() => gate.advanced_cancel_outcome(),
+            Ok(result) if !budget.expired() => auth_outcome(result),
+            _ => gate.advanced_timeout_outcome(),
         }
     } else {
         TestOutcome::PinVerified
@@ -202,9 +336,12 @@ async fn pinned_stream(
     .await;
     result
 }
+
 async fn perform(req: Request, gate: &TestGate) -> TestOutcome {
     match req {
-        Request::Discover(a, proxy, credential) => discover(a, proxy, credential, gate).await,
+        Request::Discover(a, proxy, credential) => {
+            discover(a, proxy, credential, gate, config()).await
+        }
         Request::Verify(address, pin, proxy, credential) => {
             pinned(address, pin, None, proxy, credential, gate).await
         }
@@ -215,6 +352,22 @@ async fn perform(req: Request, gate: &TestGate) -> TestOutcome {
                 Some((t.user, t.auth, inputs.ssh)),
                 t.proxy,
                 inputs.proxy,
+                gate,
+            )
+            .await
+        }
+        Request::AdvancedDiscover(address, options) => {
+            advanced_discover(address, options, gate).await
+        }
+        Request::AdvancedVerify(address, pin, options) => {
+            advanced_pinned(address, pin, None, options, gate).await
+        }
+        Request::AdvancedLogin(target, inputs, options) => {
+            advanced_pinned(
+                target.address,
+                target.host_key,
+                Some((target.user, target.auth, inputs.ssh)),
+                options,
                 gate,
             )
             .await
@@ -243,6 +396,8 @@ struct Phase {
     cancelled: bool,
     key_read_started: bool,
     auth_started: bool,
+    advanced_auth_phase: bool,
+    advanced_auth_submitted: bool,
 }
 #[derive(Clone, Default)]
 pub(super) struct TestGate {
@@ -265,6 +420,51 @@ impl TestGate {
         }
         s.auth_started = true;
         true
+    }
+    fn enter_advanced_auth_phase(&self) -> bool {
+        let mut state = self.state.lock().expect("test gate");
+        if state.cancelled || state.advanced_auth_phase {
+            return false;
+        }
+        state.advanced_auth_phase = true;
+        true
+    }
+    pub(super) fn mark_advanced_auth_submitted(&self) -> bool {
+        let mut state = self.state.lock().expect("test gate");
+        if state.cancelled
+            || !state.advanced_auth_phase
+            || !state.auth_started
+            || state.advanced_auth_submitted
+        {
+            return false;
+        }
+        state.advanced_auth_submitted = true;
+        true
+    }
+    fn cancelled(&self) -> bool {
+        self.state.lock().expect("test gate").cancelled
+    }
+    fn advanced_cancel_outcome(&self) -> TestOutcome {
+        if self
+            .state
+            .lock()
+            .expect("test gate")
+            .advanced_auth_submitted
+        {
+            TestOutcome::AdvancedCancelledPossiblySubmitted
+        } else {
+            TestOutcome::AdvancedCancelledBeforeAuth
+        }
+    }
+    fn advanced_timeout_outcome(&self) -> TestOutcome {
+        let state = self.state.lock().expect("test gate");
+        if state.advanced_auth_submitted {
+            TestOutcome::AdvancedAuthTimedOutPossiblySubmitted
+        } else if state.advanced_auth_phase {
+            TestOutcome::AdvancedAuthTimedOutBeforeRequest
+        } else {
+            TestOutcome::AdvancedConnectTimedOut
+        }
     }
     fn cancel(&self) {
         self.state.lock().expect("test gate").cancelled = true;
@@ -314,6 +514,10 @@ impl Drop for WorkerPermit {
     }
 }
 fn begin(req: Request) -> io::Result<TestTask> {
+    let advanced = req.advanced();
+    let limit = advanced.map_or(TEST_LIMIT, |options| {
+        options.connect_timeout() + options.auth_timeout() + CLOSE_LIMIT * 3
+    });
     let permit = WorkerPermit::acquire()?;
     let gate = TestGate::default();
     let g = gate.clone();
@@ -335,11 +539,21 @@ fn begin(req: Request) -> io::Result<TestTask> {
             };
             let result = runtime.block_on(async {
                 tokio::select! {biased;
-                    _=g.token.cancelled()=>TestOutcome::Cancelled,
-                    r=timeout(TEST_LIMIT,perform(req,&g))=>r.unwrap_or(TestOutcome::TimedOut),
+                    _=g.token.cancelled()=>if advanced.is_some() {
+                        g.advanced_cancel_outcome()
+                    } else { TestOutcome::Cancelled },
+                    r=timeout(limit,perform(req,&g))=>r.unwrap_or_else(|_| if advanced.is_some() {
+                        g.advanced_timeout_outcome()
+                    } else { TestOutcome::TimedOut }),
                 }
             });
-            if matches!(result, TestOutcome::TimedOut) {
+            if matches!(
+                result,
+                TestOutcome::TimedOut
+                    | TestOutcome::AdvancedConnectTimedOut
+                    | TestOutcome::AdvancedAuthTimedOutBeforeRequest
+                    | TestOutcome::AdvancedAuthTimedOutPossiblySubmitted
+            ) {
                 g.cancel();
             }
             drop(runtime); // permit remains held even if a pathological local I/O stalls teardown
@@ -352,6 +566,44 @@ fn begin(req: Request) -> io::Result<TestTask> {
         finished: false,
     })
 }
+/// Explicit advanced-only direct diagnostics. No shell or other channel,
+/// no encoding probe, and never the old default connection policy.
+pub fn discover_advanced_host(profile: &Profile) -> io::Result<TestTask> {
+    let options = profile.advanced_diagnostic_options()?;
+    begin(Request::AdvancedDiscover(profile.address.clone(), options))
+}
+
+pub fn verify_advanced_host(profile: &Profile) -> io::Result<TestTask> {
+    let options = profile.advanced_diagnostic_options()?;
+    let pin = profile
+        .host_key
+        .parse::<Fingerprint>()
+        .ok()
+        .filter(|pin| pin.is_sha256())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "请输入可信 SHA256 主机指纹。")
+        })?;
+    begin(Request::AdvancedVerify(
+        profile.address.clone(),
+        pin,
+        options,
+    ))
+}
+
+pub fn test_advanced_login_with_inputs(
+    profile: &Profile,
+    inputs: AttemptInputs,
+) -> io::Result<TestTask> {
+    let (target, options) = profile.advanced_diagnostic_target()?;
+    if !super::accepts_advanced_direct(&target, &inputs, options) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "高级 SSH 诊断的连接或认证输入无效。",
+        ));
+    }
+    begin(Request::AdvancedLogin(target, inputs, options))
+}
+
 pub fn discover_host(address: &str) -> io::Result<TestTask> {
     discover_host_routed(address, None)
 }
@@ -480,6 +732,47 @@ pub fn test_login_through_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn advanced_receipt_phase_distinguishes_timeout_or_cancel_before_and_after_submission() {
+        let gate = TestGate::default();
+        assert_eq!(
+            gate.advanced_timeout_outcome(),
+            TestOutcome::AdvancedConnectTimedOut
+        );
+        assert_eq!(
+            gate.advanced_cancel_outcome(),
+            TestOutcome::AdvancedCancelledBeforeAuth
+        );
+        assert!(gate.enter_advanced_auth_phase());
+        assert_eq!(
+            gate.advanced_timeout_outcome(),
+            TestOutcome::AdvancedAuthTimedOutBeforeRequest
+        );
+        assert!(gate.permit_auth());
+        assert_eq!(
+            gate.advanced_cancel_outcome(),
+            TestOutcome::AdvancedCancelledBeforeAuth
+        );
+        assert!(gate.mark_advanced_auth_submitted());
+        assert_eq!(
+            gate.advanced_timeout_outcome(),
+            TestOutcome::AdvancedAuthTimedOutPossiblySubmitted
+        );
+        assert_eq!(
+            gate.advanced_cancel_outcome(),
+            TestOutcome::AdvancedCancelledPossiblySubmitted
+        );
+        assert!(!gate.mark_advanced_auth_submitted());
+        let cancelled = TestGate::default();
+        assert!(cancelled.enter_advanced_auth_phase() && cancelled.permit_auth());
+        cancelled.cancel();
+        assert!(!cancelled.mark_advanced_auth_submitted());
+        assert_eq!(
+            cancelled.advanced_cancel_outcome(),
+            TestOutcome::AdvancedCancelledBeforeAuth
+        );
+    }
+
     #[test]
     fn cancellation_linearizes_before_each_sensitive_phase() {
         let early = TestGate::default();

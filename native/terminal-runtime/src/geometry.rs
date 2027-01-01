@@ -59,6 +59,25 @@ impl GeometryRequest {
             viewport,
         })
     }
+    pub fn expected_revision(self) -> u64 {
+        self.expected_revision
+    }
+
+    pub fn expected_viewport(self) -> Viewport {
+        self.expected_viewport
+    }
+
+    pub fn viewport(self) -> Viewport {
+        self.viewport
+    }
+
+    pub fn font_size(self) -> u8 {
+        self.font_size
+    }
+
+    pub fn geometry(self) -> CellGeometry {
+        self.geometry
+    }
 }
 
 /// Exclusive move-only local resize preparation. Holding this borrow across

@@ -35,9 +35,10 @@ mod test_connection;
 mod vault_password;
 mod x11_transport;
 pub use test_connection::{
-    TestOutcome, TestSecret, TestTask, discover_host, discover_host_routed,
-    discover_host_routed_with_credential, test_login, test_login_through_proxy,
-    test_login_with_inputs, verify_host, verify_host_routed, verify_host_routed_with_credential,
+    TestOutcome, TestSecret, TestTask, discover_advanced_host, discover_host, discover_host_routed,
+    discover_host_routed_with_credential, test_advanced_login_with_inputs, test_login,
+    test_login_through_proxy, test_login_with_inputs, verify_advanced_host, verify_host,
+    verify_host_routed, verify_host_routed_with_credential,
 };
 pub use vault_password::{VaultPasswordOutcome, test_saved_vault_password};
 pub use x11_transport::ReviewedAttempt as ReviewedX11Attempt;
@@ -267,6 +268,14 @@ async fn authenticate_budgeted(
             }
             if let Some(budget) = budget {
                 budget.admit()?;
+                if let Some(guard) = guard {
+                    if !guard.mark_advanced_auth_submitted() {
+                        return Err("连接测试已取消。".into());
+                    }
+                    // Recheck after acquiring the test receipt gate; the
+                    // deadline cannot be extended by even a blocked guard.
+                    budget.check()?;
+                }
             }
             let result = connection
                 .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
@@ -286,6 +295,14 @@ async fn authenticate_budgeted(
             }
             if let Some(budget) = budget {
                 budget.admit()?;
+                if let Some(guard) = guard {
+                    if !guard.mark_advanced_auth_submitted() {
+                        return Err("连接测试已取消。".into());
+                    }
+                    // Recheck after acquiring the test receipt gate; the
+                    // deadline cannot be extended by even a blocked guard.
+                    budget.check()?;
+                }
             }
             let result = connection
                 .authenticate_password(user, password.into_protocol_secret())
@@ -1076,7 +1093,7 @@ async fn pump(
                     if matches!(&input, Input::Bytes(_) | Input::Text(_) | Input::Cursor(_) | Input::Paste(_)) {
                         initial_cwd_deadline = None;
                     }
-                    let latest_size = *sizes.borrow();
+                    let latest_size = crate::input_viewport(terminal, sizes);
                     match input.apply_with_encoding(terminal, latest_size, interactive.codec.encoding) {
                         Ok((bytes, redraw)) => {
                             dirty |= redraw;
@@ -1090,17 +1107,42 @@ async fn pump(
                 None => return Ok(code),
             },
             request=async {interactive.display_requests.as_mut().expect("display lane").recv().await}, if ready && interactive.display_requests.is_some() && !terminal.synchronizing()=>match request {
-                Some(request)=>{if request.apply(terminal,frames){dirty=false;}},
+                Some(request @ crate::live_display::Request::Visual(_))=>{
+                    if request.apply(terminal,frames){dirty=false;}
+                }
+                Some(crate::live_display::Request::Geometry(job))=>{
+                    // No stale queued pointer coordinates may cross the
+                    // geometry boundary. Connection gates newly posted mouse
+                    // input until the new frame has been consumed.
+                    if !interactive.keys.is_empty() {
+                        job.reject(crate::live_display::Error::Busy);
+                    } else if let Some(admitted) = job.admit(terminal, sizes) {
+                        if admitted.dimensions_changed() {
+                            let size = admitted.viewport();
+                            timeout(WRITE_LIMIT, channel.window_change(size.columns().into(), size.rows().into(), 0, 0))
+                                .await.map_err(|_| "SSH 尺寸同步超时，会话已断开。")?
+                                .map_err(|_| "远端尺寸同步失败。")?;
+                        }
+                        // A failed or cancelled wire resize drops the
+                        // admission without a local geometry success receipt.
+                        if !admitted.publish_after_resize(frames, false) {
+                            return Ok(code);
+                        }
+                        dirty=false;
+                    }
+                }
                 None=>interactive.display_requests=None,
             },
             changed = sizes.changed(), if ready => {
                 if changed.is_err() { return Ok(code); }
                 let size = *sizes.borrow_and_update();
-                timeout(WRITE_LIMIT, channel.window_change(size.columns().into(), size.rows().into(), 0, 0))
-                    .await.map_err(|_| "SSH 尺寸同步超时，会话已断开。")?
-                    .map_err(|_| "远端尺寸同步失败。")?;
-                terminal.resize(size);
-                dirty = true;
+                if size != terminal.viewport() {
+                    timeout(WRITE_LIMIT, channel.window_change(size.columns().into(), size.rows().into(), 0, 0))
+                        .await.map_err(|_| "SSH 尺寸同步超时，会话已断开。")?
+                        .map_err(|_| "远端尺寸同步失败。")?;
+                    terminal.resize(size);
+                    dirty = true;
+                }
             }
             _ = frames_tick.tick() => {
                 let replies = terminal.finish_expired_sync(Instant::now());

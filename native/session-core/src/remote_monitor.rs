@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 #[path = "remote_monitor_detail.rs"]
 mod detail;
+#[path = "remote_monitor/mcp_probe.rs"]
+pub mod mcp_probe;
 pub use detail::{
     DetailedSnapshot, DiskRate, NetworkRate, detailed_command, from_detailed_outcome,
 };

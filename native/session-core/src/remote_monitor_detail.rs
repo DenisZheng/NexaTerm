@@ -502,7 +502,7 @@ fn head_fields(line: &str, count: usize) -> Option<(Vec<&str>, &str)> {
     }
     Some((values, rest.trim_start()))
 }
-fn parse_mounts(lines: &[&str]) -> ParseResult<Vec<Mount>> {
+pub(super) fn parse_mounts(lines: &[&str]) -> ParseResult<Vec<Mount>> {
     let mut result = Vec::new();
     if lines.is_empty() {
         return Ok(result);

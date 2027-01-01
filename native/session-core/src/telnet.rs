@@ -171,6 +171,7 @@ impl Connection {
             exec: None,
             reviewed_input: None,
             display_requests: Some(display_requests),
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,
@@ -323,11 +324,13 @@ impl Worker {
                 Event::Read(Ok(n)) => {
                     if self.sizes.has_changed().unwrap_or(false) {
                         let size = *self.sizes.borrow_and_update();
-                        terminal.resize(size);
-                        if let Some(naws) = parser.resize(size) {
-                            wire = naws;
+                        if size != terminal.viewport() {
+                            terminal.resize(size);
+                            if let Some(naws) = parser.resize(size) {
+                                wire = naws;
+                            }
+                            dirty = true;
                         }
-                        dirty = true;
                     }
                     let data = parser
                         .feed(&buffer[..n])
@@ -354,7 +357,8 @@ impl Worker {
                     }
                     let user_data =
                         matches!(&input, Input::Bytes(_) | Input::Text(_) | Input::Paste(_));
-                    match input.apply(terminal, *self.sizes.borrow()) {
+                    let viewport = crate::input_viewport(terminal, &self.sizes);
+                    match input.apply(terminal, viewport) {
                         Ok((bytes, redraw)) => {
                             dirty |= redraw;
                             let encoded = if user_data {
@@ -376,19 +380,48 @@ impl Worker {
                 }
                 Event::Resize(Ok(())) => {
                     let size = *self.sizes.borrow_and_update();
-                    terminal.resize(size);
-                    if let Some(naws) = parser.resize(size) {
-                        wire = naws;
+                    if size != terminal.viewport() {
+                        terminal.resize(size);
+                        if let Some(naws) = parser.resize(size) {
+                            wire = naws;
+                        }
+                        dirty = true;
                     }
-                    dirty = true;
                 }
                 Event::History(Some(request)) => {
                     if request.apply(terminal, &self.sizes, &self.frames, false) {
                         dirty = false;
                     }
                 }
-                Event::Display(Some(request)) => {
+                Event::Display(Some(request @ crate::live_display::Request::Visual(_))) => {
                     if request.apply(terminal, &self.frames) {
+                        dirty = false;
+                    }
+                }
+                Event::Display(Some(crate::live_display::Request::Geometry(job))) => {
+                    if !matches!(
+                        self.cancelled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ) {
+                        return Ok(());
+                    }
+                    if !self.input.is_empty() {
+                        job.reject(crate::live_display::Error::Busy);
+                    } else if let Some(admitted) = job.admit(terminal, &self.sizes) {
+                        if admitted.dimensions_changed()
+                            && let Some(naws) = parser.resize(admitted.viewport())
+                        {
+                            // NAWS only when negotiated. A partial/failed wire
+                            // write retires the session, never publishes success.
+                            write_wire(socket, &naws, &mut self.cancelled, WRITE_LIMIT).await?;
+                        }
+                        if !matches!(
+                            self.cancelled.try_recv(),
+                            Err(oneshot::error::TryRecvError::Empty)
+                        ) || !admitted.publish_after_resize(&self.frames, false)
+                        {
+                            return Ok(());
+                        }
                         dirty = false;
                     }
                 }
@@ -880,6 +913,7 @@ mod tests {
             exec: None,
             reviewed_input: None,
             display_requests: None,
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,

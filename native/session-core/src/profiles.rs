@@ -233,6 +233,26 @@ impl Profile {
         }
     }
 
+    /// Explicit diagnostics admit an applied advanced direct policy without
+    /// requiring a complete pin/auth draft for discovery. No target is
+    /// exposed by this check, and unsupported routes never fall through.
+    pub(crate) fn advanced_diagnostic_options(&self) -> io::Result<AdvancedOptions> {
+        let options = self
+            .advanced_options()
+            .ok_or_else(|| invalid("未明确选择 SSH 高级设置。"))?;
+        self.require_no_jump()?;
+        self.require_no_vault_password()?;
+        if self.proxy.is_some() || !valid_address(&self.address) {
+            return Err(invalid("高级诊断仅支持有效的直连 SSH 地址。"));
+        }
+        Ok(options)
+    }
+
+    pub(crate) fn advanced_diagnostic_target(&self) -> io::Result<(Target, AdvancedOptions)> {
+        let options = self.advanced_diagnostic_options()?;
+        Ok((self.checked_target()?, options))
+    }
+
     pub fn target(&self) -> io::Result<Target> {
         self.require_no_advanced()?;
         self.require_no_jump()?;

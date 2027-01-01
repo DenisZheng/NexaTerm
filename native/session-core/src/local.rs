@@ -143,6 +143,7 @@ impl Connection {
             exec: None,
             reviewed_input: None,
             display_requests: Some(display_requests),
+            geometry_barrier: Default::default(),
             sizes,
             frames,
             status,
@@ -440,11 +441,13 @@ impl Worker {
                     exited = Some((status.exit_code(), Instant::now() + EXIT_DRAIN));
                 } else if self.sizes.has_changed().unwrap_or(false) {
                     let size = *self.sizes.borrow_and_update();
-                    io.master
-                        .resize(pty_size(size))
-                        .map_err(|_| "无法调整本地 PTY。")?;
-                    terminal.resize(size);
-                    dirty = true;
+                    if size != terminal.viewport() {
+                        io.master
+                            .resize(pty_size(size))
+                            .map_err(|_| "无法调整本地 PTY。")?;
+                        terminal.resize(size);
+                        dirty = true;
+                    }
                 }
             }
             if exited.is_none() && !pending.is_empty() {
@@ -457,15 +460,18 @@ impl Worker {
             }
             if exited.is_none() && pending.is_empty() {
                 match self.input.try_recv() {
-                    Ok(input) => match input.apply(terminal, *self.sizes.borrow()) {
-                        Ok((bytes, redraw)) => {
-                            pending = bytes;
-                            dirty |= redraw;
+                    Ok(input) => {
+                        let viewport = crate::input_viewport(terminal, &self.sizes);
+                        match input.apply(terminal, viewport) {
+                            Ok((bytes, redraw)) => {
+                                pending = bytes;
+                                dirty |= redraw;
+                            }
+                            Err(error) => {
+                                self.notices.send_replace(Some(error));
+                            }
                         }
-                        Err(error) => {
-                            self.notices.send_replace(Some(error));
-                        }
-                    },
+                    }
                     Err(mpsc::error::TryRecvError::Disconnected) => return Ok(None),
                     Err(mpsc::error::TryRecvError::Empty) => {}
                 }
@@ -504,9 +510,34 @@ impl Worker {
             if exited.is_none()
                 && !terminal.synchronizing()
                 && let Ok(request) = self.display.try_recv()
-                && request.apply(terminal, &self.frames)
             {
-                dirty = false;
+                match request {
+                    request @ crate::live_display::Request::Visual(_) => {
+                        if request.apply(terminal, &self.frames) {
+                            dirty = false;
+                        }
+                    }
+                    crate::live_display::Request::Geometry(job) => {
+                        if self.cancelled() {
+                            return Ok(None);
+                        }
+                        if !self.input.is_empty() || !pending.is_empty() {
+                            job.reject(crate::live_display::Error::Busy);
+                        } else if let Some(admitted) = job.admit(terminal, &self.sizes) {
+                            if admitted.dimensions_changed() {
+                                io.master
+                                    .resize(pty_size(admitted.viewport()))
+                                    .map_err(|_| "无法调整本地 PTY。")?;
+                            }
+                            if self.cancelled()
+                                || !admitted.publish_after_resize(&self.frames, false)
+                            {
+                                return Ok(None);
+                            }
+                            dirty = false;
+                        }
+                    }
+                }
             }
             if let Some((code, until)) = exited
                 && (output_closed || Instant::now() >= until)
