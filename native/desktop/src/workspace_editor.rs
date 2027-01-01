@@ -119,6 +119,124 @@ impl Format {
     }
 }
 
+// Syntax detection is separate from formatter admission. Only the exact
+// acknowledged POSIX file name selects a known grammar; neither content
+// sniffing, URLs, nor the draft's Save As destination can select it.
+const SYNTAX_MAX_BYTES: usize = 256 * 1024;
+const SYNTAX_MAX_LINE_BYTES: usize = 8 * 1024;
+
+fn syntax_path(path: &str) -> &'static str {
+    let leaf = path.rsplit('/').next().unwrap_or("");
+    let name = leaf.to_ascii_lowercase();
+    match name.as_str() {
+        "makefile" | "gnumakefile" => return "make",
+        "dockerfile" | "containerfile" => return "dockerfile",
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" => return "bash",
+        _ => {}
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return "text";
+    };
+    if stem.is_empty() {
+        return "text";
+    }
+    match ext {
+        "rs" => "rust",
+        "py" | "pyw" => "python",
+        "sh" | "bash" | "zsh" => "bash",
+        "js" | "mjs" | "cjs" => "javascript",
+        // The locked two-face collection has React TSX but no separate JSX
+        // grammar. TSX is the JSX-capable superset for presentation only.
+        "jsx" => "tsx",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "markdown",
+        "html" | "htm" => "html",
+        "xml" => "xml",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "swift" => "swift",
+        "rb" => "ruby",
+        "php" => "php",
+        "lua" => "lua",
+        "zig" => "zig",
+        "sql" => "sql",
+        "diff" | "patch" => "diff",
+        "ini" => "ini",
+        _ => "text",
+    }
+}
+
+// Bounded preflight independent of rope chunk boundaries. Invalid UTF-8
+// and NUL are already rejected by the remote text path; additionally reject
+// control-bearing UTF-8 and huge lines for the optional parser. No partial
+// syntax result is used for an ineligible buffer.
+fn syntax_language<'a>(
+    path: &str,
+    byte_len: usize,
+    chunks: impl IntoIterator<Item = &'a str>,
+) -> &'static str {
+    let language = syntax_path(path);
+    if language == "text" || byte_len > SYNTAX_MAX_BYTES {
+        return "text";
+    }
+    let mut line = 0;
+    for chunk in chunks {
+        for ch in chunk.chars() {
+            if ch == '\n' {
+                line = 0;
+            } else {
+                if ch.is_control() && ch != '\t' {
+                    return "text";
+                }
+                line += ch.len_utf8();
+                if line > SYNTAX_MAX_LINE_BYTES {
+                    return "text";
+                }
+            }
+        }
+    }
+    language
+}
+
+fn syntax_editor(
+    text: String,
+    path: &str,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> EditorState {
+    let language = syntax_language(path, text.len(), [text.as_str()]);
+    // gpui-component's Editor render installs the standard highlighter
+    // factory. The Cargo syntect feature supplies its actual parser and
+    // theme style resolver. Do not install a second tokenizer or fake labels.
+    EditorState::new(window, cx)
+        .language(language)
+        .folding(false)
+        .default_value(text)
+}
+
+fn sync_syntax(editor: &Entity<EditorState>, path: &str, cx: &mut App) {
+    let state = editor.read(cx);
+    let text = state.text();
+    let language = syntax_language(path, text.len(), text.chunks());
+    if state.language_name().as_ref() != language {
+        // Replaces only the parser state; edit, selection, IME and undo
+        // history remain owned by the same editor entity.
+        editor.update(cx, |state, cx| state.set_highlighter(language, cx));
+    }
+}
+
 fn strict_json_path(path: &str) -> bool {
     path.rsplit('/')
         .next()
@@ -420,7 +538,7 @@ impl Document {
         let (format, saved) =
             Format::decode(snapshot.text).map_err(|error| tr(cx, error.message()))?;
         Ok(cx.new(|cx| {
-            let editor = cx.new(|cx| EditorState::new(window, cx).default_value(saved.as_str()));
+            let editor = cx.new(|cx| syntax_editor(saved.clone(), &path, window, cx));
             let changes = cx.subscribe(&editor, Self::on_editor_change);
             let editor_state = cx.observe(&editor, Self::on_editor_state_change);
             Self {
@@ -571,6 +689,7 @@ impl Document {
             // Every committed edit counts, including undo or a change
             // returning to the previous text (text-only ABA).
             self.draft_revision += 1;
+            sync_syntax(&self.editor, &self.version.path, cx);
             self.cancel_stale_draft_action(cx);
             cx.notify();
         }
@@ -978,7 +1097,7 @@ impl Document {
         // late native input addressed to it). A new editor has a clean undo
         // stack, no stale composition, and a freshly bound Change observer.
         let should_focus = self.focus.contains_focused(window, cx);
-        let editor = cx.new(|cx| EditorState::new(window, cx).default_value(text));
+        let editor = cx.new(|cx| syntax_editor(text, &self.version.path, window, cx));
         self._changes = cx.subscribe(&editor, Self::on_editor_change);
         self._editor_state = cx.observe(&editor, Self::on_editor_state_change);
         self.editor = editor;
@@ -1210,6 +1329,9 @@ impl Document {
                         .acknowledge_save(current, save.path.clone(), save.text)
                     {
                         self.baseline = None;
+                        // The exact successful save receipt, not a proposed
+                        // destination or failed write, changes the language.
+                        sync_syntax(&self.editor, &self.version.path, cx);
                         published = Some(save.path.clone());
                         let label = if save.kind == SaveKind::Copy {
                             tr(cx, M::EditorCreatedFile)
@@ -1278,8 +1400,8 @@ impl Document {
                 Ok((_, remote)) => {
                     let draft = draft.replace("\r\n", "\n");
                     let first_difference = first_difference(&remote, &draft);
-                    let left = cx.new(|cx| EditorState::new(window, cx).default_value(remote));
-                    let right = cx.new(|cx| EditorState::new(window, cx).default_value(draft));
+                    let left = cx.new(|cx| syntax_editor(remote, &self.version.path, window, cx));
+                    let right = cx.new(|cx| syntax_editor(draft, &self.version.path, window, cx));
                     let was_editing = self.focus.contains_focused(window, cx);
                     self.compared = Some(Comparison {
                         remote: left,
@@ -2377,6 +2499,153 @@ mod tests {
             completed.load(Ordering::Relaxed),
             3,
             "actual GPUI format/undo/redo"
+        );
+    }
+}
+
+#[cfg(test)]
+mod syntax_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn remote_syntax_is_bounded_exact_path_and_chunk_independent() {
+        for (path, expected) in [
+            ("/tmp/main.RS", "rust"),
+            ("/tmp/hello.tsx", "tsx"),
+            ("/tmp/hello.jsx", "tsx"),
+            ("/tmp/Dockerfile", "dockerfile"),
+            ("/tmp/.bashrc", "bash"),
+            ("/tmp/code.rs.txt", "text"),
+            ("/tmp/code.rs/README", "text"),
+            ("/tmp/script", "text"),
+            ("/tmp/.rs", "text"),
+            ("/tmp/photo.png", "text"),
+        ] {
+            assert_eq!(syntax_language(path, 12, ["let x = 1;\n"]), expected);
+        }
+        assert_eq!(syntax_language("/tmp/a.rs", 1, ["\0"]), "text");
+        assert_eq!(syntax_language("/tmp/a.rs", 2, ["\u{0085}"]), "text");
+        assert_eq!(
+            syntax_language("/tmp/a.rs", SYNTAX_MAX_BYTES + 1, ["x"]),
+            "text"
+        );
+        let line = "x".repeat(SYNTAX_MAX_LINE_BYTES);
+        assert_eq!(
+            syntax_language("/tmp/a.rs", line.len() + 1, [line.as_str(), "x"]),
+            "text"
+        );
+        assert_eq!(
+            syntax_language("/tmp/a.rs", line.len() + 1, [line.as_str(), "\n"]),
+            "rust"
+        );
+        assert_eq!(syntax_language("/tmp/a.rs", 4, ["x\n", "\t", "y"]), "rust");
+    }
+
+    // The normal headless test exercises the same Editor element that
+    // installs gpui-component's built-in syntect factory. The separate
+    // scene-capture test requires GPUI's optional bench-support API.
+    #[::core::prelude::v1::test]
+    #[ignore = "explicit headless GPUI event-loop test; run separately with a timeout"]
+    fn remote_syntax_editor_path_change_undo_redo_and_large_file_remains_editable() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicU8, Ordering},
+            },
+            time::Duration,
+        };
+        const SOURCE: &str = "fn main() { let value = 42; }\n";
+        const EDIT: &str = "fn main() { let value = 7; }\n";
+        struct Probe {
+            editor: Entity<EditorState>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(Editor::new(&self.editor).h_full())
+            }
+        }
+        let steps = Arc::new(AtomicU8::new(0));
+        let report = steps.clone();
+        gpui_kit::platform::headless().run(move |cx| {
+            gpui_kit::init(cx);
+            let timer = cx.background_executor().clone();
+            let opening = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Probe {
+                    editor: cx.new(|cx| syntax_editor(SOURCE.into(), "/tmp/main.rs", window, cx)),
+                })
+            });
+            cx.spawn(async move |cx| {
+                if let Ok((window, view)) = opening.await {
+                    let applied = window
+                        .update(cx, |_, window, cx| {
+                            let editor = view.read(cx).editor.clone();
+                            window.draw(cx).clear(cx);
+                            if editor.read(cx).language_name().as_ref() != "rust" {
+                                return false;
+                            }
+                            editor.update(cx, |state, cx| {
+                                state.focus(window, cx);
+                                state.replace_all(EDIT, window, cx);
+                            });
+                            sync_syntax(&editor, "/tmp/main.txt", cx);
+                            window.draw(cx).clear(cx);
+                            let state = editor.read(cx);
+                            let applied =
+                                state.language_name().as_ref() == "text" && state.text() == EDIT;
+                            window.dispatch_action(Box::new(gpui_kit::base::input::Undo), cx);
+                            applied
+                        })
+                        .unwrap_or(false);
+                    if applied {
+                        report.store(1, Ordering::Relaxed);
+                        timer.timer(Duration::from_millis(30)).await;
+                        let undone = window
+                            .update(cx, |_, window, cx| {
+                                let editor = view.read(cx).editor.clone();
+                                sync_syntax(&editor, "/tmp/main.rs", cx);
+                                window.draw(cx).clear(cx);
+                                let state = editor.read(cx);
+                                let undone = state.language_name().as_ref() == "rust"
+                                    && state.text() == SOURCE;
+                                window.dispatch_action(Box::new(gpui_kit::base::input::Redo), cx);
+                                undone
+                            })
+                            .unwrap_or(false);
+                        if undone {
+                            report.store(2, Ordering::Relaxed);
+                            timer.timer(Duration::from_millis(30)).await;
+                            let redone = window
+                                .update(cx, |_, window, cx| {
+                                    let editor = view.read(cx).editor.clone();
+                                    if editor.read(cx).text() != EDIT {
+                                        return false;
+                                    }
+                                    // A large line is still a completely editable
+                                    // ordinary buffer, but no longer highlights.
+                                    let large = "x".repeat(SYNTAX_MAX_LINE_BYTES + 1);
+                                    editor.update(cx, |state, cx| {
+                                        state.replace_all(large.clone(), window, cx)
+                                    });
+                                    sync_syntax(&editor, "/tmp/main.rs", cx);
+                                    let state = editor.read(cx);
+                                    state.language_name().as_ref() == "text"
+                                        && state.text() == large.as_str()
+                                })
+                                .unwrap_or(false);
+                            if redone {
+                                report.store(3, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert_eq!(
+            steps.load(Ordering::Relaxed),
+            3,
+            "GPUI path change, undo, redo and plain fallback"
         );
     }
 }
