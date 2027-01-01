@@ -1,12 +1,12 @@
 //! Local measured geometry transaction. No font discovery, wire I/O or remote
 //! resize acknowledgement exists in this crate. The worker must admit the
 //! exact owner/generation, verify the GUI's latest canvas measurement and
-//! same process-selected font face, and complete its real resize operation
+//! exact installed font family, and complete its real resize operation
 //! before publishing a changed frame. A dropped preparation changes nothing.
 
 use crate::{
     Frame, Terminal, Viewport,
-    display::{CellGeometry, DisplayConfig, Metrics},
+    display::{CellGeometry, DisplayConfig, FontFamilyId, Metrics},
     search::GridStamp,
 };
 
@@ -23,14 +23,16 @@ pub enum GeometryError {
     RevisionExhausted,
 }
 
-/// A checked target geometry measured for a different size of the same
-/// process-selected font. Compute the target viewport from the actual grid
+/// A checked target geometry measured for a different family or size.
+/// Compute the target viewport from the actual grid
 /// canvas rather than accepting guessed rows/columns from a second source.
 /// The request is data, not an admission or acknowledgement of a resize.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeometryRequest {
     expected_revision: u64,
     expected_viewport: Viewport,
+    expected_family: Option<FontFamilyId>,
+    font_family: Option<FontFamilyId>,
     font_size: u8,
     geometry: CellGeometry,
     viewport: Viewport,
@@ -54,10 +56,26 @@ impl GeometryRequest {
         Ok(Self {
             expected_revision,
             expected_viewport,
+            expected_family: None,
+            font_family: None,
             font_size,
             geometry,
             viewport,
         })
+    }
+    /// Bind the old and target process-local identities to the already
+    /// validated geometry. This is still data only, not font discovery.
+    pub fn with_family(
+        mut self,
+        expected: Option<FontFamilyId>,
+        target: Option<FontFamilyId>,
+    ) -> Self {
+        self.expected_family = expected;
+        self.font_family = target;
+        self
+    }
+    pub fn font_family(self) -> Option<FontFamilyId> {
+        self.font_family
     }
     pub fn expected_revision(self) -> u64 {
         self.expected_revision
@@ -101,7 +119,9 @@ impl Terminal {
         &mut self,
         request: GeometryRequest,
     ) -> Result<PreparedGeometry<'_>, GeometryError> {
-        if self.display_revision != request.expected_revision {
+        if self.display_revision != request.expected_revision
+            || self.display.font_family() != request.expected_family
+        {
             return Err(GeometryError::StaleDisplayRevision);
         }
         if self.viewport != request.expected_viewport {
@@ -118,12 +138,14 @@ impl Terminal {
         if self.display.measured_geometry().is_none() {
             return Err(GeometryError::UnmeasuredDisplay);
         }
-        if self.display.font_size() == request.font_size {
+        if self.display.font_size() == request.font_size
+            && self.display.font_family() == request.font_family
+        {
             return Err(GeometryError::UnchangedFontSize);
         }
         let next_display = self
             .display
-            .with_live_font_geometry(request.font_size, request.geometry)
+            .with_live_font_geometry(request.font_size, request.font_family, request.geometry)
             .ok_or(GeometryError::InvalidFontSize)?;
         let next_revision = self
             .display_revision
@@ -526,5 +548,49 @@ mod tests {
             Some(GeometryError::RevisionExhausted)
         );
         assert_eq!(terminal.frame(), before);
+    }
+    #[test]
+    fn equal_size_equal_geometry_family_change_is_revisioned_and_never_retargets_other_pane() {
+        let mut first = measured_terminal();
+        let second = measured_terminal();
+        let before = first.frame();
+        let id = FontFamilyId::new(1).unwrap();
+        let geometry = before.display.geometry();
+        let req = GeometryRequest::new(0, Viewport::new(12, 4), 12, geometry, 90.0, 73.0)
+            .unwrap()
+            .with_family(None, Some(id));
+        {
+            let _prepared = first.prepare_geometry(req).unwrap();
+        }
+        assert_eq!(first.frame().display, before.display);
+        let frame = first
+            .prepare_geometry(req)
+            .unwrap()
+            .apply_after_worker_resize();
+        assert_eq!(frame.display.font_family(), Some(id));
+        assert_eq!(
+            crate::display::install_process_display(frame.display),
+            Err(frame.display)
+        );
+        assert_eq!(frame.display.geometry(), geometry);
+        assert_ne!(frame.grid_stamp(), before.grid_stamp());
+        assert_eq!(second.frame().display.font_family(), None);
+        let stale = GeometryRequest::new(1, req.viewport(), 16, geometry, 90.0, 73.0).unwrap();
+        assert_eq!(
+            first.prepare_geometry(stale).err(),
+            Some(GeometryError::StaleDisplayRevision)
+        );
+        let reset = GeometryRequest::new(1, req.viewport(), 12, geometry, 90.0, 73.0)
+            .unwrap()
+            .with_family(Some(id), None);
+        assert_eq!(
+            first
+                .prepare_geometry(reset)
+                .unwrap()
+                .apply_after_worker_resize()
+                .display
+                .font_family(),
+            None
+        );
     }
 }

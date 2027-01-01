@@ -1,15 +1,21 @@
 //! Effective process-selected terminal mono font and measured logical cells.
-//! Live point-size changes reverify only the same startup-selected face.
-//! No installation, download, family switching or persistence of live size.
+//! Live family/point-size changes reverify an installed normal monospace face.
+//! No installation, download or persistence of per-pane choices.
 use gpui_kit::*;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock},
 };
-use terminal_runtime::display::{CellGeometry, DisplayConfig};
+use terminal_runtime::display::{CellGeometry, DisplayConfig, FontFamilyId};
 
 static MEASURED_FAMILY: OnceLock<String> = OnceLock::new();
 static FEATURES: OnceLock<FontFeatures> = OnceLock::new();
+// Immutable names from GPUI's startup inventory, never reused after a font
+// is removed. None is permanently the process startup face.
+static FAMILY_REGISTRY: OnceLock<Vec<String>> = OnceLock::new();
+const MAX_REGISTRY: usize = 1024;
+const MAX_REVIEW_PROBES: usize = 96;
+const MAX_REVIEW_CHOICES: usize = 24;
 
 /// Measure/render the same feature-disabled normal-weight face. The pinned
 /// disable_ligatures helper only disables calt; disable all relevant Latin
@@ -34,17 +40,113 @@ fn configured_font(family: &str) -> Font {
     selected.features = features();
     selected
 }
-pub(crate) fn render_font() -> Option<Font> {
-    measured_family().map(configured_font)
+pub(crate) fn family_name(id: Option<FontFamilyId>) -> Option<&'static str> {
+    match id {
+        None => measured_family(),
+        Some(id) => registry_name(FAMILY_REGISTRY.get()?, id),
+    }
+}
+fn registry_name(registry: &[String], id: FontFamilyId) -> Option<&str> {
+    registry
+        .get(usize::from(id.index()) - 1)
+        .map(String::as_str)
+}
+pub(crate) fn render_font(id: Option<FontFamilyId>) -> Option<Font> {
+    family_name(id).map(configured_font)
 }
 
-/// Remeasure the exact process-selected face at the requested size. Never
-/// choose a different font or synthesize a nominal fallback for a live grid.
-pub(crate) fn measure_live_size(cx: &App, font_size: u8) -> Option<CellGeometry> {
-    if !(12..=16).contains(&font_size) {
+fn inventory(text: &TextSystem) -> Option<Vec<String>> {
+    catch_unwind(AssertUnwindSafe(|| text.all_font_names())).ok()
+}
+fn measured_installed(
+    text: &TextSystem,
+    names: &[String],
+    id: Option<FontFamilyId>,
+    size: u8,
+) -> Option<CellGeometry> {
+    if !(12..=16).contains(&size) {
         return None;
     }
-    measure_face(cx.text_system(), measured_family()?, font_size)
+    let family = family_name(id)?;
+    // A descriptor previously cached by the text system is insufficient
+    // alone if its installed inventory entry has disappeared.
+    names.iter().any(|name| name == family).then_some(())?;
+    measure_face(text, family, size)
+}
+pub(crate) fn measure_live_family(
+    cx: &App,
+    id: Option<FontFamilyId>,
+    size: u8,
+) -> Option<CellGeometry> {
+    let text = cx.text_system();
+    measured_installed(text, &inventory(text)?, id, size)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FamilyChoice {
+    pub id: Option<FontFamilyId>,
+    pub geometry: CellGeometry,
+}
+/// Bounded initial candidate picker. GPUI discovers installed names; common
+/// mono-family names are prioritized, then ASCII/shaping verifies each face.
+/// Names alone are never evidence of monospace. No scanning font files.
+pub(crate) fn live_family_choices(
+    cx: &App,
+    current: Option<FontFamilyId>,
+    size: u8,
+) -> Vec<FamilyChoice> {
+    let Some(registry) = FAMILY_REGISTRY.get() else {
+        return Vec::new();
+    };
+    let text = cx.text_system();
+    let Some(names) = inventory(text) else {
+        return Vec::new();
+    };
+    let mut choices = Vec::new();
+    let mut ids = vec![current];
+    if current.is_some() {
+        ids.push(None);
+    }
+    let mut candidates: Vec<_> = registry.iter().enumerate().collect();
+    candidates.sort_by_key(|(_, name)| !likely_mono(name));
+    ids.extend(
+        candidates
+            .into_iter()
+            .filter_map(|(i, _)| FontFamilyId::new((i + 1) as u16).map(Some))
+            .filter(|id| *id != current)
+            .take(MAX_REVIEW_PROBES),
+    );
+    for id in ids {
+        if let Some(geometry) = measured_installed(text, &names, id, size) {
+            choices.push(FamilyChoice { id, geometry });
+            if choices.len() >= MAX_REVIEW_CHOICES {
+                break;
+            }
+        }
+    }
+    choices
+}
+fn likely_mono(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "mono",
+        "code",
+        "console",
+        "courier",
+        "terminal",
+        "iosevka",
+        "hack",
+        "menlo",
+        "monaco",
+        "consolas",
+        "inconsolata",
+        "source code",
+        "fixed",
+        "commit",
+        "cascadia",
+    ]
+    .iter()
+    .any(|hint| name.contains(hint))
 }
 
 fn candidates() -> &'static [&'static str] {
@@ -119,6 +221,15 @@ fn measure_face(text: &TextSystem, family: &str, font_size: u8) -> Option<CellGe
             return None;
         }
         let size = px(f32::from(font_size));
+        // Fast rejection avoids asking for all 95 advances of proportional
+        // families in the bounded chooser.
+        let first = f32::from(text.advance(font_id, size, '0').ok()?.width);
+        for probe in ['i', 'W', 'M', ' '] {
+            let width = f32::from(text.advance(font_id, size, probe).ok()?.width);
+            if !width.is_finite() || (width - first).abs() > 0.02 {
+                return None;
+            }
+        }
         let advances: Vec<_> = (b' '..=b'~')
             .map(|byte| {
                 text.advance(font_id, size, char::from(byte))
@@ -167,7 +278,16 @@ pub(crate) fn install_process_display(cx: &App, default: DisplayConfig) {
     if terminal_runtime::display::install_process_display(config).is_ok()
         && let Some((family, _)) = measured
     {
+        // GPUI returns sorted/deduped names. Keep the immutable bounded
+        // snapshot after startup (do not mutate a key's name on refresh).
+        let names = inventory(cx.text_system())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| name != &family)
+            .take(MAX_REGISTRY)
+            .collect();
         let _ = MEASURED_FAMILY.set(family);
+        let _ = FAMILY_REGISTRY.set(names);
     }
 }
 #[cfg(test)]
@@ -191,5 +311,22 @@ mod tests {
         assert!(verified_geometry(12, &advances, &[7.5, 8.0], 11., -4.).is_none());
         assert!(verified_geometry(12, &advances, &[7.5], f32::NAN, -4.).is_none());
         assert!(verified_geometry(12, &[], &[7.5], 11., -4.).is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn frozen_registry_key_never_aliases_startup_or_out_of_range_name() {
+        let inventory = vec!["Fixture Mono".to_owned(), "Other Mono".to_owned()];
+        assert!(FontFamilyId::new(0).is_none());
+        assert_eq!(
+            registry_name(&inventory, FontFamilyId::new(1).unwrap()),
+            Some("Fixture Mono")
+        );
+        assert_eq!(
+            registry_name(&inventory, FontFamilyId::new(2).unwrap()),
+            Some("Other Mono")
+        );
+        assert_eq!(
+            registry_name(&inventory, FontFamilyId::new(3).unwrap()),
+            None
+        );
     }
 }

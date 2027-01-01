@@ -91,9 +91,23 @@ impl CellGeometry {
         ))
     }
 }
+/// Process-local immutable registry key. None denotes the startup-selected
+/// face; this opaque value never serializes a name or claims measurement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FontFamilyId(std::num::NonZeroU16);
+impl FontFamilyId {
+    pub fn new(index: u16) -> Option<Self> {
+        std::num::NonZeroU16::new(index).map(Self)
+    }
+    pub fn index(self) -> u16 {
+        self.0.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplayConfig {
     font_size: u8,
+    font_family: Option<FontFamilyId>,
     measured_geometry: Option<CellGeometry>,
     pub cursor: CursorMode,
     pub cursor_blink: bool,
@@ -103,6 +117,7 @@ impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
             font_size: 16,
+            font_family: None,
             measured_geometry: None,
             cursor: CursorMode::Block,
             cursor_blink: false,
@@ -114,6 +129,7 @@ impl DisplayConfig {
     pub fn new(font_size: u8, cursor: CursorMode, scheme: Scheme) -> Option<Self> {
         (12..=16).contains(&font_size).then_some(Self {
             font_size,
+            font_family: None,
             measured_geometry: None,
             cursor,
             cursor_blink: false,
@@ -142,6 +158,9 @@ impl DisplayConfig {
     pub fn font_size(self) -> u8 {
         self.font_size
     }
+    pub fn font_family(self) -> Option<FontFamilyId> {
+        self.font_family
+    }
     /// Install a geometry measured by the platform text system for this
     /// exact font size. This pure value neither measures fonts nor admits a
     /// live resize. Persisted/shell-only settings remain the nominal default.
@@ -150,12 +169,12 @@ impl DisplayConfig {
         self
     }
 
-    /// Preserve visual defaults while changing the measured font size.
-    /// Only the live geometry transaction uses this; the caller must have
-    /// verified the same process-selected face at the new point size.
+    /// Preserve visual defaults while changing measured face/size. Only the
+    /// live transaction uses this; the GUI must verify the installed face.
     pub(crate) fn with_live_font_geometry(
         self,
         font_size: u8,
+        font_family: Option<FontFamilyId>,
         geometry: CellGeometry,
     ) -> Option<Self> {
         if !(12..=16).contains(&font_size) || self.measured_geometry.is_none() {
@@ -163,6 +182,7 @@ impl DisplayConfig {
         }
         Some(Self {
             font_size,
+            font_family,
             measured_geometry: Some(geometry),
             ..self
         })
@@ -261,6 +281,10 @@ static PROCESS_DISPLAY: OnceLock<DisplayConfig> = OnceLock::new();
 /// Call exactly once before opening GUI/terminal sessions. Once observed,
 /// even the implicit default is frozen for the process lifetime.
 pub fn install_process_display(config: DisplayConfig) -> Result<(), DisplayConfig> {
+    // A transient measured pane is not a persisted/launch setting.
+    if !(12..=16).contains(&config.font_size()) || config.font_family().is_some() {
+        return Err(config);
+    }
     PROCESS_DISPLAY.set(config)
 }
 pub fn process_display() -> DisplayConfig {

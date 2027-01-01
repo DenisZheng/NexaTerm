@@ -1,7 +1,8 @@
-//! Transient per-pane appearance and exact measured font-size review.
+//! Transient per-pane appearance and exact measured font-family/size review.
 use super::*;
 use crate::{
     localization::{self as i18n, UiMessage as M, tr},
+    terminal_font_geometry::{self as fonts, FamilyChoice},
     workspace::PaneModalToken,
 };
 use gpui_kit::component::{WindowExt, dialog::DialogId};
@@ -9,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use session_core::live_display::{GeometryReceipt, GeometryTask, Receipt, Task as DisplayTask};
 use terminal_runtime::{
     GeometryRequest,
-    display::{CursorMode, Scheme, VisualSettings, process_display},
+    display::{CursorMode, FontFamilyId, Scheme, VisualSettings, process_display},
 };
 
 pub(super) struct Pending {
@@ -24,6 +25,7 @@ pub(super) struct GeometryCanvas {
     revision: u64,
     viewport: Viewport,
     font_size: u8,
+    font_family: Option<FontFamilyId>,
     geometry: CellGeometry,
     bounds: Bounds<Pixels>,
     layout_epoch: u64,
@@ -50,6 +52,7 @@ impl GeometryCanvas {
             revision: frame.display_revision,
             viewport,
             font_size: frame.display.font_size(),
+            font_family: frame.display.font_family(),
             geometry,
             bounds,
             layout_epoch,
@@ -59,7 +62,15 @@ impl GeometryCanvas {
         Self::from_frame(generation, frame, self.bounds, self.layout_epoch) == Some(self)
     }
     fn request(self, size: u8, geometry: CellGeometry) -> Option<GeometryRequest> {
-        if size == self.font_size {
+        self.request_for(size, self.font_family, geometry)
+    }
+    fn request_for(
+        self,
+        size: u8,
+        family: Option<FontFamilyId>,
+        geometry: CellGeometry,
+    ) -> Option<GeometryRequest> {
+        if size == self.font_size && family == self.font_family {
             return None;
         }
         GeometryRequest::new(
@@ -71,6 +82,7 @@ impl GeometryCanvas {
             f32::from(self.bounds.size.height),
         )
         .ok()
+        .map(|r| r.with_family(self.font_family, family))
     }
     fn matches_receipt(
         self,
@@ -82,6 +94,7 @@ impl GeometryCanvas {
             && self.revision == receipt.revision
             && self.viewport == receipt.viewport
             && self.font_size == receipt.font_size
+            && self.font_family == receipt.font_family
             && self.geometry == receipt.geometry
             && self.bounds == bounds
             && self.layout_epoch == layout_epoch
@@ -101,6 +114,7 @@ fn matches_geometry_receipt(
     generation == receipt.generation
         && frame.display_revision == receipt.revision
         && frame.display.font_size() == receipt.font_size
+        && frame.display.font_family() == receipt.font_family
         && frame.display.measured_geometry() == Some(receipt.geometry)
         && frame.grid_dimensions()
             == (
@@ -152,7 +166,7 @@ impl SshView {
             || self.history_loading
             || !window.is_window_active()
             || !self.focus.is_rendered(window)
-            || crate::terminal_font_geometry::measured_family().is_none()
+            || fonts::family_name(self.session.frame().display.font_family()).is_none()
         {
             return None;
         }
@@ -213,7 +227,21 @@ impl SshView {
                             pending.canvas.layout_epoch,
                         )
                     }) {
-                        Some(M::DisplayPaneFontApplied)
+                        // The owning frame and actual canvas have both
+                        // arrived. Reverify its installed face/geometry
+                        // before claiming success; no implicit font fallback.
+                        Some(
+                            if fonts::measure_live_family(
+                                cx,
+                                receipt.font_family,
+                                receipt.font_size,
+                            ) == Some(receipt.geometry)
+                            {
+                                M::DisplayPaneFontApplied
+                            } else {
+                                M::DisplayPaneFontUncertain
+                            },
+                        )
                     } else {
                         // A worker frame alone is not evidence of visible
                         // new grid geometry: wait for this pane's real paint.
@@ -241,8 +269,7 @@ impl SshView {
         &mut self,
         token: &Rc<Cell<bool>>,
         canvas: GeometryCanvas,
-        size: u8,
-        reviewed_geometry: CellGeometry,
+        target: (u8, Option<FontFamilyId>, CellGeometry),
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -251,11 +278,15 @@ impl SshView {
         {
             return false;
         }
-        // Just-in-time, exact same-family measurement and validated bounds;
-        // the earlier dialog draft is never treated as geometry evidence.
-        let request = crate::terminal_font_geometry::measure_live_size(cx, size)
-            .filter(|geometry| *geometry == reviewed_geometry)
-            .and_then(|geometry| canvas.request(size, geometry));
+        let (size, family, reviewed_geometry) = target;
+        // Just-in-time exact source AND target family measurement, including
+        // verified original geometry before admitting a new resize.
+        let request = (fonts::measure_live_family(cx, canvas.font_family, canvas.font_size)
+            == Some(canvas.geometry))
+        .then(|| fonts::measure_live_family(cx, family, size))
+        .flatten()
+        .filter(|geometry| *geometry == reviewed_geometry)
+        .and_then(|geometry| canvas.request_for(size, family, geometry));
         self.invalidate_display_review();
         let Some(request) = request else {
             self.display_notice = Some(M::DisplayPaneFontRejected.text(i18n::active(cx).effective));
@@ -392,14 +423,26 @@ impl SshView {
         let current = frame.display.visual();
         let expected = frame.display_revision;
         let size = frame.display.font_size();
+        let family = frame.display.font_family();
         let canvas = self.verified_geometry_canvas(generation, window);
         // Measure each supported size once for this review. The apply
         // callback measures again and requires the same exact geometry.
         let available_sizes = std::array::from_fn(|i| {
             let canvas = canvas?;
             let size = 12 + i as u8;
-            crate::terminal_font_geometry::measure_live_size(cx, size)
+            fonts::measure_live_family(cx, family, size)
                 .filter(|geometry| canvas.request(size, *geometry).is_some())
+        });
+        let available_families = canvas.map_or_else(Vec::new, |canvas| {
+            fonts::live_family_choices(cx, family, size)
+                .into_iter()
+                .filter(|choice| {
+                    choice.id == family
+                        || canvas
+                            .request_for(size, choice.id, choice.geometry)
+                            .is_some()
+                })
+                .collect()
         });
         let owner = cx.entity();
         let weak = owner.downgrade();
@@ -426,6 +469,9 @@ impl SshView {
                 font_size: size,
                 draft_size: size,
                 available_sizes,
+                family,
+                draft_family: family,
+                available_families,
                 token: token.clone(),
                 modal: modal.clone(),
                 scope,
@@ -465,6 +511,9 @@ struct Review {
     font_size: u8,
     draft_size: u8,
     available_sizes: [Option<CellGeometry>; 5],
+    family: Option<FontFamilyId>,
+    draft_family: Option<FontFamilyId>,
+    available_families: Vec<FamilyChoice>,
     token: Rc<Cell<bool>>,
     modal: PaneModalToken,
     scope: FocusHandle,
@@ -504,21 +553,57 @@ impl Review {
             .copied()
             .flatten()
     }
+    fn family_changed(&self) -> bool {
+        self.family != self.draft_family
+    }
+    fn geometry_changed(&self) -> bool {
+        self.family_changed() || self.draft_size != self.font_size
+    }
+    fn adjacent_family(&self, increase: bool) -> Option<Option<FontFamilyId>> {
+        let index = self
+            .available_families
+            .iter()
+            .position(|choice| choice.id == self.draft_family)?;
+        let next = if increase {
+            index.checked_add(1)?
+        } else {
+            index.checked_sub(1)?
+        };
+        self.available_families.get(next).map(|choice| choice.id)
+    }
+    fn target_geometry(&self) -> Option<CellGeometry> {
+        if self.family_changed() {
+            // Minimal family change preserves current size. A separate
+            // review can then measure the new face at a different size.
+            if self.draft_size != self.font_size {
+                return None;
+            }
+            self.available_families
+                .iter()
+                .find(|c| c.id == self.draft_family)
+                .map(|c| c.geometry)
+        } else {
+            self.size_geometry(self.draft_size)
+        }
+    }
     fn apply_geometry(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.geometry_live(w, cx)
-            || self.draft_size == self.font_size
-            || self.draft != self.current
-        {
+        if !self.geometry_live(w, cx) || !self.geometry_changed() || self.draft != self.current {
             return;
         }
         let Some(canvas) = self.canvas else {
             return;
         };
-        let Some(geometry) = self.size_geometry(self.draft_size) else {
+        let Some(geometry) = self.target_geometry() else {
             return;
         };
         let _ = self.owner.update(cx, |pane, cx| {
-            pane.apply_live_geometry(&self.token, canvas, self.draft_size, geometry, w, cx)
+            pane.apply_live_geometry(
+                &self.token,
+                canvas,
+                (self.draft_size, self.draft_family, geometry),
+                w,
+                cx,
+            )
         });
         self.close(w, cx);
     }
@@ -531,7 +616,7 @@ impl Review {
         cx.notify();
     }
     fn apply(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.live(w, cx) || self.current == self.draft || self.draft_size != self.font_size {
+        if !self.live(w, cx) || self.current == self.draft || self.geometry_changed() {
             return;
         }
         let _ = self.owner.update(cx, |p, cx| {
@@ -574,9 +659,9 @@ impl Render for Review {
                                     if self.draft.scheme == v { "✓" } else { "□" },
                                     scheme_label(v)
                                 ))
-                                .disabled(!live || self.draft_size != self.font_size)
+                                .disabled(!live || self.geometry_changed())
                                 .on_click(cx.listener(move |d, _, w, cx| {
-                                    if d.live(w, cx) && d.draft_size == d.font_size {
+                                    if d.live(w, cx) && !d.geometry_changed() {
                                         d.draft.scheme = v;
                                         cx.notify();
                                     }
@@ -597,9 +682,9 @@ impl Render for Review {
                                     if self.draft.cursor == v { "✓" } else { "□" },
                                     cursor_label(v)
                                 ))
-                                .disabled(!live || self.draft_size != self.font_size)
+                                .disabled(!live || self.geometry_changed())
                                 .on_click(cx.listener(move |d, _, w, cx| {
-                                    if d.live(w, cx) && d.draft_size == d.font_size {
+                                    if d.live(w, cx) && !d.geometry_changed() {
                                         d.draft.cursor = v;
                                         cx.notify();
                                     }
@@ -629,9 +714,9 @@ impl Render for Review {
                                 },
                                 label
                             ))
-                            .disabled(!live || self.draft_size != self.font_size)
+                            .disabled(!live || self.geometry_changed())
                             .on_click(cx.listener(move |d, _, w, cx| {
-                                if d.live(w, cx) && d.draft_size == d.font_size {
+                                if d.live(w, cx) && !d.geometry_changed() {
                                     d.draft.cursor_blink = enabled;
                                     cx.notify();
                                 }
@@ -642,9 +727,9 @@ impl Render for Review {
                 Button::new("pane-display-default")
                     .small()
                     .label("恢复本次启动全局默认")
-                    .disabled(!live || self.draft_size != self.font_size)
+                    .disabled(!live || self.geometry_changed())
                     .on_click(cx.listener(|d, _, w, cx| {
-                        if d.live(w, cx) && d.draft_size == d.font_size {
+                        if d.live(w, cx) && !d.geometry_changed() {
                             d.draft = process_display().visual();
                             cx.notify();
                         }
@@ -669,11 +754,13 @@ impl Render for Review {
                     .disabled(
                         !geometry_live
                             || self.draft != self.current
+                            || self.family_changed()
                             || (size != self.font_size && self.size_geometry(size).is_none()),
                     )
                     .on_click(cx.listener(move |d, _, w, cx| {
                         if d.geometry_live(w, cx)
                             && d.draft == d.current
+                            && !d.family_changed()
                             && (size == d.font_size || d.size_geometry(size).is_some())
                         {
                             d.draft_size = size;
@@ -682,22 +769,75 @@ impl Render for Review {
                     }))
             })))
             .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("pane-font-family-previous")
+                            .small()
+                            .label(tr(cx, M::PreviousPage))
+                            .disabled(
+                                !geometry_live
+                                    || self.draft != self.current
+                                    || self.draft_size != self.font_size
+                                    || self.adjacent_family(false).is_none(),
+                            )
+                            .on_click(cx.listener(|d, _, w, cx| {
+                                if d.geometry_live(w, cx)
+                                    && d.draft == d.current
+                                    && d.draft_size == d.font_size
+                                    && let Some(family) = d.adjacent_family(false)
+                                {
+                                    d.draft_family = family;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(format!(
+                        "{} · {}",
+                        tr(cx, M::DisplayPaneFamily),
+                        fonts::family_name(self.draft_family)
+                            .unwrap_or(tr(cx, M::DisplayUnverifiedFont))
+                    ))
+                    .child(
+                        Button::new("pane-font-family-next")
+                            .small()
+                            .label(tr(cx, M::NextPage))
+                            .disabled(
+                                !geometry_live
+                                    || self.draft != self.current
+                                    || self.draft_size != self.font_size
+                                    || self.adjacent_family(true).is_none(),
+                            )
+                            .on_click(cx.listener(|d, _, w, cx| {
+                                if d.geometry_live(w, cx)
+                                    && d.draft == d.current
+                                    && d.draft_size == d.font_size
+                                    && let Some(family) = d.adjacent_family(true)
+                                {
+                                    d.draft_family = family;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(tr(cx, M::DisplayPaneFamilyPolicy))
+            .child(
                 Button::new("pane-font-size-apply")
                     .label(tr(cx, M::DisplayPaneFontApply))
                     .disabled(
                         !geometry_live
-                            || self.draft_size == self.font_size
+                            || !self.geometry_changed()
                             || self.draft != self.current
-                            || self.size_geometry(self.draft_size).is_none(),
+                            || self.target_geometry().is_none(),
                     )
                     .on_click(cx.listener(|d, _, w, cx| d.apply_geometry(w, cx))),
             )
             .child(
                 Button::new("pane-display-apply")
                     .label("应用本窗格显示")
-                    .disabled(
-                        !live || self.current == self.draft || self.draft_size != self.font_size,
-                    )
+                    .disabled(!live || self.current == self.draft || self.geometry_changed())
                     .on_click(cx.listener(|d, _, w, cx| d.apply(w, cx))),
             )
             .child(
@@ -779,6 +919,7 @@ mod tests {
             revision: 4,
             viewport: request.viewport(),
             font_size: 16,
+            font_family: None,
             geometry: target,
         };
         assert!(!matches_geometry_receipt(7, &old_frame, receipt));
@@ -795,6 +936,12 @@ mod tests {
         assert!(painted.matches_receipt(receipt, bounds, 1));
         assert!(!painted.matches_receipt(receipt, changed, 2));
         assert!(!painted.matches_receipt(receipt, bounds, 3));
+        let other_family = GeometryReceipt {
+            font_family: FontFamilyId::new(1),
+            ..receipt
+        };
+        assert!(!matches_geometry_receipt(7, &next, other_family));
+        assert!(!painted.matches_receipt(other_family, bounds, 1));
         next.display_revision = 5;
         assert!(!matches_geometry_receipt(7, &next, receipt));
     }

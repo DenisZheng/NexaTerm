@@ -9,7 +9,7 @@ use std::sync::{
 };
 use terminal_runtime::{
     Frame, GeometryError, GeometryRequest, PreparedGeometry, Terminal, Viewport,
-    display::CellGeometry,
+    display::{CellGeometry, FontFamilyId},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -65,6 +65,7 @@ pub struct GeometryReceipt {
     pub revision: u64,
     pub viewport: Viewport,
     pub font_size: u8,
+    pub font_family: Option<FontFamilyId>,
     pub geometry: CellGeometry,
 }
 
@@ -74,6 +75,7 @@ fn expected(generation: u64, request: GeometryRequest) -> Option<GeometryReceipt
         revision: request.expected_revision().checked_add(1)?,
         viewport: request.viewport(),
         font_size: request.font_size(),
+        font_family: request.font_family(),
         geometry: request.geometry(),
     })
 }
@@ -158,6 +160,7 @@ impl GeometryBarrier {
         if let Some(frame) = frame
             && frame.display_revision >= pending.expected.revision
             && frame.display.font_size() == pending.expected.font_size
+            && frame.display.font_family() == pending.expected.font_family
             && frame.display.measured_geometry() == Some(pending.expected.geometry)
         {
             pending.observed = true;
@@ -321,6 +324,7 @@ impl AdmittedGeometry<'_> {
             revision: frame.display_revision,
             viewport,
             font_size: frame.display.font_size(),
+            font_family: frame.display.font_family(),
             geometry: frame.display.geometry(),
         };
         // This is a local frame publication and resize submission receipt,

@@ -150,8 +150,8 @@ fn terminal_surface_colors(
         .line_height(px(display.geometry().height()))
         .whitespace_nowrap()
         .p(px(PADDING));
-    if let Some(font) =
-        terminal_font_geometry::render_font().filter(|_| display.measured_geometry().is_some())
+    if let Some(font) = terminal_font_geometry::render_font(display.font_family())
+        .filter(|_| display.measured_geometry().is_some())
     {
         surface.font(font)
     } else {
