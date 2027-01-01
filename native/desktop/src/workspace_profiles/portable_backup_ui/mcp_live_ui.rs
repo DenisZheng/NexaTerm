@@ -1,9 +1,11 @@
 //! Manual metadata-only MCP service tied to the exact profile-panel owner.
 //! No auto-start, persisted state, raw token field, or implicit clipboard IO.
 use super::*;
+use gpui_kit::component::WindowExt;
 use session_core::{
     mcp_managed::{
         bound::{StartError, WorkerExit},
+        client_config::{self, CopyFormat, CopyGate},
         worker::{Event, Final, Ready, RequestId, StopReason, Worker},
     },
     mcp_protocol::MAX_ROWS,
@@ -28,7 +30,7 @@ struct Summary {
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Action {
-    Copy,
+    Copy(CopyFormat),
     Rotate,
 }
 #[derive(Clone, Copy)]
@@ -102,16 +104,6 @@ fn origin_current(same_context: bool, active_window: bool, may_deactivate: bool)
     same_context && (active_window || may_deactivate)
 }
 
-fn copy_receipt_current(
-    same_context: bool,
-    active_window: bool,
-    exact_pending: bool,
-    exact_ready: bool,
-    not_copied: bool,
-    unexpired: bool,
-) -> bool {
-    same_context && active_window && exact_pending && exact_ready && not_copied && unexpired
-}
 impl LiveUi {
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
@@ -293,7 +285,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.backup_current(ticket, window, true) {
+        if !self.backup_current(ticket, window, true)
+            || window.has_active_dialog(cx)
+            || cx.has_active_drag()
+        {
             return;
         }
         let BackupUi::McpLive(d) = &mut self.profiles.portable_backup else {
@@ -311,11 +306,11 @@ impl Workspace {
         else {
             return;
         };
-        if pending.is_some() || (action == Action::Copy && *copied) {
+        if pending.is_some() || (matches!(action, Action::Copy(_)) && *copied) {
             return;
         }
         let result = match action {
-            Action::Copy => d.worker.copy(task, ready.generation),
+            Action::Copy(_) => d.worker.copy(task, ready.generation),
             Action::Rotate => d.worker.rotate(task, ready.generation),
         };
         match result {
@@ -393,6 +388,8 @@ impl Workspace {
     pub(super) fn poll_mcp_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let context = self.profile_import_context(window);
         let active_window = window.is_window_active();
+        let disclosure_live =
+            active_window && !window.has_active_dialog(cx) && !cx.has_active_drag();
         let locale = active(cx).effective;
         let BackupUi::McpLive(d) = &mut self.profiles.portable_backup else {
             return;
@@ -449,33 +446,46 @@ impl Workspace {
                             pending,
                             ..
                         } = &mut d.phase
-                            && copy_receipt_current(
+                            && let Some(format) = pending.and_then(|p| match p.action {
+                                Action::Copy(format)
+                                    if p.id == request && p.generation == ready.generation =>
+                                {
+                                    Some(format)
+                                }
+                                _ => None,
+                            })
+                            && (CopyGate {
                                 same_context,
-                                active_window,
-                                pending.is_some_and(|p| {
-                                    p.id == request
-                                        && p.action == Action::Copy
-                                        && p.generation == ready.generation
-                                }),
-                                receipt == *ready,
-                                !*copied,
-                                ready.deadline > Instant::now(),
-                            )
+                                active_window: disclosure_live,
+                                exact_pending: true,
+                                exact_ready: receipt == *ready,
+                                unexpired: ready.deadline > Instant::now(),
+                            })
+                            .claim(copied, ready.endpoint)
                         {
-                            // The only raw bearer disclosure/clipboard operation.
-                            // Exact UI receipt admitted first; the secret type itself
-                            // rechecks live transport, owner and generation again.
+                            // Both formats consume the same claim and same
+                            // one-shot worker receipt. The secret's live
+                            // owner and generation are checked again.
                             if secret
                                 .disclose(|s| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(s.to_owned()))
+                                    format.deliver(ready.endpoint, s, |payload| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(payload))
+                                    })
                                 })
-                                .is_ok()
+                                .is_ok_and(|delivered| delivered)
                             {
-                                *copied = true;
                                 *pending = None;
                                 d.ticket = Ticket::new(d.ticket.context);
-                                self.profiles.message =
-                                    Some(UiMessage::McpLiveCopied.text(locale).into());
+                                self.profiles.message = Some(
+                                    match format {
+                                        CopyFormat::RawBearer => UiMessage::McpLiveCopied,
+                                        CopyFormat::StreamableHttp => {
+                                            UiMessage::McpLiveConfigCopied
+                                        }
+                                    }
+                                    .text(locale)
+                                    .into(),
+                                );
                             } else {
                                 invalid = true;
                             }
@@ -704,6 +714,8 @@ impl Workspace {
             } => {
                 let copy = d.ticket.clone();
                 let rotate = copy.clone();
+                let copy_config = copy.clone();
+                let preview = client_config::preview(ready.endpoint);
                 render_summary(base, summary, locale)
                     .child(format!(
                         "{} · gen {} · {} s",
@@ -730,7 +742,41 @@ impl Workspace {
                                 *copied || pending.is_some() || ready.deadline <= Instant::now(),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.command_mcp_live(&copy, Action::Copy, window, cx)
+                                this.command_mcp_live(
+                                    &copy,
+                                    Action::Copy(CopyFormat::RawBearer),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(UiMessage::McpLiveConfigPreview.text(locale)),
+                    )
+                    .children(preview.as_ref().map(|json| {
+                        div()
+                            .text_xs()
+                            .children(json.lines().map(|line| div().child(line.to_owned())))
+                    }))
+                    .child(
+                        Button::new("mcp-live-copy-config")
+                            .small()
+                            .label(UiMessage::McpLiveCopyConfig.text(locale))
+                            .disabled(
+                                *copied
+                                    || pending.is_some()
+                                    || preview.is_none()
+                                    || ready.deadline <= Instant::now(),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.command_mcp_live(
+                                    &copy_config,
+                                    Action::Copy(CopyFormat::StreamableHttp),
+                                    window,
+                                    cx,
+                                )
                             })),
                     )
                     .child(
@@ -795,13 +841,5 @@ mod tests {
         assert!(origin_current(true, false, true));
         assert!(!origin_current(true, false, false));
         assert!(!origin_current(false, true, true));
-        assert!(copy_receipt_current(true, true, true, true, true, true));
-        for i in 0..6 {
-            let mut gates = [true; 6];
-            gates[i] = false;
-            assert!(!copy_receipt_current(
-                gates[0], gates[1], gates[2], gates[3], gates[4], gates[5]
-            ));
-        }
     }
 }
