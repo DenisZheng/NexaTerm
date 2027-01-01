@@ -50,6 +50,9 @@ pub mod webdav_sync;
 pub mod wsl;
 pub mod x11;
 
+pub use pane::mcp_monitor::{
+    MonitorApproved, MonitorDisclosure, MonitorError, MonitorLease, MonitorReview, MonitorTask,
+};
 pub use pane::{PaneSession, PaneStatus};
 pub use paste::{Paste, PasteError};
 pub use profiles::command_library;

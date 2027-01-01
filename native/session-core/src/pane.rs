@@ -11,6 +11,8 @@ use crate::{
     SendError, SshPassword, Status, Target, TargetAuth,
 };
 
+pub(crate) mod mcp_monitor;
+
 const SECRET_LAYOUT_TTL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]

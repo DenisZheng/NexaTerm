@@ -256,6 +256,22 @@ impl server::Handler for Peer {
                 session.eof(id)?;
                 session.close(id)
             }
+            data if data.starts_with(b"sh -c 'LC_ALL=C; export LC_ALL")
+                && data
+                    .windows(b"MXDFSTATUS".len())
+                    .any(|w| w == b"MXDFSTATUS") =>
+            {
+                // Recognize only for a synthetic typed sample. This fixture
+                // never executes a command or reads the real host.
+                session.channel_success(id)?;
+                session.data(
+                    id,
+                    b"MXBEGIN\thost\nhostname\tfixture-host\nuptime\t123.75\nMXEND\thost\nMXBEGIN\tos_release\nMXEND\tos_release\nMXBEGIN\tcpu_stat\nMXEND\tcpu_stat\nMXBEGIN\tloadavg\n0.10 0.20 0.30\nMXEND\tloadavg\nMXBEGIN\tmeminfo\nMemTotal: 1024 kB\nMemAvailable: 256 kB\nSwapTotal: 512 kB\nSwapFree: 128 kB\nMXEND\tmeminfo\nMXBEGIN\tdf\nFilesystem 1-blocks Used Available Capacity Mounted on\n//UNEXPORTED-source 100 40 60 40% /fixture mount\nMXDFSTATUS\t0\nMXEND\tdf\n".as_slice(),
+                )?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
             data if data.starts_with(b"sh -c 'LC_ALL=C; export LC_ALL") => {
                 // Fixed monitor command is recognized only to return a fully
                 // synthetic sample. Never spawn a shell on the test server.
@@ -3302,6 +3318,183 @@ async fn reviewed_exec_absolute_timeout_does_not_stop_pty() {
     assert_eq!(fixture.event().await, Seen::Bytes(b"only-left".to_vec()));
     assert!(pane.disconnect());
     wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    fixture.done_with_all_events_drained().await;
+}
+
+#[tokio::test]
+async fn fixed_mcp_monitor_review_observes_actual_exec_and_rejects_retired_identity() {
+    use session_core::{
+        MonitorError, MonitorLease, MonitorTask,
+        profiles::{Profile, ProfileAuth, ProfileStore},
+    };
+    use tokio_util::sync::CancellationToken;
+    let mut fixture = Fixture::with_attempts(false, 3, false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let root = tmp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = tmp.path().to_path_buf();
+    let mut store = ProfileStore::at(root.join("profiles.json")).unwrap();
+    let TargetAuth::PrivateKey(identity) = &fixture.target.auth else {
+        panic!("key fixture")
+    };
+    let id = store
+        .insert_with_id(Profile {
+            label: "fixed monitor fixture".into(),
+            address: fixture.target.address.clone(),
+            user: fixture.target.user.clone(),
+            auth: ProfileAuth::PrivateKey,
+            identity: Some(identity.clone()),
+            host_key: fixture.target.host_key.to_string(),
+            proxy: None,
+            jump_profile_id: None,
+            vault_password_ref: None,
+            advanced: None,
+            initial_dir: None,
+        })
+        .unwrap();
+    let row = store.get_by_id(&id).unwrap().clone();
+    store.verify_records(std::slice::from_ref(&row)).unwrap();
+    let mut pane = PaneSession::new(fixture.target.clone());
+    let size = Viewport::new(40, 12);
+    let generation = {
+        wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+        assert_eq!(fixture.event().await, Seen::Auth);
+        assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+        assert!(matches!(fixture.event().await, Seen::Bytes(_)));
+        pane.generation()
+    };
+    let parent = CancellationToken::new();
+    let lease = || MonitorLease::new(&parent, std::time::Instant::now() + Duration::from_secs(30));
+    let mut changed = row.clone();
+    changed.profile.label = "changed fixture".into();
+    let review = pane.prepare_mcp_monitor(&row, generation, lease()).unwrap();
+    assert!(matches!(
+        review.dispatch(true, &pane, &changed),
+        Err(MonitorError::StaleBeforeAdmission)
+    ));
+    let review = pane.prepare_mcp_monitor(&row, generation, lease()).unwrap();
+    assert!(matches!(
+        review.dispatch(false, &pane, &row),
+        Err(MonitorError::Declined)
+    ));
+    assert!(matches!(
+        pane.prepare_mcp_monitor(
+            &row,
+            generation,
+            MonitorLease::new(&parent, std::time::Instant::now())
+        ),
+        Err(MonitorError::StaleBeforeAdmission)
+    ));
+    let revoke_parent = CancellationToken::new();
+    let review = pane
+        .prepare_mcp_monitor(
+            &row,
+            generation,
+            MonitorLease::new(
+                &revoke_parent,
+                std::time::Instant::now() + Duration::from_secs(30),
+            ),
+        )
+        .unwrap();
+    revoke_parent.cancel();
+    assert!(matches!(
+        review.dispatch(true, &pane, &row),
+        Err(MonitorError::StaleBeforeAdmission)
+    ));
+    assert!(fixture.events.try_recv().is_err());
+
+    let review = pane.prepare_mcp_monitor(&row, generation, lease()).unwrap();
+    let expected = format!("sh -c '{}'", review.script().replace('\'', "'\\''"));
+    let mut task: MonitorTask = review.dispatch(true, &pane, &row).unwrap();
+    assert_eq!(fixture.event().await, Seen::Exec(expected.into_bytes()));
+    let disclosure = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(result) = task.poll(Some((&pane, &row))) {
+                return result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(disclosure.preview(&pane, &changed).is_none());
+    let shown = disclosure.preview(&pane, &row).unwrap().to_owned();
+    assert!(shown.contains("fixture-host"));
+    assert!(!shown.contains("UNEXPORTED-source"));
+    let approved = disclosure.approve(true, &pane, &row).unwrap();
+    assert_eq!(approved.into_snapshot(&pane, &row).unwrap().json(), shown);
+
+    let review_a = pane.prepare_mcp_monitor(&row, generation, lease()).unwrap();
+    let review_b = pane.prepare_mcp_monitor(&row, generation, lease()).unwrap();
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+    assert!(pane.reconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Connected).await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert!(matches!(fixture.event().await, Seen::Bytes(_)));
+    assert!(matches!(
+        review_a.dispatch(true, &pane, &row),
+        Err(MonitorError::StaleBeforeAdmission)
+    ));
+    assert!(fixture.events.try_recv().is_err());
+    assert!(pane.disconnect());
+    wait_pane(&mut pane, size, |p| p.status() == &PaneStatus::Closed(None)).await;
+    assert_eq!(fixture.event().await, Seen::Closed);
+
+    // Same saved row, address, key, and numeric generation in a different
+    // real pane are insufficient: its shell ACK Arc has a different identity.
+    let mut replacement = PaneSession::new(fixture.target.clone());
+    wait_pane(&mut replacement, size, |p| {
+        p.status() == &PaneStatus::Connected
+    })
+    .await;
+    assert_eq!(fixture.event().await, Seen::Auth);
+    assert_eq!(fixture.event().await, Seen::Pty(40, 12));
+    assert!(matches!(fixture.event().await, Seen::Bytes(_)));
+    assert_eq!(replacement.generation(), generation);
+    assert!(matches!(
+        review_b.dispatch(true, &replacement, &row),
+        Err(MonitorError::StaleBeforeAdmission)
+    ));
+    assert!(fixture.events.try_recv().is_err());
+
+    let cancel_parent = CancellationToken::new();
+    let review = replacement
+        .prepare_mcp_monitor(
+            &row,
+            generation,
+            MonitorLease::new(
+                &cancel_parent,
+                std::time::Instant::now() + Duration::from_secs(30),
+            ),
+        )
+        .unwrap();
+    let mut cancelled = review.dispatch(true, &replacement, &row).unwrap();
+    assert!(matches!(fixture.event().await, Seen::Exec(_)));
+    cancel_parent.cancel();
+    let result = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(result) = cancelled.poll(Some((&replacement, &row))) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(MonitorError::RetiredAfterAdmission { may_have_run: true })
+    ));
+    assert!(replacement.disconnect());
+    wait_pane(&mut replacement, size, |p| {
+        p.status() == &PaneStatus::Closed(None)
+    })
+    .await;
     assert_eq!(fixture.event().await, Seen::Closed);
     fixture.done_with_all_events_drained().await;
 }

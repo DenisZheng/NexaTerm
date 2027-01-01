@@ -75,6 +75,7 @@ struct Job {
     command: ReviewedCommand,
     result: oneshot::Sender<Outcome>,
     cancel: CancellationToken,
+    deadline: Option<Instant>,
     may_have_run: Arc<AtomicBool>,
     _permit: Permit,
 }
@@ -137,8 +138,36 @@ pub(crate) fn pair() -> (Client, Worker) {
 
 impl Client {
     pub(crate) fn request(&self, command: ReviewedCommand) -> Result<ExecTask, Admission> {
+        self.request_inner(command, CancellationToken::new(), None)
+    }
+
+    // The fixed monitor path carries the original request's cancellation
+    // and deadline all the way to the existing exec worker. A child token
+    // lets abandoning one task cancel it without cancelling its parent.
+    pub(crate) fn request_with_lease(
+        &self,
+        command: ReviewedCommand,
+        parent: &CancellationToken,
+        deadline: std::time::Instant,
+    ) -> Result<ExecTask, Admission> {
+        self.request_inner(
+            command,
+            parent.child_token(),
+            Some(Instant::from_std(deadline)),
+        )
+    }
+
+    fn request_inner(
+        &self,
+        command: ReviewedCommand,
+        cancel: CancellationToken,
+        deadline: Option<Instant>,
+    ) -> Result<ExecTask, Admission> {
         if self.stop.is_cancelled() {
             return Err(Admission::Closed);
+        }
+        if cancel.is_cancelled() || deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(Admission::Stale);
         }
         if self
             .busy
@@ -149,7 +178,6 @@ impl Client {
         }
         let permit = Permit(self.busy.clone());
         let (result, rx) = oneshot::channel();
-        let cancel = CancellationToken::new();
         let may_have_run = Arc::new(AtomicBool::new(false));
         let task = ExecTask {
             result: Some(rx),
@@ -161,6 +189,7 @@ impl Client {
                 command,
                 result,
                 cancel,
+                deadline,
                 may_have_run,
                 _permit: permit,
             })
@@ -198,6 +227,7 @@ impl Worker {
             command,
             result,
             cancel,
+            deadline,
             may_have_run,
             _permit,
         } = job;
@@ -205,7 +235,12 @@ impl Worker {
             let _ = result.send(incomplete(IncompleteReason::Cancelled, false));
             return;
         }
-        let deadline = Instant::now() + LIMIT;
+        let now = Instant::now();
+        let deadline = deadline.map_or(now + LIMIT, |limit| limit.min(now + LIMIT));
+        if now >= deadline {
+            let _ = result.send(incomplete(IncompleteReason::TimedOut, false));
+            return;
+        }
         let opening_polled = AtomicBool::new(false);
         let open = async {
             opening_polled.store(true, Ordering::Release);
@@ -367,6 +402,43 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leased_exec_rejects_expired_or_revoked_and_carries_cancellation_to_queue() {
+        let (client, mut worker) = pair();
+        let parent = CancellationToken::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let command = || ReviewedCommand::new("fixture".into()).unwrap();
+        assert!(matches!(
+            client.request_with_lease(command(), &parent, std::time::Instant::now()),
+            Err(Admission::Stale)
+        ));
+        assert!(worker.requests.try_recv().is_err());
+        let task = client
+            .request_with_lease(command(), &parent, deadline)
+            .unwrap();
+        parent.cancel();
+        let job = worker.requests.try_recv().unwrap();
+        assert!(job.cancel.is_cancelled());
+        assert_eq!(job.deadline, Some(Instant::from_std(deadline)));
+        assert!(!job.may_have_run.load(Ordering::Acquire));
+        drop(task);
+        drop(job);
+        assert!(matches!(
+            client.request_with_lease(command(), &parent, deadline),
+            Err(Admission::Stale)
+        ));
+        assert!(worker.requests.try_recv().is_err());
+
+        let parent = CancellationToken::new();
+        let task = client
+            .request_with_lease(command(), &parent, deadline)
+            .unwrap();
+        task.cancel();
+        assert!(!parent.is_cancelled());
+        let job = worker.requests.try_recv().unwrap();
+        assert!(job.cancel.is_cancelled());
+    }
 
     #[test]
     fn exec_command_limits_and_one_pending_admission() {
