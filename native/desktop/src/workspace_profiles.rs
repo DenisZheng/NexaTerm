@@ -27,6 +27,7 @@ mod advanced_editor;
 mod advanced_policy;
 pub(crate) mod batch_connect;
 mod connection_test;
+mod ephemeral_advanced_proxy;
 use advanced_editor::AdvancedDraft;
 use session_core::ssh_advanced::AdvancedOptions;
 mod mobaxterm_ui;
@@ -38,6 +39,7 @@ pub(crate) struct Profiles {
     store: Option<ProfileStore>,
     search: Entity<InputState>,
     form: Option<Form>,
+    ephemeral_proxy: Option<Box<ephemeral_advanced_proxy::Draft>>,
     promote: Option<PromoteDraft>,
     test: Option<connection_test::TestDraft>,
     message: Option<String>,
@@ -438,6 +440,7 @@ impl Profiles {
             store,
             search,
             form: None,
+            ephemeral_proxy: None,
             promote: None,
             test: None,
             message,
@@ -468,6 +471,7 @@ impl Profiles {
 
     pub(crate) fn selection_idle(&self) -> bool {
         self.form.is_none()
+            && self.ephemeral_proxy.is_none()
             && self.promote.is_none()
             && self.migration.is_none()
             && !self.choosing_migration
@@ -1513,6 +1517,9 @@ impl Workspace {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll();
+        if let Some(panel) = self.render_ephemeral_proxy_draft(cx) {
+            return base.child(panel).into_any_element();
+        }
         if let Some(panel) = self.render_portable_backup(cx) {
             return base.child(panel).into_any_element();
         }

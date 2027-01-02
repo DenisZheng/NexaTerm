@@ -112,6 +112,7 @@ struct SavedAdvancedPane {
     target: crate::profiles::SavedProfile,
     options: crate::ssh_advanced::AdvancedOptions,
     ephemeral_proxy: bool,
+    ephemeral_catalog: Option<Box<crate::profiles::EphemeralAdvancedProxyCatalog>>,
     review_id: u128,
     review: Option<crate::profiles::ReviewedSavedAdvanced>,
 }
@@ -275,6 +276,7 @@ impl PaneSession {
             target: review.target().clone(),
             options: review.options(),
             ephemeral_proxy: review.is_ephemeral_proxy(),
+            ephemeral_catalog: review.ephemeral_catalog().map(Box::new),
             review_id: rand::random::<u128>(),
             review: Some(review),
         }));
@@ -296,6 +298,7 @@ impl PaneSession {
                 target: row.clone(),
                 options,
                 ephemeral_proxy: false,
+                ephemeral_catalog: None,
                 review_id,
                 review: None,
             }));
@@ -576,6 +579,12 @@ impl PaneSession {
     ) -> bool {
         if self.saved_advanced_profile() != Some(review.target())
             || self.is_ephemeral_advanced_proxy() != review.is_ephemeral_proxy()
+            || (review.is_ephemeral_proxy()
+                && self
+                    .saved_advanced
+                    .as_ref()
+                    .and_then(|saved| saved.ephemeral_catalog.as_deref())
+                    != review.ephemeral_catalog().as_ref())
             || self.saved_advanced_options() != Some(review.options())
             || self.target.is_some()
             || self.batch.is_some()
@@ -3340,7 +3349,19 @@ mod tests {
             })
             .unwrap();
         let row = store.get_by_id(&id).unwrap().clone();
+        let v5 = std::fs::read(&path).unwrap();
+        assert!(!store.ephemeral_advanced_proxy_available(&row));
+        assert!(store.begin_ephemeral_advanced_proxy(&row).is_err());
+        assert!(
+            store
+                .review_ephemeral_advanced_proxy(&row, options)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), v5);
+        let upgrade = store.review_portable_upgrade().unwrap();
+        store.enable_reviewed_portable_metadata(upgrade).unwrap();
         let before = std::fs::read(&path).unwrap();
+        assert!(store.ephemeral_advanced_proxy_available(&row));
         assert!(store.review_saved_advanced(&row).is_err());
         let mut illegal = row.profile.clone();
         illegal.advanced = Some(Box::new(options));
@@ -3458,6 +3479,8 @@ mod tests {
         ));
         assert!(wrong_pane.connection.is_none());
         assert_eq!(wrong_pane.generation(), 1);
+        // First, test an edit/revert while the editable draft is open.
+        let draft = store.begin_ephemeral_advanced_proxy(&row).unwrap();
         let stale = review();
         let mut changed = row.profile.clone();
         changed.label = "renamed".into();
@@ -3473,6 +3496,40 @@ mod tests {
         ));
         assert!(pane.connection.is_none() && pane.secret.is_none());
         assert_eq!(pane.generation(), 1);
+        let changed_row = store.get_by_id(&id).unwrap().clone();
+        store.save(&changed_row, row.profile.clone()).unwrap();
+        assert!(store.get_by_id(&id) == Some(&row));
+        assert!(
+            store
+                .confirm_ephemeral_advanced_proxy(draft, options)
+                .is_err()
+        );
+        // A freshly reviewed row after ABA still cannot resurrect the
+        // original holder. Use a separate original holder in waiting state.
+        let fresh_before_edit = store
+            .review_ephemeral_advanced_proxy(&row, options)
+            .unwrap();
+        let mut original = PaneSession::new_parked_saved_advanced(fresh_before_edit);
+        let original_id = original.saved_advanced_review_id().unwrap();
+        assert!(original.admit_saved_advanced(0, original_id, &store, Some(size)));
+        let mut changed = row.profile.clone();
+        changed.label = "second-rename".into();
+        store.save(&row, changed).unwrap();
+        let changed_row = store.get_by_id(&id).unwrap().clone();
+        store.save(&changed_row, row.profile.clone()).unwrap();
+        let fresh_after_aba = store
+            .review_ephemeral_advanced_proxy(&row, options)
+            .unwrap();
+        assert!(!original.retry_saved_advanced(
+            1,
+            original_id,
+            &store,
+            fresh_after_aba,
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy())
+        ));
+        assert!(original.connection.is_none() && original.secret.is_none());
+        assert_eq!(original.generation(), 1);
     }
 
     #[test]

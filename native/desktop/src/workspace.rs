@@ -679,6 +679,7 @@ impl Workspace {
                 this.close_ui_settings(window, cx);
                 this.profiles.invalidate_organizer_drag();
                 this.invalidate_profile_test(window, cx);
+                this.retire_ephemeral_proxy_draft(cx);
                 this.retire_vault_window(window, cx);
                 this.suspend_macro(window, cx);
                 this.invalidate_ai_review(window, cx);
@@ -1196,6 +1197,7 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
+            self.retire_ephemeral_proxy_draft(cx);
             self.close_ui_settings(window, cx);
             for pane in self.panes() {
                 pane.update(cx, |p, cx| {
@@ -2049,6 +2051,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.retire_stale_ephemeral_proxy_draft(window, cx);
         if self.snapshot_final_close.is_some() {
             return self.render_final_snapshot_close(cx);
         }

@@ -626,6 +626,7 @@ impl Workspace {
     ) -> Div {
         let selected = profile.clone();
         let edit = selected.clone();
+        let ephemeral = selected.clone();
         let duplicate = selected.clone();
         let delete = selected.clone();
         #[cfg(target_os = "linux")]
@@ -669,6 +670,21 @@ impl Workspace {
                                 this.open_profile(&selected, window, cx)
                             })),
                     )
+                    .children(self.can_review_ephemeral_proxy(profile).then(|| {
+                        Button::new(organizer_id(
+                            "profile-ephemeral-proxy-preview",
+                            projection,
+                            id,
+                        ))
+                        .label(tr(cx, M::EphemeralProxyPreview))
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.begin_ephemeral_proxy_draft(&ephemeral, window, cx)
+                            },
+                        ))
+                    }))
                     .children({
                         #[cfg(target_os = "linux")]
                         {

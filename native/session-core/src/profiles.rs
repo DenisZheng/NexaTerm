@@ -600,6 +600,38 @@ impl ReviewedSavedAdvanced {
     pub fn is_ephemeral_proxy(&self) -> bool {
         self.target.profile.advanced_options().is_none()
     }
+
+    pub(crate) fn ephemeral_catalog(&self) -> Option<EphemeralAdvancedProxyCatalog> {
+        self.is_ephemeral_proxy()
+            .then(|| EphemeralAdvancedProxyCatalog {
+                path: self.path.clone(),
+                catalog: self.catalog.clone(),
+            })
+    }
+}
+
+/// Move-only, nonsecret draft for a one-shot authenticated proxy policy.
+/// V6 is required so even a cooperating edit/revert changes the catalog.
+/// No method here can mutate the catalog or admit transport.
+pub struct EphemeralAdvancedProxyDraft {
+    path: PathBuf,
+    catalog: Catalog,
+    row: SavedProfile,
+}
+impl EphemeralAdvancedProxyDraft {
+    pub fn row(&self) -> &SavedProfile {
+        &self.row
+    }
+
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog.catalog_revision.expect("V6 draft")
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct EphemeralAdvancedProxyCatalog {
+    path: PathBuf,
+    catalog: Catalog,
 }
 
 /// A reviewed mixed pair or quad. No connection target escapes; taking the
@@ -1504,41 +1536,76 @@ impl ProfileStore {
         })
     }
 
-    /// One-shot runtime-only policy for an ordinary saved authenticated
-    /// proxy route. The exact saved row and catalog remain unchanged.
-    /// A caller must explicitly review the complete route, host pin and
-    /// options, then bind that review to one visible pane. No GUI caller
-    /// is introduced here; it needs a distinct runtime-settings review.
-    pub fn review_ephemeral_advanced_proxy(
+    /// Nonsecret availability hint. The draft constructor and final review
+    /// also require the exact in-memory and on-disk V6 catalog.
+    pub fn ephemeral_advanced_proxy_available(&self, expected: &SavedProfile) -> bool {
+        self.doc.catalog_revision.is_some()
+            && self.get_by_id(&expected.id) == Some(expected)
+            && ephemeral_proxy_profile_valid(&expected.profile)
+    }
+
+    pub fn begin_ephemeral_advanced_proxy(
         &self,
         expected: &SavedProfile,
+    ) -> io::Result<EphemeralAdvancedProxyDraft> {
+        if !self.ephemeral_advanced_proxy_available(expected) {
+            return Err(invalid(
+                "单次高级认证代理需要已显式升级的 V6 普通保存连接。",
+            ));
+        }
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新打开。"));
+        };
+        if current != self.doc {
+            return Err(invalid("V6 连接库版本已变化，请重新审核。"));
+        }
+        verify_exact_profile(&current, expected)?;
+        Ok(EphemeralAdvancedProxyDraft {
+            path: self.path.clone(),
+            catalog: current,
+            row: expected.clone(),
+        })
+    }
+
+    /// Consume the original draft, preserving its exact revision through
+    /// the choice of runtime options. No file writes or worker admission.
+    pub fn confirm_ephemeral_advanced_proxy(
+        &self,
+        draft: EphemeralAdvancedProxyDraft,
         options: AdvancedOptions,
     ) -> io::Result<ReviewedSavedAdvanced> {
         let _guard = writer_lock(&self.path)?;
         let DiskDocument::Current(current) = read_profiles(&self.path)? else {
             return Err(invalid("连接配置已变化，请重新打开。"));
         };
-        verify_exact_profile(&current, expected)?;
-        let profile = &expected.profile;
-        profile.validate()?;
-        if profile.advanced.is_some()
-            || profile.jump_profile_id.is_some()
-            || profile.vault_password_ref.is_some()
-            || !profile
-                .proxy
-                .as_ref()
-                .is_some_and(|route| route.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
-            || crate::proxy::ProxyEndpoint::from_address(&profile.address).is_err()
+        if draft.path != self.path
+            || current != self.doc
+            || current != draft.catalog
+            || current.catalog_revision.is_none()
+            || !ephemeral_proxy_profile_valid(&draft.row.profile)
             || !options.encoding().supported()
         {
-            return Err(invalid("单次高级设置仅支持已保存的普通认证代理 SSH。"));
+            return Err(invalid("单次高级认证代理配置或目录版本已变化。"));
         }
+        verify_exact_profile(&current, &draft.row)?;
         Ok(ReviewedSavedAdvanced {
-            path: self.path.clone(),
+            path: draft.path,
             catalog: current,
-            target: expected.clone(),
+            target: draft.row,
             options,
         })
+    }
+
+    /// Fresh review of the exact V6 catalog and row. The pane holder also
+    /// checks that the ticket matches its ORIGINAL reviewed catalog.
+    pub fn review_ephemeral_advanced_proxy(
+        &self,
+        expected: &SavedProfile,
+        options: AdvancedOptions,
+    ) -> io::Result<ReviewedSavedAdvanced> {
+        let draft = self.begin_ephemeral_advanced_proxy(expected)?;
+        self.confirm_ephemeral_advanced_proxy(draft, options)
     }
 
     /// Consume the exact reviewed row under the writer guard. No socket is
@@ -1931,6 +1998,18 @@ fn advance_catalog_revisions(current: &Catalog, next: &mut Catalog) -> io::Resul
         );
     }
     Ok(())
+}
+
+fn ephemeral_proxy_profile_valid(profile: &Profile) -> bool {
+    profile.validate().is_ok()
+        && profile.advanced.is_none()
+        && profile.jump_profile_id.is_none()
+        && profile.vault_password_ref.is_none()
+        && profile
+            .proxy
+            .as_ref()
+            .is_some_and(|route| route.auth_mode == crate::proxy::ProxyAuthMode::UserPassword)
+        && crate::proxy::ProxyEndpoint::from_address(&profile.address).is_ok()
 }
 
 fn verify_exact_profile(catalog: &Catalog, expected: &SavedProfile) -> io::Result<()> {
