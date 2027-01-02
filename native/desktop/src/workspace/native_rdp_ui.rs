@@ -1909,6 +1909,11 @@ impl Workspace {
         } else if let Some(id) = self.native_rdp.lane.active() {
             root = root.child(
                 div()
+                    .p_2()
+                    .child(tr(cx, UiMessage::NativeDesktopRdpKeyboardReview)),
+            );
+            root = root.child(
+                div()
                     .flex()
                     .gap_2()
                     .p_2()

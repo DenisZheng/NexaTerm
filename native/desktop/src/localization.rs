@@ -196,6 +196,7 @@ messages! {
     NativeDesktopDomainPrefix => ("If the username already contains a domain\\ prefix, leave the domain field empty.", "用户名已含域\\前缀时，请将域留空。"),
     NativeDesktopSubmitPassword => ("Submit password for this attempt", "提交本次口令"),
     NativeDesktopCancelConnection => ("Cancel this connection", "取消本次连接"),
+    NativeDesktopRdpKeyboardReview => ("Keyboard preview: unmodified keys with US layout only. A US layout is requested, but the remote active layout is not verified. Confirm both layouts before enabling input.", "键盘预览：仅支持美式布局的无修饰键输入。已请求美式布局，远端实际布局未经验证。启用输入前请确认两端布局。"),
     NativeDesktopEnableRdpInput => ("Explicitly enable manual input for current RDP", "明确启用当前 RDP 手动输入"),
     NativeDesktopEnableVncInput => ("Explicitly enable manual input for current VNC", "明确启用当前 VNC 手动输入"),
     NativeDesktopStopInput => ("Stop input", "停止输入"),

@@ -130,3 +130,31 @@ slice. Later Windows-only UI must separately review the upgrade and record,
 select a fresh matching public CA and confirm exact endpoint/leaf/summary;
 a saved row never starts a socket or prompt. Existing strict TLS/NLA, fresh
 credential and paint/input review gates remain unchanged.
+
+
+### US keyboard layout request and actual Windows acceptance
+
+The connector requests en-US (0x0409) for the already reviewed US semantic
+Set-1 mapping. The pinned connector propagates that field to both GCC Client
+Core Data and the client's Input Capability Set; its existing tests
+`gcc_blocks_carry_the_configured_keyboard_layout` and
+`input_capability_carries_configured_keyboard_layout` cover those projections.
+The adapter test checks the actual authenticate-path configuration. No remote
+layout guarantee is implied: a remote account or session may select or switch
+layouts regardless of the request. Server input capability fields are not an
+active-layout witness. The explicit input review reminds users to confirm both
+layouts. Existing input eligibility, feature defaults, modifiers, IME and
+clipboard remain unchanged.
+
+Authorized Windows GUI acceptance only, with non-production accounts and an
+isolated empty editor (no shell, command or other application): fix the local
+keyboard to US. Connect with remote US and type the benign string `yz19` one
+key at a time, record actual editor text and any unsupported gating. Repeat
+with remote German QWERTZ, recording the same evidence, then deliberately
+switch the remote layout across focus loss and explicit input rearm. Check
+that focus loss disables input and no held key or queued input replays.
+Record requested and actual local/remote layouts independently, before and
+after each action. Exact `yz19` under confirmed US/US is the expected baseline;
+German or switched-layout results may differ or be unsupported and do not
+establish cross-layout correctness. Never infer the remote active layout from
+the requested layout, a successful connection or server capability flags.

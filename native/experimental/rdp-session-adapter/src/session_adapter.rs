@@ -1265,7 +1265,9 @@ fn config(width: u16, height: u16) -> connector::Config {
         enable_standard_rdp_security: false,
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
-        keyboard_layout: 0,
+        // Match the bridge's reviewed US semantic Set-1 mapping. This is a
+        // client layout request, not evidence of the remote active layout.
+        keyboard_layout: 0x0409,
         keyboard_functional_keys_count: 12,
         connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
@@ -1697,6 +1699,20 @@ async fn drive_active(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_connector_requests_reviewed_us_keyboard_layout() {
+        // authenticate() constructs this same connector configuration. No
+        // endpoint dial or remote keyboard-layout assertion is involved.
+        let connector =
+            connector::ClientConnector::new(config(640, 480), "127.0.0.1:3389".parse().unwrap());
+        assert_eq!(connector.config.keyboard_layout, 0x0409);
+        assert_eq!(connector.config.keyboard_type, KeyboardType::IBM_ENHANCED);
+        assert_eq!(connector.config.keyboard_subtype, 0);
+        assert_eq!(connector.config.keyboard_functional_keys_count, 12);
+        assert!(connector.config.ime_file_name.is_empty());
+    }
+
     #[test]
     fn optional_domain_is_bounded_unambiguous_and_scoped() {
         let make = |user: &str, domain: Option<&str>| {
