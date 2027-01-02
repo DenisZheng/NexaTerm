@@ -70,8 +70,58 @@ impl FixtureInput {
     }
 }
 
+// Text is deliberately absent from the public manual-event enum. The
+// worker-side experimental branch and its mint are test-only until actual
+// GPUI active paint/focus/layout/overlay revocation is proven.
+enum InputPayload {
+    Manual(FixtureInput),
+    #[cfg(test)]
+    ReviewedText(TextRequest),
+}
+
+#[cfg(test)]
+struct TextRequest {
+    text: vnc::client::connection::ReviewedAsciiText,
+    identity: Arc<()>,
+    live: TextLease,
+}
+
+// Sole queue/worker half cancels on every drop, including stale admission,
+// closed worker queue or a cancelled async operation.
+#[cfg(test)]
+struct TextLease(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(test)]
+impl Drop for TextLease {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct FixtureTextReview {
+    text: Option<vnc::client::connection::ReviewedAsciiText>,
+    identity: Arc<()>,
+    sequence: u64,
+    live: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+impl FixtureTextReview {
+    pub(crate) fn revoke(&self) {
+        self.live.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixtureTextReview {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
 struct InputRequest {
-    event: FixtureInput,
+    event: InputPayload,
     expected_sequence: u64,
     deadline: Instant,
     receipt: oneshot::Sender<Result<(), FrameError>>,
@@ -254,7 +304,7 @@ impl FixtureSession {
         let (receipt, receiver) = oneshot::channel();
         sender
             .try_send(InputRequest {
-                event,
+                event: InputPayload::Manual(event),
                 expected_sequence: frame.sequence,
                 deadline: Instant::now() + INPUT_WINDOW,
                 receipt,
@@ -263,6 +313,76 @@ impl FixtureSession {
                 mpsc::error::TrySendError::Full(_) => FrameError::InputBusy,
                 mpsc::error::TrySendError::Closed(_) => FrameError::InputRejected,
             })?;
+        Ok(receiver)
+    }
+
+    /// Fixture-only explicit review; no GUI or clipboard route. Bind exact
+    /// validated text to the actual authenticated session and frame. A
+    /// production mint must additionally prove the active painted interactive
+    /// tab and synchronously revoke on every GUI ownership transition.
+    #[cfg(test)]
+    pub(crate) fn fixture_review_text(
+        &self,
+        owner: &FixtureOwner,
+        frame: &FixtureSessionFrame,
+        text: String,
+    ) -> Result<FixtureTextReview, FrameError> {
+        if self.input.is_none() || !self.frame_is_current(owner, frame) {
+            return Err(FrameError::InputRejected);
+        }
+        let text = vnc::client::connection::ReviewedAsciiText::from_reviewed_text(text)
+            .map_err(|_| FrameError::InputRejected)?;
+        Ok(FixtureTextReview {
+            text: Some(text),
+            identity: Arc::clone(&self.identity),
+            sequence: frame.sequence,
+            live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        })
+    }
+
+    /// Consume the reviewed bytes even on rejection or queue-full. Retain
+    /// only the revocation half on the caller thread. Never resend.
+    #[cfg(test)]
+    pub(crate) fn fixture_submit_text(
+        &self,
+        owner: &FixtureOwner,
+        frame: &FixtureSessionFrame,
+        review: &mut FixtureTextReview,
+    ) -> Result<oneshot::Receiver<Result<(), FrameError>>, FrameError> {
+        use std::sync::atomic::Ordering;
+        let Some(text) = review.text.take() else {
+            return Err(FrameError::InputRejected);
+        };
+        if !review.live.load(Ordering::Acquire)
+            || !Arc::ptr_eq(&self.identity, &review.identity)
+            || review.sequence != frame.sequence
+            || !self.frame_is_current(owner, frame)
+        {
+            review.revoke();
+            return Err(FrameError::InputRejected);
+        }
+        let Some(sender) = self.input.as_ref() else {
+            review.revoke();
+            return Err(FrameError::InputRejected);
+        };
+        let (receipt, receiver) = oneshot::channel();
+        let submitted = sender.try_send(InputRequest {
+            event: InputPayload::ReviewedText(TextRequest {
+                text,
+                identity: Arc::clone(&review.identity),
+                live: TextLease(Arc::clone(&review.live)),
+            }),
+            expected_sequence: review.sequence,
+            deadline: Instant::now() + INPUT_WINDOW,
+            receipt,
+        });
+        if let Err(error) = submitted {
+            review.revoke();
+            return Err(match error {
+                mpsc::error::TrySendError::Full(_) => FrameError::InputBusy,
+                mpsc::error::TrySendError::Closed(_) => FrameError::InputRejected,
+            });
+        }
         Ok(receiver)
     }
 
@@ -280,7 +400,7 @@ impl FixtureSession {
             .as_ref()
             .unwrap()
             .try_send(InputRequest {
-                event,
+                event: InputPayload::Manual(event),
                 expected_sequence,
                 deadline: Instant::now() + INPUT_WINDOW,
                 receipt,
@@ -770,40 +890,98 @@ impl SessionUpdates<'_> {
         let result = if expected_sequence != self.receipt.published_frames {
             Err(FrameError::InputRejected)
         } else {
-            let mut result = Ok(());
-            for event in event.wire_events().into_iter().flatten() {
-                let ticket = OwnerTicket {
-                    receiver: self.ticket.receiver.clone(),
-                    expected: self.ticket.expected,
-                };
-                let stop = self.stop.clone();
-                // Every half of a wheel pulse uses the same owner guard and
-                // absolute deadline. Never retry a partial pulse; close and
-                // report unconfirmed if either half fails.
-                let write = guarded(
-                    self.ticket,
-                    self.stop,
-                    client.input_strict_raw(event, deadline, move || {
-                        ticket.live() && !stop.is_closed() && !*stop.borrow()
-                    }),
-                )
-                .await;
-                result = match write {
-                    Ok(Ok(())) if Instant::now() < deadline => Ok(()),
-                    Ok(_) => Err(FrameError::InputUnconfirmed),
-                    Err(error) => Err(error),
-                };
-                if result.is_err() {
-                    break;
+            match event {
+                #[cfg(test)]
+                InputPayload::ReviewedText(request) => {
+                    self.send_reviewed_text(client, request, deadline).await
+                }
+                InputPayload::Manual(event) => {
+                    let mut result = Ok(());
+                    for event in event.wire_events().into_iter().flatten() {
+                        let ticket = OwnerTicket {
+                            receiver: self.ticket.receiver.clone(),
+                            expected: self.ticket.expected,
+                        };
+                        let stop = self.stop.clone();
+                        // Every half of a wheel pulse uses the same owner guard and
+                        // absolute deadline. Never retry a partial pulse; close and
+                        // report unconfirmed if either half fails.
+                        let write = guarded(
+                            self.ticket,
+                            self.stop,
+                            client.input_strict_raw(event, deadline, move || {
+                                ticket.live() && !stop.is_closed() && !*stop.borrow()
+                            }),
+                        )
+                        .await;
+                        result = match write {
+                            Ok(Ok(())) if Instant::now() < deadline => Ok(()),
+                            Ok(_) => Err(FrameError::InputUnconfirmed),
+                            Err(error) => Err(error),
+                        };
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    result
                 }
             }
-            result
         };
         let _ = receipt.send(result);
         if matches!(result, Err(FrameError::InputUnconfirmed)) {
             self.check_deadline(frame_deadline)?;
         }
         result
+    }
+
+    /// Same strict vendor writer and absolute input/session deadline.
+    /// This worker alone publishes frames; sequence cannot advance while
+    /// this await is in progress. Every underlying write and flush poll still
+    /// rechecks exact live owner, stop and the one-way scope lease. No public
+    /// generic CopyText bypass and no automatic replay. If cancellation races
+    /// a write/flush poll already in progress, the receipt is unconfirmed.
+    #[cfg(test)]
+    async fn send_reviewed_text(
+        &mut self,
+        client: &VncClient,
+        request: TextRequest,
+        deadline: Instant,
+    ) -> Result<(), FrameError> {
+        use std::sync::atomic::Ordering;
+        if !self.interactive
+            || !Arc::ptr_eq(self.identity, &request.identity)
+            || !request.live.0.load(Ordering::Acquire)
+            || Instant::now() >= deadline
+        {
+            return Err(FrameError::InputRejected);
+        }
+        let ticket = OwnerTicket {
+            receiver: self.ticket.receiver.clone(),
+            expected: self.ticket.expected,
+        };
+        let stop = self.stop.clone();
+        let live = request.live;
+        let write_guard = Arc::clone(&live.0);
+        let write = guarded(
+            self.ticket,
+            self.stop,
+            client.send_reviewed_ascii_text_strict_raw(request.text, deadline, move || {
+                write_guard.load(Ordering::Acquire)
+                    && ticket.live()
+                    && !stop.is_closed()
+                    && !*stop.borrow()
+                    && Instant::now() < deadline
+            }),
+        )
+        .await;
+        // The operation's sole permit is spent regardless of outcome. After
+        // vendor admission even an owner/stop error may follow partial wire
+        // publication. Preserve conservative unconfirmed result and close.
+        let still_live = live.0.swap(false, Ordering::AcqRel);
+        match write {
+            Ok(Ok(())) if still_live && Instant::now() < deadline => Ok(()),
+            _ => Err(FrameError::InputUnconfirmed),
+        }
     }
 
     async fn collect_update(

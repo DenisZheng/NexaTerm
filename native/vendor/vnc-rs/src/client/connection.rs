@@ -89,6 +89,15 @@ impl ReviewedAsciiText {
     }
 }
 
+// Distinguish the bounded, explicitly reviewed outbound text from
+// generic CopyText. Strict Raw's clipboard byte limit is intentionally zero
+// for incoming ServerCutText, and remains zero for ordinary input_message.
+#[cfg(not(target_arch = "wasm32"))]
+enum StrictRawEvent {
+    Ordinary(X11Event),
+    ReviewedText(ReviewedAsciiText),
+}
+
 /// The framebuffer size is shared between the decoder, which learns of resizes,
 /// and the input path, which sizes refresh requests; pack it into one atomic.
 fn pack_screen((width, height): (u16, u16)) -> u32 {
@@ -576,7 +585,8 @@ impl VncClient {
         if !matches!(&event, X11Event::KeyEvent(_) | X11Event::PointerEvent(_)) {
             return Err(VncError::ClientNotRunning);
         }
-        self.write_strict_raw_event(event, deadline, live).await
+        self.write_strict_raw_event(StrictRawEvent::Ordinary(event), deadline, live)
+            .await
     }
 
     /// Explicit one-shot ClientCutText on the opt-in strict Raw connection.
@@ -591,7 +601,7 @@ impl VncClient {
         deadline: tokio::time::Instant,
         live: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(), VncError> {
-        self.write_strict_raw_event(X11Event::CopyText(text.0), deadline, live)
+        self.write_strict_raw_event(StrictRawEvent::ReviewedText(text), deadline, live)
             .await
     }
 
@@ -603,14 +613,14 @@ impl VncClient {
         deadline: tokio::time::Instant,
         live: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(), VncError> {
-        self.write_strict_raw_event(X11Event::Refresh, deadline, live)
+        self.write_strict_raw_event(StrictRawEvent::Ordinary(X11Event::Refresh), deadline, live)
             .await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn write_strict_raw_event(
         &self,
-        event: X11Event,
+        event: StrictRawEvent,
         deadline: tokio::time::Instant,
         live: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<(), VncError> {
@@ -622,13 +632,22 @@ impl VncClient {
             if inner.closed || inner.strict_raw_tasks.is_none() {
                 return Err(VncError::ClientNotRunning);
             }
-            let (width, height) = unpack_screen(inner.screen.load(Ordering::Acquire));
-            if let X11Event::PointerEvent(pointer) = &event {
-                if pointer.position_x >= width || pointer.position_y >= height {
-                    return Err(VncError::InvalidDimensions);
+            let message = match event {
+                StrictRawEvent::Ordinary(event) => {
+                    let (width, height) = unpack_screen(inner.screen.load(Ordering::Acquire));
+                    if let X11Event::PointerEvent(pointer) = &event {
+                        if pointer.position_x >= width || pointer.position_y >= height {
+                            return Err(VncError::InvalidDimensions);
+                        }
+                    }
+                    inner.input_message(event)?
                 }
-            }
-            (inner.input_ch.clone(), inner.input_message(event)?)
+                // The opaque reviewed type was already checked against its
+                // own ASCII-only 1024-byte bound. Do not widen the strict
+                // inbound limit or allow generic CopyText in this path.
+                StrictRawEvent::ReviewedText(text) => ClientMsg::ClientCutText(text.0),
+            };
+            (inner.input_ch.clone(), message)
         };
         // Dropping this future also invalidates an admitted, still-queued
         // message. A partially written message may not be recalled.

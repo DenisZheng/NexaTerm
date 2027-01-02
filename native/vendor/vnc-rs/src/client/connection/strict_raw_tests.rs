@@ -435,3 +435,81 @@ async fn strict_raw_text_has_exact_ascii_wire_and_no_generic_bypass() {
         .is_err());
     client.close_and_join_raw_workers().await.unwrap();
 }
+
+#[tokio::test]
+async fn reviewed_ascii_text_guard_denies_next_partial_write_and_flush() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    // Deterministically revoke from inside the first underlying poll after
+    // accepting some bytes. The next wrapper poll must not reach the stream.
+    // This also models revocation just after a complete write, before flush.
+    struct RevokeOnWrite {
+        live: Arc<AtomicBool>,
+        partial: bool,
+        accepted: usize,
+        writes: usize,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for RevokeOnWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes += 1;
+            let count = if self.partial {
+                1.min(bytes.len())
+            } else {
+                bytes.len()
+            };
+            self.accepted += count;
+            self.live.store(false, Ordering::Release);
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("strict writer must not shut down transport")
+        }
+    }
+
+    for partial in [false, true] {
+        let live = Arc::new(AtomicBool::new(true));
+        let mut stream = RevokeOnWrite {
+            live: Arc::clone(&live),
+            partial,
+            accepted: 0,
+            writes: 0,
+            flushes: 0,
+        };
+        let bytes = b"\x06\0\0\0\0\0\0\x03a z";
+        let check_live = || live.load(Ordering::Acquire);
+        {
+            let mut writer = GuardedStrictWriter {
+                stream: &mut stream,
+                live: &check_live,
+                deadline: tokio::time::Instant::now() + WAIT,
+            };
+            if partial {
+                let error = writer.write_all(bytes).await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            } else {
+                writer.write_all(bytes).await.unwrap();
+            }
+            let error = writer.flush().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        assert_eq!(stream.writes, 1);
+        assert_eq!(stream.flushes, 0);
+        assert_eq!(stream.accepted, if partial { 1 } else { bytes.len() });
+    }
+}

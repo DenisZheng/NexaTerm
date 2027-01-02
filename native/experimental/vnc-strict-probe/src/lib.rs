@@ -2063,6 +2063,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reviewed_text_exact_wire_and_consumes_one_review() {
+        use crate::raw_handoff::{FixtureOwner, FrameError, SessionEnd};
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let (client, server) = peer(move |stream| async move {
+            let mut tls = raw_init_peer(stream, 3, 2).await;
+            write_update(&mut tls, &[persistent_a()]).await;
+            incremental_request(&mut tls, 3, 2).await;
+            ready_tx.send(()).unwrap();
+            let mut message = [0; 11];
+            tls.read_exact(&mut message).await.unwrap();
+            assert_eq!(message, [6, 0, 0, 0, 0, 0, 0, 3, b'a', b' ', b'z']);
+            read_tx.send(()).unwrap();
+            no_application_bytes(tls).await;
+        })
+        .await;
+        let mut owner = FixtureOwner::new(1);
+        let mut session = fixture_session_token(&mut owner, client)
+            .await
+            .start_interactive_session()
+            .unwrap();
+        barrier(ready_rx).await;
+        let frame = session.take_latest(&owner).unwrap();
+        assert!(
+            session
+                .fixture_review_text(&owner, &frame, "\n".into())
+                .is_err()
+        );
+        assert!(
+            session
+                .fixture_review_text(&owner, &frame, "".into())
+                .is_err()
+        );
+        assert!(
+            session
+                .fixture_review_text(&owner, &frame, "a".repeat(1025))
+                .is_err()
+        );
+        let mut review = session
+            .fixture_review_text(&owner, &frame, "a z".into())
+            .unwrap();
+        let receipt = session
+            .fixture_submit_text(&owner, &frame, &mut review)
+            .unwrap();
+        assert!(matches!(
+            session.fixture_submit_text(&owner, &frame, &mut review),
+            Err(FrameError::InputRejected)
+        ));
+        assert_eq!(
+            timeout(Duration::from_secs(1), receipt)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(())
+        );
+        barrier(read_rx).await;
+        assert!(
+            session
+                .fixture_submit_text(&owner, &frame, &mut review)
+                .is_err()
+        );
+        assert_eq!(session.shutdown().await.unwrap().end, SessionEnd::Stopped);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reviewed_text_revoked_or_dropped_before_worker_claim_is_zero_wire() {
+        use crate::raw_handoff::{FixtureOwner, FrameError, SessionEnd};
+        for drop_review in [false, true] {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (client, server) = peer(move |stream| async move {
+                let mut tls = raw_init_peer(stream, 3, 2).await;
+                write_update(&mut tls, &[persistent_a()]).await;
+                incremental_request(&mut tls, 3, 2).await;
+                ready_tx.send(()).unwrap();
+                no_application_bytes(tls).await;
+            })
+            .await;
+            let mut owner = FixtureOwner::new(1);
+            let mut session = fixture_session_token(&mut owner, client)
+                .await
+                .start_interactive_session()
+                .unwrap();
+            barrier(ready_rx).await;
+            let frame = session.take_latest(&owner).unwrap();
+            let mut review = session
+                .fixture_review_text(&owner, &frame, "test".into())
+                .unwrap();
+            let receipt = session
+                .fixture_submit_text(&owner, &frame, &mut review)
+                .unwrap();
+            // Single-thread Tokio runtime: no await between queue and revoke.
+            if drop_review {
+                drop(review);
+            } else {
+                review.revoke();
+                assert!(
+                    session
+                        .fixture_submit_text(&owner, &frame, &mut review)
+                        .is_err()
+                );
+            }
+            assert_eq!(
+                timeout(Duration::from_secs(1), receipt)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Err(FrameError::InputRejected)
+            );
+            assert_eq!(
+                session.join().await.unwrap().end,
+                SessionEnd::Failed(FrameError::InputRejected)
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_text_rejects_view_only_and_wrong_owner_without_wire() {
+        use crate::raw_handoff::{FixtureOwner, SessionEnd};
+        for interactive in [false, true] {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (client, server) = peer(move |stream| async move {
+                let mut tls = raw_init_peer(stream, 3, 2).await;
+                write_update(&mut tls, &[persistent_a()]).await;
+                incremental_request(&mut tls, 3, 2).await;
+                ready_tx.send(()).unwrap();
+                no_application_bytes(tls).await;
+            })
+            .await;
+            let mut owner = FixtureOwner::new(1);
+            let token = fixture_session_token(&mut owner, client).await;
+            let mut session = if interactive {
+                token.start_interactive_session()
+            } else {
+                token.start_session()
+            }
+            .unwrap();
+            barrier(ready_rx).await;
+            let frame = session.take_latest(&owner).unwrap();
+            let stranger = FixtureOwner::new(1);
+            assert!(
+                session
+                    .fixture_review_text(&stranger, &frame, "test".into())
+                    .is_err()
+            );
+            if interactive {
+                let mut review = session
+                    .fixture_review_text(&owner, &frame, "test".into())
+                    .unwrap();
+                assert!(
+                    session
+                        .fixture_submit_text(&stranger, &frame, &mut review)
+                        .is_err()
+                );
+                assert!(
+                    session
+                        .fixture_submit_text(&owner, &frame, &mut review)
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    session
+                        .fixture_review_text(&owner, &frame, "test".into())
+                        .is_err()
+                );
+            }
+            assert_eq!(session.shutdown().await.unwrap().end, SessionEnd::Stopped);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn wheel_enqueued_from_stale_frame_fails_before_either_wire_message() {
         use crate::raw_handoff::{
             FixtureInput, FixtureOwner, FrameError, SessionEnd, WheelDirection,
