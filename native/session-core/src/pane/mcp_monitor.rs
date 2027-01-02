@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     profiles::SavedProfile,
-    remote_exec::{Admission, ExecTask, Outcome},
+    remote_exec::{Admission, ExecTask, OperationScope, Outcome},
     remote_monitor::mcp_probe::{
         ApprovedSnapshot, DisclosureReview, PendingProbe, ProbeError, ProbeReview,
     },
@@ -21,6 +21,7 @@ const MAX_LEASE: Duration = Duration::from_secs(45);
 pub struct MonitorLease {
     cancel: CancellationToken,
     deadline: Instant,
+    scope: Option<Arc<OperationScope>>,
 }
 
 impl MonitorLease {
@@ -28,11 +29,24 @@ impl MonitorLease {
         Self {
             cancel: parent.child_token(),
             deadline: deadline.min(Instant::now() + MAX_LEASE),
+            scope: None,
         }
     }
 
+    pub(crate) fn with_scope(
+        parent: &CancellationToken,
+        deadline: Instant,
+        scope: Arc<OperationScope>,
+    ) -> Self {
+        let mut lease = Self::new(parent, deadline);
+        lease.scope = Some(scope);
+        lease
+    }
+
     fn live(&self) -> bool {
-        !self.cancel.is_cancelled() && Instant::now() < self.deadline
+        self.scope.as_ref().is_none_or(|scope| scope.current())
+            && !self.cancel.is_cancelled()
+            && Instant::now() < self.deadline
     }
 
     fn revoke(&self) {
@@ -173,12 +187,20 @@ impl MonitorReview {
             .connection(pane, row)
             .ok_or(MonitorError::StaleBeforeAdmission)?;
         let (command, pending) = self.review.approve(true).map_err(MonitorError::Probe)?;
-        let exec = connection
+        let client = connection
             .exec
             .as_ref()
-            .ok_or(MonitorError::StaleBeforeAdmission)?
-            .request_with_lease(command, &self.lease.cancel, self.lease.deadline)
-            .map_err(MonitorError::Admission)?;
+            .ok_or(MonitorError::StaleBeforeAdmission)?;
+        let exec = match &self.lease.scope {
+            Some(scope) => client.request_with_scope(
+                command,
+                &self.lease.cancel,
+                self.lease.deadline,
+                scope.clone(),
+            ),
+            None => client.request_with_lease(command, &self.lease.cancel, self.lease.deadline),
+        }
+        .map_err(MonitorError::Admission)?;
         Ok(MonitorTask {
             active: Some(Active {
                 binding: self.binding,

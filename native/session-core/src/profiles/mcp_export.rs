@@ -145,7 +145,14 @@ pub(crate) struct CatalogWitness {
 
 impl CatalogWitness {
     pub(crate) fn verify(&self) -> Result<(), LiveReviewError> {
-        let _guard = writer_lock(&self.path).map_err(|_| LiveReviewError::Stale)?;
+        self.lock_for_transport().map(drop)
+    }
+
+    /// Exact reviewed catalog under its existing cooperative writer lock.
+    /// Caller must retain this move-only guard only for bounded transport;
+    /// external processes ignoring the lock are outside this guarantee.
+    pub(crate) fn lock_for_transport(&self) -> Result<WriterGuard, LiveReviewError> {
+        let guard = writer_lock(&self.path).map_err(|_| LiveReviewError::Stale)?;
         let DiskDocument::Current(current) =
             read_profiles(&self.path).map_err(|_| LiveReviewError::Stale)?
         else {
@@ -154,7 +161,7 @@ impl CatalogWitness {
         if self.catalog != current {
             return Err(LiveReviewError::Stale);
         }
-        Ok(())
+        Ok(guard)
     }
 }
 

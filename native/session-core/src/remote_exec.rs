@@ -3,7 +3,7 @@
 use russh::{Channel, ChannelMsg, client};
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -71,11 +71,66 @@ impl Drop for Permit {
     }
 }
 
+/// Read-only owner revocation, installed at most once on a single exact
+/// monitor request. A stale proof cancels its original token and never rearms.
+pub(crate) struct OperationScope {
+    proof: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    cancel: CancellationToken,
+}
+impl OperationScope {
+    pub(crate) fn new(cancel: CancellationToken) -> Self {
+        Self {
+            proof: OnceLock::new(),
+            cancel,
+        }
+    }
+    pub(crate) fn install(&self, proof: impl Fn() -> bool + Send + Sync + 'static) -> bool {
+        if self.proof.set(Box::new(proof)).is_err() {
+            self.cancel.cancel();
+            return false;
+        }
+        self.current()
+    }
+    pub(crate) fn installed(&self) -> bool {
+        self.proof.get().is_some()
+    }
+    pub(crate) fn current(&self) -> bool {
+        if self.proof.get().is_some_and(|proof| !proof()) {
+            self.cancel.cancel();
+        }
+        !self.cancel.is_cancelled()
+    }
+}
+fn scope_current(scope: Option<&OperationScope>) -> bool {
+    scope.is_none_or(OperationScope::current)
+}
+pub(crate) async fn watch_scope(scope: Option<&OperationScope>) {
+    let Some(scope) = scope else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while scope.current() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+/// Check again whenever a previously pending actual submission resumes.
+async fn scoped<F: Future>(future: F, scope: Option<&OperationScope>) -> Option<F::Output> {
+    tokio::pin!(future);
+    std::future::poll_fn(|cx| {
+        if !scope_current(scope) {
+            return std::task::Poll::Ready(None);
+        }
+        future.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 struct Job {
     command: ReviewedCommand,
     result: oneshot::Sender<Outcome>,
     cancel: CancellationToken,
     deadline: Option<Instant>,
+    scope: Option<Arc<OperationScope>>,
     may_have_run: Arc<AtomicBool>,
     _permit: Permit,
 }
@@ -138,7 +193,7 @@ pub(crate) fn pair() -> (Client, Worker) {
 
 impl Client {
     pub(crate) fn request(&self, command: ReviewedCommand) -> Result<ExecTask, Admission> {
-        self.request_inner(command, CancellationToken::new(), None)
+        self.request_inner(command, CancellationToken::new(), None, None)
     }
 
     // The fixed monitor path carries the original request's cancellation
@@ -154,6 +209,22 @@ impl Client {
             command,
             parent.child_token(),
             Some(Instant::from_std(deadline)),
+            None,
+        )
+    }
+
+    pub(crate) fn request_with_scope(
+        &self,
+        command: ReviewedCommand,
+        parent: &CancellationToken,
+        deadline: std::time::Instant,
+        scope: Arc<OperationScope>,
+    ) -> Result<ExecTask, Admission> {
+        self.request_inner(
+            command,
+            parent.child_token(),
+            Some(Instant::from_std(deadline)),
+            Some(scope),
         )
     }
 
@@ -162,11 +233,15 @@ impl Client {
         command: ReviewedCommand,
         cancel: CancellationToken,
         deadline: Option<Instant>,
+        scope: Option<Arc<OperationScope>>,
     ) -> Result<ExecTask, Admission> {
         if self.stop.is_cancelled() {
             return Err(Admission::Closed);
         }
-        if cancel.is_cancelled() || deadline.is_some_and(|limit| Instant::now() >= limit) {
+        if !scope_current(scope.as_deref())
+            || cancel.is_cancelled()
+            || deadline.is_some_and(|limit| Instant::now() >= limit)
+        {
             return Err(Admission::Stale);
         }
         if self
@@ -190,6 +265,7 @@ impl Client {
                 result,
                 cancel,
                 deadline,
+                scope,
                 may_have_run,
                 _permit: permit,
             })
@@ -228,10 +304,15 @@ impl Worker {
             result,
             cancel,
             deadline,
+            scope,
             may_have_run,
             _permit,
         } = job;
-        if cancel.is_cancelled() || self.stop.is_cancelled() || result.is_closed() {
+        if !scope_current(scope.as_deref())
+            || cancel.is_cancelled()
+            || self.stop.is_cancelled()
+            || result.is_closed()
+        {
             let _ = result.send(incomplete(IncompleteReason::Cancelled, false));
             return;
         }
@@ -257,6 +338,11 @@ impl Worker {
                 if opening_polled.load(Ordering::Acquire) { self.drain_open(open).await; }
                 return;
             }
+            _ = watch_scope(scope.as_deref()) => {
+                let _ = result.send(incomplete(IncompleteReason::Cancelled, false));
+                if opening_polled.load(Ordering::Acquire) { self.drain_open(open).await; }
+                return;
+            }
             _ = sleep_until(deadline) => {
                 let _ = result.send(incomplete(IncompleteReason::TimedOut, false));
                 if opening_polled.load(Ordering::Acquire) { self.drain_open(open).await; }
@@ -269,14 +355,24 @@ impl Worker {
         };
         let mut channel = channel;
         let mut closed = false;
-        let outcome = if cancel.is_cancelled() || self.stop.is_cancelled() {
+        let outcome = if !scope_current(scope.as_deref())
+            || cancel.is_cancelled()
+            || self.stop.is_cancelled()
+        {
             incomplete(IncompleteReason::Cancelled, false)
         } else {
-            let execution = execute(&mut channel, command.0, &mut closed, &may_have_run);
+            let execution = execute(
+                &mut channel,
+                command.0,
+                &mut closed,
+                &may_have_run,
+                scope.as_deref(),
+            );
             tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => incomplete(IncompleteReason::Cancelled, may_have_run.load(Ordering::Acquire)),
                 _ = cancel.cancelled() => incomplete(IncompleteReason::Cancelled, may_have_run.load(Ordering::Acquire)),
+                _ = watch_scope(scope.as_deref()) => incomplete(IncompleteReason::Cancelled, may_have_run.load(Ordering::Acquire)),
                 _ = sleep_until(deadline) => incomplete(IncompleteReason::TimedOut, may_have_run.load(Ordering::Acquire)),
                 result = execution => result,
             }
@@ -331,11 +427,17 @@ async fn execute(
     command: String,
     closed: &mut bool,
     may_have_run: &AtomicBool,
+    scope: Option<&OperationScope>,
 ) -> Outcome {
+    if !scope_current(scope) {
+        return incomplete(IncompleteReason::Cancelled, false);
+    }
     // Only a polled exec submission may have run; uncertainty is sticky.
     may_have_run.store(true, Ordering::Release);
-    if channel.exec(true, command.into_bytes()).await.is_err() {
-        return incomplete(IncompleteReason::Transport, true);
+    match scoped(channel.exec(true, command.into_bytes()), scope).await {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return incomplete(IncompleteReason::Transport, true),
+        None => return incomplete(IncompleteReason::Cancelled, true),
     }
     let mut ack = false;
     let mut stdout = Vec::new();
@@ -402,6 +504,65 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_exec_revocation_is_sticky_across_owner_aba_and_reinstall() {
+        let (client, mut worker) = pair();
+        let parent = CancellationToken::new();
+        let scope = Arc::new(OperationScope::new(parent.clone()));
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let proof = epoch.clone();
+        assert!(scope.install(move || proof.load(Ordering::Acquire) == 1));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let cmd = || ReviewedCommand::new("fixture".into()).unwrap();
+        let task = client
+            .request_with_scope(cmd(), &parent, deadline, scope.clone())
+            .unwrap();
+        epoch.fetch_add(1, Ordering::AcqRel);
+        epoch.fetch_add(1, Ordering::AcqRel); // logical A→B→A, identity not reusable
+        let job = worker.requests.try_recv().unwrap();
+        assert!(!job.scope.as_ref().unwrap().current());
+        assert!(parent.is_cancelled());
+        assert!(job.cancel.is_cancelled());
+        assert!(!job.may_have_run.load(Ordering::Acquire));
+        assert!(!scope.install(|| true));
+        assert!(!scope.current());
+        drop(task);
+        drop(job);
+        assert!(matches!(
+            client.request_with_scope(cmd(), &parent, deadline, scope),
+            Err(Admission::Stale)
+        ));
+        assert!(worker.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn scoped_pending_submission_rechecks_before_resumption() {
+        let parent = CancellationToken::new();
+        let scope = OperationScope::new(parent.clone());
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let proof = epoch.clone();
+        assert!(scope.install(move || proof.load(Ordering::Acquire) == 1));
+        let polls = std::cell::Cell::new(0);
+        let pending_send = std::future::poll_fn(|cx| {
+            polls.set(polls.get() + 1);
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending::<()>
+        });
+        let future = scoped(pending_send, Some(&scope));
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("first submission must remain pending"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let before = polls.get();
+        assert!(before > 0);
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(future.await.is_none());
+        assert_eq!(polls.get(), before);
+        assert!(parent.is_cancelled());
+    }
 
     #[test]
     fn leased_exec_rejects_expired_or_revoked_and_carries_cancellation_to_queue() {

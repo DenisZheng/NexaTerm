@@ -484,6 +484,8 @@ pub struct RequestPermit {
     cancel: CancellationToken,
     _connection: ConnectionEpoch,
     terminal: Option<Arc<AtomicBool>>,
+    monitor_scope: Option<Arc<crate::remote_exec::OperationScope>>,
+    _monitor_catalog_guard: Option<crate::profiles::WriterGuard>,
 }
 impl RequestPermit {
     pub fn expected_body_len(&self) -> usize {
@@ -524,6 +526,7 @@ enum BoundFinish {
 }
 impl Drop for RequestPermit {
     fn drop(&mut self) {
+        drop(self._monitor_catalog_guard.take());
         if let Ok(mut state) = self.control.lock()
             && state.generation == self.generation
             && state.pending == Some(self.nonce)
@@ -573,7 +576,19 @@ impl AuthorizedReply {
     pub fn status(&self) -> StatusCode {
         self.data.status
     }
+    fn monitor_scope_current(&self) -> bool {
+        self.permit
+            .monitor_scope
+            .as_ref()
+            .is_none_or(|scope| scope.current())
+    }
+    async fn wait_monitor_scope_revoked(&self) {
+        crate::remote_exec::watch_scope(self.permit.monitor_scope.as_deref()).await;
+    }
     fn still_current(&self) -> Result<(), PolicyError> {
+        if !self.monitor_scope_current() {
+            return Err(PolicyError::Retired);
+        }
         let state = self.permit.control.lock()?;
         if !self.permit.control.live_at(Instant::now())
             || self.permit.cancel.is_cancelled()
@@ -613,6 +628,14 @@ impl PreparedReply {
     pub fn authorize_write(self, gateway: &Gateway) -> Result<AuthorizedReply, PolicyError> {
         if !Arc::ptr_eq(&self.permit.control, &gateway.control) {
             return Err(PolicyError::WrongOwner);
+        }
+        if self
+            .permit
+            .monitor_scope
+            .as_ref()
+            .is_some_and(|scope| !scope.current())
+        {
+            return Err(PolicyError::Retired);
         }
         let state = gateway.control.lock()?;
         gateway.current(&state, &self.permit, Instant::now(), false)?;
@@ -937,6 +960,8 @@ impl Gateway {
             cancel: connection.cancel.child_token(),
             _connection: connection,
             terminal: None,
+            monitor_scope: None,
+            _monitor_catalog_guard: None,
         })
     }
     fn current(

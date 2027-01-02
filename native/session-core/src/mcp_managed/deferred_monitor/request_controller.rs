@@ -198,6 +198,8 @@ fn fixture(now: Instant, key: RequestKey) -> (Controller, Owner, oneshot::Receiv
         close_epoch: 1,
         ready: true,
     };
+    let cancel = CancellationToken::new();
+    let scope = Arc::new(crate::remote_exec::OperationScope::new(cancel.clone()));
     let binding = Arc::new(Binding {
         key,
         terminal: Arc::new(AtomicBool::new(false)),
@@ -206,7 +208,8 @@ fn fixture(now: Instant, key: RequestKey) -> (Controller, Owner, oneshot::Receiv
         session: "fixture-session".into(),
         selected: owner.selected.clone(),
         deadline: now + Duration::from_secs(2),
-        cancel: CancellationToken::new(),
+        cancel,
+        scope,
     });
     let (send, receive) = oneshot::channel();
     let controller = Controller::begin(

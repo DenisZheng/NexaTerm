@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::{JoinHandle, JoinSet},
@@ -384,12 +384,68 @@ async fn read_head(stream: &mut TcpStream, endpoint: SocketAddrV4) -> Option<Req
     }
 }
 
+/// Read-only guard before every actual socket write/flush/shutdown poll,
+/// including resumptions after backpressure. Accepted bytes cannot be recalled.
+struct ScopedWriter<'a> {
+    stream: &'a mut TcpStream,
+    reply: &'a super::AuthorizedReply,
+}
+impl AsyncWrite for ScopedWriter<'_> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if !this.reply.monitor_scope_current() {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        std::pin::Pin::new(&mut *this.stream).poll_write(cx, bytes)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this.reply.monitor_scope_current() {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        std::pin::Pin::new(&mut *this.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this.reply.monitor_scope_current() {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        std::pin::Pin::new(&mut *this.stream).poll_shutdown(cx)
+    }
+}
+
 async fn write_current(
     stream: &mut TcpStream,
     reply: super::AuthorizedReply,
     life: &TransportLife,
     #[cfg(test)] hooks: &Hooks,
 ) -> Option<()> {
+    let written = tokio::select! {
+        biased;
+        _ = reply.wait_monitor_scope_revoked() => None,
+        written = write_current_guarded(stream, &reply, life, #[cfg(test)] hooks) => written,
+    };
+    drop(reply); // exact writer retirement releases its catalog guard
+    written
+}
+
+async fn write_current_guarded(
+    stream: &mut TcpStream,
+    reply: &super::AuthorizedReply,
+    life: &TransportLife,
+    #[cfg(test)] hooks: &Hooks,
+) -> Option<()> {
+    let mut stream = ScopedWriter { stream, reply };
     let generation = reply.cancellation();
     let writer_limit = Instant::now() + WRITE_TIMEOUT;
     let deadline = reply
@@ -438,7 +494,6 @@ async fn write_current(
         stream.shutdown().await.ok()
     })
     .await?;
-    drop(reply);
     Some(())
 }
 
@@ -1847,6 +1902,9 @@ mod tests {
             store.verify_records(std::slice::from_ref(&row)).unwrap();
             if matches!(case, Case::Success | Case::WriterRetirement) {
                 use super::super::deferred_monitor::live_controller::LiveController;
+                let owner_epoch = Arc::new(AtomicUsize::new(1));
+                let worker_epoch = owner_epoch.clone();
+                assert!(request.install_scope(move || worker_epoch.load(Ordering::Acquire) == 1));
                 let mut controller = LiveController::begin(request, &pane, &row).unwrap();
                 assert_eq!(
                     controller.script(&pane, &row),
@@ -1884,17 +1942,22 @@ mod tests {
                 );
                 witness.verify().unwrap();
                 store.verify_records(std::slice::from_ref(&row)).unwrap();
-                assert!(controller.approve(true, &pane, &row));
+                let catalog_guard = witness.lock_for_transport().unwrap();
+                assert!(controller.approve_with_catalog(true, &pane, &row, Some(catalog_guard)));
                 if case == Case::WriterRetirement {
                     time::timeout(TEST_TIMEOUT, gate.entered.notified())
                         .await
                         .unwrap();
                     assert!(!controller.retired(&pane, &row));
-                    // Workspace pane may disappear while the response writer
-                    // is paused after headers. Retain until the original
-                    // permit retires without resolving a substitute pane.
-                    assert!(!controller.retire_without_owner());
+                    // The same catalog lock is retained by the original
+                    // pending writer. Simulate focus/modal/drag ABA via a
+                    // monotonic external owner epoch; do NOT explicitly
+                    // cancel from the UI thread while the writer is paused.
+                    assert!(witness.verify().is_err());
+                    owner_epoch.fetch_add(1, Ordering::AcqRel);
+                    owner_epoch.fetch_add(1, Ordering::AcqRel);
                     let bytes = read_closed(&mut stream).await;
+                    assert!(cancel.is_cancelled());
                     let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                     assert_eq!(bytes.len(), end);
                     assert!(!String::from_utf8_lossy(&bytes).contains(HOST));
@@ -1929,6 +1992,7 @@ mod tests {
                 } else {
                     assert!(controller.retired(&pane, &row));
                 }
+                witness.verify().unwrap(); // lock released with exact writer
                 service.stop().await.unwrap();
                 continue;
             }

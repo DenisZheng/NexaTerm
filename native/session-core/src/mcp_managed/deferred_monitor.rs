@@ -6,6 +6,8 @@
 use super::{Gateway, PolicyError, PreparedReply, RequestPermit, ResponseData, Route};
 use crate::{
     mcp_protocol::{DeferredMonitorCall, RequestKey},
+    profiles::WriterGuard,
+    remote_exec::OperationScope,
     remote_monitor::mcp_probe::ApprovedSnapshot,
 };
 use std::{
@@ -90,6 +92,8 @@ impl MonitorGrant {
             permit.terminal = Some(terminal.clone());
             terminal
         };
+        let scope = Arc::new(OperationScope::new(permit.cancellation()));
+        permit.monitor_scope = Some(scope.clone());
         let binding = Arc::new(Binding {
             key: call.key().ok_or(PolicyError::InvalidBody)?,
             terminal,
@@ -99,6 +103,7 @@ impl MonitorGrant {
             selected: self.selected.clone(),
             deadline,
             cancel: permit.cancellation(),
+            scope,
         });
         let (send, receive) = oneshot::channel();
         let request = MonitorRequest {
@@ -149,16 +154,18 @@ struct Binding {
     selected: String,
     deadline: Instant,
     cancel: CancellationToken,
+    scope: Arc<OperationScope>,
 }
 impl Binding {
     fn live_at(&self, now: Instant) -> bool {
-        now < self.deadline && !self.cancel.is_cancelled()
+        now < self.deadline && self.scope.current() && !self.cancel.is_cancelled()
     }
 }
 
 struct Decision {
     binding: Arc<Binding>,
     approved: Option<ApprovedSnapshot>,
+    catalog_guard: Option<WriterGuard>,
 }
 
 /// Move-only private receiver payload. No arbitrary command/rpc parameters,
@@ -175,6 +182,7 @@ impl Drop for MonitorRequest {
             let _ = response.send(Decision {
                 binding: self.binding.clone(),
                 approved: None,
+                catalog_guard: None,
             });
         }
     }
@@ -188,6 +196,9 @@ impl MonitorRequest {
     }
     pub(super) fn cancellation(&self) -> CancellationToken {
         self.binding.cancel.clone()
+    }
+    pub(super) fn install_scope(&self, proof: impl Fn() -> bool + Send + Sync + 'static) -> bool {
+        self.binding.scope.install(proof)
     }
 }
 
@@ -213,6 +224,7 @@ impl MonitorRequest {
                 .send(Decision {
                     binding: self.binding.clone(),
                     approved: Some(snapshot),
+                    catalog_guard: None,
                 })
                 .is_ok()
         })
@@ -235,8 +247,23 @@ impl DeferredReply {
     pub(super) fn cancellation(&self) -> CancellationToken {
         self.binding.cancel.clone()
     }
-    pub(super) async fn finish(self, gateway: &Gateway) -> Result<PreparedReply, PolicyError> {
-        let decision = self.receive.await.map_err(|_| PolicyError::Unavailable)?;
+    pub(super) async fn finish(mut self, gateway: &Gateway) -> Result<PreparedReply, PolicyError> {
+        let decision = loop {
+            if !self.binding.live_at(Instant::now()) {
+                return Err(PolicyError::Retired);
+            }
+            tokio::select! {
+                biased;
+                received = &mut self.receive => break received.map_err(|_| PolicyError::Unavailable)?,
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        };
+        #[cfg(not(test))]
+        if decision.approved.is_some()
+            && (decision.catalog_guard.is_none() || !self.binding.scope.installed())
+        {
+            return Err(PolicyError::Retired);
+        }
         // Recheck exact response identity and same authenticated current
         // session/permit with both cancellation and response deadline.
         // This lock is scoped before bytes are prepared or permit moved.
@@ -252,7 +279,8 @@ impl DeferredReply {
                     .session
                     .as_ref()
                     .is_some_and(|s| s.id == self.binding.session)
-                || !self.binding.live_at(Instant::now())
+                || self.binding.cancel.is_cancelled()
+                || Instant::now() >= self.binding.deadline
             {
                 return Err(PolicyError::Retired);
             }
@@ -261,10 +289,16 @@ impl DeferredReply {
             .call
             .response(decision.approved.as_ref())
             .map_err(|_| PolicyError::Unavailable)?;
+        if !self.binding.live_at(Instant::now()) {
+            return Err(PolicyError::Retired);
+        }
         {
             let state = gateway.control.lock()?;
             gateway.current(&state, &self.permit, Instant::now(), false)?;
         }
+        // Cooperative catalog writers use the same file lock. Retain it
+        // through the actual HTTP writer receipt, not just JSON preparation.
+        self.permit._monitor_catalog_guard = decision.catalog_guard;
         Ok(PreparedReply {
             permit: self.permit,
             data: ResponseData::rpc(Some(data), None),

@@ -112,7 +112,7 @@ struct Active {
 
 struct MonitorInbox {
     requests: async_mpsc::Receiver<MonitorRequest>,
-    verifier: Arc<OnceLock<Verifier>>,
+    verifier: Arc<OnceLock<(Verifier, Option<CatalogLocker>)>>,
 }
 
 #[derive(Default)]
@@ -122,7 +122,9 @@ pub struct Worker {
     next_request: u64,
 }
 type Verifier = Arc<dyn Fn() -> Result<(), LiveReviewError> + Send + Sync>;
-type Prepared = (ManagedReview, Verifier);
+type CatalogLocker =
+    Arc<dyn Fn() -> Result<crate::profiles::WriterGuard, LiveReviewError> + Send + Sync>;
+type Prepared = (ManagedReview, Verifier, Option<CatalogLocker>);
 type Checker = tokio::task::JoinHandle<Result<(), LiveReviewError>>;
 
 /// Sealed one-shot request accepted by the exact current worker/task/generation.
@@ -130,6 +132,7 @@ type Checker = tokio::task::JoinHandle<Result<(), LiveReviewError>>;
 pub struct PendingMonitor {
     request: Option<MonitorRequest>,
     verifier: Verifier,
+    catalog_locker: Option<CatalogLocker>,
 }
 impl PendingMonitor {
     pub fn selected(&self) -> &str {
@@ -138,8 +141,16 @@ impl PendingMonitor {
             .expect("unconsumed monitor request")
             .selected()
     }
-    pub fn bind(mut self, pane: &PaneSession, row: &SavedProfile) -> Option<MonitorSession> {
-        if (self.verifier)().is_err() {
+    /// The proof is revoke-only, never an authority to create a grant. A
+    /// single immutable owner snapshot must survive until the writer retires.
+    pub fn bind(
+        mut self,
+        pane: &PaneSession,
+        row: &SavedProfile,
+        proof: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Option<MonitorSession> {
+        let locker = self.catalog_locker.clone()?;
+        if !self.request.as_ref()?.install_scope(proof) || (self.verifier)().is_err() {
             return None;
         }
         let request = self.request.take()?;
@@ -147,6 +158,7 @@ impl PendingMonitor {
         Some(MonitorSession {
             live,
             verifier: self.verifier.clone(),
+            catalog_locker: locker,
         })
     }
 }
@@ -173,6 +185,7 @@ impl Drop for MonitorRevocation {
 pub struct MonitorSession {
     live: LiveController,
     verifier: Verifier,
+    catalog_locker: CatalogLocker,
 }
 impl MonitorSession {
     pub fn is_live(&self, pane: &PaneSession, row: &SavedProfile) -> bool {
@@ -198,11 +211,21 @@ impl MonitorSession {
         self.live.preview(pane, row)
     }
     pub fn approve(&mut self, confirmed: bool, pane: &PaneSession, row: &SavedProfile) -> bool {
-        if (self.verifier)().is_err() {
+        if !confirmed {
+            return self.live.approve_with_catalog(false, pane, row, None);
+        }
+        if !self.live.current(pane, row) {
             self.cancel();
             return false;
         }
-        self.live.approve(confirmed, pane, row)
+        // Reverify the exact catalog and transfer the cooperative lock to the
+        // original request's actual writer, never into metadata-only RPCs.
+        let Ok(catalog_guard) = (self.catalog_locker)() else {
+            self.cancel();
+            return false;
+        };
+        self.live
+            .approve_with_catalog(true, pane, row, Some(catalog_guard))
     }
     pub fn cancel(&mut self) {
         self.live.cancel();
@@ -229,7 +252,13 @@ impl Worker {
     ) -> Result<TaskId, Admission> {
         self.start_with(confirmed, move || {
             let (review, witness) = review.prepare(true)?;
-            Ok((review, Arc::new(move || witness.verify())))
+            let witness = Arc::new(witness);
+            let verify = witness.clone();
+            Ok((
+                review,
+                Arc::new(move || verify.verify()),
+                Some(Arc::new(move || witness.lock_for_transport())),
+            ))
         })
     }
 
@@ -285,7 +314,7 @@ impl Worker {
                     return Final::CancelledBeforeReady;
                 }
                 if let Some(slot) = monitor_verifier
-                    && slot.set(prepared.1.clone()).is_err()
+                    && slot.set((prepared.1.clone(), prepared.2.clone())).is_err()
                 {
                     return Final::RuntimeUnavailable;
                 }
@@ -418,9 +447,11 @@ impl Worker {
             request.cancellation().cancel();
             return None;
         }
+        let (verifier, catalog_locker) = verifier?;
         Some(PendingMonitor {
             request: Some(request),
-            verifier: verifier?,
+            verifier,
+            catalog_locker,
         })
     }
 
@@ -496,7 +527,7 @@ async fn finish(service: BoundService, reason: StopReason, pending: Option<Check
 }
 
 async fn run(
-    (review, verifier): Prepared,
+    (review, verifier, _catalog_locker): Prepared,
     cancel: CancellationToken,
     mut commands: async_mpsc::Receiver<Command>,
     events: SyncSender<Event>,
@@ -664,7 +695,9 @@ mod tests {
             let mut w = Worker::default();
             let p = port();
             let v = verifier.clone();
-            let id = w.start_with(true, move || Ok((synthetic(p), v))).unwrap();
+            let id = w
+                .start_with(true, move || Ok((synthetic(p), v, None)))
+                .unwrap();
             let end = Instant::now() + WAIT;
             loop {
                 if let Some(e) = w.take_event(id) {
@@ -706,7 +739,7 @@ mod tests {
                 let id = worker
                     .start_with_monitor(
                         true,
-                        move || Ok((synthetic(p), Arc::new(|| Ok(())))),
+                        move || Ok((synthetic(p), Arc::new(|| Ok(())), None)),
                         Some((grant, inbox)),
                     )
                     .unwrap();

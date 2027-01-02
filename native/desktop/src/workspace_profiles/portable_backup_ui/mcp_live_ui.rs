@@ -551,7 +551,14 @@ impl Workspace {
         let Some((_, _, _, session, row)) = pane.read(cx).mcp_monitor_owner(window) else {
             return;
         };
-        let Some(mut operation) = request.bind(session, row) else {
+        // No witness rearm: the original painted window/application epoch
+        // reaches the actual exec and transport writer. S106's conservative
+        // epoch also revokes on ordinary dirty/notify, so this lane stays
+        // dormant until the hard-owner seam and GUI acceptance are integrated.
+        let Some(witness) = window.interaction_scope_witness(cx) else {
+            return;
+        };
+        let Some(mut operation) = request.bind(session, row, move || witness.is_current()) else {
             return;
         };
         let Some(script) = operation.script(session, row) else {

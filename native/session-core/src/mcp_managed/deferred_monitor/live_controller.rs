@@ -44,14 +44,17 @@ impl LiveController {
         row: &SavedProfile,
     ) -> Option<Self> {
         let binding = request.binding.clone();
-        if row.id.as_str() != binding.selected || !binding.live_at(Instant::now()) {
+        if !binding.scope.installed()
+            || row.id.as_str() != binding.selected
+            || !binding.live_at(Instant::now())
+        {
             binding.cancel.cancel();
             return None;
         }
         let Ok(review) = pane.prepare_mcp_monitor(
             row,
             pane.generation(),
-            MonitorLease::new(&binding.cancel, binding.deadline),
+            MonitorLease::with_scope(&binding.cancel, binding.deadline, binding.scope.clone()),
         ) else {
             binding.cancel.cancel();
             return None;
@@ -170,13 +173,14 @@ impl LiveController {
             _ => None,
         }
     }
-    pub(in crate::mcp_managed) fn approve(
+    pub(in crate::mcp_managed) fn approve_with_catalog(
         &mut self,
         confirmed: bool,
         pane: &PaneSession,
         row: &SavedProfile,
+        catalog_guard: Option<crate::profiles::WriterGuard>,
     ) -> bool {
-        if !self.current(pane, row) {
+        if (confirmed && catalog_guard.is_none()) || !self.current(pane, row) {
             self.cancel();
             return false;
         }
@@ -212,6 +216,7 @@ impl LiveController {
             send.send(Decision {
                 binding: self.binding.clone(),
                 approved: Some(snapshot),
+                catalog_guard,
             })
             .is_ok()
         });
