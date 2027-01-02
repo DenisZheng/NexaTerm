@@ -9,6 +9,8 @@ resolver = "3"
 
 [features]
 reviewed-direct-dial = ["rdp-first-frame-probe/reviewed-direct-dial"]
+# Isolated, manually reviewed logical-only diagnostic lane; OFF by default.
+reviewed-logical-modifiers = []
 
 [dependencies]
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "syntect"] }

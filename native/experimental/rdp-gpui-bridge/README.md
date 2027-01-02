@@ -63,3 +63,41 @@ lock changes. Nine identities outside prior union include bridge itself plus
 before integrating. Adapter-only dev server and rcgen are absent from this
 bridge runtime lock. `cargo metadata --locked --offline` with default and
 reviewed-direct-dial feature succeeds; not a compilation/target/GUI claim.
+
+
+### Optional logical modifier diagnostic lane
+
+The standalone `reviewed-logical-modifiers` feature is OFF by default, and
+the native workspace/host does not enable it or render a control. It exposes
+separate `RdpTabLane`/pane hooks for a future inline explicit reviewed
+single-action host control. Only one canonical logical-left Shift/Ctrl/Alt
+can be pressed, and only that same modifier may be released after the exact
+bounded local-write receipt. A second independent reviewed left click is
+required for release; keyboard/touch/modified/focus/double-click admission
+is excluded. These are host-reviewed click shapes, not hardware provenance.
+No modifier combinations, regular key or pointer input while the lease is
+active, chord, AltGr, Meta, IME, clipboard, Ctrl+Alt+Del, automatic release,
+retry or replay.
+
+Host integration must keep the same active pane and exact focus/owner/paint
+scope, display the exact action and the local-write-only limitation inline
+(no modal ownership change), and require a distinct explicit confirm click.
+Review is move-only and bound to window/entity, host epoch, exact frame
+generation/sequence/image and viewport, and monotonic one-action revision;
+the existing actual adapter nonce/owner witness is checked on each send.
+The press and release are separate actions over the same sealed adapter
+lease. Frame replacement/owner loss/uncertain or partial receipt/timeout
+closes the exact session without pretending a release reached the remote.
+The diagnostic action is bounded to eight seconds; after a neutral local
+release receipt the bridge disarms manual input and requires explicit rearm.
+If the remote updates its framebuffer in response to a modifier press,
+the fixed-frame lease intentionally closes; this can make the diagnostic
+unusable on that server and is not general interactive modifier support.
+No claim of physical keyboard support or remote delivery is made.
+
+Required further work: compile the optional standalone bridge, run the
+focused gate tests and actual adapter receipt tests, then perform authorized
+isolated Windows GUI acceptance of inline review/focus and fixed-frame
+press/release, frame replacement, close/partial receipt and rearm behavior.
+Actual host wiring and production enablement are separate, and do not bypass
+the pending platform keyboard-origin and US remote-layout limitations.

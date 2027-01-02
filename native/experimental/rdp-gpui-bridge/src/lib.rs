@@ -8,6 +8,8 @@ use gpui_kit::{
     RenderImage, ScrollDelta, ScrollEvent, ScrollSource, Styled, Subscription, TouchPhase, Window,
     WindowId, canvas, component::WindowExt, div, point, px, rgb, size,
 };
+#[cfg(feature = "reviewed-logical-modifiers")]
+use gpui_kit::{ClickEvent, InteractionOwnerWitness};
 pub use rdp_first_frame_probe::session_adapter::{
     Access, CredentialReview, EndpointReview, FixtureRunner, ManualInput, NativeSession,
     RdpCredential, ReviewedEndpoint, SessionAttempt, SessionEnd, SessionError, SessionOwner,
@@ -20,6 +22,12 @@ use rdp_first_frame_probe::session_adapter::{
     FramePoll, FrameWitness, GuiSessionError, HorizontalWheelDirection, InputPoll, NavigationKey,
     VerticalWheelDirection,
 };
+#[cfg(feature = "reviewed-logical-modifiers")]
+use rdp_first_frame_probe::session_adapter::{
+    LogicalModifierLease, LogicalModifierTicket, ReviewedLogicalModifiers,
+};
+#[cfg(feature = "reviewed-logical-modifiers")]
+use std::time::Instant;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 const MAX_WIDTH: u16 = 1920;
@@ -27,6 +35,10 @@ const MAX_HEIGHT: u16 = 1080;
 const POLL: Duration = Duration::from_millis(33);
 const CLEANUP: Duration = Duration::from_secs(3);
 const MAX_PENDING: usize = 1;
+// Diagnostic only: bound the time a logical modifier can remain locally
+// written/uncertain. Expiry closes, never guesses a release.
+#[cfg(feature = "reviewed-logical-modifiers")]
+const MODIFIER_DEADLINE: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectionError {
@@ -350,6 +362,137 @@ pub enum PaneStatus {
     Closed(Result<SessionEnd, GuiSessionError>),
 }
 
+/// Only canonical logical-left Shift/Ctrl/Alt. No physical side detection,
+/// modified key/chord dispatch, AltGr, Meta, IME or clipboard.
+#[cfg(feature = "reviewed-logical-modifiers")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogicalModifierChoice {
+    Shift,
+    Ctrl,
+    Alt,
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+impl LogicalModifierChoice {
+    fn desired(self) -> ReviewedLogicalModifiers {
+        ReviewedLogicalModifiers {
+            shift: self == Self::Shift,
+            ctrl: self == Self::Ctrl,
+            alt: self == Self::Alt,
+        }
+    }
+}
+/// One explicit, separately reviewed action. A release must follow the
+/// exact local-write receipt for that one held logical modifier.
+#[cfg(feature = "reviewed-logical-modifiers")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogicalModifierAction {
+    Press(LogicalModifierChoice),
+    Release(LogicalModifierChoice),
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogicalModifierStatus {
+    /// Session retired, closed, timed out or no longer owned; never neutral.
+    Unavailable,
+    /// No modifier lease in the current live diagnostic lane.
+    Neutral,
+    PressPending(LogicalModifierChoice),
+    HeldLocally(LogicalModifierChoice),
+    ReleasePending(LogicalModifierChoice),
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+impl LogicalModifierStatus {
+    fn admits(self, action: LogicalModifierAction) -> bool {
+        match (self, action) {
+            (Self::Neutral, LogicalModifierAction::Press(_)) => true,
+            (Self::HeldLocally(held), LogicalModifierAction::Release(key)) => held == key,
+            _ => false,
+        }
+    }
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModifierPollEffect {
+    Wait,
+    HoldLocally,
+    NeutralAndDisarm,
+    Close,
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+fn modifier_poll_effect(status: LogicalModifierStatus, receipt: InputPoll) -> ModifierPollEffect {
+    match (status, receipt) {
+        (
+            LogicalModifierStatus::PressPending(_) | LogicalModifierStatus::ReleasePending(_),
+            InputPoll::Pending,
+        ) => ModifierPollEffect::Wait,
+        (LogicalModifierStatus::PressPending(_), InputPoll::WrittenLocally) => {
+            ModifierPollEffect::HoldLocally
+        }
+        (LogicalModifierStatus::ReleasePending(_), InputPoll::WrittenLocally) => {
+            ModifierPollEffect::NeutralAndDisarm
+        }
+        _ => ModifierPollEffect::Close,
+    }
+}
+// A reviewed click must be an explicit left single-click down/up on a host
+// control, not first/focus click, keyboard, touch or modified click. This is
+// event-shape admission only; the host still proves its actual review action.
+#[cfg(feature = "reviewed-logical-modifiers")]
+fn reviewed_modifier_click(click: &ClickEvent) -> bool {
+    matches!(click, ClickEvent::Mouse(mouse)
+        if mouse.down.button == MouseButton::Left && mouse.up.button == MouseButton::Left
+        && mouse.down.click_count == 1 && mouse.up.click_count == 1
+        && !mouse.down.first_mouse
+        && !mouse.down.modifiers.modified() && !mouse.up.modifiers.modified())
+}
+
+#[cfg(feature = "reviewed-logical-modifiers")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ModifierBinding {
+    window: WindowId,
+    pane: EntityId,
+    paint: PaintReceipt,
+    revision: u64,
+}
+
+/// Move-only, exact pane/frame/owner review. This is not itself authorization:
+/// host must visibly present the action and revalidate its own ownership
+/// before a distinct non-keyboard confirmation click. No queued target.
+#[cfg(feature = "reviewed-logical-modifiers")]
+pub struct LogicalModifierReview {
+    binding: ModifierBinding,
+    owner_scope: InteractionOwnerWitness,
+    action: LogicalModifierAction,
+    expires: Instant,
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+impl LogicalModifierReview {
+    pub fn action(&self) -> LogicalModifierAction {
+        self.action
+    }
+}
+
+#[cfg(feature = "reviewed-logical-modifiers")]
+enum ModifierPhase {
+    PressPending(LogicalModifierTicket),
+    HeldLocally,
+    ReleasePending(LogicalModifierTicket),
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+struct ModifierLane {
+    lease: LogicalModifierLease,
+    owner_scope: InteractionOwnerWitness,
+    binding: ModifierBinding,
+    key: LogicalModifierChoice,
+    phase: ModifierPhase,
+    expires: Instant,
+}
+#[cfg(feature = "reviewed-logical-modifiers")]
+enum SubmittedModifier {
+    Press(ModifierLane),
+    Release(LogicalModifierTicket),
+}
+
 pub struct RdpPane {
     owner: SessionOwner,
     session: Option<NativeSession>,
@@ -363,6 +506,10 @@ pub struct RdpPane {
     pending: Vec<u64>,
     key: Option<(String, ReviewedKey)>,
     button: Option<MouseButton>,
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    modifier_lane: Option<ModifierLane>,
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    modifier_revision: u64,
     status: PaneStatus,
     _hooks: Vec<Subscription>,
 }
@@ -405,6 +552,10 @@ impl RdpPane {
             }
             if let Some(mut session) = this.session.take() {
                 session.request_stop();
+                #[cfg(feature = "reviewed-logical-modifiers")]
+                {
+                    drop(this.modifier_lane.take());
+                }
                 this.owner.cancel_current();
                 let deadline = cx.background_executor().timer(CLEANUP);
                 cx.background_executor()
@@ -450,6 +601,10 @@ impl RdpPane {
             pending: Vec::with_capacity(MAX_PENDING),
             key: None,
             button: None,
+            #[cfg(feature = "reviewed-logical-modifiers")]
+            modifier_lane: None,
+            #[cfg(feature = "reviewed-logical-modifiers")]
+            modifier_revision: 1,
             status: PaneStatus::Live,
             _hooks: vec![blur, activation, visibility, bounds, release],
         }
@@ -493,7 +648,21 @@ impl RdpPane {
     }
 
     fn has_inflight(&self) -> bool {
-        self.key.is_some() || self.button.is_some() || !self.pending.is_empty()
+        self.key.is_some()
+            || self.button.is_some()
+            || !self.pending.is_empty()
+            || self.has_logical_modifier()
+    }
+
+    fn has_logical_modifier(&self) -> bool {
+        #[cfg(feature = "reviewed-logical-modifiers")]
+        {
+            self.modifier_lane.is_some()
+        }
+        #[cfg(not(feature = "reviewed-logical-modifiers"))]
+        {
+            false
+        }
     }
 
     fn revoke_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -533,6 +702,10 @@ impl RdpPane {
         self.key = None;
         self.button = None;
         session.request_stop();
+        #[cfg(feature = "reviewed-logical-modifiers")]
+        {
+            drop(self.modifier_lane.take());
+        }
         self.drop_projection(window, cx);
         self.status = PaneStatus::Closing;
         // Detached entity-weak join survives tab/window removal; if the view
@@ -571,6 +744,10 @@ impl RdpPane {
     }
 
     fn receipt_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "reviewed-logical-modifiers")]
+        if !self.poll_modifier_receipt(window, cx) {
+            return false;
+        }
         let Some(session) = self.session.as_ref() else {
             return false;
         };
@@ -668,6 +845,9 @@ impl RdpPane {
     }
 
     fn send(&mut self, event: ManualInput, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.has_logical_modifier() {
+            return false;
+        }
         if !self.receipt_poll(window, cx) || self.pending.len() >= MAX_PENDING {
             return false;
         }
@@ -694,6 +874,265 @@ impl RdpPane {
         }
     }
 
+    /// Query only the local adapter receipt state, never remote key state.
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn logical_modifier_status(&self) -> LogicalModifierStatus {
+        if self.status != PaneStatus::Live
+            || !self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.worker_finished() && s.is_live_owner(&self.owner))
+        {
+            return LogicalModifierStatus::Unavailable;
+        }
+        let Some(lane) = self.modifier_lane.as_ref() else {
+            return LogicalModifierStatus::Neutral;
+        };
+        if Instant::now() >= lane.expires {
+            return LogicalModifierStatus::Unavailable;
+        }
+        match lane.phase {
+            ModifierPhase::PressPending(_) => LogicalModifierStatus::PressPending(lane.key),
+            ModifierPhase::HeldLocally => LogicalModifierStatus::HeldLocally(lane.key),
+            ModifierPhase::ReleasePending(_) => LogicalModifierStatus::ReleasePending(lane.key),
+        }
+    }
+
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    fn modifier_binding(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ModifierBinding> {
+        if window.modifiers().modified()
+            || self.key.is_some()
+            || self.button.is_some()
+            || !self.pending.is_empty()
+        {
+            return None;
+        }
+        let _ = self.current_projection(window, cx)?;
+        Some(ModifierBinding {
+            window: self.window_id,
+            pane: self.pane_id,
+            paint: self.paint.get()?,
+            revision: self.modifier_revision,
+        })
+    }
+
+    /// Prepare a one-action review while the exact pane is already focused,
+    /// armed, and actually painted. Host should present it inline without
+    /// changing owner/focus; a modal or stale frame invalidates this review.
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn review_logical_modifier(
+        &self,
+        action: LogicalModifierAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<LogicalModifierReview> {
+        if !self.logical_modifier_status().admits(action) {
+            return None;
+        }
+        let binding = self.modifier_binding(window, cx)?;
+        if self.modifier_lane.as_ref().is_some_and(|lane| {
+            !lane.owner_scope.is_current() || lane.binding.paint != binding.paint
+        }) {
+            return None;
+        }
+        Some(LogicalModifierReview {
+            binding,
+            owner_scope: window.interaction_owner_witness(cx)?,
+            action,
+            expires: Instant::now().checked_add(MODIFIER_DEADLINE)?,
+        })
+    }
+
+    /// Apply one reviewed transition only from a separate explicit
+    /// non-keyboard host confirmation click, after host ownership review.
+    /// No physical modifier gesture or synthetic/replayed event inference.
+    /// A locally written press is never followed by an automatic release.
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn confirm_logical_modifier(
+        &mut self,
+        review: LogicalModifierReview,
+        click: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !reviewed_modifier_click(click)
+            || review.binding.window != self.window_id
+            || review.binding.pane != self.pane_id
+            || review.binding.revision != self.modifier_revision
+            || !self.logical_modifier_status().admits(review.action)
+        {
+            return false;
+        }
+        if Instant::now() >= review.expires
+            || self.modifier_binding(window, cx) != Some(review.binding)
+            || !review.owner_scope.is_current()
+            || window.interaction_owner_witness(cx).is_none()
+        {
+            if self.has_logical_modifier() {
+                self.request_close(window, cx);
+            }
+            return false;
+        }
+        let Some(next) = self.modifier_revision.checked_add(1) else {
+            self.request_close(window, cx);
+            return false;
+        };
+        let submitted = (|| -> Option<SubmittedModifier> {
+            let (projection, _) = self.current_projection(window, cx)?;
+            let session = self.session.as_ref()?;
+            match review.action {
+                LogicalModifierAction::Press(key) => {
+                    let expires = Instant::now().checked_add(MODIFIER_DEADLINE)?;
+                    if !session.grant_manual_witness(&self.owner, &projection.witness) {
+                        return None;
+                    }
+                    let lease = session
+                        .begin_logical_modifier_lease(&self.owner, &projection.witness)
+                        .ok()?;
+                    let ticket = session
+                        .submit_logical_modifier(
+                            &self.owner,
+                            &projection.witness,
+                            &lease,
+                            key.desired(),
+                        )
+                        .ok()??;
+                    Some(SubmittedModifier::Press(ModifierLane {
+                        lease,
+                        owner_scope: review.owner_scope,
+                        binding: review.binding,
+                        key,
+                        phase: ModifierPhase::PressPending(ticket),
+                        expires,
+                    }))
+                }
+                LogicalModifierAction::Release(_) => {
+                    let lane = self.modifier_lane.as_ref()?;
+                    if Instant::now() >= lane.expires
+                        || !lane.owner_scope.is_current()
+                        || lane.binding.paint != review.binding.paint
+                    {
+                        return None;
+                    }
+                    let ticket = session
+                        .submit_logical_modifier(
+                            &self.owner,
+                            &projection.witness,
+                            &lane.lease,
+                            ReviewedLogicalModifiers::default(),
+                        )
+                        .ok()??;
+                    Some(SubmittedModifier::Release(ticket))
+                }
+            }
+        })();
+        let Some(submitted) = submitted else {
+            self.request_close(window, cx);
+            return false;
+        };
+        self.modifier_revision = next;
+        match submitted {
+            SubmittedModifier::Press(lane) => self.modifier_lane = Some(lane),
+            SubmittedModifier::Release(ticket) => {
+                // Keep the exact original lease through its release receipt.
+                let Some(lane) = self.modifier_lane.as_mut() else {
+                    self.request_close(window, cx);
+                    return false;
+                };
+                lane.phase = ModifierPhase::ReleasePending(ticket);
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// The caller can abandon the diagnostic lane only by closing its
+    /// owning session. No synthetic release, automatic replay or rearm.
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn cancel_logical_modifier(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.modifier_lane.is_none() {
+            return false;
+        }
+        self.request_close(window, cx);
+        true
+    }
+
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    fn poll_modifier_receipt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(lane) = self.modifier_lane.as_ref() else {
+            return true;
+        };
+        // During a local receipt poll there is no dispatch. Repaint may
+        // temporarily clear a paint receipt; a fresh exact paint is required
+        // again for the next reviewed release. Owner/frame loss is terminal.
+        let current = Instant::now() < lane.expires
+            && !window.modifiers().modified()
+            && self.physical_scope(window, cx)
+            && lane.owner_scope.is_current()
+            && self.host.epoch == lane.binding.paint.scope
+            && self.key.is_none()
+            && self.button.is_none()
+            && self.pending.is_empty()
+            && self
+                .projection
+                .as_ref()
+                .zip(self.session.as_ref())
+                .is_some_and(|(projection, session)| {
+                    projection.stamp() == lane.binding.paint.stamp
+                        && session.frame_witness_is_current(&self.owner, &projection.witness)
+                });
+        if !current {
+            self.request_close(window, cx);
+            return false;
+        }
+        let session = self.session.as_ref().unwrap();
+        let (ticket, status) = match &lane.phase {
+            ModifierPhase::PressPending(ticket) => {
+                (ticket, LogicalModifierStatus::PressPending(lane.key))
+            }
+            ModifierPhase::ReleasePending(ticket) => {
+                (ticket, LogicalModifierStatus::ReleasePending(lane.key))
+            }
+            ModifierPhase::HeldLocally => return true,
+        };
+        let receipt = session.poll_logical_modifier(&self.owner, &lane.lease, ticket);
+        match modifier_poll_effect(status, receipt) {
+            ModifierPollEffect::Wait => true,
+            ModifierPollEffect::Close => {
+                self.request_close(window, cx);
+                false
+            }
+            ModifierPollEffect::HoldLocally => {
+                self.modifier_lane.as_mut().unwrap().phase = ModifierPhase::HeldLocally;
+                cx.notify();
+                true
+            }
+            ModifierPollEffect::NeutralAndDisarm => {
+                // Neutral local receipt is not remote delivery. Drop the
+                // exact neutral lease, revoke manual grant and require
+                // explicit host rearm before ANY further input.
+                drop(self.modifier_lane.take());
+                self.paint.set(None);
+                if !self.host.change(self.host.visible, false)
+                    || !self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.revoke_manual(&self.owner))
+                {
+                    self.request_close(window, cx);
+                    return false;
+                }
+                cx.notify();
+                true
+            }
+        }
+    }
+
     fn pointer_at(
         &self,
         pos: Point<Pixels>,
@@ -706,6 +1145,11 @@ impl RdpPane {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_logical_modifier() {
+            cx.stop_propagation();
+            self.request_close(window, cx);
+            return;
+        }
         let modified = event.keystroke.modifiers.modified() || window.modifiers().modified();
         let name = &event.keystroke.key;
         let key_char = event.keystroke.key_char.as_deref();
@@ -732,6 +1176,11 @@ impl RdpPane {
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_logical_modifier() {
+            cx.stop_propagation();
+            self.request_close(window, cx);
+            return;
+        }
         let Some((name, held)) = self.key.take() else {
             return;
         };
@@ -1114,6 +1563,69 @@ impl RdpTabLane {
             .find(|t| Some(t.id) == self.active)
             .map(|tab| tab.pane.clone().into_any_element())
     }
+    /// Experimental host hooks only; callers must render the explicit
+    /// reviewed action and confirm on the same active pane/host scope.
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn logical_modifier_status(&self, id: RdpTabId, cx: &App) -> Option<LogicalModifierStatus> {
+        if self.active != Some(id) {
+            return None;
+        }
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .map(|tab| tab.pane.read(cx).logical_modifier_status())
+    }
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn review_logical_modifier(
+        &self,
+        id: RdpTabId,
+        action: LogicalModifierAction,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<LogicalModifierReview> {
+        if self.active != Some(id) {
+            return None;
+        }
+        let tab = self.tabs.iter().find(|tab| tab.id == id)?;
+        tab.pane.update(cx, |pane, cx| {
+            pane.review_logical_modifier(action, window, cx)
+        })
+    }
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn confirm_logical_modifier(
+        &self,
+        id: RdpTabId,
+        review: LogicalModifierReview,
+        click: &ClickEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if self.active != Some(id) {
+            return false;
+        }
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| {
+                tab.pane.update(cx, |pane, cx| {
+                    pane.confirm_logical_modifier(review, click, window, cx)
+                })
+            })
+    }
+    #[cfg(feature = "reviewed-logical-modifiers")]
+    pub fn cancel_logical_modifier(&self, id: RdpTabId, window: &mut Window, cx: &mut App) -> bool {
+        if self.active != Some(id) {
+            return false;
+        }
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| {
+                tab.pane
+                    .update(cx, |pane, cx| pane.cancel_logical_modifier(window, cx))
+            })
+    }
+
     pub fn status(&self, id: RdpTabId, cx: &App) -> Option<PaneStatus> {
         self.tabs
             .iter()
@@ -1441,3 +1953,172 @@ mod navigation_gate_tests {
 
 #[cfg(test)]
 mod logical_modifier_model;
+
+#[cfg(all(test, feature = "reviewed-logical-modifiers"))]
+mod modifier_bridge_gate_tests {
+    use super::*;
+    use gpui_kit::MouseClickEvent;
+
+    #[test]
+    fn one_explicit_press_then_only_matching_local_receipted_release() {
+        use LogicalModifierAction::{Press, Release};
+        use LogicalModifierChoice::{Alt, Ctrl, Shift};
+        use LogicalModifierStatus::{
+            HeldLocally, Neutral, PressPending, ReleasePending, Unavailable,
+        };
+        for key in [Shift, Ctrl, Alt] {
+            let desired = key.desired();
+            assert_eq!(
+                u8::from(desired.shift) + u8::from(desired.ctrl) + u8::from(desired.alt),
+                1
+            );
+            assert!(Neutral.admits(Press(key)));
+            assert!(!Neutral.admits(Release(key)));
+            assert!(!PressPending(key).admits(Release(key)));
+            assert!(!ReleasePending(key).admits(Press(key)));
+            assert!(!HeldLocally(key).admits(Press(key)));
+            assert!(HeldLocally(key).admits(Release(key)));
+            assert!(!Unavailable.admits(Press(key)));
+            assert!(!Unavailable.admits(Release(key)));
+            for other in [Shift, Ctrl, Alt] {
+                assert_eq!(HeldLocally(key).admits(Release(other)), key == other);
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_effect_never_autoreleases_or_claims_unknown_neutral() {
+        use LogicalModifierChoice::Shift;
+        use LogicalModifierStatus::{
+            HeldLocally, Neutral, PressPending, ReleasePending, Unavailable,
+        };
+        for status in [PressPending(Shift), ReleasePending(Shift)] {
+            assert_eq!(
+                modifier_poll_effect(status, InputPoll::Pending),
+                ModifierPollEffect::Wait
+            );
+            assert_eq!(
+                modifier_poll_effect(status, InputPoll::Unconfirmed),
+                ModifierPollEffect::Close
+            );
+        }
+        assert_eq!(
+            modifier_poll_effect(PressPending(Shift), InputPoll::WrittenLocally),
+            ModifierPollEffect::HoldLocally
+        );
+        assert_eq!(
+            modifier_poll_effect(ReleasePending(Shift), InputPoll::WrittenLocally),
+            ModifierPollEffect::NeutralAndDisarm
+        );
+        for status in [Neutral, HeldLocally(Shift), Unavailable] {
+            assert_eq!(
+                modifier_poll_effect(status, InputPoll::WrittenLocally),
+                ModifierPollEffect::Close
+            );
+        }
+    }
+
+    #[test]
+    fn exact_review_binding_rejects_owner_frame_layout_revision_and_epoch_change() {
+        let binding = ModifierBinding {
+            window: WindowId::from(17),
+            pane: EntityId::from(29),
+            paint: PaintReceipt {
+                scope: 7,
+                stamp: FrameStamp {
+                    generation: 9,
+                    sequence: 13,
+                    image: ImageId(19),
+                },
+                viewport: Viewport {
+                    x: 0.,
+                    y: 0.,
+                    w: 100.,
+                    h: 100.,
+                },
+            },
+            revision: 11,
+        };
+        assert_eq!(binding, binding);
+        assert_ne!(
+            binding,
+            ModifierBinding {
+                window: WindowId::from(18),
+                ..binding
+            }
+        );
+        assert_ne!(
+            binding,
+            ModifierBinding {
+                pane: EntityId::from(30),
+                ..binding
+            }
+        );
+        assert_ne!(
+            binding,
+            ModifierBinding {
+                revision: 12,
+                ..binding
+            }
+        );
+        for paint in [
+            PaintReceipt {
+                scope: 8,
+                ..binding.paint
+            },
+            PaintReceipt {
+                stamp: FrameStamp {
+                    generation: 10,
+                    ..binding.paint.stamp
+                },
+                ..binding.paint
+            },
+            PaintReceipt {
+                stamp: FrameStamp {
+                    sequence: 14,
+                    ..binding.paint.stamp
+                },
+                ..binding.paint
+            },
+            PaintReceipt {
+                stamp: FrameStamp {
+                    image: ImageId(20),
+                    ..binding.paint.stamp
+                },
+                ..binding.paint
+            },
+            PaintReceipt {
+                viewport: Viewport {
+                    w: 101.,
+                    ..binding.paint.viewport
+                },
+                ..binding.paint
+            },
+        ] {
+            assert_ne!(binding, ModifierBinding { paint, ..binding });
+        }
+    }
+
+    #[test]
+    fn explicit_confirm_click_shape_does_not_admit_focus_or_modified_or_repeat() {
+        let mut mouse = MouseClickEvent::default();
+        mouse.down.button = MouseButton::Left;
+        mouse.up.button = MouseButton::Left;
+        mouse.down.click_count = 1;
+        mouse.up.click_count = 1;
+        mouse.down.first_mouse = false;
+        assert!(reviewed_modifier_click(&ClickEvent::Mouse(mouse.clone())));
+        assert!(!reviewed_modifier_click(&ClickEvent::default()));
+        mouse.down.first_mouse = true;
+        assert!(!reviewed_modifier_click(&ClickEvent::Mouse(mouse.clone())));
+        mouse.down.first_mouse = false;
+        mouse.down.modifiers.shift = true;
+        assert!(!reviewed_modifier_click(&ClickEvent::Mouse(mouse.clone())));
+        mouse.down.modifiers.shift = false;
+        mouse.up.click_count = 2;
+        assert!(!reviewed_modifier_click(&ClickEvent::Mouse(mouse.clone())));
+        mouse.up.click_count = 1;
+        mouse.up.button = MouseButton::Right;
+        assert!(!reviewed_modifier_click(&ClickEvent::Mouse(mouse)));
+    }
+}
