@@ -12,6 +12,8 @@ resolver = "3"
 default = []
 # Explicit integration opt-in; this does not add a GUI launch route.
 reviewed-direct-dial = []
+# Off by default. Requires the bridge to prove exact active painted scope.
+reviewed-text-transport = []
 
 [dependencies]
 # Repository-vendored exact audited fork source (publish=false); see VENDORED.md.

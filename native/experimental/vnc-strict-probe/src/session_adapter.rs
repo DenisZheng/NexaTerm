@@ -530,6 +530,55 @@ impl ManualReceipt {
     }
 }
 
+/// Terminal disposition for separately reviewed ASCII ClientCutText.
+#[cfg(feature = "reviewed-text-transport")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewedTextOutcome {
+    WrittenLocally,
+    RejectedBeforeWire,
+    Unconfirmed(Option<SessionError>),
+}
+
+#[cfg(feature = "reviewed-text-transport")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewedTextPoll {
+    Pending,
+    Finished(ReviewedTextOutcome),
+    Consumed,
+}
+
+/// One owned, revocable receipt. Dropping it revokes the worker lease; no
+/// retry or replay API. A terminal success certifies local write/flush only.
+#[cfg(feature = "reviewed-text-transport")]
+pub struct ReviewedTextReceipt {
+    review: crate::raw_handoff::ScopedTextReview,
+    receipt: Option<oneshot::Receiver<Result<(), SessionError>>>,
+}
+
+#[cfg(feature = "reviewed-text-transport")]
+impl ReviewedTextReceipt {
+    pub fn revoke(&self) {
+        self.review.revoke();
+    }
+
+    /// The owning pane consumes exactly one terminal outcome, retaining
+    /// it for the original tab. Polling again is distinctly Consumed.
+    pub fn poll(&mut self) -> ReviewedTextPoll {
+        let Some(rx) = self.receipt.as_mut() else {
+            return ReviewedTextPoll::Consumed;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(Ok(())) => ReviewedTextOutcome::WrittenLocally,
+            Ok(Err(SessionError::InputRejected)) => ReviewedTextOutcome::RejectedBeforeWire,
+            Ok(Err(error)) => ReviewedTextOutcome::Unconfirmed(Some(error)),
+            Err(oneshot::error::TryRecvError::Empty) => return ReviewedTextPoll::Pending,
+            Err(oneshot::error::TryRecvError::Closed) => ReviewedTextOutcome::Unconfirmed(None),
+        };
+        self.receipt = None;
+        ReviewedTextPoll::Finished(outcome)
+    }
+}
+
 #[must_use = "send stop and join the owned worker; Drop is not join proof"]
 pub struct NativeSession {
     inner: FixtureSession,
@@ -605,6 +654,37 @@ impl NativeSession {
         self.inner
             .submit_input(&owner.inner, &frame.0, event)
             .map(|rx| ManualReceipt(Some(rx)))
+    }
+
+    /// Explicit opt-in reviewed host route, deliberately not in ManualInput.
+    /// The GPUI bridge must supply its fresh opaque interaction-epoch check
+    /// and synchronously revoke on pane/paint/active-tab retirement. This
+    /// adapter verifies the actual owner, interactive access and exact frame;
+    /// it cannot infer user consent or authorize a caller's arbitrary bool.
+    #[cfg(feature = "reviewed-text-transport")]
+    pub fn submit_reviewed_ascii_text(
+        &self,
+        owner: &SessionOwner,
+        witness: &FrameWitness,
+        reviewed_text: String,
+        scope_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<ReviewedTextReceipt, SessionError> {
+        if self.access != Access::Interactive || !self.frame_witness_is_current(owner, witness) {
+            return Err(SessionError::InputRejected);
+        }
+        let mut review = self.inner.review_text_with_scope(
+            &owner.inner,
+            &witness.0,
+            reviewed_text,
+            scope_current,
+        )?;
+        let receipt = self
+            .inner
+            .submit_text_review(&owner.inner, &witness.0, &mut review)?;
+        Ok(ReviewedTextReceipt {
+            review,
+            receipt: Some(receipt),
+        })
     }
 
     pub fn request_stop(&self) {

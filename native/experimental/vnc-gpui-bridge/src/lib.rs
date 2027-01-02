@@ -8,6 +8,8 @@ use gpui_kit::{
     Render, RenderImage, ScrollDelta, ScrollEvent, ScrollSource, Styled, Subscription, TouchPhase,
     Window, WindowId, canvas, component::WindowExt, div, point, px, rgb, size,
 };
+#[cfg(feature = "reviewed-text-transport")]
+pub use nexaterm_vnc_session_adapter::session_adapter::ReviewedTextOutcome;
 pub use nexaterm_vnc_session_adapter::session_adapter::{
     Access, CredentialDecision, CredentialReview, EndpointReview, ManualInput, NativeSession,
     ReviewError, ReviewedEndpoint, SessionAttempt, SessionOwner, StartError, StartFailure,
@@ -16,6 +18,10 @@ pub use nexaterm_vnc_session_adapter::session_adapter::{
 use nexaterm_vnc_session_adapter::session_adapter::{
     FramePoll, FrameWitness, InputPoll, ManualReceipt, SessionError, SessionReceipt, WheelDirection,
 };
+#[cfg(feature = "reviewed-text-transport")]
+use nexaterm_vnc_session_adapter::session_adapter::{ReviewedTextPoll, ReviewedTextReceipt};
+#[cfg(feature = "reviewed-text-transport")]
+use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 #[cfg(test)]
@@ -432,6 +438,31 @@ pub enum PaneStatus {
     Closed(Result<SessionReceipt, SessionError>),
 }
 
+/// Inert, move-only exact outbound ASCII review draft. This contains no
+/// approval or worker lease. A host must display the exact bytes and
+/// destination (remote clipboard, not remote execution), then consume it
+/// from the explicit confirmation callback. Do not log the text.
+#[cfg(feature = "reviewed-text-transport")]
+pub struct VncTextReview {
+    tab: VncTabId,
+    pane_identity: Arc<()>,
+    pane: EntityId,
+    window: WindowId,
+    paint: PaintReceipt,
+    text: String,
+}
+
+#[cfg(feature = "reviewed-text-transport")]
+impl VncTextReview {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn tab(&self) -> VncTabId {
+        self.tab
+    }
+}
+
 pub struct VncPane {
     owner: SessionOwner,
     session: Option<NativeSession>,
@@ -443,6 +474,12 @@ pub struct VncPane {
     paint: Rc<Cell<Option<PaintReceipt>>>,
     paint_failed: Rc<Cell<bool>>,
     pending: Vec<ManualReceipt>,
+    #[cfg(feature = "reviewed-text-transport")]
+    text_owner_identity: Arc<()>,
+    #[cfg(feature = "reviewed-text-transport")]
+    text_pending: Rc<RefCell<Option<ReviewedTextReceipt>>>,
+    #[cfg(feature = "reviewed-text-transport")]
+    text_outcome: Option<ReviewedTextOutcome>,
     key: Option<(String, u32)>,
     modifiers: ModifierState,
     button: Option<MouseButton>,
@@ -481,6 +518,8 @@ impl VncPane {
         let release = cx.on_release(|this, cx| {
             // Unexpected host drop: best-effort stop+join detached from entity.
             // No callback to a replacement owner, no false join receipt.
+            #[cfg(feature = "reviewed-text-transport")]
+            this.retire_text_receipt();
             this.paint.set(None);
             if let Some(old) = this.projection.take() {
                 cx.drop_image(old.image, None);
@@ -529,6 +568,12 @@ impl VncPane {
             paint: Rc::new(Cell::new(None)),
             paint_failed: Rc::new(Cell::new(false)),
             pending: Vec::with_capacity(MAX_PENDING),
+            #[cfg(feature = "reviewed-text-transport")]
+            text_owner_identity: Arc::new(()),
+            #[cfg(feature = "reviewed-text-transport")]
+            text_pending: Rc::new(RefCell::new(None)),
+            #[cfg(feature = "reviewed-text-transport")]
+            text_outcome: None,
             key: None,
             modifiers: ModifierState::default(),
             button: None,
@@ -560,6 +605,8 @@ impl VncPane {
         if self.host.visible == visible && self.host.manual == manual {
             return;
         }
+        #[cfg(feature = "reviewed-text-transport")]
+        self.revoke_text_scope();
         self.paint.set(None);
         self.modifiers.forget_neutral();
         if !self.host.change(visible, manual) || self.has_inflight() {
@@ -574,6 +621,10 @@ impl VncPane {
     }
 
     fn has_inflight(&self) -> bool {
+        #[cfg(feature = "reviewed-text-transport")]
+        if self.text_pending.borrow().is_some() {
+            return true;
+        }
         self.key.is_some()
             || self.modifiers.tracked != 0
             || self.button.is_some()
@@ -581,6 +632,8 @@ impl VncPane {
     }
 
     fn revoke_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "reviewed-text-transport")]
+        self.revoke_text_scope();
         self.paint.set(None);
         self.modifiers.forget_neutral();
         // Host must explicitly renew manual scope after blur/resize; no
@@ -593,6 +646,8 @@ impl VncPane {
     }
 
     fn drop_projection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "reviewed-text-transport")]
+        self.revoke_text_scope();
         self.paint.set(None);
         if let Some(old) = self.projection.take() {
             cx.drop_image(old.image, Some(window));
@@ -602,6 +657,8 @@ impl VncPane {
     /// Host should wait for PaneStatus::Closed before releasing this pane;
     /// worker receipt explicitly distinguishes unconfirmed network cleanup.
     pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "reviewed-text-transport")]
+        self.retire_text_receipt();
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -645,7 +702,58 @@ impl VncPane {
             && !cx.has_active_drag()
     }
 
+    #[cfg(feature = "reviewed-text-transport")]
+    fn revoke_text_scope(&self) {
+        if let Some(receipt) = self.text_pending.borrow().as_ref() {
+            receipt.revoke();
+        }
+    }
+
+    #[cfg(feature = "reviewed-text-transport")]
+    fn retire_text_receipt(&mut self) {
+        // Revoke before owner/paint/session mutation. A pending or lost
+        // receipt is unconfirmed, never a reason to resend or reconnect.
+        if let Some(mut receipt) = self.text_pending.borrow_mut().take() {
+            receipt.revoke();
+            self.text_outcome = Some(match receipt.poll() {
+                ReviewedTextPoll::Finished(outcome) => outcome,
+                ReviewedTextPoll::Pending | ReviewedTextPoll::Consumed => {
+                    ReviewedTextOutcome::Unconfirmed(None)
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "reviewed-text-transport")]
+    fn poll_text_receipt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let outcome = {
+            let mut pending = self.text_pending.borrow_mut();
+            let outcome = match pending.as_mut().map(ReviewedTextReceipt::poll) {
+                Some(ReviewedTextPoll::Finished(outcome)) => Some(outcome),
+                Some(ReviewedTextPoll::Consumed) => Some(ReviewedTextOutcome::Unconfirmed(None)),
+                Some(ReviewedTextPoll::Pending) | None => None,
+            };
+            if outcome.is_some() {
+                pending.take();
+            }
+            outcome
+        };
+        if let Some(outcome) = outcome {
+            self.text_outcome = Some(outcome);
+            if outcome != ReviewedTextOutcome::WrittenLocally {
+                self.request_close(window, cx);
+                return false;
+            }
+            cx.notify(); // safe only after terminal local write/flush result
+        }
+        true
+    }
+
     fn receipt_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "reviewed-text-transport")]
+        if !self.poll_text_receipt(window, cx) {
+            return false;
+        }
         let mut i = 0;
         while i < self.pending.len() {
             match self.pending[i].poll() {
@@ -747,7 +855,88 @@ impl VncPane {
         Some((p, receipt.viewport))
     }
 
+    #[cfg(feature = "reviewed-text-transport")]
+    fn prepare_text_review(
+        &self,
+        tab: VncTabId,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<VncTextReview, SessionError> {
+        if text.is_empty()
+            || text.len() > 1024
+            || !text.bytes().all(|b| (b' '..=b'~').contains(&b))
+            || self.has_inflight()
+            || self.text_outcome.is_some()
+            || window.has_active_sheet(cx)
+            || window.has_active_prompt()
+            || self.paint_failed.get()
+        {
+            return Err(SessionError::InputRejected);
+        }
+        self.current_projection(window, cx)
+            .ok_or(SessionError::InputRejected)?;
+        let paint = self.paint.get().ok_or(SessionError::InputRejected)?;
+        Ok(VncTextReview {
+            tab,
+            pane_identity: Arc::clone(&self.text_owner_identity),
+            pane: self.pane_id,
+            window: self.window_id,
+            paint,
+            text,
+        })
+    }
+
+    #[cfg(feature = "reviewed-text-transport")]
+    fn confirm_text_review(
+        &mut self,
+        review: VncTextReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SessionError> {
+        // The review is inert until this explicit confirm. Recheck the
+        // actual recipient, paint, viewport and active interactive scope.
+        // A new GPUI witness is captured only after the real review action;
+        // an earlier display/redraw is not a positive authorization.
+        if !Arc::ptr_eq(&review.pane_identity, &self.text_owner_identity)
+            || review.pane != self.pane_id
+            || review.window != self.window_id
+            || self.paint.get() != Some(review.paint)
+            || self.has_inflight()
+            || self.text_outcome.is_some()
+            || window.has_active_sheet(cx)
+            || window.has_active_prompt()
+            || self.paint_failed.get()
+        {
+            return Err(SessionError::InputRejected);
+        }
+        let (projection, _) = self
+            .current_projection(window, cx)
+            .ok_or(SessionError::InputRejected)?;
+        let epoch = window
+            .interaction_scope_witness(cx)
+            .ok_or(SessionError::InputRejected)?;
+        let session = self.session.as_ref().ok_or(SessionError::InputRejected)?;
+        let receipt = session.submit_reviewed_ascii_text(
+            &self.owner,
+            &projection.witness,
+            review.text,
+            move || epoch.is_current(),
+        )?;
+        *self.text_pending.borrow_mut() = Some(receipt);
+        // No notify, synthetic input, automatic send, or redraw while
+        // awaiting the receipt. The strict GPUI epoch and prepaint will
+        // revoke on dirtiness; the host must not hide/remove the review
+        // or switch tabs and assume success.
+        Ok(())
+    }
+
     fn send(&mut self, event: ManualInput, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "reviewed-text-transport")]
+        if self.text_pending.borrow().is_some() {
+            self.revoke_text_scope();
+            return false;
+        }
         if !self.receipt_poll(window, cx) || self.pending.len() >= MAX_PENDING {
             return false;
         }
@@ -1024,10 +1213,16 @@ impl Render for VncPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
         let prepaint = self.paint.clone();
+        #[cfg(feature = "reviewed-text-transport")]
+        let pending_text = self.text_pending.clone();
         let painted = self.paint.clone();
         let paint_failed = self.paint_failed.clone();
         let image = canvas(
             move |_bounds, _, _| {
+                #[cfg(feature = "reviewed-text-transport")]
+                if let Some(receipt) = pending_text.borrow().as_ref() {
+                    receipt.revoke();
+                }
                 prepaint.set(None);
             },
             move |bounds, (), window, app| {
@@ -1229,6 +1424,63 @@ impl VncTabLane {
         self.active = Some(id);
         true
     }
+    /// Prepare an inert exact ASCII draft for display by an explicit host
+    /// review action. It cannot open a dialog or touch either clipboard.
+    #[cfg(feature = "reviewed-text-transport")]
+    pub fn prepare_text_review(
+        &self,
+        id: VncTabId,
+        text: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<VncTextReview, SessionError> {
+        if self.active != Some(id) {
+            return Err(SessionError::InputRejected);
+        }
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .ok_or(SessionError::InputRejected)?;
+        tab.pane.update(cx, |pane, cx| {
+            pane.prepare_text_review(id, text, window, cx)
+        })
+    }
+
+    /// Consume only from an explicit, reviewed host action. No generic key
+    /// or paste integration. The exact active pane is rechecked here and in
+    /// the adapter before wire admission.
+    #[cfg(feature = "reviewed-text-transport")]
+    pub fn confirm_text_review(
+        &self,
+        review: VncTextReview,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), SessionError> {
+        if self.active != Some(review.tab) {
+            return Err(SessionError::InputRejected);
+        }
+        let tab = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == review.tab)
+            .ok_or(SessionError::InputRejected)?;
+        tab.pane
+            .update(cx, |pane, cx| pane.confirm_text_review(review, window, cx))
+    }
+
+    /// The terminal disposition belongs to this exact nonrecycled tab,
+    /// even if hidden or closing. Never treat local completion as peer
+    /// paste/execution or retry an unconfirmed receipt.
+    #[cfg(feature = "reviewed-text-transport")]
+    pub fn take_text_outcome(&self, id: VncTabId, cx: &mut App) -> Option<ReviewedTextOutcome> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)?
+            .pane
+            .update(cx, |pane, _| pane.text_outcome.take())
+    }
+
     /// Host overlay/menu/profile-picker opened: visible image may remain,
     /// but input is revoked and no automatic re-arm occurs.
     pub fn disarm_active(&mut self, window: &mut Window, cx: &mut App) {
@@ -1289,6 +1541,15 @@ impl VncTabLane {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return false;
         };
+        #[cfg(feature = "reviewed-text-transport")]
+        {
+            let pane = self.tabs[index].pane.read(cx);
+            if pane.text_pending.borrow().is_some() || pane.text_outcome.is_some() {
+                // Host must collect the exact typed terminal result before
+                // dropping its owning tab. No silent receipt discard.
+                return false;
+            }
+        }
         if !allow_remove(self.tabs[index].pane.read(cx).status(), policy) {
             return false;
         }

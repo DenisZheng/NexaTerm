@@ -24,6 +24,8 @@ use vnc::{
 };
 
 mod persistent;
+#[cfg(feature = "reviewed-text-transport")]
+pub(crate) use persistent::ScopedTextReview;
 pub use persistent::{
     FixtureInput, FixtureSession, FixtureSessionFrame, SessionCleanup, SessionEnd, SessionReceipt,
     WheelDirection,

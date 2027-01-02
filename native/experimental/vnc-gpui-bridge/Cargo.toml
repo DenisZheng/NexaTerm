@@ -11,6 +11,8 @@ resolver = "3"
 default = []
 # Host must still install an explicit reviewed Connect action and lifecycle.
 reviewed-direct-dial = ["nexaterm-vnc-session-adapter/reviewed-direct-dial"]
+# Deliberately not enabled by native-vnc-preview.
+reviewed-text-transport = ["nexaterm-vnc-session-adapter/reviewed-text-transport"]
 
 [dependencies]
 # Same exact desktop GPUI/image identities as the reviewed native lock.

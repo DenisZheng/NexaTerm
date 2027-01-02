@@ -2105,10 +2105,10 @@ mod tests {
             .fixture_review_text(&owner, &frame, "a z".into())
             .unwrap();
         let receipt = session
-            .fixture_submit_text(&owner, &frame, &mut review)
+            .submit_text_review(&owner, &frame, &mut review)
             .unwrap();
         assert!(matches!(
-            session.fixture_submit_text(&owner, &frame, &mut review),
+            session.submit_text_review(&owner, &frame, &mut review),
             Err(FrameError::InputRejected)
         ));
         assert_eq!(
@@ -2121,7 +2121,7 @@ mod tests {
         barrier(read_rx).await;
         assert!(
             session
-                .fixture_submit_text(&owner, &frame, &mut review)
+                .submit_text_review(&owner, &frame, &mut review)
                 .is_err()
         );
         assert_eq!(session.shutdown().await.unwrap().end, SessionEnd::Stopped);
@@ -2152,7 +2152,7 @@ mod tests {
                 .fixture_review_text(&owner, &frame, "test".into())
                 .unwrap();
             let receipt = session
-                .fixture_submit_text(&owner, &frame, &mut review)
+                .submit_text_review(&owner, &frame, &mut review)
                 .unwrap();
             // Single-thread Tokio runtime: no await between queue and revoke.
             if drop_review {
@@ -2161,7 +2161,7 @@ mod tests {
                 review.revoke();
                 assert!(
                     session
-                        .fixture_submit_text(&owner, &frame, &mut review)
+                        .submit_text_review(&owner, &frame, &mut review)
                         .is_err()
                 );
             }
@@ -2175,6 +2175,113 @@ mod tests {
             assert_eq!(
                 session.join().await.unwrap().end,
                 SessionEnd::Failed(FrameError::InputRejected)
+            );
+            server.await.unwrap();
+        }
+    }
+
+    /// Feature-enabled actual public session-adapter route over the reviewed
+    /// loopback TLS peer. The synthetic atomic stands in for a GPUI epoch;
+    /// no GUI/clipboard or actual remote server is touched.
+    #[cfg(feature = "reviewed-text-transport")]
+    #[tokio::test]
+    async fn reviewed_text_adapter_scope_revocation_and_typed_receipt() {
+        use crate::session_adapter::{
+            Access, FramePoll, ReviewedTextOutcome, ReviewedTextPoll, SessionEnd, SessionError,
+            SessionOwner, VncPassword,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        for case in 0..3 {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (client, server) = peer(move |stream| async move {
+                let mut tls = raw_init_peer(stream, 3, 2).await;
+                write_update(&mut tls, &[persistent_a()]).await;
+                incremental_request(&mut tls, 3, 2).await;
+                ready_tx.send(()).unwrap();
+                if case == 0 {
+                    let mut wire = [0; 11];
+                    tls.read_exact(&mut wire).await.unwrap();
+                    assert_eq!(wire, [6, 0, 0, 0, 0, 0, 0, 3, b'a', b' ', b'z']);
+                }
+                no_application_bytes(tls).await;
+            })
+            .await;
+            let endpoint = client.peer_addr().unwrap();
+            let mut owner = SessionOwner::new(1);
+            let mut session = owner
+                .begin_attempt(1, adapter_review(endpoint, Access::Interactive).confirm())
+                .unwrap()
+                .start(client, |_| async {
+                    VncPassword::from_ascii_bytes(Zeroizing::new(b"fixture!".to_vec()))
+                })
+                .await
+                .ok()
+                .unwrap();
+            barrier(ready_rx).await;
+            let FramePoll::Frame(frame) = session.poll_frame(&owner) else {
+                panic!("missing frame");
+            };
+            let (witness, _) = frame.into_render_parts();
+            // Definite before-admission refusal, no write and no retry.
+            assert!(matches!(
+                session.submit_reviewed_ascii_text(&owner, &witness, "no".into(), || false),
+                Err(SessionError::InputRejected)
+            ));
+            let live = Arc::new(AtomicBool::new(true));
+            let scope = Arc::clone(&live);
+            let polls = Arc::new(AtomicUsize::new(0));
+            let scope_polls = Arc::clone(&polls);
+            let mut receipt = session
+                .submit_reviewed_ascii_text(&owner, &witness, "a z".into(), move || {
+                    // Case 2: allow review, queue, worker preflight and
+                    // vendor admission, then revoke at next wire guard.
+                    // Zero wire bytes, but only unconfirmed after admission.
+                    scope.load(Ordering::Acquire)
+                        && (case != 2 || scope_polls.fetch_add(1, Ordering::AcqRel) < 4)
+                })
+                .unwrap();
+            // No await between queue and revoke; current-thread runtime
+            // proves the worker cannot have claimed this request yet.
+            if case == 1 {
+                live.store(false, Ordering::Release);
+            }
+            let outcome = timeout(Duration::from_secs(1), async {
+                loop {
+                    match receipt.poll() {
+                        ReviewedTextPoll::Finished(outcome) => break outcome,
+                        ReviewedTextPoll::Pending => tokio::task::yield_now().await,
+                        ReviewedTextPoll::Consumed => panic!("receipt prematurely consumed"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                match case {
+                    0 => ReviewedTextOutcome::WrittenLocally,
+                    1 => ReviewedTextOutcome::RejectedBeforeWire,
+                    _ => ReviewedTextOutcome::Unconfirmed(Some(SessionError::InputUnconfirmed)),
+                }
+            );
+            assert_eq!(receipt.poll(), ReviewedTextPoll::Consumed);
+            if case == 0 {
+                session.request_stop();
+            } else if case == 2 {
+                assert!(polls.load(Ordering::Acquire) >= 5);
+            }
+            let end = session.join().await.unwrap().end;
+            assert_eq!(
+                end,
+                match case {
+                    0 => SessionEnd::Stopped,
+                    1 => SessionEnd::Failed(SessionError::InputRejected),
+                    _ => SessionEnd::Failed(SessionError::InputUnconfirmed),
+                }
             );
             server.await.unwrap();
         }
@@ -2215,12 +2322,12 @@ mod tests {
                     .unwrap();
                 assert!(
                     session
-                        .fixture_submit_text(&stranger, &frame, &mut review)
+                        .submit_text_review(&stranger, &frame, &mut review)
                         .is_err()
                 );
                 assert!(
                     session
-                        .fixture_submit_text(&owner, &frame, &mut review)
+                        .submit_text_review(&owner, &frame, &mut review)
                         .is_err()
                 );
             } else {

@@ -71,50 +71,52 @@ impl FixtureInput {
 }
 
 // Text is deliberately absent from the public manual-event enum. The
-// worker-side experimental branch and its mint are test-only until actual
-// GPUI active paint/focus/layout/overlay revocation is proven.
+// worker-side reviewed path is explicitly feature gated. A host must supply
+// the real active-paint lifetime guard; the synthetic test mint is test-only.
 enum InputPayload {
     Manual(FixtureInput),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reviewed-text-transport"))]
     ReviewedText(TextRequest),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reviewed-text-transport"))]
 struct TextRequest {
     text: vnc::client::connection::ReviewedAsciiText,
     identity: Arc<()>,
     live: TextLease,
+    scope_current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 // Sole queue/worker half cancels on every drop, including stale admission,
 // closed worker queue or a cancelled async operation.
-#[cfg(test)]
+#[cfg(any(test, feature = "reviewed-text-transport"))]
 struct TextLease(Arc<std::sync::atomic::AtomicBool>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reviewed-text-transport"))]
 impl Drop for TextLease {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
-#[cfg(test)]
-pub(crate) struct FixtureTextReview {
+#[cfg(any(test, feature = "reviewed-text-transport"))]
+pub(crate) struct ScopedTextReview {
     text: Option<vnc::client::connection::ReviewedAsciiText>,
     identity: Arc<()>,
     sequence: u64,
     live: Arc<std::sync::atomic::AtomicBool>,
+    scope_current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-#[cfg(test)]
-impl FixtureTextReview {
+#[cfg(any(test, feature = "reviewed-text-transport"))]
+impl ScopedTextReview {
     pub(crate) fn revoke(&self) {
         self.live.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
-#[cfg(test)]
-impl Drop for FixtureTextReview {
+#[cfg(any(test, feature = "reviewed-text-transport"))]
+impl Drop for ScopedTextReview {
     fn drop(&mut self) {
         self.revoke();
     }
@@ -326,34 +328,49 @@ impl FixtureSession {
         owner: &FixtureOwner,
         frame: &FixtureSessionFrame,
         text: String,
-    ) -> Result<FixtureTextReview, FrameError> {
-        if self.input.is_none() || !self.frame_is_current(owner, frame) {
+    ) -> Result<ScopedTextReview, FrameError> {
+        self.review_text_with_scope(owner, frame, text, || true)
+    }
+
+    /// Exact reviewed text bound to this actual owner/frame and a revocable
+    /// UI lifetime witness. The host must never substitute a cached bool.
+    #[cfg(any(test, feature = "reviewed-text-transport"))]
+    pub(crate) fn review_text_with_scope(
+        &self,
+        owner: &FixtureOwner,
+        frame: &FixtureSessionFrame,
+        text: String,
+        scope_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<ScopedTextReview, FrameError> {
+        if self.input.is_none() || !self.frame_is_current(owner, frame) || !scope_current() {
             return Err(FrameError::InputRejected);
         }
         let text = vnc::client::connection::ReviewedAsciiText::from_reviewed_text(text)
             .map_err(|_| FrameError::InputRejected)?;
-        Ok(FixtureTextReview {
+        Ok(ScopedTextReview {
             text: Some(text),
             identity: Arc::clone(&self.identity),
             sequence: frame.sequence,
             live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            scope_current: Arc::new(scope_current),
         })
     }
 
     /// Consume the reviewed bytes even on rejection or queue-full. Retain
     /// only the revocation half on the caller thread. Never resend.
-    #[cfg(test)]
-    pub(crate) fn fixture_submit_text(
+    #[cfg(any(test, feature = "reviewed-text-transport"))]
+    pub(crate) fn submit_text_review(
         &self,
         owner: &FixtureOwner,
         frame: &FixtureSessionFrame,
-        review: &mut FixtureTextReview,
+        review: &mut ScopedTextReview,
     ) -> Result<oneshot::Receiver<Result<(), FrameError>>, FrameError> {
         use std::sync::atomic::Ordering;
         let Some(text) = review.text.take() else {
             return Err(FrameError::InputRejected);
         };
         if !review.live.load(Ordering::Acquire)
+            || !(review.scope_current)()
             || !Arc::ptr_eq(&self.identity, &review.identity)
             || review.sequence != frame.sequence
             || !self.frame_is_current(owner, frame)
@@ -371,6 +388,7 @@ impl FixtureSession {
                 text,
                 identity: Arc::clone(&review.identity),
                 live: TextLease(Arc::clone(&review.live)),
+                scope_current: Arc::clone(&review.scope_current),
             }),
             expected_sequence: review.sequence,
             deadline: Instant::now() + INPUT_WINDOW,
@@ -891,7 +909,7 @@ impl SessionUpdates<'_> {
             Err(FrameError::InputRejected)
         } else {
             match event {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reviewed-text-transport"))]
                 InputPayload::ReviewedText(request) => {
                     self.send_reviewed_text(client, request, deadline).await
                 }
@@ -940,7 +958,7 @@ impl SessionUpdates<'_> {
     /// rechecks exact live owner, stop and the one-way scope lease. No public
     /// generic CopyText bypass and no automatic replay. If cancellation races
     /// a write/flush poll already in progress, the receipt is unconfirmed.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reviewed-text-transport"))]
     async fn send_reviewed_text(
         &mut self,
         client: &VncClient,
@@ -951,6 +969,7 @@ impl SessionUpdates<'_> {
         if !self.interactive
             || !Arc::ptr_eq(self.identity, &request.identity)
             || !request.live.0.load(Ordering::Acquire)
+            || !(request.scope_current)()
             || Instant::now() >= deadline
         {
             return Err(FrameError::InputRejected);
@@ -962,11 +981,14 @@ impl SessionUpdates<'_> {
         let stop = self.stop.clone();
         let live = request.live;
         let write_guard = Arc::clone(&live.0);
+        let scope_current = request.scope_current;
+        let worker_scope = Arc::clone(&scope_current);
         let write = guarded(
             self.ticket,
             self.stop,
             client.send_reviewed_ascii_text_strict_raw(request.text, deadline, move || {
                 write_guard.load(Ordering::Acquire)
+                    && worker_scope()
                     && ticket.live()
                     && !stop.is_closed()
                     && !*stop.borrow()
@@ -979,7 +1001,7 @@ impl SessionUpdates<'_> {
         // publication. Preserve conservative unconfirmed result and close.
         let still_live = live.0.swap(false, Ordering::AcqRel);
         match write {
-            Ok(Ok(())) if still_live && Instant::now() < deadline => Ok(()),
+            Ok(Ok(())) if still_live && scope_current() && Instant::now() < deadline => Ok(()),
             _ => Err(FrameError::InputUnconfirmed),
         }
     }

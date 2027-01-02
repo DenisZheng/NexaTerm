@@ -209,3 +209,60 @@ ownership and checks the same FrameWitness input path; all original adapter
 tests require actual rerun after this patch. No real running GPUI widget,
 platform GUI, host, credential, display timing or full Tauri VNC parity
 claimed until separately verified on Windows/macOS/Linux.
+
+## Reviewed ASCII text transport (separate, default-off integration candidate)
+
+`reviewed-text-transport` is **not** part of the existing
+`native-vnc-preview` route. It enables only the dedicated adapter/bridge
+candidate and installs no Workspace action, OS clipboard access, generic
+paste binding, text source, or automatic send. The protocol operation is
+RFB ClientCutText to the exact remote clipboard, **not** execution or
+typing into a remote input. Send is bounded to 1–1024 printable ASCII
+bytes; no controls, Unicode, or empty text.
+
+A future host action must explicitly prepare `VncTabLane::prepare_text_review`
+with the user-supplied text and exact active tab. Display its complete
+`VncTextReview::text()` and exact destination to the user. The move-only
+review is inert: it has no grant, no queue entry and no worker authorization.
+Consume it only from an explicit confirmation action via
+`VncTabLane::confirm_text_review`. The same tab/pane/window, current
+authenticated frame, interactive scope, painted image/viewport and current
+focus must all still agree. A dialog/sheet/prompt or drag is not a valid
+confirmation surface. Do not substitute ordinary toolbar keyboard
+activation, a copied approval, a hidden pane, a cached bool, or a generic
+manual input event. The bridge captures the actual strict GPUI
+`InteractionScopeWitness` on final confirmation, which the worker checks
+before vendor admission and on each underlying write/flush poll along with
+the exact owner/stop/deadline and its one-way explicit revocation lease.
+
+The host must not mutate the UI after queueing and before terminal receipt
+or assume that closing a review means success. S106's strict GPUI epoch
+also revokes on routine dirty/repaint and the text lease is explicitly
+revoked before prepaint, projection replacement, host scope changes,
+focus/window retirement, close, drop, or competing manual input. This is
+deliberately fail-closed and can cause conservative rejections/cancellation
+in a frequently refreshed scene. No unproven replacement with a weaker
+owner-only witness. Native modal lifetime may make the optional witness
+unavailable for the remainder of the window/App lifetime; do not bypass
+that restriction.
+
+Collect the original tab's result using `take_text_outcome` after
+terminal completion; the bridge retains the typed receipt and refuses to
+remove the closing tab before it is consumed. A synchronous reject from
+confirm never queued the text. The later outcome is one of WrittenLocally
+(local write/flush, never remote receipt/execution), RejectedBeforeWire,
+or Unconfirmed (including potential partial wire publication). Do not
+retry/replay automatically, even after disconnect. The host must explicitly
+collect/display an unconfirmed result before a window/host close barrier;
+entity drop revokes but is not proof the user received a cleanup receipt.
+
+The session adapter feature is a host-contract boundary, not a standalone
+source of GUI consent: it validates actual owner/interactive frame and
+bounded text but accepts the host's per-poll scope checker. The bridge's
+only reviewed route supplies the genuine opaque GPUI epoch, not an
+arbitrary cached predicate. No callers are installed, and enabling this
+feature elsewhere without proving equivalent scope and explicit review
+is unsafe. Build/test the feature and real GUI lifecycle on all target
+platforms, and review the actual host confirmation/receipt/close path
+before offering it to users. Synthetic TLS/worker tests alone do not prove
+the full GUI flow.
