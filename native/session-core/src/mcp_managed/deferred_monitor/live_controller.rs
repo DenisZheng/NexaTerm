@@ -67,7 +67,7 @@ impl LiveController {
             phase: Phase::Review(review, false),
         })
     }
-    fn current(&self, pane: &PaneSession, row: &SavedProfile) -> bool {
+    pub(in crate::mcp_managed) fn current(&self, pane: &PaneSession, row: &SavedProfile) -> bool {
         self.owner.current(pane, row)
             && self.binding.live_at(Instant::now())
             && !self.binding.terminal.load(Ordering::Acquire)
@@ -128,16 +128,20 @@ impl LiveController {
         pane: &PaneSession,
         row: &SavedProfile,
     ) -> Option<bool> {
-        let live = self.current(pane, row);
-        if !live {
+        self.poll_with_owner(Some((pane, row)))
+    }
+
+    fn poll_with_owner(&mut self, current: Option<(&PaneSession, &SavedProfile)>) -> Option<bool> {
+        let current = current.filter(|(pane, row)| self.current(pane, row));
+        if current.is_none() {
             self.cancel();
         }
         let Phase::Running(task) = &mut self.phase else {
             return None;
         };
-        let result = task.poll(live.then_some((pane, row)))?;
+        let result = task.poll(current)?;
         match result {
-            Ok(disclosure) if live => {
+            Ok(disclosure) if current.is_some() => {
                 self.phase = Phase::Disclosure(disclosure, false);
                 Some(true)
             }
@@ -216,6 +220,9 @@ impl LiveController {
         }
         accepted
     }
+    pub(in crate::mcp_managed) fn cancellation(&self) -> CancellationToken {
+        self.binding.cancel.clone()
+    }
     pub(in crate::mcp_managed) fn cancel(&mut self) {
         self.binding.cancel.cancel();
         self.request.take();
@@ -224,6 +231,20 @@ impl LiveController {
         } else if !matches!(&self.phase, Phase::Terminal) {
             self.phase = Phase::Writer;
         }
+    }
+    /// When the actual pane disappears, do not invent a replacement or drop
+    /// an admitted task before its terminal receipt. Poll cancellation only.
+    pub(in crate::mcp_managed) fn retire_without_owner(&mut self) -> bool {
+        self.cancel();
+        let _ = self.poll_with_owner(None);
+        if matches!(&self.phase, Phase::Running(_)) {
+            return false;
+        }
+        if self.binding.terminal.load(Ordering::Acquire) {
+            self.phase = Phase::Terminal;
+            return true;
+        }
+        false
     }
     pub(in crate::mcp_managed) fn retired(
         &mut self,

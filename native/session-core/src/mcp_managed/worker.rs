@@ -6,13 +6,19 @@
 use super::{
     BearerSecret, ManagedReview, PolicyError,
     bound::{BoundPresentation, BoundService, StartError, StoppedReceipt},
-    deferred_monitor::MonitorGrant,
+    deferred_monitor::{MonitorGrant, MonitorRequest, live_controller::LiveController},
 };
-use crate::profiles::mcp_export::{LiveReviewError, ManagedCatalogReview};
+use crate::{
+    PaneSession,
+    profiles::{
+        SavedProfile,
+        mcp_export::{LiveReviewError, ManagedCatalogReview},
+    },
+};
 use std::{
     net::SocketAddrV4,
     sync::{
-        Arc,
+        Arc, OnceLock,
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -101,6 +107,12 @@ struct Active {
     thread: JoinHandle<Final>,
     ready: Option<Ready>,
     pending: Option<RequestId>,
+    monitor: Option<MonitorInbox>,
+}
+
+struct MonitorInbox {
+    requests: async_mpsc::Receiver<MonitorRequest>,
+    verifier: Arc<OnceLock<Verifier>>,
 }
 
 #[derive(Default)]
@@ -112,6 +124,98 @@ pub struct Worker {
 type Verifier = Arc<dyn Fn() -> Result<(), LiveReviewError> + Send + Sync>;
 type Prepared = (ManagedReview, Verifier);
 type Checker = tokio::task::JoinHandle<Result<(), LiveReviewError>>;
+
+/// Sealed one-shot request accepted by the exact current worker/task/generation.
+/// No public constructor or grant installation. The default worker has no inbox.
+pub struct PendingMonitor {
+    request: Option<MonitorRequest>,
+    verifier: Verifier,
+}
+impl PendingMonitor {
+    pub fn selected(&self) -> &str {
+        self.request
+            .as_ref()
+            .expect("unconsumed monitor request")
+            .selected()
+    }
+    pub fn bind(mut self, pane: &PaneSession, row: &SavedProfile) -> Option<MonitorSession> {
+        if (self.verifier)().is_err() {
+            return None;
+        }
+        let request = self.request.take()?;
+        let live = LiveController::begin(request, pane, row)?;
+        Some(MonitorSession {
+            live,
+            verifier: self.verifier.clone(),
+        })
+    }
+}
+impl Drop for PendingMonitor {
+    fn drop(&mut self) {
+        if let Some(request) = &self.request {
+            request.cancellation().cancel();
+        }
+    }
+}
+
+/// A move-only revocation handle for the exact original request. The pane
+/// may keep it across layout callbacks; dropping it cancels only that request.
+pub struct MonitorRevocation(CancellationToken);
+impl Drop for MonitorRevocation {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Owns the real fixed operation and the exact transport writer retirement.
+/// Catalog is reverified at both human approval boundaries. The Workspace must
+/// synchronously retire this request on owner loss and retain it until retired.
+pub struct MonitorSession {
+    live: LiveController,
+    verifier: Verifier,
+}
+impl MonitorSession {
+    pub fn is_live(&self, pane: &PaneSession, row: &SavedProfile) -> bool {
+        self.live.current(pane, row)
+    }
+    pub fn revocation(&self) -> MonitorRevocation {
+        MonitorRevocation(self.live.cancellation())
+    }
+    pub fn script(&mut self, pane: &PaneSession, row: &SavedProfile) -> Option<&'static str> {
+        self.live.script(pane, row)
+    }
+    pub fn dispatch(&mut self, confirmed: bool, pane: &PaneSession, row: &SavedProfile) -> bool {
+        if (self.verifier)().is_err() {
+            self.cancel();
+            return false;
+        }
+        self.live.dispatch(confirmed, pane, row)
+    }
+    pub fn poll_task(&mut self, pane: &PaneSession, row: &SavedProfile) -> Option<bool> {
+        self.live.poll_task(pane, row)
+    }
+    pub fn preview(&mut self, pane: &PaneSession, row: &SavedProfile) -> Option<&str> {
+        self.live.preview(pane, row)
+    }
+    pub fn approve(&mut self, confirmed: bool, pane: &PaneSession, row: &SavedProfile) -> bool {
+        if (self.verifier)().is_err() {
+            self.cancel();
+            return false;
+        }
+        self.live.approve(confirmed, pane, row)
+    }
+    pub fn cancel(&mut self) {
+        self.live.cancel();
+    }
+    /// Poll the retained terminal execution and writer even after the pane
+    /// has closed. No substitute pane can satisfy this cancellation path.
+    pub fn retire_without_owner(&mut self) -> bool {
+        self.live.retire_without_owner()
+    }
+    pub fn retired(&mut self, pane: &PaneSession, row: &SavedProfile) -> bool {
+        self.live.retired(pane, row)
+    }
+}
 
 impl Worker {
     pub fn task(&self) -> Option<TaskId> {
@@ -143,7 +247,7 @@ impl Worker {
         &mut self,
         confirmed: bool,
         prepare: impl FnOnce() -> Result<Prepared, LiveReviewError> + Send + 'static,
-        monitor: Option<Arc<MonitorGrant>>,
+        monitor: Option<(Arc<MonitorGrant>, async_mpsc::Receiver<MonitorRequest>)>,
     ) -> Result<TaskId, Admission> {
         if !confirmed {
             return Err(Admission::Declined);
@@ -157,6 +261,14 @@ impl Worker {
         let worker_cancel = cancel.clone();
         let (commands, receive) = async_mpsc::channel(1);
         let (send, events) = mpsc::sync_channel(1);
+        let (monitor, inbox) = match monitor {
+            Some((grant, requests)) => {
+                let verifier = Arc::new(OnceLock::new());
+                (Some(grant), Some(MonitorInbox { requests, verifier }))
+            }
+            None => (None, None),
+        };
+        let monitor_verifier = inbox.as_ref().map(|i| i.verifier.clone());
         let thread = thread::Builder::new()
             .name("nexaterm-mcp-review".into())
             .spawn(move || {
@@ -171,6 +283,11 @@ impl Worker {
                 };
                 if worker_cancel.is_cancelled() {
                     return Final::CancelledBeforeReady;
+                }
+                if let Some(slot) = monitor_verifier
+                    && slot.set(prepared.1.clone()).is_err()
+                {
+                    return Final::RuntimeUnavailable;
                 }
                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -195,6 +312,7 @@ impl Worker {
             thread,
             ready: None,
             pending: None,
+            monitor: inbox,
         });
         Ok(id)
     }
@@ -275,6 +393,35 @@ impl Worker {
             }
         }
         Some(event)
+    }
+
+    /// Move one accepted private request out of the exact worker epoch.
+    /// None for every ordinary metadata worker, or if a token action is pending.
+    pub fn take_monitor_request(&mut self, id: TaskId, generation: u64) -> Option<PendingMonitor> {
+        let active = self.active.as_mut().filter(|a| a.id == id)?;
+        if active.cancel.is_cancelled()
+            || active.thread.is_finished()
+            || active.pending.is_some()
+            || !active
+                .ready
+                .is_some_and(|r| r.generation == generation && r.deadline > Instant::now())
+        {
+            return None;
+        }
+        let inbox = active.monitor.as_mut()?;
+        let request = inbox.requests.try_recv().ok()?;
+        let verifier = inbox.verifier.get().cloned();
+        if request.generation() != generation
+            || request.cancellation().is_cancelled()
+            || verifier.is_none()
+        {
+            request.cancellation().cancel();
+            return None;
+        }
+        Some(PendingMonitor {
+            request: Some(request),
+            verifier: verifier?,
+        })
     }
 
     /// Nonblocking: actual thread join only after is_finished. Taking the
@@ -550,7 +697,7 @@ mod tests {
     }
     #[test]
     fn private_worker_monitor_lane_is_cap_one_and_rotation_retires_request() {
-        let (mut worker, id, ready, mut inbox) = {
+        let (mut worker, id, ready) = {
             let mut found = None;
             for _ in 0..4 {
                 let mut worker = Worker::default();
@@ -560,13 +707,13 @@ mod tests {
                     .start_with_monitor(
                         true,
                         move || Ok((synthetic(p), Arc::new(|| Ok(())))),
-                        Some(grant),
+                        Some((grant, inbox)),
                     )
                     .unwrap();
                 let end = Instant::now() + WAIT;
                 loop {
                     if let Some(Event::Ready(ready)) = worker.take_event(id) {
-                        found = Some((worker, id, ready, inbox));
+                        found = Some((worker, id, ready));
                         break;
                     }
                     if let Some(final_receipt) = worker.take_finished(id) {
@@ -626,21 +773,22 @@ mod tests {
             assert!(!String::from_utf8_lossy(&read(&mut listed)).contains("server_monitor"));
             let mut pending = rpc(Some(session), br#"{"jsonrpc":"2.0","id":"live","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#);
             let end = Instant::now() + WAIT;
+            assert!(worker.take_monitor_request(TaskId(id.0 + 1), ready.generation).is_none());
+            assert!(worker.take_monitor_request(id, ready.generation + 1).is_none());
             let request = loop {
-                match inbox.try_recv() {
-                    Ok(request) => break request,
-                    Err(async_mpsc::error::TryRecvError::Empty) => {}
-                    Err(async_mpsc::error::TryRecvError::Disconnected) => panic!("private lane retired early"),
+                if let Some(request) = worker.take_monitor_request(id, ready.generation) {
+                    break request;
                 }
                 assert!(Instant::now() < end);
                 thread::sleep(Duration::from_millis(5));
             };
-            assert_eq!(request.fixture_identity().0, ready.generation);
-            assert_eq!(request.fixture_identity().2, session);
             assert_eq!(request.selected(), "fixture-a");
-            let cancellation = request.cancellation();
+            let raw = request.request.as_ref().unwrap();
+            assert_eq!(raw.fixture_identity().0, ready.generation);
+            assert_eq!(raw.fixture_identity().2, session);
+            let cancellation = raw.cancellation();
             assert!(!cancellation.is_cancelled());
-            assert!(matches!(inbox.try_recv(), Err(async_mpsc::error::TryRecvError::Empty)));
+            assert!(worker.take_monitor_request(id, ready.generation).is_none());
             worker.rotate(id, ready.generation).unwrap();
             assert!(matches!(wait_event(&mut worker, id), Event::Rotated { .. }));
             let bytes = read(&mut pending);

@@ -563,6 +563,38 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// Limit any private MCP monitor review to one actually active single-pane
+    /// SSH view; the profile panel itself does not establish a terminal owner.
+    pub(crate) fn mcp_monitor_pane(&self, window: &Window) -> Option<Entity<SshView>> {
+        self.profile_test_context(window)?;
+        if self.native_desktop_visible()
+            || self.snapshot_panel.is_some()
+            || self.forwarding.panel_open()
+            || self.monitor_panel.is_some()
+            || self.network_diagnostic.panel_open()
+            || self.docker_inventory.panel_open()
+            || self.scheduled_inventory.panel_open()
+            || self.vault_ui.panel_open()
+            || self.macro_ui.panel_open()
+            || self.ai_ui.panel_open()
+            || self.display_settings.panel_open()
+            || self.group_connect.preview_open()
+            || self.group_connect.has_active_attempt()
+            || self.serial.is_some()
+            || self.wsl_selecting()
+            || self.grow.is_some()
+            || self.moving.is_some()
+        {
+            return None;
+        }
+        let tab = self.active()?;
+        let TerminalTab::One(view) = &tab.view else {
+            return None;
+        };
+        let pane = self.active_pane()?;
+        (tab.panes.len() == 1 && view.entity_id() == pane.entity_id()).then(|| pane.clone())
+    }
+
     pub(crate) fn profile_test_context(&self, window: &Window) -> Option<ProfileTestContext> {
         if !window.is_window_active() {
             return None;

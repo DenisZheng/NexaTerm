@@ -1039,6 +1039,7 @@ impl Workspace {
     // Every display authority retirement stops future recursive publications
     // synchronously, before a stale callback or the next polling tick.
     pub(crate) fn advance_files_context(&mut self) {
+        self.revoke_mcp_live_monitor();
         self.files_context += 1;
         for files in self.files.values_mut() {
             files.retire_tree_delete();

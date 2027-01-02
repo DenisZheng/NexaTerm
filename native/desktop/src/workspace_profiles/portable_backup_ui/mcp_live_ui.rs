@@ -6,7 +6,7 @@ use session_core::{
     mcp_managed::{
         bound::{StartError, WorkerExit},
         client_config::{self, CopyFormat, CopyGate},
-        worker::{Event, Final, Ready, RequestId, StopReason, Worker},
+        worker::{Event, Final, MonitorSession, Ready, RequestId, StopReason, TaskId, Worker},
     },
     mcp_protocol::MAX_ROWS,
     profiles::mcp_export::{LiveReviewError, ManagedCatalogReview},
@@ -20,7 +20,40 @@ pub(in crate::workspace_profiles) struct LiveUi {
     remaining: Option<u64>,
     lifetime: Rc<()>,
     _activation: Subscription,
+    monitor: Option<Box<MonitorUi>>,
 }
+/// Scope of the actual visible saved single-pane SSH view, not the selected
+/// row label or the client's claimed connection ID.
+#[derive(Clone, PartialEq, Eq)]
+struct MonitorOwner {
+    context: ProfileTestContext,
+    pane: EntityId,
+    generation: u64,
+    focus: u64,
+    layout: u64,
+    revision: Option<u64>,
+    row: SavedProfile,
+}
+enum MonitorPhase {
+    Dispatch(&'static str),
+    Running,
+    Disclosure(String),
+    Retiring,
+}
+struct MonitorUi {
+    owner: MonitorOwner,
+    task: TaskId,
+    generation: u64,
+    operation: MonitorSession,
+    phase: MonitorPhase,
+}
+impl MonitorUi {
+    fn cancel(&mut self) {
+        self.operation.cancel();
+        self.phase = MonitorPhase::Retiring;
+    }
+}
+
 #[derive(Clone)]
 struct Summary {
     endpoint: SocketAddrV4,
@@ -111,6 +144,9 @@ impl LiveUi {
         self.remaining = None;
     }
     fn request_stop(&mut self) -> bool {
+        if let Some(monitor) = &mut self.monitor {
+            monitor.cancel();
+        }
         if let Some(task) = self.worker.task() {
             self.worker.cancel(task);
             if !matches!(self.phase, Phase::Stopping) {
@@ -118,17 +154,18 @@ impl LiveUi {
             }
             true
         } else {
-            false
+            self.monitor.is_some()
         }
     }
     fn still_owned(&self, same_context: bool, active_window: bool) -> bool {
         origin_current(
             same_context,
             active_window,
-            matches!(
-                &self.phase,
-                Phase::Ready { pending: None, .. } | Phase::Receipt | Phase::Stopping
-            ),
+            self.monitor.is_none()
+                && matches!(
+                    &self.phase,
+                    Phase::Ready { pending: None, .. } | Phase::Receipt | Phase::Stopping
+                ),
         )
     }
 }
@@ -169,6 +206,7 @@ impl Workspace {
             remaining: None,
             lifetime,
             _activation: activation,
+            monitor: None,
             phase: Phase::Select {
                 rows,
                 selected: BTreeSet::new(),
@@ -306,7 +344,10 @@ impl Workspace {
         else {
             return;
         };
-        if pending.is_some() || (matches!(action, Action::Copy(_)) && *copied) {
+        if d.monitor.is_some()
+            || pending.is_some()
+            || (matches!(action, Action::Copy(_)) && *copied)
+        {
             return;
         }
         let result = match action {
@@ -378,14 +419,208 @@ impl Workspace {
         true
     }
     fn ack_mcp_live(&mut self, ticket: &Ticket, cx: &mut Context<Self>) {
-        if matches!(&self.profiles.portable_backup,BackupUi::McpLive(d) if d.ticket.same(ticket)&&matches!(d.phase,Phase::Receipt)&&d.worker.task().is_none())
+        if matches!(&self.profiles.portable_backup,BackupUi::McpLive(d) if d.ticket.same(ticket)&&matches!(d.phase,Phase::Receipt)&&d.worker.task().is_none()&&d.monitor.is_none())
         {
             self.profiles.portable_backup = BackupUi::Idle;
             self.profiles.message = None;
             cx.notify();
         }
     }
+    // This is dormant under ordinary Worker::start: no production grant can
+    // create an inbox yet. The actual UI path consumes only sealed worker
+    // receipts, never a caller-created sample or arbitrary command.
+    fn mcp_monitor_candidate(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<(Entity<crate::ssh_view::SshView>, MonitorOwner)> {
+        if window.has_active_dialog(cx) || cx.has_active_drag() {
+            return None;
+        }
+        let context = self.profile_test_context(window)?;
+        let pane = self.mcp_monitor_pane(window)?;
+        let view = pane.read(cx);
+        let (generation, focus, layout, _, row) = view.mcp_monitor_owner(window)?;
+        let store = self.profiles.store.as_ref()?;
+        if store.get_by_id(&row.id) != Some(row) {
+            return None;
+        }
+        let owner = MonitorOwner {
+            context,
+            pane: pane.entity_id(),
+            generation,
+            focus,
+            layout,
+            revision: store.vault_catalog_revision(),
+            row: row.clone(),
+        };
+        Some((pane, owner))
+    }
+
+    /// Explicit Workspace context transitions can revoke immediately, rather
+    /// than rely only on the 100 ms polling path or a deferred GPUI observer.
+    pub(crate) fn revoke_mcp_live_monitor(&mut self) {
+        if let BackupUi::McpLive(d) = &mut self.profiles.portable_backup
+            && let Some(monitor) = &mut d.monitor
+        {
+            monitor.cancel();
+            d.ticket = Ticket::new(d.ticket.context);
+        }
+    }
+
+    fn poll_mcp_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.mcp_monitor_candidate(window, cx);
+        let BackupUi::McpLive(d) = &mut self.profiles.portable_backup else {
+            return;
+        };
+        let current_ready = match d.phase {
+            Phase::Ready {
+                ready,
+                pending: None,
+                ..
+            } => Some(ready),
+            _ => None,
+        };
+        let current_task = d.worker.task();
+        if let Some(monitor) = &mut d.monitor {
+            let owner = current.as_ref().filter(|(_, owner)| {
+                owner == &monitor.owner
+                    && owner.context == d.ticket.context
+                    && current_task == Some(monitor.task)
+                    && current_ready.is_some_and(|ready| ready.generation == monitor.generation)
+            });
+            let mut changed = false;
+            let retired = if let Some((pane, _)) = owner
+                && let Some((_, _, _, session, row)) = pane.read(cx).mcp_monitor_owner(window)
+                && monitor.operation.is_live(session, row)
+            {
+                if matches!(monitor.phase, MonitorPhase::Running)
+                    && let Some(success) = monitor.operation.poll_task(session, row)
+                {
+                    let preview = success
+                        .then(|| monitor.operation.preview(session, row).map(str::to_owned))
+                        .flatten();
+                    if let Some(preview) = preview {
+                        monitor.phase = MonitorPhase::Disclosure(preview);
+                    } else {
+                        monitor.cancel();
+                    }
+                    changed = true;
+                }
+                monitor.operation.retired(session, row)
+            } else {
+                if !matches!(monitor.phase, MonitorPhase::Retiring) {
+                    monitor.cancel();
+                    changed = true;
+                }
+                monitor.operation.retire_without_owner()
+            };
+            if retired {
+                if let Some((pane, _)) = current
+                    .as_ref()
+                    .filter(|(pane, _)| pane.entity_id() == monitor.owner.pane)
+                {
+                    pane.read(cx).revoke_mcp_monitor();
+                }
+                d.monitor = None;
+                changed = true;
+            }
+            if changed {
+                d.ticket = Ticket::new(d.ticket.context);
+                cx.notify();
+            }
+            return;
+        }
+        let (Some(task), Some(ready)) = (current_task, current_ready) else {
+            return;
+        };
+        let Phase::Ready { summary, .. } = &d.phase else {
+            return;
+        };
+        let selected_revision = summary.revision;
+        let Some(request) = d.worker.take_monitor_request(task, ready.generation) else {
+            return;
+        };
+        let Some((pane, owner)) = current.filter(|(_, owner)| {
+            owner.context == d.ticket.context
+                && owner.revision == selected_revision
+                && owner.row.id.as_str() == request.selected()
+        }) else {
+            return;
+        }; // dropping the exact sealed request cancels it
+        let Some((_, _, _, session, row)) = pane.read(cx).mcp_monitor_owner(window) else {
+            return;
+        };
+        let Some(mut operation) = request.bind(session, row) else {
+            return;
+        };
+        let Some(script) = operation.script(session, row) else {
+            return;
+        };
+        pane.read(cx)
+            .set_mcp_monitor_revocation(operation.revocation());
+        d.monitor = Some(Box::new(MonitorUi {
+            owner,
+            task,
+            generation: ready.generation,
+            operation,
+            phase: MonitorPhase::Dispatch(script),
+        }));
+        d.ticket = Ticket::new(d.ticket.context);
+        cx.notify();
+    }
+
+    fn approve_mcp_monitor(
+        &mut self,
+        ticket: &Ticket,
+        disclosure: bool,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.backup_current(ticket, window, true) {
+            return;
+        }
+        let current = self.mcp_monitor_candidate(window, cx);
+        let BackupUi::McpLive(d) = &mut self.profiles.portable_backup else {
+            return;
+        };
+        let Some(monitor) = &mut d.monitor else {
+            return;
+        };
+        let ready_matches = matches!(d.phase, Phase::Ready { ready, pending: None, .. } if ready.generation == monitor.generation && ready.deadline > Instant::now());
+        let Some((pane, _)) = current.filter(|(_, owner)| {
+            owner == &monitor.owner && ready_matches && d.worker.task() == Some(monitor.task)
+        }) else {
+            monitor.cancel();
+            d.ticket = Ticket::new(d.ticket.context);
+            cx.notify();
+            return;
+        };
+        let Some((_, _, _, session, row)) = pane.read(cx).mcp_monitor_owner(window) else {
+            monitor.cancel();
+            d.ticket = Ticket::new(d.ticket.context);
+            cx.notify();
+            return;
+        };
+        if disclosure && matches!(monitor.phase, MonitorPhase::Disclosure(_)) {
+            let _accepted = monitor.operation.approve(confirmed, session, row);
+            monitor.phase = MonitorPhase::Retiring;
+        } else if !disclosure && matches!(monitor.phase, MonitorPhase::Dispatch(_)) {
+            if monitor.operation.dispatch(confirmed, session, row) {
+                monitor.phase = MonitorPhase::Running;
+            } else {
+                monitor.phase = MonitorPhase::Retiring;
+            }
+        } else {
+            monitor.cancel();
+        }
+        d.ticket = Ticket::new(d.ticket.context);
+        cx.notify();
+    }
+
     pub(super) fn poll_mcp_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_mcp_monitor(window, cx);
         let context = self.profile_import_context(window);
         let active_window = window.is_window_active();
         let disclosure_live =
@@ -556,7 +791,7 @@ impl Workspace {
                     cx.notify();
                 }
             }
-        } else if !owned && !matches!(d.phase, Phase::Receipt) {
+        } else if !owned && d.monitor.is_none() && !matches!(d.phase, Phase::Receipt) {
             self.backup_fail(UiMessage::McpLiveCancelled.text(locale), window, cx);
         }
     }
@@ -572,7 +807,7 @@ impl Workspace {
         let base=div().flex().flex_col().gap_2().p_1()
             .child(div().flex().gap_1().child(div().flex_1().child(UiMessage::McpLiveTitle.text(locale)))
                 .child(Button::new("mcp-live-close").small().ghost().label(label.text(locale))
-                    .disabled(matches!(d.phase,Phase::Stopping))
+                    .disabled(matches!(d.phase,Phase::Stopping) || (matches!(d.phase,Phase::Receipt) && d.monitor.is_some()))
                     .on_click(cx.listener(move|this,_,window,cx|{
                         if matches!(&this.profiles.portable_backup,BackupUi::McpLive(d) if matches!(d.phase,Phase::Receipt)){
                             this.ack_mcp_live(&t,cx);
@@ -580,6 +815,76 @@ impl Workspace {
                     }))))
             .child(div().text_xs().child(UiMessage::McpLiveIntro.text(locale)))
             .children(self.profiles.message.iter().map(|m|div().text_xs().child(m.clone())));
+        let base = match &d.monitor {
+            Some(monitor) => {
+                let label = |en, zh| match locale {
+                    Locale::English => en,
+                    Locale::SimplifiedChinese => zh,
+                };
+                let mut panel = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label(
+                        "One-shot fixed server monitor · local review",
+                        "单次固定服务器监控 · 本机审核",
+                    ))
+                    .child(div().text_xs().child(format!(
+                        "{} · {}@{} · gen {}",
+                        monitor.owner.row.profile.label.escape_debug(),
+                        monitor.owner.row.profile.user.escape_debug(),
+                        monitor.owner.row.profile.address.escape_debug(),
+                        monitor.owner.generation
+                    )));
+                let review = match &monitor.phase {
+                    MonitorPhase::Dispatch(script) => Some((false, *script)),
+                    MonitorPhase::Disclosure(preview) => Some((true, preview.as_str())),
+                    MonitorPhase::Running => {
+                        panel = panel.child(label(
+                            "Waiting for the exact probe receipt",
+                            "等待固定探测回执",
+                        ));
+                        None
+                    }
+                    MonitorPhase::Retiring => {
+                        panel = panel.child(label(
+                            "Waiting for execution and response retirement",
+                            "等待执行与响应终结回执",
+                        ));
+                        None
+                    }
+                };
+                if let Some((disclosure, text)) = review {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .children(text.lines().map(|line| div().child(line.to_owned()))),
+                    );
+                    for confirmed in [true, false] {
+                        let ticket = d.ticket.clone();
+                        let title = if !confirmed {
+                            label("Decline", "拒绝")
+                        } else if disclosure {
+                            label("Approve this exact disclosure", "批准披露此精确结果")
+                        } else {
+                            label("Run this exact fixed probe", "运行此精确固定探测")
+                        };
+                        panel = panel.child(
+                            Button::new(("mcp-monitor-review", usize::from(confirmed)))
+                                .small()
+                                .label(title)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.approve_mcp_monitor(
+                                        &ticket, disclosure, confirmed, window, cx,
+                                    )
+                                })),
+                        );
+                    }
+                }
+                base.child(panel)
+            }
+            None => base,
+        };
         match &d.phase {
             Phase::Select {
                 rows,
@@ -739,7 +1044,10 @@ impl Workspace {
                             .small()
                             .label(UiMessage::McpLiveCopy.text(locale))
                             .disabled(
-                                *copied || pending.is_some() || ready.deadline <= Instant::now(),
+                                *copied
+                                    || pending.is_some()
+                                    || d.monitor.is_some()
+                                    || ready.deadline <= Instant::now(),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.command_mcp_live(
@@ -767,6 +1075,7 @@ impl Workspace {
                             .disabled(
                                 *copied
                                     || pending.is_some()
+                                    || d.monitor.is_some()
                                     || preview.is_none()
                                     || ready.deadline <= Instant::now(),
                             )
@@ -783,7 +1092,11 @@ impl Workspace {
                         Button::new("mcp-live-rotate")
                             .small()
                             .label(UiMessage::McpLiveRotate.text(locale))
-                            .disabled(pending.is_some() || ready.deadline <= Instant::now())
+                            .disabled(
+                                pending.is_some()
+                                    || d.monitor.is_some()
+                                    || ready.deadline <= Instant::now(),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.command_mcp_live(&rotate, Action::Rotate, window, cx)
                             })),

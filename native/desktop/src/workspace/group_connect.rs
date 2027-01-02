@@ -637,7 +637,7 @@ impl Workspace {
         tab.active = handle.owner;
         self.group_connect.preview = None;
         self.shown_editor = None;
-        self.files_context += 1;
+        self.advance_files_context();
         self.switch(handle.tab, window, cx);
         cx.notify();
     }

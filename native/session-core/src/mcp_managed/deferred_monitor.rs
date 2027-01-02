@@ -21,9 +21,8 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod request_controller;
 
-// Kept private pending a genuine visible Workspace owner admission. This
-// controller uses actual pane task and writer receipts, not fabricated samples.
-#[allow(dead_code, reason = "awaiting Workspace visible-owner admission")]
+// Actual controller is reached only through the sealed worker request lane.
+// The grant constructor remains fixture-only pending visible-owner proof.
 pub(super) mod live_controller;
 
 const MAX_OPERATION: Duration = Duration::from_secs(45);
@@ -180,14 +179,20 @@ impl Drop for MonitorRequest {
         }
     }
 }
-#[cfg(test)]
 impl MonitorRequest {
     pub(super) fn selected(&self) -> &str {
         &self.binding.selected
     }
+    pub(super) fn generation(&self) -> u64 {
+        self.binding.generation
+    }
     pub(super) fn cancellation(&self) -> CancellationToken {
         self.binding.cancel.clone()
     }
+}
+
+#[cfg(test)]
+impl MonitorRequest {
     pub(super) fn fixture_identity(&self) -> (u64, u64, &str, &str, Instant) {
         (
             self.binding.generation,

@@ -1890,7 +1890,10 @@ mod tests {
                         .await
                         .unwrap();
                     assert!(!controller.retired(&pane, &row));
-                    controller.cancel();
+                    // Workspace pane may disappear while the response writer
+                    // is paused after headers. Retain until the original
+                    // permit retires without resolving a substitute pane.
+                    assert!(!controller.retire_without_owner());
                     let bytes = read_closed(&mut stream).await;
                     let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
                     assert_eq!(bytes.len(), end);
@@ -1921,7 +1924,11 @@ mod tests {
                     ));
                 }
                 wait_not_busy(&service).await;
-                assert!(controller.retired(&pane, &row));
+                if case == Case::WriterRetirement {
+                    assert!(controller.retire_without_owner());
+                } else {
+                    assert!(controller.retired(&pane, &row));
+                }
                 service.stop().await.unwrap();
                 continue;
             }

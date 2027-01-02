@@ -161,7 +161,11 @@ impl SshView {
     pub(super) fn geometry_pending(&self) -> bool {
         self.pending_geometry.is_some()
     }
-    fn verified_geometry_canvas(&self, generation: u64, window: &Window) -> Option<GeometryCanvas> {
+    pub(super) fn verified_geometry_canvas(
+        &self,
+        generation: u64,
+        window: &Window,
+    ) -> Option<GeometryCanvas> {
         if !self.live_display_ready(generation)
             || self.history_loading
             || !window.is_window_active()

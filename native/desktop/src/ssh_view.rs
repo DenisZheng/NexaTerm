@@ -188,6 +188,8 @@ pub struct SshView {
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     geometry_canvas: Rc<Cell<Option<ssh_live_display::GeometryCanvas>>>,
     geometry_layout_epoch: Rc<Cell<Option<u64>>>,
+    mcp_monitor_revocation:
+        Rc<RefCell<Option<session_core::mcp_managed::worker::MonitorRevocation>>>,
     selection: Option<Selection>,
     remote_drag: bool,
     last_motion: Option<CellPoint>,
@@ -482,6 +484,7 @@ impl SshView {
             grid_bounds: Rc::new(Cell::new(None)),
             geometry_canvas: Rc::new(Cell::new(None)),
             geometry_layout_epoch: Rc::new(Cell::new(Some(0))),
+            mcp_monitor_revocation: Rc::new(RefCell::new(None)),
             selection: None,
             remote_drag: false,
             last_motion: None,
@@ -946,6 +949,47 @@ impl SshView {
         self.session.generation()
     }
 
+    /// The monitor review only borrows this exact rendered ordinary saved SSH
+    /// pane. It does not expose a connection constructor or arbitrary command.
+    pub(crate) fn mcp_monitor_owner(
+        &self,
+        window: &Window,
+    ) -> Option<(
+        u64,
+        u64,
+        u64,
+        &PaneSession,
+        &session_core::profiles::SavedProfile,
+    )> {
+        let generation = self.connected_generation()?;
+        let saved = self.saved_origin()?;
+        if !self.macro_input_ready(generation)
+            || self.temporary_origin.is_some()
+            || !self.session.reviewed_input_ready(generation)
+            || self.verified_geometry_canvas(generation, window).is_none()
+        {
+            return None;
+        }
+        Some((
+            generation,
+            self.focus_epoch,
+            self.geometry_layout_epoch.get()?,
+            &self.session,
+            saved,
+        ))
+    }
+
+    pub(crate) fn set_mcp_monitor_revocation(
+        &self,
+        revocation: session_core::mcp_managed::worker::MonitorRevocation,
+    ) {
+        drop(self.mcp_monitor_revocation.borrow_mut().replace(revocation));
+    }
+
+    pub(crate) fn revoke_mcp_monitor(&self) {
+        drop(self.mcp_monitor_revocation.borrow_mut().take());
+    }
+
     pub(crate) fn saved_origin(&self) -> Option<&session_core::profiles::SavedProfile> {
         if self.session.is_ephemeral_advanced_proxy() {
             return None;
@@ -1118,6 +1162,7 @@ impl SshView {
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        drop(self.mcp_monitor_revocation.borrow_mut().take());
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
@@ -1162,6 +1207,7 @@ impl SshView {
     }
 
     fn abandon_ime(&mut self) {
+        drop(self.mcp_monitor_revocation.borrow_mut().take());
         self.ime.borrow_mut().abandon(self.ticket());
         self.focus_epoch += 1;
         #[cfg(windows)]
@@ -1793,6 +1839,7 @@ impl Render for SshView {
         let grid_bounds = self.grid_bounds.clone();
         let geometry_canvas = self.geometry_canvas.clone();
         let prepaint_epoch = self.geometry_layout_epoch.clone();
+        let mcp_monitor_revocation = self.mcp_monitor_revocation.clone();
         let paint_epoch = self.geometry_layout_epoch.clone();
         let canvas_generation = self.session.generation();
         let canvas_frame = self
@@ -1956,6 +2003,9 @@ impl Render for SshView {
                                 canvas(
                                     move |bounds, _, _| {
                                         if grid_bounds.replace(Some(bounds)) != Some(bounds) {
+                                            // Retire before the newly measured geometry can
+                                            // publish any further monitor result bytes.
+                                            drop(mcp_monitor_revocation.borrow_mut().take());
                                             prepaint_epoch.set(
                                                 prepaint_epoch
                                                     .get()
