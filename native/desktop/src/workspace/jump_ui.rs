@@ -1,7 +1,8 @@
 //! Ordinary single saved jump tab. Opening review is inert; launch happens
 //! exclusively from a currently visible measured canvas and explicit review.
-use super::{RestoreScope, TerminalTab, Workspace};
+use super::{EPHEMERAL_PROXY_LAUNCH_PROVEN, RestoreScope, TerminalTab, Workspace};
 use crate::ssh_view::SshView;
+use gpui_kit::component::WindowExt;
 use gpui_kit::*;
 use session_core::profiles::{ProfileStore, ReviewedKeyJump, ReviewedSavedAdvanced};
 use std::io;
@@ -43,15 +44,51 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Saved advanced selection is never a runtime-only launch entry.
-        // A future ephemeral entry needs its own revision/scope review.
-        if review.is_ephemeral_proxy()
+        // Never downgrade a runtime-only credential route to ordinary
+        // saved selection.
+        if review.is_ephemeral_proxy() {
+            return;
+        }
+        self.install_advanced_review(review, window, cx);
+    }
+
+    /// Only the separate one-shot V6 draft can reach this entry.
+    /// Installing the reviewed pane remains entirely inert.
+    pub(crate) fn open_ephemeral_advanced_review(
+        &mut self,
+        review: ReviewedSavedAdvanced,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !EPHEMERAL_PROXY_LAUNCH_PROVEN
+            || !review.is_ephemeral_proxy()
+            || !window.is_window_active()
+            || window.has_active_dialog(cx)
+            || cx.has_active_drag()
+            || self
+                .profiles
+                .snapshot_profile_store()
+                .and_then(|store| store.verify_ephemeral_advanced_proxy_review(&review))
+                .is_err()
+        {
+            return false;
+        }
+        self.install_advanced_review(review, window, cx)
+    }
+
+    fn install_advanced_review(
+        &mut self,
+        review: ReviewedSavedAdvanced,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if (review.is_ephemeral_proxy() && !EPHEMERAL_PROXY_LAUNCH_PROVEN)
             || !window.is_window_active()
             || !self.profiles_visible()
             || !self.allows_open_connection()
             || !self.profiles.selection_idle()
         {
-            return;
+            return false;
         }
         self.cancel_pending_jump_reviews(cx);
         let target = review.target();
@@ -66,6 +103,26 @@ impl Workspace {
         self.add(title, TerminalTab::One(pane.clone()), initial, window, cx);
         let scope = self.jump_scope(pane.entity_id());
         pane.update(cx, |pane, cx| pane.bind_advanced_scope(scope, cx));
+        scope.is_some()
+    }
+
+    /// Clear the exact hidden or changed awaiting credential/connecting
+    /// holder before rendering an alternate surface. No entity readback
+    /// from inside the pane is required while Workspace is mutably held.
+    pub(super) fn retire_hidden_ephemeral_proxy_attempts(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for pane in self.panes() {
+            if !pane.read(cx).ephemeral_proxy_poll_needed() {
+                continue;
+            }
+            let scope = self.jump_scope(pane.entity_id());
+            pane.update(cx, |pane, cx| {
+                pane.retire_ephemeral_proxy_if_scope_changed(scope, window, cx)
+            });
+        }
     }
 
     pub(crate) fn open_saved_jump_review(

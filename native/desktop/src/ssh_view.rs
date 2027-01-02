@@ -292,7 +292,12 @@ impl SshView {
             cx,
         );
         view.bind_saved_origin(saved);
-        view.advanced = Some(Box::new(AdvancedLink::new(workspace, window)));
+        view.advanced = Some(Box::new(AdvancedLink::new(
+            workspace,
+            view.session.is_ephemeral_advanced_proxy(),
+            window,
+            cx,
+        )));
         view
     }
 
@@ -1061,6 +1066,7 @@ impl SshView {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.check_pending_geometry_layout(window);
         self.poll_mixed_auth_prompt(window, cx);
+        self.poll_ephemeral_proxy_lifetime(window, cx);
         // The reviewed worker owns size admission. While waiting for its
         // exact receipt and visible frame, poll for data but post no ordinary
         // size watch value derived from an older or mismatched painted grid.
@@ -1108,6 +1114,7 @@ impl SshView {
             || self.pending_display.is_some()
             || self.geometry_pending()
             || (self.mixed.is_some() && self.auth_prompt.is_some())
+            || self.ephemeral_proxy_poll_needed()
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1582,7 +1589,11 @@ impl Render for SshView {
                     .label(tr(
                         cx,
                         if self.session.pending_saved_advanced() {
-                            M::AdvancedSshConfirm
+                            if self.session.is_ephemeral_advanced_proxy() {
+                                M::EphemeralProxyPrepareCredentials
+                            } else {
+                                M::AdvancedSshConfirm
+                            }
                         } else {
                             M::AdvancedSshReconnect
                         },
@@ -1843,7 +1854,9 @@ impl Render for SshView {
             None
         };
         let surface = terminal_frame_surface(shown);
-        let surface = if let Some(scope) = self.reviewed_local_focus_scope() {
+        let surface = if let Some(scope) = self.ephemeral_advanced_focus_scope() {
+            surface.track_focus(&scope)
+        } else if let Some(scope) = self.reviewed_local_focus_scope() {
             surface.track_focus(&scope)
         } else if let Some(scope) = self.reviewed_serial_focus_scope() {
             surface.track_focus(&scope)

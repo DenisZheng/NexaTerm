@@ -89,6 +89,7 @@ impl SshView {
         }
         let advanced = if self.mixed.is_none() && self.session.is_saved_advanced() {
             let Some(review) = self.advanced_auth_review(proof, window, cx) else {
+                self.retire_ephemeral_proxy_attempt(window, cx);
                 self.notice = Some(crate::localization::tr(
                     cx,
                     crate::localization::UiMessage::AdvancedSshReviewRefused,
@@ -234,7 +235,11 @@ impl SshView {
             .as_ref()
             .is_some_and(|prompt| prompt.ticket == ticket)
         {
-            self.clear_auth_prompt(window, cx);
+            if self.session.is_ephemeral_advanced_proxy() {
+                self.retire_ephemeral_proxy_attempt(window, cx);
+            } else {
+                self.clear_auth_prompt(window, cx);
+            }
         }
     }
 
@@ -295,6 +300,7 @@ impl SshView {
                 .is_some_and(|review| self.advanced_auth_scope_current(review, proof, window, cx))
         {
             self.clear_auth_prompt(window, cx);
+            self.retire_ephemeral_proxy_attempt(window, cx);
             self.notice = Some(crate::localization::tr(
                 cx,
                 crate::localization::UiMessage::AdvancedSshReviewRefused,
@@ -369,6 +375,7 @@ impl SshView {
             self.session.retry_with_inputs(ticket.generation, inputs)
         };
         if !started {
+            self.retire_ephemeral_proxy_attempt(window, cx);
             self.notice = Some("认证方式、代理凭据或窗格已变化，未发送；请重新核对。");
             self.focus.focus(window, cx);
         }

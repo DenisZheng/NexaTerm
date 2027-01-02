@@ -21,6 +21,12 @@ use crate::{
     workspace_profiles::Profiles,
 };
 
+// Activation gate, NOT a user preference or configurable feature flag.
+// Locked GPUI batches focus transitions until paint. A synchronous
+// focus/modal/drag lifecycle epoch must be available and covered by
+// cross-platform tests before enabling the credential dispatch bridge.
+pub(crate) const EPHEMERAL_PROXY_LAUNCH_PROVEN: bool = false;
+
 mod ai_ui;
 mod command_library_ui;
 mod docker_inventory_ui;
@@ -684,6 +690,11 @@ impl Workspace {
                 this.suspend_macro(window, cx);
                 this.invalidate_ai_review(window, cx);
                 this.cancel_pending_jump_reviews(cx);
+                for pane in this.panes() {
+                    pane.update(cx, |pane, cx| {
+                        pane.retire_ephemeral_proxy_attempt(window, cx)
+                    });
+                }
                 this.cancel_pending_telnet_reviews(cx);
                 this.cancel_pending_x11_reviews(cx);
                 this.retire_x11_on_deactivate(cx);
@@ -1210,6 +1221,11 @@ impl Workspace {
             }
             self.suspend_macro(window, cx);
             self.cancel_pending_jump_reviews(cx);
+            for pane in self.panes() {
+                pane.update(cx, |pane, cx| {
+                    pane.retire_ephemeral_proxy_attempt(window, cx)
+                });
+            }
             self.cancel_pending_telnet_reviews(cx);
             self.cancel_pending_x11_reviews(cx);
             self.retire_x11_setup(cx);
@@ -2052,6 +2068,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.retire_stale_ephemeral_proxy_draft(window, cx);
+        self.retire_hidden_ephemeral_proxy_attempts(window, cx);
         if self.snapshot_final_close.is_some() {
             return self.render_final_snapshot_close(cx);
         }

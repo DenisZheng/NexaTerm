@@ -451,6 +451,33 @@ impl PaneSession {
             .is_some_and(|saved| saved.ephemeral_proxy)
     }
 
+    /// Validate the original ephemeral V6 catalog without reissuing a
+    /// ticket. The UI uses this before reading credentials and while an
+    /// attempt is still connecting. A stale catalog cannot be refreshed.
+    pub fn ephemeral_proxy_catalog_current(&self, store: &crate::profiles::ProfileStore) -> bool {
+        self.saved_advanced.as_ref().is_some_and(|saved| {
+            saved.ephemeral_catalog.as_deref().is_some_and(|witness| {
+                store
+                    .verify_ephemeral_proxy_catalog(witness, &saved.target)
+                    .is_ok()
+            })
+        })
+    }
+
+    /// A fresh prompt ticket remains tied to the holder's ORIGINAL
+    /// catalog and typed runtime settings, not just its current row ID.
+    pub fn fresh_ephemeral_proxy_review(
+        &self,
+        store: &crate::profiles::ProfileStore,
+    ) -> Option<crate::profiles::ReviewedSavedAdvanced> {
+        let saved = self.saved_advanced.as_ref()?;
+        let witness = saved.ephemeral_catalog.as_deref()?;
+        let review = store
+            .review_ephemeral_advanced_proxy(&saved.target, saved.options)
+            .ok()?;
+        (review.ephemeral_catalog().as_ref() == Some(witness)).then_some(review)
+    }
+
     pub fn saved_advanced_profile(&self) -> Option<&crate::profiles::SavedProfile> {
         self.saved_advanced.as_ref().map(|saved| &saved.target)
     }
@@ -3372,8 +3399,15 @@ mod tests {
             .review_ephemeral_advanced_proxy(&row, options)
             .unwrap();
         assert!(reviewed.is_ephemeral_proxy());
+        assert!(
+            store
+                .verify_ephemeral_advanced_proxy_review(&reviewed)
+                .is_ok()
+        );
         let mut pane = PaneSession::new_parked_saved_advanced(reviewed);
         assert!(pane.is_ephemeral_advanced_proxy());
+        assert!(pane.ephemeral_proxy_catalog_current(&store));
+        assert!(pane.fresh_ephemeral_proxy_review(&store).is_some());
         let review_id = pane.saved_advanced_review_id().unwrap();
         let size = Viewport::new(80, 24);
         assert!(pane.requires_proxy_credential());
@@ -3407,6 +3441,23 @@ mod tests {
         );
         assert!(closed.connection.is_none());
         let proxy = || ProxyCredential::new("fixture".into(), "synthetic".into()).unwrap();
+        let mut retired = PaneSession::new_parked_saved_advanced(
+            store
+                .review_ephemeral_advanced_proxy(&row, options)
+                .unwrap(),
+        );
+        let retired_id = retired.saved_advanced_review_id().unwrap();
+        assert!(retired.admit_saved_advanced(0, retired_id, &store, Some(size)));
+        assert!(retired.disconnect());
+        assert!(!retired.retry_saved_advanced(
+            1,
+            retired_id,
+            &store,
+            retired.fresh_ephemeral_proxy_review(&store).unwrap(),
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy()),
+        ));
+        assert!(retired.connection.is_none() && retired.secret.is_none());
         let password = || SshPassword::new("synthetic".into()).unwrap();
         let review = || {
             store
@@ -3517,6 +3568,8 @@ mod tests {
         store.save(&row, changed).unwrap();
         let changed_row = store.get_by_id(&id).unwrap().clone();
         store.save(&changed_row, row.profile.clone()).unwrap();
+        assert!(!original.ephemeral_proxy_catalog_current(&store));
+        assert!(original.fresh_ephemeral_proxy_review(&store).is_none());
         let fresh_after_aba = store
             .review_ephemeral_advanced_proxy(&row, options)
             .unwrap();

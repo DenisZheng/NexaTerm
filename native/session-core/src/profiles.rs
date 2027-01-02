@@ -1608,6 +1608,38 @@ impl ProfileStore {
         self.confirm_ephemeral_advanced_proxy(draft, options)
     }
 
+    /// Validation of the still-frozen V6 ticket before installing a parked
+    /// pane. This never consumes credentials or constructs a raw Target.
+    pub fn verify_ephemeral_advanced_proxy_review(
+        &self,
+        review: &ReviewedSavedAdvanced,
+    ) -> io::Result<()> {
+        let Some(witness) = review.ephemeral_catalog() else {
+            return Err(invalid("单次高级认证代理审核不存在。"));
+        };
+        self.verify_ephemeral_proxy_catalog(&witness, review.target())
+    }
+
+    pub(crate) fn verify_ephemeral_proxy_catalog(
+        &self,
+        witness: &EphemeralAdvancedProxyCatalog,
+        row: &SavedProfile,
+    ) -> io::Result<()> {
+        let _guard = writer_lock(&self.path)?;
+        let DiskDocument::Current(current) = read_profiles(&self.path)? else {
+            return Err(invalid("连接配置已变化，请重新打开。"));
+        };
+        if witness.path != self.path
+            || current != witness.catalog
+            || current != self.doc
+            || current.catalog_revision.is_none()
+            || !ephemeral_proxy_profile_valid(&row.profile)
+        {
+            return Err(invalid("单次高级认证代理目录版本已变化，请重新审核。"));
+        }
+        verify_exact_profile(&current, row)
+    }
+
     /// Consume the exact reviewed row under the writer guard. No socket is
     /// opened here; the dedicated PaneSession launch must use both
     /// target and options together. Other routes cannot use checked_target.

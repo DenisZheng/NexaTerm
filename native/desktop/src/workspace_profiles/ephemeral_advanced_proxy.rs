@@ -1,7 +1,7 @@
-//! Isolated one-shot V6 draft and catalog verification preview. No transport
-//! admission in this slice. Never change Form::advanced or the saved row.
+//! Isolated one-shot V6 draft and catalog verification. A separate explicit
+//! action opens an inert connection review pane. No saved row or Form mutation.
 use super::*;
-use crate::workspace::ProfileTestContext;
+use crate::workspace::{EPHEMERAL_PROXY_LAUNCH_PROVEN, ProfileTestContext};
 use gpui_kit::component::WindowExt;
 use session_core::{
     profiles::{EphemeralAdvancedProxyDraft, ReviewedSavedAdvanced},
@@ -226,6 +226,39 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The separate action transfers the frozen review into a parked
+    /// single pane. No credentials are requested or sent here.
+    fn open_verified_ephemeral_proxy(
+        &mut self,
+        ticket: &Rc<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !EPHEMERAL_PROXY_LAUNCH_PROVEN || !self.current_ephemeral_draft(ticket, window, cx) {
+            return;
+        }
+        let review = self
+            .profiles
+            .ephemeral_proxy
+            .as_mut()
+            .and_then(|draft| draft.verified.take());
+        let Some(review) = review else {
+            return;
+        };
+        let exact = self.profiles.snapshot_profile_store().is_ok_and(|store| {
+            store
+                .verify_ephemeral_advanced_proxy_review(&review)
+                .is_ok()
+        });
+        // Consume the reviewed draft on success OR refusal. Its contents
+        // must never become ordinary profile settings or a replay token.
+        self.profiles.ephemeral_proxy = None;
+        if !exact || !self.open_ephemeral_advanced_review(review, window, cx) {
+            self.profiles.message = Some(tr(cx, M::AdvancedSshDraftStale).into());
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_ephemeral_proxy_draft(&self, cx: &Context<Self>) -> Option<Div> {
         let draft = self.profiles.ephemeral_proxy.as_ref()?;
         let row = &draft.row.profile;
@@ -276,11 +309,23 @@ impl Workspace {
                     options.auth_timeout().as_millis(),
                     options.keepalive_interval().as_millis()
                 )))
-                .child(
-                    div()
-                        .text_xs()
-                        .child(tr(cx, M::EphemeralProxyVerifiedPreview)),
-                );
+                .child(div().text_xs().child(tr(
+                    cx,
+                    if EPHEMERAL_PROXY_LAUNCH_PROVEN {
+                        M::EphemeralProxyVerifiedPreview
+                    } else {
+                        M::EphemeralProxyLaunchBlocked
+                    },
+                )))
+                .children(EPHEMERAL_PROXY_LAUNCH_PROVEN.then(|| {
+                    let ticket = draft.ticket.clone();
+                    Button::new("ephemeral-proxy-open-parked-review")
+                        .small()
+                        .label(tr(cx, M::EphemeralProxyOpenReview))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_verified_ephemeral_proxy(&ticket, window, cx)
+                        }))
+                }));
         } else {
             let values = draft.options(cx);
             let composing = draft.composing(cx);

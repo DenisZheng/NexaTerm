@@ -56,17 +56,68 @@ impl AdvancedLayout {
     }
 }
 
+// Initial parked rendering may precede mount of the outer focus scope;
+// no action is admitted until the current rendered focus and layout
+// witness both exist. After admission, lost mount/focus retires the route.
+fn ephemeral_scope_current(
+    original: Option<RestoreScope>,
+    current: RestoreScope,
+    pending: bool,
+    rendered: bool,
+    focused: bool,
+    ime_idle: bool,
+) -> bool {
+    original == Some(current) && ime_idle && if rendered { focused } else { pending }
+}
+
 pub(super) struct AdvancedLink {
     workspace: WeakEntity<Workspace>,
     window: WindowId,
     layout: AdvancedLayout,
+    // Independent, permanent first-owner scope for the ephemeral route.
+    // Retiring initial layout admission must not reset this witness.
+    ephemeral_scope: Option<RestoreScope>,
+    ephemeral_focus: Option<FocusHandle>,
+    last_catalog_check: Option<Instant>,
 }
 impl AdvancedLink {
-    pub(super) fn new(workspace: WeakEntity<Workspace>, window: &Window) -> Self {
+    pub(super) fn new(
+        workspace: WeakEntity<Workspace>,
+        ephemeral: bool,
+        window: &mut Window,
+        cx: &mut Context<SshView>,
+    ) -> Self {
+        let ephemeral_focus = ephemeral.then(|| {
+            let focus = cx.focus_handle();
+            cx.on_focus_out(&focus, window, |pane, _, window, cx| {
+                pane.retire_ephemeral_proxy_attempt(window, cx);
+            })
+            .detach();
+            cx.observe_window_activation(window, |pane, window, cx| {
+                if !window.is_window_active() {
+                    pane.retire_ephemeral_proxy_attempt(window, cx);
+                }
+            })
+            .detach();
+            cx.observe_window_visibility(window, |pane, visible, window, cx| {
+                if !visible.is_visible() {
+                    pane.retire_ephemeral_proxy_attempt(window, cx);
+                }
+            })
+            .detach();
+            cx.observe_window_bounds(window, |pane, window, cx| {
+                pane.retire_ephemeral_proxy_attempt(window, cx);
+            })
+            .detach();
+            focus
+        });
         Self {
             workspace,
             window: window.window_handle().window_id(),
             layout: AdvancedLayout::default(),
+            ephemeral_scope: None,
+            ephemeral_focus,
+            last_catalog_check: None,
         }
     }
 }
@@ -115,24 +166,134 @@ impl SshView {
         scope: Option<RestoreScope>,
         cx: &mut Context<Self>,
     ) {
-        if !self
-            .advanced
-            .as_mut()
-            .is_some_and(|link| link.layout.bind(scope))
-        {
+        if !self.advanced.as_mut().is_some_and(|link| {
+            let bound = link.layout.bind(scope);
+            if bound && link.ephemeral_focus.is_some() {
+                link.ephemeral_scope = scope;
+            }
+            bound
+        }) {
             self.cancel_pending_advanced(cx);
         }
         cx.notify();
     }
 
+    fn ephemeral_proxy_preauth(&self) -> bool {
+        self.session.is_ephemeral_advanced_proxy()
+            && (self.session.pending_saved_advanced()
+                || self.session.status().awaits_secret()
+                || matches!(
+                    self.session.status(),
+                    PaneStatus::Connecting | PaneStatus::WaitingForLayout
+                ))
+    }
+
     pub(crate) fn cancel_pending_advanced(&mut self, cx: &mut Context<Self>) {
+        let ephemeral = self.ephemeral_proxy_preauth();
         if let Some(link) = self.advanced.as_mut() {
             link.layout.retire_initial();
+            if ephemeral {
+                link.ephemeral_scope = None;
+            }
         }
-        if self.session.cancel_pending_saved_advanced() {
+        let cancelled = if ephemeral {
+            // This also revokes a waiting auth phase or in-flight worker.
+            // No generic reconnect is possible for this route.
+            self.session.disconnect()
+        } else {
+            self.session.cancel_pending_saved_advanced()
+        };
+        if cancelled {
             self.notice = Some(tr(cx, M::AdvancedSshReviewCancelled));
             cx.notify();
         }
+    }
+
+    pub(super) fn ephemeral_advanced_focus_scope(&self) -> Option<FocusHandle> {
+        self.advanced.as_ref()?.ephemeral_focus.clone()
+    }
+
+    pub(crate) fn retire_ephemeral_proxy_attempt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_ephemeral_advanced_proxy() {
+            self.clear_auth_prompt(window, cx);
+            if self.ephemeral_proxy_preauth() {
+                self.cancel_pending_advanced(cx);
+            }
+        }
+    }
+
+    pub(crate) fn retire_ephemeral_proxy_if_scope_changed(
+        &mut self,
+        scope: Option<RestoreScope>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_ephemeral_advanced_proxy()
+            && self.advanced.as_ref().is_some_and(|link| {
+                scope.is_none()
+                    || scope != link.ephemeral_scope
+                    || !window.is_window_active()
+                    || window.window_handle().window_id() != link.window
+                    || window.has_active_dialog(cx)
+                    || cx.has_active_drag()
+            })
+        {
+            self.retire_ephemeral_proxy_attempt(window, cx);
+        }
+    }
+
+    /// While pre-authentication is live, even a hidden pane keeps polling
+    /// solely to retire its credential scope and stop its worker. Both
+    /// visibility/owner and exact original V6 catalog must remain current.
+    pub(super) fn poll_ephemeral_proxy_lifetime(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session.is_ephemeral_advanced_proxy() {
+            return;
+        }
+        if !self.ephemeral_proxy_preauth() {
+            if self.auth_prompt.is_some() {
+                self.clear_auth_prompt(window, cx);
+            }
+            return;
+        }
+        let Some((workspace, scope)) = self.advanced_current_scope(window, cx) else {
+            self.retire_ephemeral_proxy_attempt(window, cx);
+            return;
+        };
+        let now = Instant::now();
+        let due = self.advanced.as_ref().is_some_and(|link| {
+            link.last_catalog_check.is_none_or(|last| {
+                now.saturating_duration_since(last) >= Duration::from_millis(100)
+            })
+        });
+        // Avoid parsing the entire bounded catalog every terminal frame.
+        // Opening/submitting EACH credential prompt still does a fresh
+        // exact disk CAS, independently of this lifetime polling interval.
+        if due {
+            let current = workspace
+                .read(cx)
+                .jump_store(scope)
+                .is_ok_and(|store| self.session.ephemeral_proxy_catalog_current(store));
+            if current {
+                if let Some(link) = self.advanced.as_mut() {
+                    link.last_catalog_check = Some(now);
+                }
+            } else {
+                self.retire_ephemeral_proxy_attempt(window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn ephemeral_proxy_poll_needed(&self) -> bool {
+        self.ephemeral_proxy_preauth()
+            || (self.session.is_ephemeral_advanced_proxy() && self.auth_prompt.is_some())
     }
 
     fn advanced_current_scope(
@@ -150,6 +311,18 @@ impl SshView {
         }
         let workspace = link.workspace.upgrade()?;
         let scope = workspace.read(cx).jump_scope(cx.entity_id())?;
+        if let Some(focus) = &link.ephemeral_focus
+            && !ephemeral_scope_current(
+                link.ephemeral_scope,
+                scope,
+                self.session.pending_saved_advanced(),
+                focus.is_rendered(window),
+                focus.contains_focused(window, cx),
+                self.ime.borrow().marked(self.ticket()).is_none(),
+            )
+        {
+            return None;
+        }
         Some((workspace, scope))
     }
 
@@ -163,6 +336,7 @@ impl SshView {
         let scope = if pending
             || self.session.status().awaits_secret()
             || self.session.status().can_reconnect()
+            || self.ephemeral_proxy_preauth()
         {
             self.advanced_current_scope(window, cx)
                 .map(|(_, scope)| scope)
@@ -170,7 +344,9 @@ impl SshView {
             None
         };
         let proof = self.advanced.as_mut()?.layout.render(scope, pending);
-        if pending && proof.is_none() {
+        if self.ephemeral_proxy_preauth() && proof.is_none() {
+            self.retire_ephemeral_proxy_attempt(window, cx);
+        } else if pending && proof.is_none() {
             self.cancel_pending_advanced(cx);
         } else if self.session.status().awaits_secret() && proof.is_none() {
             self.clear_auth_prompt(window, cx);
@@ -192,7 +368,13 @@ impl SshView {
         cx: &mut Context<Self>,
     ) -> Option<(Entity<Workspace>, RestoreScope, Viewport)> {
         let (workspace, scope) = self.advanced_current_scope(window, cx)?;
-        let size = self.advanced.as_ref()?.layout.viewport(scope, proof?)?;
+        let link = self.advanced.as_ref()?;
+        if let Some(focus) = &link.ephemeral_focus
+            && (!focus.is_rendered(window) || !focus.contains_focused(window, cx))
+        {
+            return None;
+        }
+        let size = link.layout.viewport(scope, proof?)?;
         Some((workspace, scope, size))
     }
 
@@ -275,12 +457,14 @@ impl SshView {
     ) -> Option<AdvancedAuthReview> {
         let (workspace, scope, _) = self.advanced_admission(proof, window, cx)?;
         let review_id = self.session.saved_advanced_review_id()?;
-        let review = workspace
-            .read(cx)
-            .jump_store(scope)
-            .ok()?
-            .review_saved_advanced(self.session.saved_advanced_profile()?)
-            .ok()?;
+        let store = workspace.read(cx).jump_store(scope).ok()?;
+        let review = if self.session.is_ephemeral_advanced_proxy() {
+            self.session.fresh_ephemeral_proxy_review(store)?
+        } else {
+            store
+                .review_saved_advanced(self.session.saved_advanced_profile()?)
+                .ok()?
+        };
         Some(AdvancedAuthReview {
             scope,
             review_id,
@@ -300,7 +484,13 @@ impl SshView {
             && self.session.generation() == review.generation
             && self
                 .advanced_admission(proof, window, cx)
-                .is_some_and(|(_, scope, _)| scope == review.scope)
+                .is_some_and(|(workspace, scope, _)| {
+                    scope == review.scope
+                        && (!self.session.is_ephemeral_advanced_proxy()
+                            || workspace.read(cx).jump_store(scope).is_ok_and(|store| {
+                                self.session.ephemeral_proxy_catalog_current(store)
+                            }))
+                })
     }
 
     pub(super) fn retry_advanced_ui(
@@ -411,6 +601,55 @@ impl SshView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn ephemeral_first_scope_never_rearms_after_hide_focus_or_ime_loss() {
+        let a = RestoreScope::fixture(1, 1, 10);
+        let b = RestoreScope::fixture(1, 1, 11);
+        assert!(ephemeral_scope_current(
+            Some(a),
+            a,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!ephemeral_scope_current(
+            Some(a),
+            a,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(ephemeral_scope_current(Some(a), a, false, true, true, true));
+        assert!(!ephemeral_scope_current(
+            Some(a),
+            a,
+            false,
+            true,
+            false,
+            true
+        ));
+        assert!(!ephemeral_scope_current(
+            Some(a),
+            a,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!ephemeral_scope_current(
+            Some(a),
+            b,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!ephemeral_scope_current(None, a, false, true, true, true));
+        assert!(!ephemeral_scope_current(None, a, true, false, false, true));
+    }
+
     #[::core::prelude::v1::test]
     fn new_tab_requires_exact_connected_advanced_origin_and_input_idle() {
         use session_core::{
