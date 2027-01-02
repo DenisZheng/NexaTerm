@@ -126,6 +126,7 @@ impl Workspace {
         if !self.can_open_monitor(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.advance_files_context();
         let (target, endpoint) = self.monitor_target(cx).unwrap();
         self.profiles.invalidate_organizer_drag();
@@ -274,6 +275,7 @@ impl Workspace {
         if !window.is_window_active()
             || !panel.target_matches(self.monitor_target(cx).as_ref().map(|v| v.0))
         {
+            self.invalidate_owner_transition(window);
             self.monitor_panel = None;
             cx.notify();
             return;
@@ -558,12 +560,13 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label(tr(cx, M::MonitorClose))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this
                             .monitor_panel
                             .as_ref()
                             .is_some_and(|p| Rc::ptr_eq(&p.ticket, &close))
                         {
+                            this.invalidate_owner_transition(window);
                             this.monitor_panel = None;
                             cx.notify();
                         }

@@ -71,6 +71,7 @@ impl Workspace {
         let recipient =
             cx.new(|cx| InputState::new(window, cx).placeholder("明确的本地 MCP 客户端名称"));
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup = BackupUi::Mcp(Box::new(McpUi {
             ticket: Ticket::new(context),
             phase: Phase::Select {

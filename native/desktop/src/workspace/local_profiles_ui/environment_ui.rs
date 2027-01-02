@@ -81,6 +81,9 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.local_profiles_setup.is_some() {
+            self.invalidate_owner_transition(w);
+        }
         if let Some(mut panel) = self.local_profiles_setup.take() {
             panel.environment.clear(w, cx);
             cx.notify();

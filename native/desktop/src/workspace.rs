@@ -275,10 +275,12 @@ fn update_pane_focus(
     active: &mut EntityId,
     owner: EntityId,
     members: impl IntoIterator<Item = EntityId>,
+    before_change: impl FnOnce(),
 ) -> bool {
     if *active == owner || !members.into_iter().any(|member| member == owner) {
         return false;
     }
+    before_change();
     *active = owner;
     true
 }
@@ -595,6 +597,14 @@ impl Workspace {
         (tab.panes.len() == 1 && view.entity_id() == pane.entity_id()).then(|| pane.clone())
     }
 
+    /// Revoke before an app-owned recipient, layout or overlay mutation.
+    /// A repaint/notify by itself is not such a transition. This never
+    /// acquires authority or rearms an existing worker witness.
+    pub(crate) fn invalidate_owner_transition(&mut self, window: &Window) {
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_live_monitor();
+    }
+
     pub(crate) fn profile_test_context(&self, window: &Window) -> Option<ProfileTestContext> {
         if !window.is_window_active() {
             return None;
@@ -729,18 +739,18 @@ impl Workspace {
                 }
                 this.cancel_pending_telnet_reviews(cx);
                 this.cancel_pending_x11_reviews(cx);
-                this.retire_x11_on_deactivate(cx);
+                this.retire_x11_on_deactivate(window, cx);
                 this.telnet_setup = None;
                 this.protocol_catalog = None;
                 this.retire_local_profiles_on_deactivate(window, cx);
-                this.retire_external_setup(cx);
+                this.retire_external_setup(window, cx);
                 this.invalidate_multi_exec(cx);
                 this.invalidate_command_review(cx);
                 this.snapshot_panel = None;
                 this.monitor_panel = None;
-                this.suspend_network_diagnostic(cx);
-                this.suspend_docker_inventory(cx);
-                this.suspend_scheduled_inventory(cx);
+                this.suspend_network_diagnostic(window, cx);
+                this.suspend_docker_inventory(window, cx);
+                this.suspend_scheduled_inventory(window, cx);
                 this.clear_forward_secret(window, cx);
                 cx.notify();
             }
@@ -837,7 +847,7 @@ impl Workspace {
                         return false;
                     }
                     if !this.window_close_preflight(window, cx)
-                        || !this.guard_close(Close::Window, cx)
+                        || !this.guard_close(Close::Window, window, cx)
                     {
                         return false;
                     }
@@ -851,6 +861,7 @@ impl Workspace {
     /// The existing OS close preflight, shared by clean close, previously
     /// confirmed dirty/transfer close, and final receipt recheck.
     fn window_close_preflight(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.invalidate_owner_transition(window);
         #[cfg(any(feature = "native-rdp-preview", feature = "native-vnc-preview"))]
         for lane in native_desktop_close_order(self.native_vnc_visible()) {
             match lane {
@@ -883,7 +894,7 @@ impl Workspace {
         self.retire_mobaxterm_import(cx);
         self.cancel_pending_telnet_reviews(cx);
         self.cancel_pending_x11_reviews(cx);
-        self.retire_x11_setup(cx);
+        self.retire_x11_setup(window, cx);
         self.telnet_setup = None;
         self.protocol_catalog = None;
         self.retire_local_profiles_setup(window, cx);
@@ -910,9 +921,9 @@ impl Workspace {
         self.close_multi_exec_on_window_close(window, cx);
         self.snapshot_panel = None;
         self.monitor_panel = None;
-        self.suspend_network_diagnostic(cx);
-        self.suspend_docker_inventory(cx);
-        self.suspend_scheduled_inventory(cx);
+        self.suspend_network_diagnostic(window, cx);
+        self.suspend_docker_inventory(window, cx);
+        self.suspend_scheduled_inventory(window, cx);
         self.clear_forward_secret(window, cx);
         self.pause_group_on_window_close(window, cx);
         true
@@ -1064,13 +1075,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_owner_transition(window);
         self.cancel_pending_telnet_reviews(cx);
         self.cancel_pending_x11_reviews(cx);
-        self.retire_x11_setup(cx);
+        self.retire_x11_setup(window, cx);
         self.telnet_setup = None;
         self.protocol_catalog = None;
         self.retire_local_profiles_setup(window, cx);
-        self.retire_external_setup(cx);
+        self.retire_external_setup(window, cx);
         let panes = match &view {
             TerminalTab::One(pane) => vec![pane.clone()],
             TerminalTab::Split(split) => split.read(cx).panes().to_vec(),
@@ -1143,13 +1155,14 @@ impl Workspace {
     ) -> Subscription {
         let focus = pane.read(cx).focus_handle();
         let owner = pane.entity_id();
-        cx.on_focus(&focus, window, move |this, _, cx| {
+        cx.on_focus(&focus, window, move |this, window, cx| {
             if this.active_tab == Some(tab_id)
                 && let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id)
                 && update_pane_focus(
                     &mut tab.active,
                     owner,
                     tab.panes.iter().map(Entity::entity_id),
+                    || window.invalidate_interaction_scope(),
                 )
             {
                 this.advance_files_context();
@@ -1185,6 +1198,7 @@ impl Workspace {
         // Reconcile a previous programmatic close only when the actual
         // window has no active dialog, not merely on focus/owner change.
         self.pane_modal.reconcile(window_id, true);
+        self.invalidate_owner_transition(window);
         let token = self.pane_modal.begin(owner, window_id)?;
         // Do not read/update the SshView: its button listener owns that
         // entity during this callback. Retain accepted transfers/receipts,
@@ -1240,6 +1254,7 @@ impl Workspace {
             return;
         }
         if self.active_tab != Some(id) {
+            self.invalidate_owner_transition(window);
             self.retire_ephemeral_proxy_draft(cx);
             self.close_ui_settings(window, cx);
             for pane in self.panes() {
@@ -1260,11 +1275,11 @@ impl Workspace {
             }
             self.cancel_pending_telnet_reviews(cx);
             self.cancel_pending_x11_reviews(cx);
-            self.retire_x11_setup(cx);
+            self.retire_x11_setup(window, cx);
             self.telnet_setup = None;
             self.protocol_catalog = None;
             self.retire_local_profiles_setup(window, cx);
-            self.retire_external_setup(cx);
+            self.retire_external_setup(window, cx);
             self.retire_vault_pane(cx);
             self.invalidate_ai_review(window, cx);
             self.grow = None;
@@ -1303,6 +1318,7 @@ impl Workspace {
             && let Some(editor) = self.documents.get(&owner).cloned()
         {
             if self.shown_editor != Some(owner) {
+                self.invalidate_owner_transition(window);
                 self.advance_files_context();
                 self.shown_editor = Some(owner);
             }
@@ -1337,7 +1353,9 @@ impl Workspace {
     }
 
     fn hide_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown_editor.take().is_some() {
+        if self.shown_editor.is_some() {
+            self.invalidate_owner_transition(window);
+            self.shown_editor = None;
             self.advance_files_context();
         }
         if let Some(pane) = self.active_pane() {
@@ -1347,6 +1365,9 @@ impl Workspace {
     }
 
     fn close_editor(&mut self, owner: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.documents.contains_key(&owner) {
+            self.invalidate_owner_transition(window);
+        }
         self.documents.remove(&owner);
         if self.shown_editor == Some(owner) {
             self.hide_editor(window, cx);
@@ -1358,6 +1379,7 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        self.invalidate_owner_transition(window);
         self.suspend_macro(window, cx);
         self.poll_saved_ready(cx);
         let tab = self.tabs.remove(index);
@@ -1381,6 +1403,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_owner_transition(window);
+        pane.read(cx).revoke_mcp_monitor();
         if let Some(receipt) = pane.update(cx, |pane, _| pane.take_saved_ready()) {
             self.profiles.record_saved_ready(vec![receipt], cx);
         }
@@ -1446,6 +1470,7 @@ impl Workspace {
         let Some((tab_index, index)) = self.pane_close_slot(target) else {
             return;
         };
+        self.invalidate_owner_transition(window);
         self.poll_saved_ready(cx);
         let tab = &mut self.tabs[tab_index];
         let previous = tab.active;
@@ -1612,7 +1637,7 @@ impl Workspace {
                     move |this, event: &ClickEvent, window, cx| {
                         if this.active_tab == Some(id)
                             && this.pane_close_slot(target).is_some()
-                            && this.guard_close(Close::Pane(target), cx)
+                            && this.guard_close(Close::Pane(target), window, cx)
                         {
                             this.close_pane(target, event.is_keyboard(), window, cx);
                         }
@@ -1709,10 +1734,11 @@ impl Workspace {
         (blocked, dirty, uploads)
     }
 
-    fn guard_close(&mut self, target: Close, cx: &mut Context<Self>) -> bool {
+    fn guard_close(&mut self, target: Close, window: &Window, cx: &mut Context<Self>) -> bool {
         if self.closing.is_some() || self.ui_settings_dialog.is_some() {
             return false;
         }
+        self.invalidate_owner_transition(window);
         for pane in self.panes() {
             pane.update(cx, |p, cx| {
                 p.invalidate_special_review();
@@ -1725,11 +1751,11 @@ impl Workspace {
         // Any close epoch change invalidates parked plaintext reviews.
         self.cancel_pending_telnet_reviews(cx);
         self.cancel_pending_x11_reviews(cx);
-        self.retire_x11_setup(cx);
+        self.retire_x11_setup(window, cx);
         self.telnet_setup = None;
         self.protocol_catalog = None;
         self.local_profiles_setup = None;
-        self.retire_external_setup(cx);
+        self.retire_external_setup(window, cx);
         self.grow = None;
         self.moving = None;
         if !matches!(target, Close::Editor(_)) {
@@ -1758,7 +1784,7 @@ impl Workspace {
             return;
         }
         self.suspend_macro(window, cx);
-        if self.guard_close(Close::Tab(id), cx) {
+        if self.guard_close(Close::Tab(id), window, cx) {
             self.close_tab(id, window, cx);
         }
     }
@@ -1776,6 +1802,7 @@ impl Workspace {
         if self.closing_wait || self.close_epoch != epoch {
             return;
         }
+        self.invalidate_owner_transition(window);
         if self.close_state(target, cx).0.is_some() {
             self.close_notice = Some(target);
             self.closing = None;
@@ -1832,6 +1859,7 @@ impl Workspace {
                         return true;
                     }
                     if this.close_state(target, cx).0.is_some() {
+                        this.invalidate_owner_transition(window);
                         this.closing = None;
                         this.closing_wait = false;
                         this.close_notice = Some(target);
@@ -1861,6 +1889,7 @@ impl Workspace {
                         cx.notify();
                         return true;
                     }
+                    this.invalidate_owner_transition(window);
                     this.closing = None;
                     match target {
                         Close::Tab(id) => this.close_tab(id, window, cx),
@@ -2010,7 +2039,7 @@ impl Workspace {
                 .ghost()
                 .label(label)
                 .disabled(self.closing.is_some() || self.shown_editor.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.closing.is_some() || this.shown_editor.is_some() {
                         return;
                     }
@@ -2020,7 +2049,7 @@ impl Workspace {
                     if let TerminalTab::Split(view) = &tab.view
                         && view.entity_id() == split_id
                     {
-                        view.update(cx, |view, cx| view.toggle_layout(cx));
+                        view.update(cx, |view, cx| view.toggle_layout(window, cx));
                         cx.notify();
                     }
                 })),
@@ -2041,17 +2070,17 @@ impl Workspace {
                 .ghost()
                 .label("均分窗格")
                 .disabled(self.closing.is_some() || self.shown_editor.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.closing.is_some() || this.shown_editor.is_some() {
                         return;
                     }
                     if let Some(tab) = this.active().filter(|tab| tab.id == tab_id) {
                         match &tab.view {
                             TerminalTab::Split(view) if view.entity_id() == view_id => {
-                                view.update(cx, SplitView::equalize)
+                                view.update(cx, |view, cx| view.equalize(window, cx))
                             }
                             TerminalTab::Quad(view) if view.entity_id() == view_id => {
-                                view.update(cx, QuadView::equalize)
+                                view.update(cx, |view, cx| view.equalize(window, cx))
                             }
                             _ => (),
                         }
@@ -2231,13 +2260,21 @@ impl Render for Workspace {
                             .selected(
                                 !self.show_files && !self.wsl_selecting() && self.serial.is_none(),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.macro_ui.panel_open()
                                     || this.launcher_panel_open()
                                     || this.vault_ui.panel_open()
                                     || this.display_settings.panel_open()
                                 {
                                     return;
+                                }
+                                if this.grow.is_some()
+                                    || this.moving.is_some()
+                                    || this.serial.is_some()
+                                    || this.wsl_selecting()
+                                    || this.show_files
+                                {
+                                    this.invalidate_owner_transition(window);
                                 }
                                 let had_grow = this.grow.take().is_some();
                                 if this.moving.take().is_some() || had_grow {
@@ -2252,7 +2289,7 @@ impl Render for Workspace {
                                 }
                                 if this.show_files {
                                     this.cancel_pending_x11_reviews(cx);
-                                    this.retire_x11_setup(cx);
+                                    this.retire_x11_setup(window, cx);
                                     this.show_files = false;
                                     this.advance_files_context();
                                     cx.notify();
@@ -2276,13 +2313,22 @@ impl Render for Workspace {
                                     || !has_remote_files,
                             )
                             .selected(self.show_files)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if this.macro_ui.panel_open()
                                     || this.launcher_panel_open()
                                     || this.vault_ui.panel_open()
                                     || this.display_settings.panel_open()
                                 {
                                     return;
+                                }
+                                if this.grow.is_some()
+                                    || this.moving.is_some()
+                                    || (!this.show_files
+                                        && this
+                                            .active_pane()
+                                            .is_some_and(|pane| pane.read(cx).is_ssh()))
+                                {
+                                    this.invalidate_owner_transition(window);
                                 }
                                 let had_grow = this.grow.take().is_some();
                                 if this.moving.take().is_some() || had_grow {
@@ -2299,7 +2345,7 @@ impl Render for Workspace {
                                     }
                                     this.serial = None;
                                     this.cancel_pending_x11_reviews(cx);
-                                    this.retire_x11_setup(cx);
+                                    this.retire_x11_setup(window, cx);
                                     this.show_files = true;
                                     this.advance_files_context();
                                     cx.notify();
@@ -2684,8 +2730,9 @@ impl Render for Workspace {
                             .label("返回")
                             .small()
                             .ghost()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if !this.closing_wait && this.close_epoch == close_epoch {
+                                    this.invalidate_owner_transition(window);
                                     this.closing = None;
                                     cx.notify();
                                 }
@@ -2751,7 +2798,7 @@ impl Render for Workspace {
                                     .label("关闭编辑器")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if this.shown_editor == Some(owner)
-                                            && this.guard_close(Close::Editor(owner), cx)
+                                            && this.guard_close(Close::Editor(owner), window, cx)
                                         {
                                             this.close_editor(owner, window, cx);
                                         }
@@ -2972,13 +3019,14 @@ impl Render for Workspace {
                             Button::new("close-acknowledge-forward-unknown")
                                 .small()
                                 .label(format!("已知悉 {} 项远端撤销未确认", expected.len()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.close_epoch == close_epoch
                                         && this.close_notice == Some(target)
                                         && this.close_state(target, cx).0
                                             == Some(CloseBlock::ForwardUnknown)
                                         && this.forwarding.acknowledge_remote_unknown(&expected)
                                     {
+                                        this.invalidate_owner_transition(window);
                                         this.close_notice = None;
                                         cx.notify();
                                     }
@@ -3003,6 +3051,7 @@ impl Render for Workspace {
                                             Some((tab.id, owner))
                                         },
                                     ) else { return };
+                                    this.invalidate_owner_transition(window);
                                     if let ReceiptView::Files { tab: tab_id, owner } = view {
                                         let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.panes.iter().any(|pane| pane.entity_id() == owner)) else { return };
                                         tab.active = owner;
@@ -3175,18 +3224,24 @@ mod tab_tests {
     fn pane_focus_tracks_member_identity_without_accepting_removed_panes() {
         let [a, b, replacement] = [1_u64, 2, 3].map(EntityId::from);
         let mut active = a;
-        assert!(update_pane_focus(&mut active, b, [b, a]));
-        assert_eq!(active, b);
-        assert!(!update_pane_focus(&mut active, b, [a, b]));
-        assert!(update_pane_focus(&mut active, a, [a, replacement]));
-        assert!(!update_pane_focus(&mut active, b, [a, replacement]));
-        assert_eq!(active, a);
+        let epoch = std::cell::Cell::new(1u64);
+        let revoke = || epoch.set(epoch.get() + 1);
+        assert!(update_pane_focus(&mut active, b, [b, a], revoke));
+        assert_eq!((active, epoch.get()), (b, 2));
+        assert!(!update_pane_focus(&mut active, b, [a, b], revoke));
+        assert_eq!(epoch.get(), 2);
+        assert!(update_pane_focus(&mut active, a, [a, replacement], revoke));
+        assert!(!update_pane_focus(&mut active, b, [a, replacement], revoke));
+        // A→B→A must invalidate the old scope; stale removed panes do not
+        // cause a transition or accidentally consume a new pane's authority.
+        assert_eq!((active, epoch.get()), (a, 3));
         assert!(update_pane_focus(
             &mut active,
             replacement,
-            [a, replacement]
+            [a, replacement],
+            revoke,
         ));
-        assert_eq!(active, replacement);
+        assert_eq!((active, epoch.get()), (replacement, 4));
     }
     #[::core::prelude::v1::test]
     fn close_pane_slot_is_exact_and_never_selects_the_sibling() {

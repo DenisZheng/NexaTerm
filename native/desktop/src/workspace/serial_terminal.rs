@@ -194,6 +194,7 @@ impl Workspace {
         {
             return;
         }
+        self.invalidate_owner_transition(window);
         #[cfg(windows)]
         {
             self.wsl = None;

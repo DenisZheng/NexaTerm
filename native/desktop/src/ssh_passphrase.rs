@@ -185,6 +185,8 @@ impl SshView {
                 }
             }));
         }
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_monitor();
         self.notice = None;
         self.auth_prompt = Some(AuthPrompt {
             proxy_user,
@@ -204,6 +206,10 @@ impl SshView {
     }
 
     pub(crate) fn clear_auth_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_prompt.is_some() {
+            window.invalidate_interaction_scope();
+            self.revoke_mcp_monitor();
+        }
         if let Some(prompt) = self.auth_prompt.take() {
             if prompt.mixed.is_some() {
                 self.cancel_pending_mixed_ui(cx);

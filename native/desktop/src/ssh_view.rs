@@ -553,6 +553,8 @@ impl SshView {
     }
 
     pub(crate) fn retire_from_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_monitor();
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
@@ -1162,6 +1164,7 @@ impl SshView {
     }
 
     fn reconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.invalidate_interaction_scope();
         drop(self.mcp_monitor_revocation.borrow_mut().take());
         self.invalidate_special_review();
         self.invalidate_display_review();
@@ -1182,6 +1185,8 @@ impl SshView {
     }
 
     fn disconnect(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_monitor();
         self.invalidate_special_review();
         self.invalidate_display_review();
         self.invalidate_live_search();
@@ -2001,11 +2006,13 @@ impl Render for SshView {
                             })
                             .child(
                                 canvas(
-                                    move |bounds, _, _| {
-                                        if grid_bounds.replace(Some(bounds)) != Some(bounds) {
-                                            // Retire before the newly measured geometry can
-                                            // publish any further monitor result bytes.
+                                    move |bounds, window, _| {
+                                        if grid_bounds.get() != Some(bounds) {
+                                            // Layout ownership changes before publication of
+                                            // the new geometry, never on unchanged paint.
+                                            window.invalidate_interaction_scope();
                                             drop(mcp_monitor_revocation.borrow_mut().take());
+                                            grid_bounds.set(Some(bounds));
                                             prepaint_epoch.set(
                                                 prepaint_epoch
                                                     .get()

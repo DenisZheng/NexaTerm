@@ -191,7 +191,12 @@ impl Workspace {
         self.profiles_visible() && self.group_surface_clear() && self.group_connect.run.is_none()
     }
 
-    pub(crate) fn begin_group_connect(&mut self, expected: &Group, cx: &mut Context<Self>) {
+    pub(crate) fn begin_group_connect(
+        &mut self,
+        expected: &Group,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_begin_group_connect() {
             return;
         }
@@ -206,6 +211,7 @@ impl Workspace {
                 Ok(plan)
             }) {
             Ok(plan) => {
+                self.invalidate_owner_transition(window);
                 self.profiles.invalidate_organizer_drag();
                 self.group_connect.preview = Some(self.new_group_preview(plan, None, None, cx));
                 self.group_connect.notice = None;
@@ -315,13 +321,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn cancel_group_preview(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn cancel_group_preview(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self
             .group_connect
             .preview
             .as_ref()
             .is_some_and(|p| Rc::ptr_eq(&p.ticket, ticket))
         {
+            self.invalidate_owner_transition(window);
             self.group_connect.preview = None;
             self.group_connect.notice = None;
             cx.notify();
@@ -359,6 +366,7 @@ impl Workspace {
             .and_then(|_| preview.plan.selected(&selected, &open))
         {
             Ok(rows) => {
+                self.invalidate_owner_transition(window);
                 let preview = self.group_connect.preview.take().expect("ticket");
                 self.group_connect.run = Some(BatchRun {
                     ticket: Rc::new(()),
@@ -589,11 +597,14 @@ impl Workspace {
 
     pub(super) fn pause_group_on_window_close(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The existing close confirmation may be cancelled by the user.
         // Pause new launches; actual pane retirement/drop cancels unready attempts.
+        if self.group_connect.preview.is_some() {
+            self.invalidate_owner_transition(window);
+        }
         self.group_connect.preview = None;
         if let Some(run) = &mut self.group_connect.run {
             run.model.paused = true;
@@ -634,6 +645,7 @@ impl Workspace {
         }) else {
             return;
         };
+        window.invalidate_interaction_scope();
         tab.active = handle.owner;
         self.group_connect.preview = None;
         self.shown_editor = None;
@@ -642,7 +654,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn dismiss_group_run(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn dismiss_group_run(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self.group_connect.preview.is_none()
             && self
                 .group_connect
@@ -650,13 +662,14 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|r| Rc::ptr_eq(&r.ticket, ticket) && r.model.done())
         {
+            self.invalidate_owner_transition(window);
             self.group_connect.run = None;
             self.group_connect.notice = None;
             cx.notify();
         }
     }
 
-    fn retry_group_run(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn retry_group_run(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self.group_connect.preview.is_some() || !self.group_surface_clear() {
             return;
         }
@@ -686,8 +699,10 @@ impl Workspace {
                 Ok(plan)
             }) {
             Ok(plan) => {
+                let previous = run.ticket.clone();
+                self.invalidate_owner_transition(window);
                 self.group_connect.preview =
-                    Some(self.new_group_preview(plan, Some(&failed), Some(run.ticket.clone()), cx));
+                    Some(self.new_group_preview(plan, Some(&failed), Some(previous), cx));
                 self.group_connect.notice =
                     Some("重新审核失败项；不重试成功、取消或已打开的连接。".into());
             }
@@ -871,8 +886,8 @@ impl Workspace {
                                 .small()
                                 .ghost()
                                 .label("返回")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_group_preview(&cancel, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel_group_preview(&cancel, window, cx)
                                 })),
                         ),
                 )
@@ -1012,8 +1027,8 @@ impl Workspace {
                                         .xsmall()
                                         .label("重审失败项…")
                                         .disabled(!failed || self.group_connect.preview.is_some())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.retry_group_run(&retry, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.retry_group_run(&retry, window, cx)
                                         })),
                                 )
                                 .child(
@@ -1022,8 +1037,8 @@ impl Workspace {
                                         .ghost()
                                         .label("关闭结果")
                                         .disabled(self.group_connect.preview.is_some())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismiss_group_run(&dismiss, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dismiss_group_run(&dismiss, window, cx)
                                         })),
                                 )
                         }),

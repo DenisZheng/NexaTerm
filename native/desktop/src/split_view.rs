@@ -65,6 +65,17 @@ fn bounded_ratio(current: f32, requested: f32, fits: impl Fn(f32) -> bool) -> f3
     valid
 }
 
+/// Apply an actual layout ratio only after retiring the prior scope.
+/// Unchanged clamp/paint cannot itself invalidate authority.
+fn apply_ratio(current: &mut f32, ratio: f32, before_change: impl FnOnce()) -> bool {
+    if *current == ratio {
+        return false;
+    }
+    before_change();
+    *current = ratio;
+    true
+}
+
 struct DividerDrag(EntityId, u64, usize);
 
 struct DragPreview;
@@ -79,7 +90,8 @@ impl SplitView {
         [self.left.clone(), self.right.clone()]
     }
 
-    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn equalize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        window.invalidate_interaction_scope();
         self.ratio = 0.5;
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         cx.notify();
@@ -97,7 +109,8 @@ impl SplitView {
         self.stacked
     }
 
-    pub(crate) fn toggle_layout(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        window.invalidate_interaction_scope();
         self.stacked = !self.stacked;
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         cx.notify();
@@ -155,19 +168,23 @@ impl Render for SplitView {
             self.stacked,
             DividerDrag(owner, epoch, 0),
             self.divider_focus.clone(),
-            cx.listener(move |this, action, _, cx| {
+            cx.listener(move |this, action, window, cx| {
                 if this.layout_epoch != epoch {
                     return;
                 }
                 match action {
-                    DividerAction::Reset => this.equalize(cx),
+                    DividerAction::Reset => this.equalize(window, cx),
                     DividerAction::Step(delta) => {
                         if let Some(size) = size_for_keys.get() {
                             let requested = keyboard_ratio(this.ratio, *delta);
-                            this.ratio = bounded_ratio(this.ratio, requested, |r| {
+                            let ratio = bounded_ratio(this.ratio, requested, |r| {
                                 dual_fits(size, this.stacked, r)
                             });
-                            cx.notify();
+                            if apply_ratio(&mut this.ratio, ratio, || {
+                                window.invalidate_interaction_scope()
+                            }) {
+                                cx.notify();
+                            }
                         }
                     }
                 }
@@ -182,7 +199,7 @@ impl Render for SplitView {
         )
         .child(measure_surface(size))
         .on_drag_move::<DividerDrag>(cx.listener(
-            move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+            move |this, event: &DragMoveEvent<DividerDrag>, window, cx| {
                 let drag = event.drag(cx);
                 if drag.0 != owner || drag.1 != this.layout_epoch || drag.2 != 0 {
                     return;
@@ -199,8 +216,9 @@ impl Render for SplitView {
                 ) {
                     let ratio =
                         bounded_ratio(this.ratio, requested, |r| dual_fits(size, this.stacked, r));
-                    if ratio != this.ratio {
-                        this.ratio = ratio;
+                    if apply_ratio(&mut this.ratio, ratio, || {
+                        window.invalidate_interaction_scope()
+                    }) {
                         cx.notify();
                     }
                 }
@@ -363,7 +381,8 @@ impl QuadView {
         }
     }
 
-    pub(crate) fn equalize(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn equalize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        window.invalidate_interaction_scope();
         self.ratios.fill(0.5);
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         cx.notify();
@@ -393,6 +412,7 @@ impl QuadView {
             return None;
         }
         let focused_removed_divider = self.divider_focus[1 + slot % 2].is_focused(window);
+        window.invalidate_interaction_scope();
         self.panes[slot] = None;
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         cx.notify();
@@ -485,7 +505,7 @@ impl Render for QuadView {
                 index != 0,
                 DividerDrag(owner, epoch, index),
                 self.divider_focus[index].clone(),
-                cx.listener(move |this, action, _, cx| {
+                cx.listener(move |this, action, window, cx| {
                     if this.layout_epoch != epoch
                         || (index != 0 && !this.split_columns()[index - 1])
                     {
@@ -493,6 +513,7 @@ impl Render for QuadView {
                     }
                     match action {
                         DividerAction::Reset => {
+                            window.invalidate_interaction_scope();
                             this.ratios[index] = 0.5;
                             this.layout_epoch = this.layout_epoch.wrapping_add(1);
                             cx.notify();
@@ -500,14 +521,18 @@ impl Render for QuadView {
                         DividerAction::Step(delta) => {
                             if let Some(size) = size.get() {
                                 let requested = keyboard_ratio(this.ratios[index], *delta);
-                                this.ratios[index] = quad_drag_ratio(
+                                let ratio = quad_drag_ratio(
                                     size,
                                     this.ratios,
                                     index,
                                     requested,
                                     this.split_columns(),
                                 );
-                                cx.notify();
+                                if apply_ratio(&mut this.ratios[index], ratio, || {
+                                    window.invalidate_interaction_scope()
+                                }) {
+                                    cx.notify();
+                                }
                             }
                         }
                     }
@@ -532,7 +557,7 @@ impl Render for QuadView {
         split_surface(false, self.ratios[0], divider(0), left, right)
             .child(measure_surface(size))
             .on_drag_move::<DividerDrag>(cx.listener(
-                move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+                move |this, event: &DragMoveEvent<DividerDrag>, window, cx| {
                     let drag = event.drag(cx);
                     if drag.0 != owner
                         || drag.1 != this.layout_epoch
@@ -559,8 +584,9 @@ impl Render for QuadView {
                             requested,
                             this.split_columns(),
                         );
-                        if ratio != this.ratios[index] {
-                            this.ratios[index] = ratio;
+                        if apply_ratio(&mut this.ratios[index], ratio, || {
+                            window.invalidate_interaction_scope()
+                        }) {
                             cx.notify();
                         }
                     }
@@ -629,6 +655,23 @@ mod tests {
             super::quad_drag_ratio([600.0, 400.0], ratios, 2, 0.55, [false, true]),
             0.55
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn actual_layout_ratio_aba_revokes_twice_but_unchanged_does_not() {
+        use super::apply_ratio;
+        use std::cell::Cell;
+        let mut ratio = 0.5;
+        let epoch = Cell::new(1u64);
+        let revoke = || epoch.set(epoch.get() + 1);
+        assert!(!apply_ratio(&mut ratio, 0.5, revoke));
+        assert_eq!(epoch.get(), 1);
+        assert!(apply_ratio(&mut ratio, 0.7, revoke));
+        assert_eq!((ratio, epoch.get()), (0.7, 2));
+        assert!(apply_ratio(&mut ratio, 0.5, revoke));
+        assert_eq!((ratio, epoch.get()), (0.5, 3));
+        assert!(!apply_ratio(&mut ratio, 0.5, revoke));
+        assert_eq!(epoch.get(), 3);
     }
 
     #[test]

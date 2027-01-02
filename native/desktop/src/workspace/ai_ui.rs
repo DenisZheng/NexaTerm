@@ -477,6 +477,7 @@ impl Workspace {
         let Some(epoch) = self.ai_ui.epoch.checked_add(1) else {
             return;
         };
+        self.invalidate_owner_transition(window);
         self.ai_ui.epoch = epoch;
         self.profiles.invalidate_organizer_drag();
         self.cancel_pending_jump_reviews(cx);
@@ -962,6 +963,7 @@ impl Workspace {
     }
     fn ai_close(&mut self, ticket: &Rc<()>, w: &mut Window, cx: &mut Context<Self>) {
         if self.ai_panel_matches(ticket) && self.ai_ui.worker.task().is_none() {
+            self.invalidate_owner_transition(w);
             self.invalidate_ai_review(w, cx);
             self.ai_ui.panel = None;
             cx.notify();

@@ -157,6 +157,7 @@ impl Workspace {
         if !self.can_open_telnet(w, cx) {
             return;
         }
+        self.invalidate_owner_transition(w);
         self.cancel_pending_jump_reviews(cx);
         self.cancel_pending_telnet_reviews(cx);
         self.profiles.invalidate_organizer_drag();
@@ -244,6 +245,7 @@ impl Workspace {
             || w.has_active_dialog(cx)
             || cx.has_active_drag()
         {
+            self.invalidate_owner_transition(w);
             self.telnet_setup = None;
             cx.notify();
             return;
@@ -499,8 +501,9 @@ impl Workspace {
                     Button::new("telnet-setup-close")
                         .small()
                         .label("取消新建")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             if this.telnet_setup_matches(&close) {
+                                this.invalidate_owner_transition(window);
                                 this.telnet_setup = None;
                                 cx.notify();
                             }

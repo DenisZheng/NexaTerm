@@ -85,6 +85,7 @@ impl Workspace {
         if !self.allows_open_connection() || matches!(self.wsl, Some(WslPanel::Loading(_))) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.serial = None;
         self.grow = None;
         self.moving = None;

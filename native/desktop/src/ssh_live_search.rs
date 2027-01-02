@@ -164,6 +164,7 @@ impl SshView {
             search.input.read(cx).focus_handle(cx).focus(window, cx);
             return true;
         }
+        window.invalidate_interaction_scope();
         self.invalidate_select_all();
         self.abandon_ime();
         self.selection = None;
@@ -210,6 +211,8 @@ impl SshView {
         if !self.search_matches(token, window, cx) {
             return;
         }
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_monitor();
         self.invalidate_live_search();
         self.focus.focus(window, cx);
         cx.notify();

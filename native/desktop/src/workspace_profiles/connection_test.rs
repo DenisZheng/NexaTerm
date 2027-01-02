@@ -305,6 +305,7 @@ impl Workspace {
             return;
         };
         let reviewed = Reviewed::from_form(mode, current, cx);
+        self.invalidate_owner_transition(window);
         self.invalidate_profile_test(window, cx);
         if !self.advanced_test_origin_current(&reviewed, window, cx) {
             self.profiles.message = Some(tr(cx, M::AdvancedSshReviewRefused).into());

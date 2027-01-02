@@ -149,6 +149,7 @@ impl Workspace {
         if !self.can_open_display_settings(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.profiles.invalidate_organizer_drag();
         self.cancel_pending_jump_reviews(cx);
         let store = DisplayStore::open().ok();
@@ -230,13 +231,14 @@ impl Workspace {
         });
         cx.notify();
     }
-    fn close_display(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn close_display(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self
             .display_settings
             .panel
             .as_ref()
             .is_some_and(|p| Rc::ptr_eq(&p.ticket, ticket))
         {
+            self.invalidate_owner_transition(window);
             self.display_settings.panel = None;
             cx.notify();
         }
@@ -442,9 +444,9 @@ impl Workspace {
                         .small()
                         .ghost()
                         .label(tr(cx, M::DisplayDiscardClose))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.close_display(&cancel, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_display(&cancel, window, cx)
+                        })),
                 )
                 .into_any_element(),
         )

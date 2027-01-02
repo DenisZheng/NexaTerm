@@ -357,6 +357,7 @@ impl Workspace {
         if !self.can_open_network_diagnostic(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.advance_files_context();
         self.profiles.invalidate_organizer_drag();
         let Some(owner) = self.diagnostic_owner(cx) else {
@@ -523,13 +524,14 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn close_diagnostic(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn close_diagnostic(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self
             .network_diagnostic
             .draft
             .as_ref()
             .is_some_and(|d| Rc::ptr_eq(&d.ticket, ticket))
         {
+            self.invalidate_owner_transition(window);
             self.network_diagnostic.draft = None;
             if let Some(run) = self
                 .network_diagnostic
@@ -542,8 +544,10 @@ impl Workspace {
             cx.notify();
         }
     }
-    pub(super) fn suspend_network_diagnostic(&mut self, cx: &mut Context<Self>) {
-        if self.network_diagnostic.receipt_only.take().is_some() {
+    pub(super) fn suspend_network_diagnostic(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.network_diagnostic.receipt_only.is_some() {
+            self.invalidate_owner_transition(window);
+            self.network_diagnostic.receipt_only = None;
             cx.notify();
         }
         if let Some(ticket) = self
@@ -552,7 +556,7 @@ impl Workspace {
             .as_ref()
             .map(|d| d.ticket.clone())
         {
-            self.close_diagnostic(&ticket, cx);
+            self.close_diagnostic(&ticket, window, cx);
         }
         if let Some(run) = &mut self.network_diagnostic.active {
             run.cancel();
@@ -573,7 +577,7 @@ impl Workspace {
         if let Some(d) = self.network_diagnostic.draft.as_ref() {
             let ticket = d.ticket.clone();
             if invalid_window || owner.as_ref() != Some(&d.owner) {
-                self.close_diagnostic(&ticket, cx);
+                self.close_diagnostic(&ticket, window, cx);
             } else if d.review.is_some() {
                 let composing = d.composing(cx);
                 let focused = d.scope.contains_focused(window, cx);
@@ -733,13 +737,14 @@ impl Workspace {
                         Button::new("network-diag-receipt-close")
                             .small()
                             .label(tr(cx, M::OpsCloseReceipt))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .network_diagnostic
                                     .receipt_only
                                     .as_ref()
                                     .is_some_and(|t| Rc::ptr_eq(t, &ticket))
                                 {
+                                    this.invalidate_owner_transition(window);
                                     this.network_diagnostic.receipt_only = None;
                                     cx.notify();
                                 }
@@ -876,7 +881,7 @@ impl Workspace {
                         .ghost()
                         .label(tr(cx, M::OpsCloseDiagnostic))
                         .on_click(
-                            cx.listener(move |this, _, _, cx| this.close_diagnostic(&close, cx)),
+                            cx.listener(move |this, _, window, cx| this.close_diagnostic(&close, window, cx)),
                         ),
                 )
                 .into_any_element(),

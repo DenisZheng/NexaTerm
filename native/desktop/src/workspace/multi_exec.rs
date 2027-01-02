@@ -430,6 +430,7 @@ impl Workspace {
         let input_for_dialog = input.clone();
         let scope_for_dialog = scope.clone();
         let receipt_open = self.multi_exec_receipt.is_some();
+        self.invalidate_owner_transition(window);
         let dialog = window.open_dialog(cx, move |dialog, window, cx| {
             if initial.replace(false) {
                 if receipt_open {
@@ -558,6 +559,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.multi_exec.is_some() {
+            self.invalidate_owner_transition(window);
+        }
         if let Some(draft) = self.multi_exec.take() {
             let restore = !draft.retired.replace(true)
                 && draft.origin == self.multi_exec_origin(cx)

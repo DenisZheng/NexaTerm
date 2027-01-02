@@ -107,6 +107,7 @@ mod linux {
             {
                 return;
             }
+            self.invalidate_owner_transition(w);
             self.cancel_pending_jump_reviews(cx);
             self.cancel_pending_telnet_reviews(cx);
             self.cancel_pending_x11_reviews(cx);
@@ -118,13 +119,13 @@ mod linux {
                 InputState::new(w, cx).placeholder("本机显示，例如 :0.0（不会自动读取）")
             });
             let focus_ticket = ticket.clone();
-            let subscriptions = vec![cx.on_focus_out(&scope, w, move |this, _, _, cx| {
+            let subscriptions = vec![cx.on_focus_out(&scope, w, move |this, _, w, cx| {
                 if this
                     .x11_setup
                     .as_ref()
                     .is_some_and(|p| Rc::ptr_eq(&p.ticket, &focus_ticket) && !p.choosing())
                 {
-                    this.retire_x11_setup(cx);
+                    this.retire_x11_setup(w, cx);
                 }
             })];
             self.x11_setup = Some(X11Setup {
@@ -170,16 +171,27 @@ mod linux {
                     p.scope.contains_focused(w, cx) && !p.display.read(cx).is_composing()
                 })
         }
-        pub(in crate::workspace) fn retire_x11_setup(&mut self, cx: &mut Context<Self>) {
+        pub(in crate::workspace) fn retire_x11_setup(
+            &mut self,
+            w: &Window,
+            cx: &mut Context<Self>,
+        ) {
+            if self.x11_setup.is_some() {
+                self.invalidate_owner_transition(w);
+            }
             if self.x11_setup.take().is_some() {
                 cx.notify();
             }
         }
-        pub(in crate::workspace) fn retire_x11_on_deactivate(&mut self, cx: &mut Context<Self>) {
+        pub(in crate::workspace) fn retire_x11_on_deactivate(
+            &mut self,
+            w: &Window,
+            cx: &mut Context<Self>,
+        ) {
             // System file chooser may deactivate its owning window. Only its
             // pending selection survives; callback must regain exact owner.
             if self.x11_setup.as_ref().is_some_and(|p| !p.choosing()) {
-                self.retire_x11_setup(cx);
+                self.retire_x11_setup(w, cx);
             }
         }
         pub(in crate::workspace) fn poll_x11_setup(
@@ -205,7 +217,7 @@ mod linux {
             if !self.x11_current(&ticket, w, cx)
                 || (!p.choosing() && !self.x11_live(&ticket, w, cx))
             {
-                self.retire_x11_setup(cx);
+                self.retire_x11_setup(w, cx);
             }
         }
         fn choose_x11_authority(
@@ -265,13 +277,13 @@ mod linux {
                 let path = match selected.await {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.remove(0),
                     _ => {
-                        let _ = this.update_in(cx, |this, _, cx| {
+                        let _ = this.update_in(cx, |this, w, cx| {
                             if this
                                 .x11_setup
                                 .as_ref()
                                 .is_some_and(|p| Rc::ptr_eq(&p.ticket, &ticket))
                             {
-                                this.retire_x11_setup(cx);
+                                this.retire_x11_setup(w, cx);
                             }
                         });
                         return;
@@ -290,7 +302,7 @@ mod linux {
                             || !w.is_window_active()
                             || w.has_active_dialog(cx)
                         {
-                            this.retire_x11_setup(cx);
+                            this.retire_x11_setup(w, cx);
                             return false;
                         }
                         let p = this.x11_setup.as_mut().unwrap();
@@ -316,7 +328,7 @@ mod linux {
                         return;
                     }
                     if !this.x11_live(&ticket, w, cx) {
-                        this.retire_x11_setup(cx);
+                        this.retire_x11_setup(w, cx);
                         return;
                     }
                     this.x11_setup.as_mut().unwrap().stage = match result {
@@ -366,7 +378,7 @@ mod linux {
                         return;
                     }
                     if !this.x11_live(&ticket, w, cx) {
-                        this.retire_x11_setup(cx);
+                        this.retire_x11_setup(w, cx);
                         return;
                     }
                     match result {
@@ -383,6 +395,7 @@ mod linux {
             cx.notify();
         }
         fn park_x11(&mut self, attempt: SavedX11Attempt, w: &mut Window, cx: &mut Context<Self>) {
+            self.invalidate_owner_transition(w);
             self.x11_setup = None;
             let title = format!("{} · SSH X11（实验）", attempt.profile().profile.label);
             let initial = attempt.profile().profile.initial_dir.clone();
@@ -441,13 +454,13 @@ mod linux {
                     Button::new("x11-setup-close")
                         .small()
                         .label("取消/关闭")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, w, cx| {
                             if this
                                 .x11_setup
                                 .as_ref()
                                 .is_some_and(|p| Rc::ptr_eq(&p.ticket, &close))
                             {
-                                this.retire_x11_setup(cx);
+                                this.retire_x11_setup(w, cx);
                             }
                         })),
                 )
@@ -475,8 +488,13 @@ impl Workspace {
     pub(in crate::workspace) fn x11_setup_open(&self) -> bool {
         false
     }
-    pub(in crate::workspace) fn retire_x11_setup(&mut self, _cx: &mut Context<Self>) {}
-    pub(in crate::workspace) fn retire_x11_on_deactivate(&mut self, _cx: &mut Context<Self>) {}
+    pub(in crate::workspace) fn retire_x11_setup(&mut self, _w: &Window, _cx: &mut Context<Self>) {}
+    pub(in crate::workspace) fn retire_x11_on_deactivate(
+        &mut self,
+        _w: &Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
     pub(in crate::workspace) fn poll_x11_setup(
         &mut self,
         _w: &mut Window,

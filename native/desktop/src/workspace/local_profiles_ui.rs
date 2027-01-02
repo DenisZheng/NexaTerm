@@ -264,6 +264,7 @@ impl Workspace {
         if !self.can_open_local_profiles(w, cx) {
             return;
         }
+        self.invalidate_owner_transition(w);
         self.cancel_pending_jump_reviews(cx);
         self.cancel_pending_telnet_reviews(cx);
         self.profiles.invalidate_organizer_drag();

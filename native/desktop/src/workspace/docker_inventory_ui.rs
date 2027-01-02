@@ -779,6 +779,7 @@ impl Workspace {
         if !self.can_open_docker_inventory(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.advance_files_context();
         self.profiles.invalidate_organizer_drag();
         let Some(owner) = self.docker_owner(cx) else {
@@ -911,13 +912,14 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn close_docker(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn close_docker(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self
             .docker_inventory
             .panel
             .as_ref()
             .is_some_and(|p| Rc::ptr_eq(&p.ticket, ticket))
         {
+            self.invalidate_owner_transition(window);
             self.docker_inventory.panel = None;
             self.docker_inventory.operation_source = None;
             if let Some(run) = self
@@ -939,8 +941,10 @@ impl Workspace {
             cx.notify();
         }
     }
-    pub(super) fn suspend_docker_inventory(&mut self, cx: &mut Context<Self>) {
-        if self.docker_inventory.receipt_only.take().is_some() {
+    pub(super) fn suspend_docker_inventory(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.docker_inventory.receipt_only.is_some() {
+            self.invalidate_owner_transition(window);
+            self.docker_inventory.receipt_only = None;
             cx.notify();
         }
         if let Some(ticket) = self
@@ -949,7 +953,7 @@ impl Workspace {
             .as_ref()
             .map(|p| p.ticket.clone())
         {
-            self.close_docker(&ticket, cx);
+            self.close_docker(&ticket, window, cx);
         }
         if let Some(run) = &mut self.docker_inventory.active {
             run.cancel();
@@ -973,7 +977,7 @@ impl Workspace {
         if let Some(p) = self.docker_inventory.panel.as_ref() {
             let ticket = p.ticket.clone();
             if invalid || owner.as_ref() != Some(&p.owner) {
-                self.close_docker(&ticket, cx);
+                self.close_docker(&ticket, window, cx);
             } else if p.review.is_some() || p.operation.is_some() {
                 let check = Instant::now() >= p.next_profile_check;
                 let profile_ok = !check || self.docker_profile_current(&p.owner);
@@ -1603,13 +1607,14 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label(tr(cx, M::OpsCloseHistory))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .docker_inventory
                                     .receipt_only
                                     .as_ref()
                                     .is_some_and(|t| Rc::ptr_eq(t, &ticket))
                                 {
+                                    this.invalidate_owner_transition(window);
                                     this.docker_inventory.receipt_only = None;
                                     cx.notify();
                                 }
@@ -1738,7 +1743,9 @@ impl Workspace {
                         .small()
                         .ghost()
                         .label(tr(cx, M::OpsCloseTasks))
-                        .on_click(cx.listener(move |this, _, _, cx| this.close_docker(&close, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_docker(&close, window, cx)
+                        })),
                 )
                 .into_any_element(),
         )

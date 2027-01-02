@@ -325,6 +325,7 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         self.invalidate_profile_test(window, cx);
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.mobaxterm = ImportUi::Choosing(ticket.clone());
         let selected = cx.prompt_for_paths(PathPromptOptions {
             files: true,

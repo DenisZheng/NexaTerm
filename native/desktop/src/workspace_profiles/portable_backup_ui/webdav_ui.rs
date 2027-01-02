@@ -376,6 +376,7 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.invalidate_owner_transition(window);
         let BackupUi::ExportReview(d) = std::mem::take(&mut self.profiles.portable_backup) else {
             return;
         };
@@ -402,6 +403,7 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         self.invalidate_profile_test(window, cx);
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup = BackupUi::Remote(Box::new(RemoteUi::new(
             Ticket::new(context),
             None,

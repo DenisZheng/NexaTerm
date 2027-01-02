@@ -201,7 +201,7 @@ impl Workspace {
                             // instance, never the siblings or the entire tab.
                             if self.active_tab == Some(exact.tab_id)
                                 && self.pane_close_slot(exact).is_some()
-                                && self.guard_close(Close::Pane(exact), cx)
+                                && self.guard_close(Close::Pane(exact), window, cx)
                             {
                                 self.close_pane(exact, true, window, cx);
                             }

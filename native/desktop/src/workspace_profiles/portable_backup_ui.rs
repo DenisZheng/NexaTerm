@@ -315,6 +315,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup.clear_passwords(window, cx);
         self.profiles.portable_backup = BackupUi::Idle;
         self.profiles.message = Some(message.into());
@@ -421,6 +422,7 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         self.invalidate_profile_test(window, cx);
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup =
             BackupUi::MetadataUpgrade(Ticket::new(context), Box::new(review));
         cx.notify();
@@ -495,6 +497,7 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         self.invalidate_profile_test(window, cx);
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup = BackupUi::ExportSelect(Box::new(ExportChoices {
             ticket: Ticket::new(context),
             profiles,
@@ -716,6 +719,7 @@ impl Workspace {
         self.profiles.invalidate_organizer_drag();
         self.invalidate_profile_test(window, cx);
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup = BackupUi::ChoosingImport(ticket.clone());
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,

@@ -158,6 +158,7 @@ impl Workspace {
         if !self.can_open_command_library(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.advance_files_context();
         self.profiles.invalidate_organizer_drag();
         let owner = cx.weak_entity();

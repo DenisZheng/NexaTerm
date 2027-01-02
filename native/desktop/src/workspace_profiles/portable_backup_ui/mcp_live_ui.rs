@@ -200,6 +200,7 @@ impl Workspace {
                 this.mcp_live_on_deactivate(&activation_owner, cx);
             }
         });
+        self.invalidate_owner_transition(window);
         self.profiles.portable_backup = BackupUi::McpLive(Box::new(LiveUi {
             ticket: Ticket::new(context),
             worker: Worker::default(),
@@ -386,6 +387,7 @@ impl Workspace {
         if !d.ticket.same(ticket) {
             return;
         }
+        window.invalidate_interaction_scope();
         if d.request_stop() {
             self.profiles.message =
                 Some(UiMessage::McpLiveStopping.text(active(cx).effective).into());
@@ -400,12 +402,13 @@ impl Workspace {
     }
     pub(super) fn guard_mcp_live_close(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let BackupUi::McpLive(d) = &mut self.profiles.portable_backup else {
             return true;
         };
+        window.invalidate_interaction_scope();
         if d.request_stop() {
             self.profiles.message = Some(
                 UiMessage::McpLiveCloseWait
@@ -418,9 +421,10 @@ impl Workspace {
         self.profiles.portable_backup = BackupUi::Idle;
         true
     }
-    fn ack_mcp_live(&mut self, ticket: &Ticket, cx: &mut Context<Self>) {
+    fn ack_mcp_live(&mut self, ticket: &Ticket, window: &Window, cx: &mut Context<Self>) {
         if matches!(&self.profiles.portable_backup,BackupUi::McpLive(d) if d.ticket.same(ticket)&&matches!(d.phase,Phase::Receipt)&&d.worker.task().is_none()&&d.monitor.is_none())
         {
+            self.invalidate_owner_transition(window);
             self.profiles.portable_backup = BackupUi::Idle;
             self.profiles.message = None;
             cx.notify();
@@ -817,7 +821,7 @@ impl Workspace {
                     .disabled(matches!(d.phase,Phase::Stopping) || (matches!(d.phase,Phase::Receipt) && d.monitor.is_some()))
                     .on_click(cx.listener(move|this,_,window,cx|{
                         if matches!(&this.profiles.portable_backup,BackupUi::McpLive(d) if matches!(d.phase,Phase::Receipt)){
-                            this.ack_mcp_live(&t,cx);
+                            this.ack_mcp_live(&t,window,cx);
                         }else{this.cancel_mcp_live(&t,window,cx);}
                     }))))
             .child(div().text_xs().child(UiMessage::McpLiveIntro.text(locale)))

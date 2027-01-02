@@ -260,6 +260,7 @@ impl Workspace {
         if !self.macro_profile_current(&owner) {
             return;
         }
+        self.invalidate_owner_transition(w);
         let scope = cx.focus_handle();
         let ticket = Rc::new(());
         let command = cx.new(|cx| InputState::new(w, cx).placeholder(tr(cx, M::MacroCommand)));
@@ -656,6 +657,9 @@ impl Workspace {
             .is_some_and(|p| p.pending.is_some() || p.acknowledge)
         {
             return false;
+        }
+        if self.macro_ui.panel.is_some() {
+            self.invalidate_owner_transition(w);
         }
         self.macro_ui.panel = None;
         true

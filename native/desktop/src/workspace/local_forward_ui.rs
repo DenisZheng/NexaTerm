@@ -343,6 +343,7 @@ impl Workspace {
         if !self.can_open_forwarding(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.advance_files_context();
         self.profiles.invalidate_organizer_drag();
         let ticket = Rc::new(());

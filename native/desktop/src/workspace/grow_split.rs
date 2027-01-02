@@ -74,8 +74,9 @@ impl Workspace {
                 .xsmall()
                 .ghost()
                 .disabled(self.grow.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.grow.is_none() && this.grow_origin(cx) == Some(origin) {
+                        this.invalidate_owner_transition(window);
                         this.advance_files_context();
                         this.grow = Some(GrowDraft {
                             origin,
@@ -161,6 +162,7 @@ impl Workspace {
         let initial_dir = current.profile.initial_dir.clone();
         let right_title = current.profile.label.clone();
         let tab_id = draft.origin.tab;
+        self.invalidate_owner_transition(window);
         let left = self.active_pane().expect("已核对原窗格").clone();
         let ime = left.read(cx).shared_ime();
         let right = cx.new(|cx| SshView::new(target, "窗格 B · ", false, ime, window, cx));
@@ -240,12 +242,13 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label("取消")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .grow
                                     .as_ref()
                                     .is_some_and(|d| Rc::ptr_eq(&d.ticket, &cancel_ticket))
                                 {
+                                    this.invalidate_owner_transition(window);
                                     this.grow = None;
                                     cx.notify();
                                 }

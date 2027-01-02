@@ -77,7 +77,9 @@ impl Workspace {
     }
 
     pub(crate) fn retire_ephemeral_proxy_draft(&mut self, cx: &mut Context<Self>) {
-        if self.profiles.ephemeral_proxy.take().is_some() {
+        if self.profiles.ephemeral_proxy.is_some() {
+            self.revoke_mcp_live_monitor();
+            self.profiles.ephemeral_proxy = None;
             self.profiles.message = Some(tr(cx, M::AdvancedSshDraftStale).into());
             cx.notify();
         }
@@ -91,6 +93,7 @@ impl Workspace {
         if let Some(draft) = &self.profiles.ephemeral_proxy
             && self.ephemeral_proxy_scope(window, cx) != Some(draft.scope)
         {
+            window.invalidate_interaction_scope();
             self.retire_ephemeral_proxy_draft(cx);
         }
     }
@@ -148,6 +151,7 @@ impl Workspace {
         self.profiles.pending_delete = None;
         self.profiles.invalidate_organizer_drag();
         self.profiles.message = None;
+        self.invalidate_owner_transition(window);
         self.profiles.ephemeral_proxy = Some(Box::new(Draft {
             ticket,
             scope,
@@ -252,6 +256,7 @@ impl Workspace {
         });
         // Consume the reviewed draft on success OR refusal. Its contents
         // must never become ordinary profile settings or a replay token.
+        self.invalidate_owner_transition(window);
         self.profiles.ephemeral_proxy = None;
         if !exact || !self.open_ephemeral_advanced_review(review, window, cx) {
             self.profiles.message = Some(tr(cx, M::AdvancedSshDraftStale).into());
@@ -380,13 +385,14 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label(tr(cx, M::Back))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this
                             .profiles
                             .ephemeral_proxy
                             .as_ref()
                             .is_some_and(|d| Rc::ptr_eq(&d.ticket, &cancel))
                         {
+                            this.invalidate_owner_transition(window);
                             this.profiles.ephemeral_proxy = None;
                             cx.notify();
                         }

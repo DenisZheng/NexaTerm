@@ -1077,7 +1077,12 @@ impl Workspace {
                 if let Some(generation) = generation {
                     let work = view.list_files(files.initial.as_deref().unwrap_or("."));
                     files.request(work);
-                    if generation == 0 && Some(owner) == active && !self.profiles.editing() {
+                    if generation == 0
+                        && Some(owner) == active
+                        && !self.profiles.editing()
+                        && !self.show_files
+                    {
+                        window.invalidate_interaction_scope();
                         self.show_files = true;
                     }
                 }
@@ -1369,6 +1374,7 @@ impl Workspace {
         }
         match pane.read(cx).read_text(path) {
             Ok(work) => {
+                self.invalidate_owner_transition(window);
                 if let Some(old) = self.pending_editor.take()
                     && let Some(files) = self.files.get_mut(&old.ticket.owner)
                 {
@@ -1484,6 +1490,7 @@ impl Workspace {
             return;
         }
         if !self.show_files {
+            self.invalidate_owner_transition(window);
             self.show_files = true;
             self.advance_files_context();
         }

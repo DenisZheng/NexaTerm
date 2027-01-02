@@ -309,7 +309,8 @@ impl Workspace {
             && self.launcher_surface_clear(cx)
             && self.can_open_display_settings(window, cx)
     }
-    fn prepare_settings_surface(&mut self, cx: &mut Context<Self>) {
+    fn prepare_settings_surface(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.invalidate_owner_transition(window);
         self.profiles.invalidate_organizer_drag();
         self.advance_files_context();
         self.cancel_pending_jump_reviews(cx);
@@ -321,7 +322,7 @@ impl Workspace {
             return;
         }
         self.settings_notice = None;
-        self.prepare_settings_surface(cx);
+        self.prepare_settings_surface(window, cx);
         let origin = self.settings_origin(window, cx);
         self.ui_settings_dialog = SettingsHubDialog::open(window, cx)
             .map(|dialog| UiSettingsDialog::Hub { dialog, origin });
@@ -339,7 +340,7 @@ impl Workspace {
         if !self.can_open_settings_hub(window, cx) {
             return false;
         }
-        self.prepare_settings_surface(cx);
+        self.prepare_settings_surface(window, cx);
         match category {
             Category::Language => {
                 self.ui_settings_dialog = crate::language_ui::LanguageDialog::open(window, cx)
@@ -388,6 +389,7 @@ impl Workspace {
         if !matches!(self.ui_settings_dialog, Some(UiSettingsDialog::Hub { .. })) {
             return;
         }
+        self.invalidate_owner_transition(window);
         let Some(UiSettingsDialog::Hub { dialog, origin }) = self.ui_settings_dialog.take() else {
             return;
         };
@@ -492,6 +494,9 @@ impl Workspace {
         }
     }
     pub(super) fn close_ui_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui_settings_dialog.is_some() {
+            self.invalidate_owner_transition(window);
+        }
         if let Some(dialog) = self.ui_settings_dialog.take() {
             dialog.close(window, cx);
             self.advance_files_context();

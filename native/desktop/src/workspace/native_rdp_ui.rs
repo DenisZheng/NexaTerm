@@ -613,7 +613,11 @@ impl Workspace {
     }
 
     fn enter_native_rdp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !cfg!(windows) || self.native_desktop_visible() || !self.native_rdp.gate.enter() {
+        if !cfg!(windows) || self.native_desktop_visible() {
+            return;
+        }
+        self.invalidate_owner_transition(window);
+        if !self.native_rdp.gate.enter() {
             return;
         }
         self.native_rdp.bump_scope();
@@ -649,6 +653,7 @@ impl Workspace {
         {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.native_rdp.bump_scope();
         self.native_rdp.lane.suspend(window, cx);
         self.native_rdp.cancel_pending(window, cx);
@@ -685,6 +690,7 @@ impl Workspace {
         if !self.native_rdp.can_setup(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.native_rdp.lane.suspend(window, cx);
         let Some(stamp) = self.native_rdp.gate.next() else {
             return;
@@ -1052,6 +1058,7 @@ impl Workspace {
         if !valid {
             return;
         }
+        self.invalidate_owner_transition(window);
         let setup = self.native_rdp.setup.take().unwrap();
         let review = setup.review.unwrap();
         let saved = setup.saved;
@@ -1147,6 +1154,9 @@ impl Workspace {
         else {
             return;
         };
+        if pending.prompt.is_some() {
+            window.invalidate_interaction_scope();
+        }
         let Some(prompt) = pending.prompt.take() else {
             return;
         };
@@ -1241,6 +1251,7 @@ impl Workspace {
                         && !pending.task.is_finished()
                     {
                         pending.received_prompt = true;
+                        window.invalidate_interaction_scope();
                         pending.prompt = Some(Prompt {
                             username: cx.new(|cx| {
                                 InputState::new(window, cx)
@@ -1309,6 +1320,7 @@ impl Workspace {
                 )
             {
                 self.native_rdp.worker = Some(pending.task);
+                window.invalidate_interaction_scope();
                 match self
                     .native_rdp
                     .lane
@@ -1427,6 +1439,7 @@ impl Workspace {
                     return false;
                 }
             }
+            self.invalidate_owner_transition(window);
             self.native_rdp.close_all = true;
             self.native_rdp.setup = None;
             self.native_rdp.cancel_pending(window, cx);
@@ -1542,6 +1555,7 @@ impl Workspace {
                                         Some(PaneStatus::Live)
                                     )
                                 {
+                                    window.invalidate_interaction_scope();
                                     this.native_rdp.bump_scope();
                                     this.native_rdp.lane.activate(id, false, window, cx);
                                     cx.notify();
@@ -1582,6 +1596,7 @@ impl Workspace {
                                 {
                                     return;
                                 }
+                                window.invalidate_interaction_scope();
                                 if closed {
                                     if this.native_rdp.worker.is_none()
                                         && this.native_rdp.lane.remove_closed(
@@ -1616,11 +1631,14 @@ impl Workspace {
                                                 && !window.has_active_dialog(cx)
                                                 && this.native_rdp.lane.status(id, cx) == status
                                                 && this.native_rdp.worker.is_none()
-                                                && this.native_rdp.lane.remove_closed(
-                                                    id,
-                                                    RemovePolicy::ReviewedUnconfirmed,
-                                                    cx,
-                                                )
+                                                && {
+                                                    window.invalidate_interaction_scope();
+                                                    this.native_rdp.lane.remove_closed(
+                                                        id,
+                                                        RemovePolicy::ReviewedUnconfirmed,
+                                                        cx,
+                                                    )
+                                                }
                                             {
                                                 this.native_rdp
                                                     .titles
@@ -1845,7 +1863,7 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label(tr(cx, UiMessage::NativeDesktopCancel))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_rdp.gate.current(stamp)
                                     && this
                                         .native_rdp
@@ -1853,6 +1871,7 @@ impl Workspace {
                                         .as_ref()
                                         .is_some_and(|s| s.stamp == stamp)
                                 {
+                                    window.invalidate_interaction_scope();
                                     this.native_rdp.setup = None;
                                     cx.notify();
                                 }
@@ -1936,6 +1955,7 @@ impl Workspace {
                                         Some(PaneStatus::Live)
                                     )
                                 {
+                                    window.invalidate_interaction_scope();
                                     this.native_rdp.bump_scope();
                                     this.native_rdp.lane.activate(id, true, window, cx);
                                     cx.notify();
@@ -1953,6 +1973,7 @@ impl Workspace {
                                     && this.native_rdp.exact_window(window)
                                     && this.native_rdp.lane.active() == Some(id)
                                 {
+                                    window.invalidate_interaction_scope();
                                     this.native_rdp.bump_scope();
                                     this.native_rdp.lane.disarm_active(window, cx);
                                     cx.notify();

@@ -756,6 +756,7 @@ impl Workspace {
             .and_then(|s| s.load());
         match result {
             Ok(expected) => {
+                self.invalidate_owner_transition(window);
                 self.advance_files_context();
                 self.snapshot_panel = Some(SnapshotPanel {
                     token: Rc::new(()),
@@ -838,6 +839,7 @@ impl Workspace {
         })();
         match result {
             Ok((saved, capture)) => {
+                self.invalidate_owner_transition(window);
                 self.snapshot_panel = None;
                 if auto_record {
                     self.snapshot_recorder = AutoRecorder::new(
@@ -866,6 +868,7 @@ impl Workspace {
                 }
             }
             Err(e) => {
+                self.invalidate_owner_transition(window);
                 self.snapshot_panel = None;
                 self.snapshot_notice =
                     Some(format!("无法确认保存成功，请重新读取并审核工作区：{e}"));
@@ -985,12 +988,14 @@ impl Workspace {
         })();
         match result {
             Ok((approved, targets)) => {
+                self.invalidate_owner_transition(window);
                 self.snapshot_panel = None;
                 self.hydrate_parked(approved, targets, window, cx);
                 self.snapshot_notice =
                     Some("已恢复所选工作区布局，SSH 窗格仍断开；选中窗格后手动连接。".into());
             }
             Err(e) => {
+                self.invalidate_owner_transition(window);
                 self.snapshot_panel = None;
                 self.snapshot_notice = Some(format!("未恢复，请重新审核：{e}"));
             }
@@ -1112,6 +1117,7 @@ impl Workspace {
                     (None, None, absent_slot.map(usize::from), Some(addresses))
                 }
             };
+            window.invalidate_interaction_scope();
             let tab = self.tabs.last_mut().unwrap();
             tab.active = active;
             tab.split_titles = split_titles;
@@ -1124,8 +1130,12 @@ impl Workspace {
             .map(|t| t.id)
         {
             self.switch(id, window, cx);
-            self.show_files = files_visible;
-        } else {
+            if self.show_files != files_visible {
+                self.invalidate_owner_transition(window);
+                self.show_files = files_visible;
+            }
+        } else if self.active_tab.is_some() || self.show_files {
+            self.invalidate_owner_transition(window);
             self.active_tab = None;
             self.show_files = false;
         }
@@ -1333,12 +1343,13 @@ impl Workspace {
                     .small()
                     .ghost()
                     .label("关闭快照面板")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this
                             .snapshot_panel
                             .as_ref()
                             .is_some_and(|p| Rc::ptr_eq(&p.token, &close))
                         {
+                            this.invalidate_owner_transition(window);
                             this.snapshot_panel = None;
                             cx.notify();
                         }

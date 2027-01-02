@@ -626,6 +626,7 @@ impl Workspace {
         if !self.can_open_protocol_catalog(w, cx) {
             return;
         }
+        self.invalidate_owner_transition(w);
         self.cancel_pending_jump_reviews(cx);
         self.cancel_pending_telnet_reviews(cx);
         self.profiles.invalidate_organizer_drag();
@@ -650,8 +651,9 @@ impl Workspace {
             }
         });
         let focus_ticket = ticket.clone();
-        let focus_subscription = cx.on_focus_out(&scope, w, move |this, _, _, cx| {
+        let focus_subscription = cx.on_focus_out(&scope, w, move |this, _, window, cx| {
             if this.protocol_catalog_matches(&focus_ticket) {
+                this.invalidate_owner_transition(window);
                 this.protocol_catalog = None;
                 cx.notify();
             }
@@ -704,6 +706,7 @@ impl Workspace {
             || w.has_active_dialog(cx)
             || cx.has_active_drag()
         {
+            self.invalidate_owner_transition(w);
             self.protocol_catalog = None;
             cx.notify();
             return;
@@ -1080,8 +1083,9 @@ impl Workspace {
                 Button::new("protocol-template-close")
                     .small()
                     .label(tr(cx, M::ProtocolTemplatesClose))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this.protocol_catalog_matches(&closepanel) {
+                            this.invalidate_owner_transition(window);
                             this.protocol_catalog = None;
                             cx.notify();
                         }

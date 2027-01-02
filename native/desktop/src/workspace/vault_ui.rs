@@ -658,6 +658,7 @@ impl Workspace {
         if !self.can_open_vault(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         if self.vault_ui.worker.is_none()
             || matches!(
                 self.vault_ui.snapshot().status,
@@ -784,6 +785,7 @@ impl Workspace {
         if !self.vault_panel_current(token, window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.clear_vault_draft(window, cx);
         self.retire_vault_pane(cx);
         if self.vault_ui.bindings.refresh_required {

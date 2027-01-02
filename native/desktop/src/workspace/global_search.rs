@@ -182,6 +182,7 @@ impl Workspace {
         if !self.can_open_global_search(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.profiles.invalidate_organizer_drag();
         let ticket = Rc::new(());
         let origin = self.search_origin(cx);
@@ -243,6 +244,9 @@ impl Workspace {
         cx.notify();
     }
     fn close_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>, restore: bool) {
+        if self.quick_search.is_some() {
+            self.invalidate_owner_transition(window);
+        }
         if let Some(draft) = self.quick_search.take() {
             let query = draft.query.clone();
             window.defer(cx, move |window, cx| {

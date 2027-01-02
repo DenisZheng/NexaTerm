@@ -858,8 +858,8 @@ impl Workspace {
                                 .ghost()
                                 .label(tr(cx, M::BatchConnect))
                                 .disabled(!self.can_begin_group_connect())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.begin_group_connect(&batch_group, cx)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.begin_group_connect(&batch_group, window, cx)
                                 })),
                         )
                         .child(

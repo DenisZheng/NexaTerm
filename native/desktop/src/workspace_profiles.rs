@@ -628,6 +628,7 @@ impl Workspace {
         {
             form.jump = Some(JumpChoice::Selected(Box::new(parent.clone())));
         }
+        self.invalidate_owner_transition(window);
         self.profiles.form = Some(form);
         self.profiles.pending_delete = None;
         self.profiles.message = None;
@@ -657,6 +658,7 @@ impl Workspace {
             values[2] = target.user.unwrap_or_default();
         }
         self.profiles.invalidate_organizer_drag();
+        self.invalidate_owner_transition(window);
         self.profiles.form = Some(Form::new(
             values,
             None,
@@ -740,6 +742,7 @@ impl Workspace {
         let label =
             cx.new(|cx| InputState::new(window, cx).default_value(source.profile().label.clone()));
         self.profiles.invalidate_organizer_drag();
+        self.invalidate_owner_transition(window);
         self.profiles.promote = Some(PromoteDraft {
             ticket: Rc::new(()),
             source,
@@ -749,7 +752,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn confirm_promote(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn confirm_promote(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         let Some(draft) = self
             .profiles
             .promote
@@ -761,6 +764,7 @@ impl Workspace {
         let source = draft.source.clone();
         let label = draft.label.read(cx).value().to_string();
         let Some(pane) = self.resolve_temporary(&source, cx) else {
+            self.invalidate_owner_transition(window);
             self.profiles.promote = None;
             self.profiles.message = Some(tr(cx, M::TemporaryChanged).into());
             cx.notify();
@@ -787,6 +791,7 @@ impl Workspace {
                 return;
             }
         };
+        self.invalidate_owner_transition(window);
         let bound = self.attach_temporary(&source, &pane, saved, cx);
         self.profiles.promote = None;
         self.profiles.message = Some(
@@ -1624,8 +1629,8 @@ impl Workspace {
                                         .disabled(
                                             self.resolve_temporary(&draft.source, cx).is_none(),
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.confirm_promote(&confirm, cx)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.confirm_promote(&confirm, window, cx)
                                         })),
                                 )
                                 .child(
@@ -1633,13 +1638,14 @@ impl Workspace {
                                         .small()
                                         .ghost()
                                         .label(tr(cx, M::Back))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             if this
                                                 .profiles
                                                 .promote
                                                 .as_ref()
                                                 .is_some_and(|d| Rc::ptr_eq(&cancel, &d.ticket))
                                             {
+                                                this.invalidate_owner_transition(window);
                                                 this.profiles.promote = None;
                                                 this.profiles.message = None;
                                                 cx.notify();
@@ -2003,6 +2009,7 @@ impl Workspace {
                                     if this.profiles.form.as_ref().is_some_and(|form| {
                                         Rc::ptr_eq(&form.ticket, &cancel_ticket)
                                     }) {
+                                        this.invalidate_owner_transition(window);
                                         this.invalidate_profile_test(window, cx);
                                         this.profiles.form = None;
                                         this.profiles.message = None;
@@ -2112,10 +2119,11 @@ impl Workspace {
                                 .small()
                                 .ghost()
                                 .label(tr(cx, M::Cancel))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.profiles.split.as_ref().is_some_and(|draft| {
                                         Rc::ptr_eq(&draft.ticket, &cancel_ticket)
                                     }) {
+                                        this.invalidate_owner_transition(window);
                                         this.profiles.clear_split_selection();
                                         cx.notify();
                                     }
@@ -2136,11 +2144,12 @@ impl Workspace {
                                 .ghost()
                                 .label(label)
                                 .disabled(!self.can_choose_split() || self.profiles.store.is_none())
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if this.can_choose_split()
                                         && this.profiles.split.is_none()
                                         && this.profiles.store.is_some()
                                     {
+                                        this.invalidate_owner_transition(window);
                                         this.profiles.pending_delete = None;
                                         this.profiles.message = None;
                                         this.profiles.invalidate_organizer_drag();

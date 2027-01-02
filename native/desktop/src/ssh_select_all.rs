@@ -206,6 +206,8 @@ impl SshView {
                 Some("终端查询繁忙或画面已变化；请重新全选。"),
             ),
         };
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_monitor();
         self.full_selection = Some(FullSelection {
             binding,
             window: window.window_handle().window_id(),
@@ -228,6 +230,8 @@ impl SshView {
         if !self.select_all_current(nonce, window, cx) {
             return;
         }
+        window.invalidate_interaction_scope();
+        self.revoke_mcp_monitor();
         self.invalidate_select_all();
         self.focus.focus(window, cx);
         cx.notify();

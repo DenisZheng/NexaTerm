@@ -489,6 +489,7 @@ impl Workspace {
         if !self.can_open_external_desktop(w, cx) {
             return;
         }
+        self.invalidate_owner_transition(w);
         self.cancel_pending_jump_reviews(cx);
         self.cancel_pending_telnet_reviews(cx);
         self.profiles.invalidate_organizer_drag();
@@ -579,7 +580,7 @@ impl Workspace {
             cx.notify();
         }
     }
-    pub(super) fn retire_external_setup(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn retire_external_setup(&mut self, w: &Window, cx: &mut Context<Self>) {
         // Focus/tab changes before admission retire the plan; once the user
         // explicitly consumed it, external client focus is expected and the
         // exact process/receipt must remain available independently.
@@ -588,6 +589,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| p.run.is_none())
         {
+            self.invalidate_owner_transition(w);
             self.external_desktop = None;
             cx.notify();
         }
@@ -629,7 +631,7 @@ impl Workspace {
             || w.has_active_dialog(cx)
             || cx.has_active_drag()
         {
-            self.retire_external_setup(cx);
+            self.retire_external_setup(w, cx);
             return;
         }
         if panel.composing(cx) || !panel.scope.contains_focused(w, cx) {
@@ -1203,9 +1205,9 @@ impl Workspace {
                 Button::new("external-desktop-close-setup")
                     .small()
                     .label(tr(cx, M::ExternalCancelSetup))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this.external_matches(&close) {
-                            this.retire_external_setup(cx);
+                            this.retire_external_setup(window, cx);
                         }
                     })),
             )

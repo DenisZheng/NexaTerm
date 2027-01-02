@@ -91,8 +91,9 @@ impl Workspace {
                 .xsmall()
                 .ghost()
                 .disabled(self.moving.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if this.moving.is_none() && this.move_anchor(cx) == Some(anchor) {
+                        this.invalidate_owner_transition(window);
                         this.advance_files_context();
                         this.moving = Some(MoveDraft {
                             anchor,
@@ -128,6 +129,7 @@ impl Workspace {
             .position(|tab| tab.id == expected.tab)
             .expect("已核对来源标签");
         // 只释放旧标签及焦点监听。窗格和文件／传输状态按原 EntityId 保留。
+        self.invalidate_owner_transition(window);
         let mut old = self.tabs.remove(source_index);
         old.focus_hooks.clear();
         let right = old.panes.pop().expect("已核对来源窗格");
@@ -209,12 +211,13 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label("取消")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .moving
                                     .as_ref()
                                     .is_some_and(|draft| Rc::ptr_eq(&draft.ticket, &cancel))
                                 {
+                                    this.invalidate_owner_transition(window);
                                     this.moving = None;
                                     cx.notify();
                                 }

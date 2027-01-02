@@ -381,6 +381,7 @@ impl Workspace {
         if !self.can_open_scheduled_inventory(window, cx) {
             return;
         }
+        self.invalidate_owner_transition(window);
         self.advance_files_context();
         self.profiles.invalidate_organizer_drag();
         let ticket = Rc::new(());
@@ -520,13 +521,14 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn close_scheduled(&mut self, ticket: &Rc<()>, cx: &mut Context<Self>) {
+    fn close_scheduled(&mut self, ticket: &Rc<()>, window: &Window, cx: &mut Context<Self>) {
         if self
             .scheduled_inventory
             .panel
             .as_ref()
             .is_some_and(|p| Rc::ptr_eq(&p.ticket, ticket))
         {
+            self.invalidate_owner_transition(window);
             self.scheduled_inventory.panel = None;
             self.scheduled_inventory.reveal = None;
             if let Some(run) = self
@@ -544,12 +546,13 @@ impl Workspace {
             .as_ref()
             .is_some_and(|p| Rc::ptr_eq(&p.ticket, ticket))
         {
+            self.invalidate_owner_transition(window);
             self.scheduled_inventory.history = None;
             self.scheduled_inventory.reveal = None;
             cx.notify();
         }
     }
-    pub(super) fn suspend_scheduled_inventory(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn suspend_scheduled_inventory(&mut self, window: &Window, cx: &mut Context<Self>) {
         let ticket = self
             .scheduled_inventory
             .panel
@@ -562,7 +565,7 @@ impl Workspace {
                     .map(|p| p.ticket.clone())
             });
         if let Some(ticket) = ticket {
-            self.close_scheduled(&ticket, cx);
+            self.close_scheduled(&ticket, window, cx);
         }
         if let Some(run) = &mut self.scheduled_inventory.active {
             run.cancel();
@@ -579,12 +582,12 @@ impl Workspace {
             && (invalid || !self.scheduled_surface_clear(cx))
         {
             let ticket = p.ticket.clone();
-            self.close_scheduled(&ticket, cx);
+            self.close_scheduled(&ticket, window, cx);
         }
         if let Some(p) = self.scheduled_inventory.panel.as_ref() {
             let ticket = p.ticket.clone();
             if invalid || owner.as_ref() != Some(&p.owner) {
-                self.close_scheduled(&ticket, cx);
+                self.close_scheduled(&ticket, window, cx);
             } else if p.review.is_some() {
                 let check = Instant::now() >= p.next_profile_check;
                 let profile_ok = !check || self.scheduled_profile_current(&p.owner);
@@ -972,11 +975,9 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label(tr(cx, M::OpsCloseHistory))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.close_scheduled(&ticket, cx)
-                                }),
-                            ),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_scheduled(&ticket, window, cx)
+                            })),
                     )
                     .into_any_element(),
             );
@@ -1061,9 +1062,9 @@ impl Workspace {
                         .small()
                         .ghost()
                         .label(tr(cx, M::ScheduledClose))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.close_scheduled(&close, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close_scheduled(&close, window, cx)
+                        })),
                 )
                 .into_any_element(),
         )
