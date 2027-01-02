@@ -26,7 +26,10 @@ use sha2::{Digest, Sha256};
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -577,11 +580,224 @@ impl Frame {
     }
 }
 
+// Typed, adapter-private input route. No generic ManualInput can construct
+// a modifier event, and no general scan-code allowlist is expanded.
+#[derive(Clone, Copy)]
+enum LogicalModifier {
+    Shift,
+    Ctrl,
+    Alt,
+}
+impl LogicalModifier {
+    const ORDER: [Self; 3] = [Self::Shift, Self::Ctrl, Self::Alt];
+    fn bit(self) -> u8 {
+        match self {
+            Self::Shift => 1,
+            Self::Ctrl => 2,
+            Self::Alt => 4,
+        }
+    }
+    fn code(self) -> u8 {
+        match self {
+            Self::Shift => 0x2a,
+            Self::Ctrl => 0x1d,
+            Self::Alt => 0x38,
+        }
+    }
+}
+
+/// Explicit logical state, never inferred from physical side, AltGr, Meta,
+/// IME, or raw character text. Caller must review source provenance.
+#[derive(Clone, Copy, Default)]
+pub struct ReviewedLogicalModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+impl ReviewedLogicalModifiers {
+    fn bits(self) -> u8 {
+        u8::from(self.shift) | u8::from(self.ctrl) << 1 | u8::from(self.alt) << 2
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingEvent {
+    Ordinary(ManualInput),
+    Modifier { key: LogicalModifier, release: bool },
+}
+impl PendingEvent {
+    fn supported_by(self, state: &State) -> bool {
+        match self {
+            Self::Ordinary(event) => state.modifier_scope.is_none() && event.supported_by(state),
+            Self::Modifier { .. } => {
+                state.supported
+                    && state
+                        .modifier_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.active())
+            }
+        }
+    }
+    fn wire(self, w: u16, h: u16) -> Option<ironrdp_pdu::input::fast_path::FastPathInputEvent> {
+        use ironrdp_pdu::input::fast_path::{FastPathInputEvent as Event, KeyboardFlags};
+        match self {
+            Self::Ordinary(event) => event.wire(w, h),
+            Self::Modifier { key, release } => Some(Event::KeyboardEvent(
+                if release {
+                    KeyboardFlags::RELEASE
+                } else {
+                    KeyboardFlags::empty()
+                },
+                key.code(),
+            )),
+        }
+    }
+    // Called only after the exact bounded local write completed and the
+    // worker revalidated owner/frame/grant. This never claims remote delivery.
+    fn written(self, state: &mut State) -> Result<()> {
+        fn update(bits: &mut u128, code: u8, release: bool) -> Result<()> {
+            // Only the checked ManualInput wire allowlist (<= 0x39),
+            // typed navigation enum (<= 0x58), and button indices 0..=2
+            // reach this update after a successful write.
+            let bit = 1u128
+                .checked_shl(u32::from(code))
+                .ok_or_else(|| anyhow::anyhow!("invalid input index"))?;
+            if release {
+                *bits &= !bit;
+            } else {
+                *bits |= bit;
+            }
+            Ok(())
+        }
+        match self {
+            Self::Ordinary(ManualInput::Key { code, release }) => {
+                update(&mut state.ordinary_keys, code, release)
+            }
+            Self::Ordinary(ManualInput::NavigationKey { key, release }) => {
+                let (code, extended) = key.scancode();
+                update(
+                    if extended {
+                        &mut state.extended_keys
+                    } else {
+                        &mut state.ordinary_keys
+                    },
+                    code,
+                    release,
+                )
+            }
+            Self::Ordinary(ManualInput::Left { down, .. }) => update(&mut state.buttons, 0, !down),
+            Self::Ordinary(ManualInput::Right { down, .. }) => update(&mut state.buttons, 1, !down),
+            Self::Ordinary(ManualInput::Middle { down, .. }) => {
+                update(&mut state.buttons, 2, !down)
+            }
+            Self::Ordinary(_) => Ok(()),
+            Self::Modifier { key, release } => {
+                if release {
+                    state.modifier_bits &= !key.bit();
+                } else {
+                    state.modifier_bits |= key.bit();
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+// Atomic retirement interlock prevents old lease Drop/cancel racing a
+// successful neutral invalidation followed by a new lease in the same run.
+const SCOPE_ACTIVE: u8 = 0;
+const SCOPE_RETIRING: u8 = 1;
+const SCOPE_INVALID: u8 = 2;
+struct ModifierScope {
+    status: AtomicU8,
+    sequence: u64,
+}
+impl ModifierScope {
+    fn active(&self) -> bool {
+        self.status.load(Ordering::Acquire) == SCOPE_ACTIVE
+    }
+    fn begin_retire(&self) -> bool {
+        self.status
+            .compare_exchange(
+                SCOPE_ACTIVE,
+                SCOPE_RETIRING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    fn invalidate_neutral(&self) -> bool {
+        self.status
+            .compare_exchange(
+                SCOPE_ACTIVE,
+                SCOPE_INVALID,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+/// A sealed, non-cloneable, one-frame lease. No automatic target replay.
+/// Loss of the lease revokes its exact grant; held/uncertain input stops the
+/// owning run even if the state lock is contended.
+pub struct LogicalModifierLease {
+    stamp: Stamp,
+    sequence: u64,
+    scope: Arc<ModifierScope>,
+    shared: Weak<Shared>,
+}
+impl LogicalModifierLease {
+    fn owning_run(&self) -> Option<Arc<Shared>> {
+        let shared = self.shared.upgrade()?;
+        (shared.stamp.same(&self.stamp) && self.sequence == self.scope.sequence).then_some(shared)
+    }
+    fn retire(&self) {
+        let Some(shared) = self.owning_run() else {
+            return;
+        };
+        if !self.scope.begin_retire() {
+            return;
+        }
+        let Ok(mut state) = shared.state.try_lock() else {
+            // A racing neutral-invalidation must see RETIRING and cannot
+            // clear/rearm. Signal only this exact run, without blocking.
+            shared.cancel.send_replace(true);
+            return;
+        };
+        if !state
+            .modifier_scope
+            .as_ref()
+            .is_some_and(|scope| Arc::ptr_eq(scope, &self.scope))
+        {
+            return;
+        }
+        state.enabled = false;
+        state.granted_sequence = None;
+        if state.busy() || state.modifier_bits != 0 {
+            shared.finish_locked(&mut state, SessionEnd::Stopped);
+        } else {
+            self.scope.status.store(SCOPE_INVALID, Ordering::Release);
+            state.modifier_scope = None;
+        }
+    }
+}
+impl Drop for LogicalModifierLease {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+/// Exact step ticket, scoped to that lease; polling reports local write only.
+pub struct LogicalModifierTicket {
+    scope: Arc<ModifierScope>,
+    id: u64,
+}
+
 struct Pending {
     id: u64,
     sequence: u64,
     until: Instant,
-    event: ManualInput,
+    event: PendingEvent,
 }
 struct State {
     end: Option<SessionEnd>,
@@ -595,6 +811,19 @@ struct State {
     pending: Option<Pending>,
     inflight: Option<u64>,
     receipt: Option<InputReceipt>,
+    ordinary_keys: u128,
+    extended_keys: u128,
+    buttons: u128,
+    modifier_scope: Option<Arc<ModifierScope>>,
+    modifier_bits: u8,
+}
+impl State {
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.inflight.is_some() || self.receipt.is_some()
+    }
+    fn ordinary_held(&self) -> bool {
+        self.ordinary_keys != 0 || self.extended_keys != 0 || self.buttons != 0
+    }
 }
 struct Shared {
     stamp: Stamp,
@@ -608,6 +837,9 @@ struct Shared {
 impl Shared {
     fn finish(&self, end: SessionEnd) -> SessionEnd {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.finish_locked(&mut s, end)
+    }
+    fn finish_locked(&self, s: &mut State, end: SessionEnd) -> SessionEnd {
         let end = *s.end.get_or_insert(end);
         s.frame = None;
         s.pending = None;
@@ -615,6 +847,10 @@ impl Shared {
         s.receipt = None;
         s.enabled = false;
         s.granted_sequence = None;
+        if let Some(scope) = s.modifier_scope.take() {
+            scope.status.store(SCOPE_INVALID, Ordering::Release);
+        }
+        // Last locally written modifier bits are historical only.
         self.cancel.send_replace(true);
         end
     }
@@ -628,6 +864,16 @@ impl Shared {
         ensure!(
             rgba.len() == usize::from(self.summary.width) * usize::from(self.summary.height) * 4
         );
+        // A fixed-frame modifier lease must not cross a frame replacement.
+        // With an outstanding write or locally held modifier its disposition
+        // is unknown to the remote, so fail the run rather than infer releases.
+        if let Some(scope) = s.modifier_scope.as_ref() {
+            if s.busy() || s.modifier_bits != 0 || !scope.invalidate_neutral() {
+                self.finish_locked(&mut s, SessionEnd::Failed(SessionError::Protocol));
+                bail!("modifier scope changed before neutral local receipt");
+            }
+            s.modifier_scope = None;
+        }
         s.sequence = seq;
         // New pixels need a new actual paint receipt; do not rearm.
         s.enabled = false;
@@ -678,20 +924,29 @@ impl Shared {
             ensure!(
                 s.end.is_none()
                     && s.inflight == Some(cmd.id)
+                    && cmd.event.supported_by(&s)
                     && s.granted_sequence == Some(cmd.sequence)
                     && s.sequence == cmd.sequence
                     && Instant::now() < cmd.until
             );
         }
-        timeout_at(cmd.until, writer.write_all(&bytes)).await??;
+        let written = timeout_at(cmd.until, writer.write_all(&bytes)).await;
+        if !matches!(&written, Ok(Ok(()))) && matches!(cmd.event, PendingEvent::Modifier { .. }) {
+            // A partial local write cannot be retried or interpreted as an
+            // acknowledged remote key. Close this one session.
+            self.finish(SessionEnd::Failed(SessionError::Protocol));
+        }
+        written??;
         let mut s = self.state.lock().map_err(|_| anyhow::anyhow!("state"))?;
         ensure!(
             s.end.is_none()
                 && s.inflight == Some(cmd.id)
+                && cmd.event.supported_by(&s)
                 && s.granted_sequence == Some(cmd.sequence)
                 && s.sequence == cmd.sequence
                 && Instant::now() < cmd.until
         );
+        cmd.event.written(&mut s)?;
         s.inflight = None;
         s.receipt = Some(InputReceipt::WrittenLocal(cmd.id));
         Ok(())
@@ -747,6 +1002,11 @@ impl SessionOwner {
                 pending: None,
                 inflight: None,
                 receipt: None,
+                ordinary_keys: 0,
+                extended_keys: 0,
+                buttons: 0,
+                modifier_scope: None,
+                modifier_bits: 0,
             }),
             cancel: watch::channel(false).0,
             input: Notify::new(),
@@ -787,7 +1047,11 @@ impl SessionOwner {
         let Ok(mut s) = shared.state.try_lock() else {
             return false;
         };
-        if !shared.current(&s, f) || shared.summary.access != Access::Interactive || !s.supported {
+        if !shared.current(&s, f)
+            || shared.summary.access != Access::Interactive
+            || !s.supported
+            || s.modifier_scope.is_some()
+        {
             return false;
         }
         s.enabled = true;
@@ -800,6 +1064,7 @@ impl SessionOwner {
         let mut s = shared.state.try_lock().ok()?;
         if !shared.current(&s, f)
             || !event.supported_by(&s)
+            || s.modifier_scope.is_some()
             || !s.enabled
             || s.granted_sequence != Some(f.sequence)
             || s.pending.is_some()
@@ -814,13 +1079,16 @@ impl SessionOwner {
             id,
             sequence: f.sequence,
             until: (Instant::now() + INPUT_DEADLINE).min(shared.deadline),
-            event,
+            event: PendingEvent::Ordinary(event),
         });
         shared.input.notify_one();
         Some(id)
     }
     pub fn take_input_receipt(&self) -> Option<InputReceipt> {
         let mut s = self.current.as_ref()?.state.try_lock().ok()?;
+        if s.modifier_scope.is_some() {
+            return None;
+        }
         s.receipt.take()
     }
     pub fn cancel_current(&self) {
@@ -1118,6 +1386,7 @@ impl NativeSession {
         if !self.witness_current(&s, witness)
             || self.access() != Access::Interactive
             || !s.supported
+            || s.modifier_scope.is_some()
         {
             return false;
         }
@@ -1147,6 +1416,7 @@ impl NativeSession {
             .map_err(|_| GuiSessionError::InputBusy)?;
         if !self.witness_current(&s, witness)
             || !event.supported_by(&s)
+            || s.modifier_scope.is_some()
             || !s.enabled
             || s.granted_sequence != Some(witness.sequence)
         {
@@ -1161,7 +1431,7 @@ impl NativeSession {
             id,
             sequence: witness.sequence,
             until: (Instant::now() + INPUT_DEADLINE).min(self.shared.deadline),
-            event,
+            event: PendingEvent::Ordinary(event),
         });
         self.shared.input.notify_one();
         Ok(id)
@@ -1173,7 +1443,7 @@ impl NativeSession {
         let Ok(mut s) = self.shared.state.try_lock() else {
             return InputPoll::Pending;
         };
-        if s.end.is_some() {
+        if s.end.is_some() || s.modifier_scope.is_some() {
             return InputPoll::Unconfirmed;
         }
         match s.receipt.take() {
@@ -1185,6 +1455,173 @@ impl NativeSession {
             None => InputPoll::Unconfirmed,
         }
     }
+    /// Begin a separately reviewed logical-only modifier lease after the
+    /// host proves current actual paint and fresh manual scope. This path is
+    /// deliberately not usable through generic input and cannot carry chords.
+    pub fn begin_logical_modifier_lease(
+        &self,
+        owner: &SessionOwner,
+        witness: &FrameWitness,
+    ) -> std::result::Result<LogicalModifierLease, GuiSessionError> {
+        if !self.same_owner(owner) {
+            return Err(GuiSessionError::OwnerRetired);
+        }
+        let mut s = self
+            .shared
+            .state
+            .try_lock()
+            .map_err(|_| GuiSessionError::InputBusy)?;
+        if !self.witness_current(&s, witness)
+            || self.access() != Access::Interactive
+            || !s.supported
+            || !s.enabled
+            || s.granted_sequence != Some(witness.sequence)
+            || s.modifier_scope.is_some()
+            || s.modifier_bits != 0
+            || s.ordinary_held()
+            || s.busy()
+        {
+            return Err(GuiSessionError::InputRejected);
+        }
+        let scope = Arc::new(ModifierScope {
+            status: AtomicU8::new(SCOPE_ACTIVE),
+            sequence: witness.sequence,
+        });
+        s.modifier_scope = Some(scope.clone());
+        Ok(LogicalModifierLease {
+            stamp: witness.stamp.clone(),
+            sequence: witness.sequence,
+            scope,
+            shared: Arc::downgrade(&self.shared),
+        })
+    }
+
+    /// One canonical release (reverse order) or press (forward order) per
+    /// independently reviewed fresh observation. No stored target, queued
+    /// follow-ups, guessed physical identities, or delayed replay.
+    pub fn submit_logical_modifier(
+        &self,
+        owner: &SessionOwner,
+        witness: &FrameWitness,
+        lease: &LogicalModifierLease,
+        desired: ReviewedLogicalModifiers,
+    ) -> std::result::Result<Option<LogicalModifierTicket>, GuiSessionError> {
+        if !self.same_owner(owner) || !self.shared.stamp.same(&lease.stamp) {
+            return Err(GuiSessionError::OwnerRetired);
+        }
+        let mut s = match self.shared.state.try_lock() {
+            Ok(s) => s,
+            Err(_) => {
+                // Never cancel a newer lease through a stale old token.
+                lease.retire();
+                return Err(GuiSessionError::ScopeUnconfirmed);
+            }
+        };
+        if !lease.scope.active()
+            || !s
+                .modifier_scope
+                .as_ref()
+                .is_some_and(|scope| Arc::ptr_eq(scope, &lease.scope))
+        {
+            return Err(GuiSessionError::InputRejected);
+        }
+        if !self.witness_current(&s, witness)
+            || lease.sequence != witness.sequence
+            || !s.enabled
+            || s.granted_sequence != Some(witness.sequence)
+            || s.ordinary_held()
+            || s.busy()
+        {
+            drop(s);
+            lease.retire();
+            return Err(GuiSessionError::ScopeUnconfirmed);
+        }
+        let desired = desired.bits();
+        if desired == s.modifier_bits {
+            return Ok(None);
+        }
+        let held = s.modifier_bits;
+        let choice = LogicalModifier::ORDER
+            .into_iter()
+            .rev()
+            .find(|key| held & !desired & key.bit() != 0)
+            .map(|key| (key, true))
+            .or_else(|| {
+                LogicalModifier::ORDER
+                    .into_iter()
+                    .find(|key| desired & !held & key.bit() != 0)
+                    .map(|key| (key, false))
+            });
+        let Some((key, release)) = choice else {
+            drop(s);
+            lease.retire();
+            return Err(GuiSessionError::ScopeUnconfirmed);
+        };
+        let Some(id) = s.next.checked_add(1) else {
+            drop(s);
+            lease.retire();
+            return Err(GuiSessionError::ScopeUnconfirmed);
+        };
+        s.next = id;
+        s.pending = Some(Pending {
+            id,
+            sequence: witness.sequence,
+            until: (Instant::now() + INPUT_DEADLINE).min(self.shared.deadline),
+            event: PendingEvent::Modifier { key, release },
+        });
+        self.shared.input.notify_one();
+        Ok(Some(LogicalModifierTicket {
+            scope: lease.scope.clone(),
+            id,
+        }))
+    }
+
+    /// Only the exact ticket may consume the single local-write receipt.
+    /// Wrong, expired, not-written or already-consumed receipts cannot rearm.
+    pub fn poll_logical_modifier(
+        &self,
+        owner: &SessionOwner,
+        lease: &LogicalModifierLease,
+        ticket: &LogicalModifierTicket,
+    ) -> InputPoll {
+        if !self.same_owner(owner) || !self.shared.stamp.same(&lease.stamp) {
+            return InputPoll::Unconfirmed;
+        }
+        let Ok(mut s) = self.shared.state.try_lock() else {
+            return InputPoll::Pending;
+        };
+        if s.end.is_some()
+            || !lease.scope.active()
+            || !s
+                .modifier_scope
+                .as_ref()
+                .is_some_and(|scope| Arc::ptr_eq(scope, &lease.scope))
+        {
+            return InputPoll::Unconfirmed;
+        }
+        if Arc::ptr_eq(&ticket.scope, &lease.scope)
+            && s.sequence == lease.sequence
+            && s.granted_sequence == Some(lease.sequence)
+            && Instant::now() < self.shared.deadline
+        {
+            match s.receipt {
+                Some(InputReceipt::WrittenLocal(id)) if id == ticket.id => {
+                    s.receipt = None;
+                    return InputPoll::WrittenLocally;
+                }
+                None if s.pending.as_ref().is_some_and(|p| p.id == ticket.id)
+                    || s.inflight == Some(ticket.id) =>
+                {
+                    return InputPoll::Pending;
+                }
+                _ => {}
+            }
+        }
+        drop(s);
+        lease.retire();
+        InputPoll::Unconfirmed
+    }
+
     /// Loss of visibility/focus/layout revokes the exact paint grant. If a
     /// write/receipt is outstanding, its effect may be unknown, so stop rather
     /// than synthesize a release or resume a stale event.
@@ -1195,7 +1632,15 @@ impl NativeSession {
         let busy = if let Ok(mut s) = self.shared.state.try_lock() {
             s.enabled = false;
             s.granted_sequence = None;
-            s.pending.is_some() || s.inflight.is_some() || s.receipt.is_some()
+            let busy = s.busy()
+                || s.modifier_bits != 0
+                || s.modifier_scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.invalidate_neutral());
+            if !busy {
+                s.modifier_scope = None;
+            }
+            busy
         } else {
             true
         };
@@ -2089,6 +2534,486 @@ mod gui_witness_tests {
         .unwrap()
         .confirm()
     }
+    #[derive(Default)]
+    struct CaptureWriter {
+        writes: Vec<Vec<u8>>,
+        partial: bool,
+    }
+    impl FramedWrite for CaptureWriter {
+        type WriteAllFut<'write> = std::future::Ready<std::io::Result<()>>;
+        fn write_all<'a>(&'a mut self, bytes: &'a [u8]) -> Self::WriteAllFut<'a> {
+            if self.partial {
+                self.writes.push(bytes[..1].to_vec());
+                std::future::ready(Err(std::io::Error::other("synthetic partial write")))
+            } else {
+                self.writes.push(bytes.to_vec());
+                std::future::ready(Ok(()))
+            }
+        }
+    }
+
+    fn modifier_frame(handle: &NativeSession, owner: &SessionOwner) -> FrameWitness {
+        handle.shared.state.lock().unwrap().supported = true;
+        handle.shared.publish(&[1; 24]).unwrap();
+        let FramePoll::Frame(frame) = handle.poll_frame(owner) else {
+            panic!("no frame");
+        };
+        let (witness, _) = frame.into_render_parts();
+        assert!(handle.grant_manual_witness(owner, &witness));
+        witness
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_exact_local_writes_order_and_exclusive_scope() {
+        use ironrdp_pdu::input::fast_path::{FastPathInputEvent as Event, KeyboardFlags};
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let lease = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        let all = ReviewedLogicalModifiers {
+            shift: true,
+            ctrl: true,
+            alt: true,
+        };
+        let none = ReviewedLogicalModifiers::default();
+        let mut writer = CaptureWriter::default();
+        for (desired, code, release) in [
+            (all, 0x2a, false),
+            (all, 0x1d, false),
+            (all, 0x38, false),
+            (none, 0x38, true),
+            (none, 0x1d, true),
+            (none, 0x2a, true),
+        ] {
+            let ticket = handle
+                .submit_logical_modifier(&owner, &witness, &lease, desired)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                handle.poll_logical_modifier(&owner, &lease, &ticket),
+                InputPoll::Pending
+            ));
+            assert!(
+                handle
+                    .submit_manual_witness(&owner, &witness, ManualInput::Move { x: 1, y: 1 })
+                    .is_err()
+            );
+            handle.shared.service(&mut writer).await.unwrap();
+            let flags = if release {
+                KeyboardFlags::RELEASE
+            } else {
+                KeyboardFlags::empty()
+            };
+            let expected =
+                ironrdp_session::encode_fastpath_input(&[Event::KeyboardEvent(flags, code)])
+                    .unwrap();
+            assert_eq!(writer.writes.last().unwrap(), &expected[0]);
+            assert!(matches!(
+                handle.poll_logical_modifier(&owner, &lease, &ticket),
+                InputPoll::WrittenLocally
+            ));
+        }
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &lease, none)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(writer.writes.len(), 6);
+        assert!(handle.revoke_manual(&owner));
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &lease, all)
+                .is_err()
+        );
+        assert!(handle.grant_manual_witness(&owner, &witness));
+        let newer = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &lease, all)
+                .is_err()
+        );
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &newer, none)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_partial_release_is_unknown_and_terminal() {
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let lease = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        let shift = ReviewedLogicalModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ticket = handle
+            .submit_logical_modifier(&owner, &witness, &lease, shift)
+            .unwrap()
+            .unwrap();
+        let mut writer = CaptureWriter::default();
+        handle.shared.service(&mut writer).await.unwrap();
+        assert!(matches!(
+            handle.poll_logical_modifier(&owner, &lease, &ticket),
+            InputPoll::WrittenLocally
+        ));
+        let ticket = handle
+            .submit_logical_modifier(&owner, &witness, &lease, Default::default())
+            .unwrap()
+            .unwrap();
+        writer.partial = true;
+        assert!(handle.shared.service(&mut writer).await.is_err());
+        assert!(matches!(
+            handle.poll_logical_modifier(&owner, &lease, &ticket),
+            InputPoll::Unconfirmed
+        ));
+        assert_eq!(handle.shared.state.lock().unwrap().modifier_bits, 1);
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &lease, Default::default())
+                .is_err()
+        );
+        assert_eq!(writer.writes.len(), 2);
+        assert!(matches!(handle.poll_frame(&owner), FramePoll::Retired));
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_scope_revocation_owner_and_held_ordinary_input() {
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let mut writer = CaptureWriter::default();
+        for (down, up) in [
+            (
+                ManualInput::Key {
+                    code: 0x1e,
+                    release: false,
+                },
+                ManualInput::Key {
+                    code: 0x1e,
+                    release: true,
+                },
+            ),
+            (
+                ManualInput::Left {
+                    x: 1,
+                    y: 1,
+                    down: true,
+                },
+                ManualInput::Left {
+                    x: 1,
+                    y: 1,
+                    down: false,
+                },
+            ),
+        ] {
+            let id = handle
+                .submit_manual_witness(&owner, &witness, down)
+                .unwrap();
+            handle.shared.service(&mut writer).await.unwrap();
+            assert!(matches!(
+                handle.poll_input(&owner, id),
+                InputPoll::WrittenLocally
+            ));
+            assert!(
+                handle
+                    .begin_logical_modifier_lease(&owner, &witness)
+                    .is_err()
+            );
+            let id = handle.submit_manual_witness(&owner, &witness, up).unwrap();
+            handle.shared.service(&mut writer).await.unwrap();
+            assert!(matches!(
+                handle.poll_input(&owner, id),
+                InputPoll::WrittenLocally
+            ));
+        }
+        let lease = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        let other = SessionOwner::default();
+        let shift = ReviewedLogicalModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(
+            handle
+                .submit_logical_modifier(&other, &witness, &lease, shift)
+                .is_err()
+        );
+        let ticket = handle
+            .submit_logical_modifier(&owner, &witness, &lease, shift)
+            .unwrap()
+            .unwrap();
+        assert!(!handle.revoke_manual(&owner));
+        assert!(matches!(
+            handle.poll_logical_modifier(&owner, &lease, &ticket),
+            InputPoll::Unconfirmed
+        ));
+        handle.shared.service(&mut writer).await.unwrap();
+        assert_eq!(writer.writes.len(), 4);
+        assert!(matches!(handle.poll_frame(&owner), FramePoll::Retired));
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_frame_change_does_not_cross_scope() {
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let lease = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        let newer = modifier_frame(&handle, &owner);
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &newer, &lease, Default::default())
+                .is_err()
+        );
+        let lease = handle.begin_logical_modifier_lease(&owner, &newer).unwrap();
+        let ticket = handle
+            .submit_logical_modifier(
+                &owner,
+                &newer,
+                &lease,
+                ReviewedLogicalModifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(handle.shared.publish(&[2; 24]).is_err());
+        assert!(matches!(
+            handle.poll_logical_modifier(&owner, &lease, &ticket),
+            InputPoll::Unconfirmed
+        ));
+        let mut writer = CaptureWriter::default();
+        handle.shared.service(&mut writer).await.unwrap();
+        assert!(writer.writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_busy_wrong_ticket_and_wrong_generation_do_not_rearm() {
+        for busy in [true, false] {
+            let mut owner = SessionOwner::default();
+            let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+            let witness = modifier_frame(&handle, &owner);
+            let lease = handle
+                .begin_logical_modifier_lease(&owner, &witness)
+                .unwrap();
+            let mut old_stamp = lease.stamp.clone();
+            old_stamp.generation += 1;
+            let wrong_generation = LogicalModifierLease {
+                stamp: old_stamp,
+                sequence: lease.sequence,
+                scope: lease.scope.clone(),
+                shared: lease.shared.clone(),
+            };
+            let desired = ReviewedLogicalModifiers {
+                shift: true,
+                ..Default::default()
+            };
+            assert!(
+                handle
+                    .submit_logical_modifier(&owner, &witness, &wrong_generation, desired)
+                    .is_err()
+            );
+            let ticket = handle
+                .submit_logical_modifier(&owner, &witness, &lease, desired)
+                .unwrap()
+                .unwrap();
+            let mut writer = CaptureWriter::default();
+            if busy {
+                assert!(
+                    handle
+                        .submit_logical_modifier(&owner, &witness, &lease, desired)
+                        .is_err()
+                );
+            } else {
+                handle.shared.service(&mut writer).await.unwrap();
+                let wrong_ticket = LogicalModifierTicket {
+                    id: ticket.id + 1,
+                    scope: lease.scope.clone(),
+                };
+                assert!(matches!(
+                    handle.poll_logical_modifier(&owner, &lease, &wrong_ticket),
+                    InputPoll::Unconfirmed
+                ));
+            }
+            assert!(matches!(
+                handle.poll_logical_modifier(&owner, &lease, &ticket),
+                InputPoll::Unconfirmed
+            ));
+            assert!(matches!(handle.poll_frame(&owner), FramePoll::Retired));
+            handle.shared.service(&mut writer).await.unwrap();
+            assert_eq!(writer.writes.len(), usize::from(!busy));
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_drop_neutral_and_old_lease_cannot_cancel_new() {
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let neutral = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        drop(neutral);
+        {
+            let state = handle.shared.state.lock().unwrap();
+            assert!(state.modifier_scope.is_none());
+            assert!(!state.enabled);
+            assert!(state.granted_sequence.is_none());
+            assert!(state.end.is_none());
+        }
+        assert!(handle.grant_manual_witness(&owner, &witness));
+        let old = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        assert!(handle.revoke_manual(&owner));
+        assert!(handle.grant_manual_witness(&owner, &witness));
+        let newer = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        {
+            // A stale token must not cancel a new same-run scope even when
+            // the state lock is held and submit takes the contended path.
+            let _locked = handle.shared.state.lock().unwrap();
+            assert!(
+                handle
+                    .submit_logical_modifier(&owner, &witness, &old, Default::default())
+                    .is_err()
+            );
+            assert!(!*handle.shared.cancel.borrow());
+        }
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &old, Default::default())
+                .is_err()
+        );
+        drop(old);
+        assert!(!*handle.shared.cancel.borrow());
+        assert!(
+            handle
+                .submit_logical_modifier(&owner, &witness, &newer, Default::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_drop_held_or_queued_closes_exact_run() {
+        for locally_written in [false, true] {
+            let mut owner = SessionOwner::default();
+            let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+            let witness = modifier_frame(&handle, &owner);
+            let lease = handle
+                .begin_logical_modifier_lease(&owner, &witness)
+                .unwrap();
+            let desired = ReviewedLogicalModifiers {
+                shift: true,
+                ..Default::default()
+            };
+            let ticket = handle
+                .submit_logical_modifier(&owner, &witness, &lease, desired)
+                .unwrap()
+                .unwrap();
+            let mut writer = CaptureWriter::default();
+            if locally_written {
+                handle.shared.service(&mut writer).await.unwrap();
+                assert!(matches!(
+                    handle.poll_logical_modifier(&owner, &lease, &ticket),
+                    InputPoll::WrittenLocally
+                ));
+            }
+            drop(lease);
+            assert!(*handle.shared.cancel.borrow());
+            assert!(matches!(handle.poll_frame(&owner), FramePoll::Retired));
+            handle.shared.service(&mut writer).await.unwrap();
+            assert_eq!(writer.writes.len(), usize::from(locally_written));
+        }
+    }
+
+    struct PausedWriter(bool);
+    impl FramedWrite for PausedWriter {
+        type WriteAllFut<'write> = std::future::Pending<std::io::Result<()>>;
+        fn write_all<'a>(&'a mut self, _: &'a [u8]) -> Self::WriteAllFut<'a> {
+            self.0 = true;
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_drop_inflight_unknown_never_replays() {
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let lease = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        let desired = ReviewedLogicalModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let _ticket = handle
+            .submit_logical_modifier(&owner, &witness, &lease, desired)
+            .unwrap()
+            .unwrap();
+        let mut writer = PausedWriter(false);
+        {
+            let service = handle.shared.service(&mut writer);
+            tokio::pin!(service);
+            tokio::select! { biased;
+                _ = &mut service => panic!("unexpected write completion"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(handle.shared.state.lock().unwrap().inflight.is_some());
+            drop(lease);
+            assert!(*handle.shared.cancel.borrow());
+            assert!(matches!(handle.poll_frame(&owner), FramePoll::Retired));
+        }
+        assert!(writer.0);
+        let mut second = CaptureWriter::default();
+        handle.shared.service(&mut second).await.unwrap();
+        assert!(second.writes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn logical_modifier_drop_contended_signals_without_rearming() {
+        let mut owner = SessionOwner::default();
+        let (handle, _runner) = owner.reserve(review()).unwrap().into_gui_runner();
+        let witness = modifier_frame(&handle, &owner);
+        let lease = handle
+            .begin_logical_modifier_lease(&owner, &witness)
+            .unwrap();
+        {
+            let state = handle.shared.state.lock().unwrap();
+            // Drop must never wait for its own contended mutex.
+            drop(lease);
+            assert!(*handle.shared.cancel.borrow());
+            assert!(!state.modifier_scope.as_ref().unwrap().active());
+        }
+        assert!(!handle.grant_manual_witness(&owner, &witness));
+        assert!(
+            handle
+                .begin_logical_modifier_lease(&owner, &witness)
+                .is_err()
+        );
+        // Worker cancellation owns terminal cleanup. A racing frame publish
+        // must not clear the retired scope and allow a newer grant.
+        assert!(handle.shared.publish(&[2; 24]).is_err());
+        assert!(matches!(handle.poll_frame(&owner), FramePoll::Retired));
+    }
+
     #[tokio::test]
     async fn gui_witness_moves_pixels_exact_owner_and_no_rearm() {
         let mut owner = SessionOwner::default();
