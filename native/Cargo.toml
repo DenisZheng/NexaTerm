@@ -1,9 +1,14 @@
 [workspace]
 members = ["desktop", "terminal-runtime", "session-core"]
-exclude = ["experimental/rdp-gpui-bridge", "experimental/rdp-session-adapter", "vendor/ironrdp", "experimental/vnc-gpui-bridge", "experimental/vnc-strict-probe", "vendor/vnc-rs"]
+exclude = ["experimental/rdp-gpui-bridge", "experimental/rdp-session-adapter", "vendor/ironrdp", "experimental/vnc-gpui-bridge", "experimental/vnc-strict-probe", "vendor/vnc-rs", "vendor/gpui-pre-0.3.16", "vendor/gpui-component-0.13.0"]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+# Exact original locked crates with the additive interaction-revocation seam.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre-0.3.16" }
+gpui-component = { path = "vendor/gpui-component-0.13.0" }

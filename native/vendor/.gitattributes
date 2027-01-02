@@ -1,0 +1,6 @@
+# Preserve exact checksum-audited GPUI archive bytes on every checkout.
+gpui-pre-0.3.16/** -text !eol
+gpui-component-0.13.0/** -text !eol
+# Exact archive whitespace exceptions for two unchanged upstream files.
+gpui-pre-0.3.16/src/_accessibility.rs whitespace=-blank-at-eol
+gpui-component-0.13.0/src/highlighter/languages/proto/highlights.scm whitespace=-blank-at-eof

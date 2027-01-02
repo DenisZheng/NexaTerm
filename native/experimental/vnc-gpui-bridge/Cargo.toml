@@ -19,3 +19,8 @@ image = { version = "=0.25.10", default-features = false }
 smallvec = "=1.16.6"
 # Standalone reviewed source only; never publish this mutable path dependency.
 nexaterm-vnc-session-adapter = { path = "../vnc-strict-probe" }
+
+# Standalone resolution uses the same repository-relative reviewed crate sources.
+[patch.crates-io]
+gpui-pre = { path = "../../vendor/gpui-pre-0.3.16" }
+gpui-component = { path = "../../vendor/gpui-component-0.13.0" }
