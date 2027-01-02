@@ -18,6 +18,9 @@ use nexaterm_vnc_session_adapter::session_adapter::{
 };
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
+#[cfg(test)]
+mod text_scope_model;
+
 const MAX_WIDTH: u16 = 2048;
 const MAX_HEIGHT: u16 = 1200;
 const POLL: Duration = Duration::from_millis(33);
