@@ -6,6 +6,7 @@ pub mod ai_worker;
 pub mod batch_launch;
 pub mod docker_inventory;
 pub mod editor_format;
+pub mod ephemeral_proxy_transfer;
 pub mod external_desktop;
 pub mod live_display;
 mod local;
@@ -414,7 +415,45 @@ impl Connection {
             ));
         }
         Self::start_route_inner(
-            transport::ConnectionRoute::AdvancedProxy(Box::new((target, inputs, options))),
+            transport::ConnectionRoute::AdvancedProxy(Box::new(transport::AdvancedProxyAttempt {
+                target,
+                inputs,
+                options,
+                transfer: None,
+            })),
+            viewport,
+            None,
+        )
+    }
+
+    /// Dedicated ephemeral V6 route. The PaneSession caller holds the
+    /// reviewed catalog writer guard; this transport never accepts a
+    /// stale witness or a non-authenticated proxy.
+    pub(crate) fn start_guarded_ephemeral_proxy(
+        target: Target,
+        viewport: Viewport,
+        inputs: AttemptInputs,
+        options: ssh_advanced::AdvancedOptions,
+        transfer: ephemeral_proxy_transfer::EphemeralProxyTransfer,
+    ) -> std::io::Result<Self> {
+        if !transfer.current()
+            || !target
+                .proxy
+                .as_ref()
+                .is_some_and(|route| route.auth_mode == proxy::ProxyAuthMode::UserPassword)
+            || !transport::accepts_advanced_proxy(&target, &inputs, options)
+        {
+            return Err(std::io::Error::other(
+                "单次高级代理凭据审核已撤销；未启动连接。",
+            ));
+        }
+        Self::start_route_inner(
+            transport::ConnectionRoute::AdvancedProxy(Box::new(transport::AdvancedProxyAttempt {
+                target,
+                inputs,
+                options,
+                transfer: Some(transfer),
+            })),
             viewport,
             None,
         )

@@ -493,6 +493,7 @@ impl SshView {
                 })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn retry_advanced_ui(
         &mut self,
         generation: u64,
@@ -501,6 +502,7 @@ impl SshView {
         window: &mut Window,
         cx: &mut Context<Self>,
         inputs: AttemptInputs,
+        transfer: Option<session_core::ephemeral_proxy_transfer::EphemeralProxyTransfer>,
     ) -> bool {
         let Some((workspace, scope, size)) = self.advanced_admission(proof, window, cx) else {
             return false;
@@ -515,14 +517,34 @@ impl SshView {
         let Ok(store) = workspace.read(cx).jump_store(scope) else {
             return false;
         };
-        self.session.retry_saved_advanced(
-            generation,
-            review.review_id,
-            store,
-            review.review,
-            Some(size),
-            inputs,
-        )
+        if self.session.is_ephemeral_advanced_proxy() {
+            if !crate::workspace::EPHEMERAL_PROXY_LAUNCH_PROVEN {
+                return false;
+            }
+            let Some(transfer) = transfer else {
+                return false;
+            };
+            self.session.retry_guarded_ephemeral_advanced_proxy(
+                generation,
+                review.review_id,
+                store,
+                review.review,
+                Some(size),
+                inputs,
+                transfer,
+            )
+        } else if transfer.is_none() {
+            self.session.retry_saved_advanced(
+                generation,
+                review.review_id,
+                store,
+                review.review,
+                Some(size),
+                inputs,
+            )
+        } else {
+            false
+        }
     }
 
     pub(super) fn advanced_review_panel(&self, cx: &Context<Self>) -> Option<Div> {
@@ -542,6 +564,35 @@ impl SshView {
                 .gap_1()
                 .p_1()
                 .child(div().text_xs().child(tr(cx, M::AdvancedSshReviewWarning)))
+                .children(
+                    self.session
+                        .ephemeral_proxy_transfer_receipt()
+                        .map(|receipt| {
+                            use session_core::ephemeral_proxy_transfer::TransferPhase;
+                            div().text_xs().child(format!(
+                                "{} · {}",
+                                tr(
+                                    cx,
+                                    match receipt.phase {
+                                        TransferPhase::NotDispatched =>
+                                            M::EphemeralTransferNotDispatched,
+                                        TransferPhase::ProxyPossiblySubmitted =>
+                                            M::EphemeralTransferProxyPossible,
+                                        TransferPhase::SshPossiblySubmitted =>
+                                            M::EphemeralTransferSshPossible,
+                                    }
+                                ),
+                                tr(
+                                    cx,
+                                    if receipt.revoked {
+                                        M::EphemeralTransferRevoked
+                                    } else {
+                                        M::EphemeralTransferReceipt
+                                    }
+                                )
+                            ))
+                        }),
+                )
                 .child(div().text_xs().child(format!(
                     "{} · {}@{}",
                     p.label.escape_debug(),

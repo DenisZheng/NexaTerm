@@ -322,7 +322,15 @@ async fn advanced_pinned(
         };
         let authenticated = timeout_at(
             budget.deadline,
-            authenticate_budgeted(&mut client, user, auth, secret, Some(gate), Some(&budget)),
+            authenticate_budgeted(
+                &mut client,
+                user,
+                auth,
+                secret,
+                Some(gate),
+                Some(&budget),
+                None,
+            ),
         )
         .await;
         match authenticated {

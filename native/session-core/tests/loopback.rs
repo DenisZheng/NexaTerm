@@ -5171,6 +5171,95 @@ async fn advanced_proxy_noauth_gbk_uses_one_authenticated_pty() {
 }
 
 #[tokio::test]
+async fn guarded_ephemeral_v6_actual_worker_revokes_after_socks_method_no_credential_bytes() {
+    use session_core::{
+        AttemptInputs,
+        ephemeral_proxy_transfer::{EphemeralProxyTransfer, TransferPhase},
+        profiles::{Profile, ProfileAuth, ProfileStore},
+        proxy::{ProxyAuthMode, ProxyKind, ProxyRoute},
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let actor_epoch = epoch.clone();
+    let actor = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 3];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [5, 1, 2]);
+        // Strictly before allowing credential transfer: owner A -> B -> A
+        // is represented by two monotonic epoch invalidations.
+        actor_epoch.fetch_add(2, Ordering::AcqRel);
+        // Worker-side cancellation may close the socket before this reply.
+        let _ = stream.write_all(&[5, 2]).await;
+        let read = timeout(Duration::from_secs(2), stream.read(&mut [0u8; 1]))
+            .await
+            .unwrap();
+        assert!(
+            matches!(read, Ok(0)) || read.is_err(),
+            "credential bytes escaped stale gate"
+        );
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ProfileStore::at(dir.path().join("profiles.json")).unwrap();
+    let id = store
+        .insert_with_id(Profile {
+            label: "guarded fixture".into(),
+            address: "127.0.0.1:1".into(),
+            user: "fixture".into(),
+            auth: ProfileAuth::Password,
+            identity: None,
+            host_key: Fingerprint::Sha256([0; 32]).to_string(),
+            proxy: Some(Box::new(ProxyRoute {
+                kind: ProxyKind::Socks5,
+                address: endpoint,
+                auth_mode: ProxyAuthMode::UserPassword,
+            })),
+            jump_profile_id: None,
+            vault_password_ref: None,
+            advanced: None,
+            initial_dir: None,
+        })
+        .unwrap();
+    let upgrade = store.review_portable_upgrade().unwrap();
+    store.enable_reviewed_portable_metadata(upgrade).unwrap();
+    let row = store.get_by_id(&id).unwrap().clone();
+    let review = store
+        .review_ephemeral_advanced_proxy(&row, advanced_options(4000, 4000))
+        .unwrap();
+    let mut pane = PaneSession::new_parked_saved_advanced(review);
+    let id = pane.saved_advanced_review_id().unwrap();
+    let size = Viewport::new(80, 24);
+    assert!(pane.admit_saved_advanced(0, id, &store, Some(size)));
+    assert_eq!(pane.status(), &PaneStatus::ProxyCredentialRequired);
+    let fresh = pane.fresh_ephemeral_proxy_review(&store).unwrap();
+    assert!(pane.retry_guarded_ephemeral_advanced_proxy(
+        1,
+        id,
+        &store,
+        fresh,
+        Some(size),
+        AttemptInputs::new().with_proxy(synthetic_proxy_credential()),
+        EphemeralProxyTransfer::new(move || epoch.load(Ordering::Acquire) == 1),
+    ));
+    wait_pane(&mut pane, size, |p| {
+        matches!(p.status(), PaneStatus::Failed(_) | PaneStatus::Closed(_))
+    })
+    .await;
+    let receipt = pane.ephemeral_proxy_transfer_receipt().unwrap();
+    assert!(receipt.revoked);
+    assert_eq!(receipt.phase, TransferPhase::NotDispatched);
+    assert!(!pane.reconnect());
+    timeout(Duration::from_secs(3), actor)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn advanced_proxy_explicit_credentials_pin_first_and_auth_timeout() {
     use session_core::{AttemptInputs, proxy::ProxyKind};
     for kind in [ProxyKind::HttpConnect, ProxyKind::Socks5] {

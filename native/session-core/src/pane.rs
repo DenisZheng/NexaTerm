@@ -113,6 +113,7 @@ struct SavedAdvancedPane {
     options: crate::ssh_advanced::AdvancedOptions,
     ephemeral_proxy: bool,
     ephemeral_catalog: Option<Box<crate::profiles::EphemeralAdvancedProxyCatalog>>,
+    ephemeral_receipt: Option<crate::ephemeral_proxy_transfer::TransferReceipt>,
     review_id: u128,
     review: Option<crate::profiles::ReviewedSavedAdvanced>,
 }
@@ -277,6 +278,7 @@ impl PaneSession {
             options: review.options(),
             ephemeral_proxy: review.is_ephemeral_proxy(),
             ephemeral_catalog: review.ephemeral_catalog().map(Box::new),
+            ephemeral_receipt: None,
             review_id: rand::random::<u128>(),
             review: Some(review),
         }));
@@ -299,6 +301,7 @@ impl PaneSession {
                 options,
                 ephemeral_proxy: false,
                 ephemeral_catalog: None,
+                ephemeral_receipt: None,
                 review_id,
                 review: None,
             }));
@@ -478,6 +481,16 @@ impl PaneSession {
         (review.ephemeral_catalog().as_ref() == Some(witness)).then_some(review)
     }
 
+    pub fn ephemeral_proxy_transfer_receipt(
+        &self,
+    ) -> Option<crate::ephemeral_proxy_transfer::TransferSnapshot> {
+        self.saved_advanced
+            .as_ref()?
+            .ephemeral_receipt
+            .as_ref()
+            .map(|receipt| receipt.snapshot())
+    }
+
     pub fn saved_advanced_profile(&self) -> Option<&crate::profiles::SavedProfile> {
         self.saved_advanced.as_ref().map(|saved| &saved.target)
     }
@@ -539,7 +552,7 @@ impl PaneSession {
             self.state = PaneStatus::Failed("SSH 高级设置窗格布局已失效，请重新审核。".into());
             return false;
         };
-        self.start_saved_advanced_attempt(store, review, size, AttemptInputs::new())
+        self.start_saved_advanced_attempt(store, review, size, AttemptInputs::new(), None)
     }
 
     /// Explicit reconnect only. A changed or removed profile cannot be
@@ -565,7 +578,7 @@ impl PaneSession {
         let Some(size) = viewport else {
             return false;
         };
-        self.start_saved_advanced_attempt(store, review, size, AttemptInputs::new())
+        self.start_saved_advanced_attempt(store, review, size, AttemptInputs::new(), None)
     }
 
     /// Secret belongs only to this fresh attempt. There is no queued
@@ -578,6 +591,53 @@ impl PaneSession {
         review: crate::profiles::ReviewedSavedAdvanced,
         viewport: Option<Viewport>,
         inputs: AttemptInputs,
+    ) -> bool {
+        if self.is_ephemeral_advanced_proxy() {
+            return false;
+        }
+        self.retry_saved_advanced_inner(
+            generation, review_id, store, review, viewport, inputs, None,
+        )
+    }
+
+    /// Every credential-bearing ephemeral attempt must move exactly one
+    /// independently authorized worker revocation witness. An ordinary
+    /// saved advanced ticket can never accept this path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retry_guarded_ephemeral_advanced_proxy(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        store: &crate::profiles::ProfileStore,
+        review: crate::profiles::ReviewedSavedAdvanced,
+        viewport: Option<Viewport>,
+        inputs: AttemptInputs,
+        transfer: crate::ephemeral_proxy_transfer::EphemeralProxyTransfer,
+    ) -> bool {
+        if !self.is_ephemeral_advanced_proxy() {
+            return false;
+        }
+        self.retry_saved_advanced_inner(
+            generation,
+            review_id,
+            store,
+            review,
+            viewport,
+            inputs,
+            Some(transfer),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retry_saved_advanced_inner(
+        &mut self,
+        generation: u64,
+        review_id: u128,
+        store: &crate::profiles::ProfileStore,
+        review: crate::profiles::ReviewedSavedAdvanced,
+        viewport: Option<Viewport>,
+        inputs: AttemptInputs,
+        transfer: Option<crate::ephemeral_proxy_transfer::EphemeralProxyTransfer>,
     ) -> bool {
         if self.mixed_saved.is_some()
             || self.generation != generation
@@ -594,7 +654,7 @@ impl PaneSession {
         let Some(size) = viewport.filter(|_| compatible) else {
             return false;
         };
-        self.start_saved_advanced_attempt(store, review, size, inputs)
+        self.start_saved_advanced_attempt(store, review, size, inputs, transfer)
     }
 
     fn start_saved_advanced_attempt(
@@ -603,6 +663,7 @@ impl PaneSession {
         review: crate::profiles::ReviewedSavedAdvanced,
         size: Viewport,
         inputs: AttemptInputs,
+        transfer: Option<crate::ephemeral_proxy_transfer::EphemeralProxyTransfer>,
     ) -> bool {
         if self.saved_advanced_profile() != Some(review.target())
             || self.is_ephemeral_advanced_proxy() != review.is_ephemeral_proxy()
@@ -625,6 +686,22 @@ impl PaneSession {
             self.state = PaneStatus::Failed("SSH 窗格代次已耗尽。".into());
             return false;
         };
+        let ephemeral = self.is_ephemeral_advanced_proxy();
+        if let Some(saved) = self
+            .saved_advanced
+            .as_mut()
+            .filter(|saved| saved.ephemeral_proxy)
+        {
+            saved.ephemeral_receipt = transfer.as_ref().map(|guard| guard.receipt());
+        }
+        let credential_bearing = inputs.proxy.is_some() || inputs.ssh.is_some();
+        if (ephemeral && credential_bearing && transfer.is_none())
+            || (transfer.is_some() && (!ephemeral || !credential_bearing))
+            || transfer.as_ref().is_some_and(|guard| !guard.current())
+        {
+            self.state = PaneStatus::Failed("单次代理凭据审核已撤销，未启动连接。".into());
+            return false;
+        }
         // Hold exact catalog writer guard through worker admission.
         match store.with_verified_saved_advanced(review, |target, options| {
             // Exact saved row selects the only allowed route. No retries or
@@ -637,6 +714,14 @@ impl PaneSession {
                     // No proxy secret: park for the one-time prompt, without
                     // opening a worker or socket.
                     Ok(None)
+                }
+                Some(_) if ephemeral => {
+                    let transfer = transfer
+                        .ok_or_else(|| std::io::Error::other("单次代理凭据审核已撤销。"))?;
+                    Connection::start_guarded_ephemeral_proxy(
+                        target, size, inputs, options, transfer,
+                    )
+                    .map(Some)
                 }
                 Some(_) => {
                     Connection::start_proxy_advanced(target, size, inputs, options).map(Some)
@@ -3458,6 +3543,37 @@ mod tests {
             AttemptInputs::new().with_proxy(proxy()),
         ));
         assert!(retired.connection.is_none() && retired.secret.is_none());
+        // Real PaneSession guarded admission: stale owner/epoch must
+        // consume no worker and issue an exact not-dispatched receipt.
+        use crate::ephemeral_proxy_transfer::{EphemeralProxyTransfer, TransferPhase};
+        let mut stale_owner = PaneSession::new_parked_saved_advanced(
+            store
+                .review_ephemeral_advanced_proxy(&row, options)
+                .unwrap(),
+        );
+        let owner_id = stale_owner.saved_advanced_review_id().unwrap();
+        assert!(stale_owner.admit_saved_advanced(0, owner_id, &store, Some(size)));
+        assert!(!stale_owner.retry_saved_advanced(
+            1,
+            owner_id,
+            &store,
+            stale_owner.fresh_ephemeral_proxy_review(&store).unwrap(),
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy()),
+        ));
+        assert!(!stale_owner.retry_guarded_ephemeral_advanced_proxy(
+            1,
+            owner_id,
+            &store,
+            stale_owner.fresh_ephemeral_proxy_review(&store).unwrap(),
+            Some(size),
+            AttemptInputs::new().with_proxy(proxy()),
+            EphemeralProxyTransfer::new(|| false),
+        ));
+        let receipt = stale_owner.ephemeral_proxy_transfer_receipt().unwrap();
+        assert!(receipt.revoked);
+        assert_eq!(receipt.phase, TransferPhase::NotDispatched);
+        assert!(stale_owner.connection.is_none() && stale_owner.secret.is_none());
         let password = || SshPassword::new("synthetic".into()).unwrap();
         let review = || {
             store
@@ -3573,13 +3689,14 @@ mod tests {
         let fresh_after_aba = store
             .review_ephemeral_advanced_proxy(&row, options)
             .unwrap();
-        assert!(!original.retry_saved_advanced(
+        assert!(!original.retry_guarded_ephemeral_advanced_proxy(
             1,
             original_id,
             &store,
             fresh_after_aba,
             Some(size),
-            AttemptInputs::new().with_proxy(proxy())
+            AttemptInputs::new().with_proxy(proxy()),
+            EphemeralProxyTransfer::new(|| true)
         ));
         assert!(original.connection.is_none() && original.secret.is_none());
         assert_eq!(original.generation(), 1);

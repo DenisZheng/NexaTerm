@@ -1,15 +1,18 @@
 //! One-shot, bounded HTTP CONNECT / SOCKS5 negotiation.
 //! Only a validated proxy endpoint is resolved locally. No direct fallback.
+use crate::ephemeral_proxy_transfer::EphemeralProxyTransfer;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     error::Error,
     fmt,
+    future::poll_fn,
     net::{IpAddr, Ipv6Addr},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, lookup_host},
     time::{Instant, timeout_at},
 };
@@ -186,10 +189,23 @@ impl ProxyRoute {
         credential: Option<ProxyCredential>,
         cancel: &CancellationToken,
     ) -> Result<TcpStream, ProxyError> {
+        self.stream_guarded(target, credential, cancel, None).await
+    }
+
+    pub(crate) async fn stream_guarded(
+        &self,
+        target: &str,
+        credential: Option<ProxyCredential>,
+        cancel: &CancellationToken,
+        transfer: Option<&EphemeralProxyTransfer>,
+    ) -> Result<TcpStream, ProxyError> {
         self.validate_credential(credential.as_ref())?;
         let proxy = ProxyEndpoint::from_address(&self.address)?;
         let target = ProxyEndpoint::from_address(target)?;
-        connect_proxy(&proxy, &target, self.kind, credential, cancel).await
+        connect_with_limit(
+            &proxy, &target, self.kind, credential, cancel, LIMIT, transfer,
+        )
+        .await
     }
 }
 
@@ -231,7 +247,7 @@ pub async fn connect_proxy(
     credential: Option<ProxyCredential>,
     cancel: &CancellationToken,
 ) -> Result<TcpStream, ProxyError> {
-    connect_with_limit(proxy, target, kind, credential, cancel, LIMIT).await
+    connect_with_limit(proxy, target, kind, credential, cancel, LIMIT, None).await
 }
 
 async fn connect_with_limit(
@@ -241,7 +257,11 @@ async fn connect_with_limit(
     credential: Option<ProxyCredential>,
     cancel: &CancellationToken,
     limit: Duration,
+    transfer: Option<&EphemeralProxyTransfer>,
 ) -> Result<TcpStream, ProxyError> {
+    if transfer.is_some_and(|guard| !guard.current()) {
+        return Err(ProxyError::Cancelled);
+    }
     if let Some(credential) = credential.as_ref() {
         credential.validate_for(kind)?;
     }
@@ -258,17 +278,21 @@ async fn connect_with_limit(
                 .next()
                 .ok_or(ProxyError::ProxyUnavailable)?,
         };
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || transfer.is_some_and(|guard| !guard.current()) {
             return Err(ProxyError::Cancelled);
         }
         let mut stream = TcpStream::connect(addr)
             .await
             .map_err(|_| ProxyError::ProxyUnavailable)?;
         match kind {
-            ProxyKind::HttpConnect => http_connect(&mut stream, target, credential, cancel).await?,
-            ProxyKind::Socks5 => socks_connect(&mut stream, target, credential, cancel).await?,
+            ProxyKind::HttpConnect => {
+                http_connect(&mut stream, target, credential, cancel, transfer).await?
+            }
+            ProxyKind::Socks5 => {
+                socks_connect(&mut stream, target, credential, cancel, transfer).await?
+            }
         }
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || transfer.is_some_and(|guard| !guard.current()) {
             return Err(ProxyError::Cancelled);
         }
         if Instant::now() >= deadline {
@@ -296,6 +320,37 @@ async fn write(
         result = stream.write_all(bytes) => result.map_err(|_| ProxyError::Io),
     }
 }
+async fn write_credential(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+    transfer: Option<&EphemeralProxyTransfer>,
+) -> Result<(), ProxyError> {
+    let Some(guard) = transfer else {
+        return write(stream, bytes, cancel).await;
+    };
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let written = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
+            result = poll_fn(|cx| {
+                if !guard.admit_proxy_write() {
+                    return Poll::Ready(Err(ProxyError::Cancelled));
+                }
+                match Pin::new(&mut *stream).poll_write(cx, remaining) {
+                    Poll::Ready(Ok(0)) => Poll::Ready(Err(ProxyError::Io)),
+                    Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(ProxyError::Io)),
+                    Poll::Pending => Poll::Pending,
+                }
+            }) => result?,
+        };
+        remaining = &remaining[written..];
+    }
+    Ok(())
+}
+
 async fn read(stream: &mut TcpStream, bytes: &mut [u8]) -> Result<(), ProxyError> {
     stream.read_exact(bytes).await.map(|_| ()).map_err(|error| {
         if error.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -311,6 +366,7 @@ async fn http_connect(
     target: &ProxyEndpoint,
     cred: Option<ProxyCredential>,
     cancel: &CancellationToken,
+    transfer: Option<&EphemeralProxyTransfer>,
 ) -> Result<(), ProxyError> {
     let authority = target.authority();
     // Capacity is computed before writing any secret: Vec reallocation would
@@ -319,7 +375,11 @@ async fn http_connect(
     request.extend_from_slice(
         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n").as_bytes(),
     );
+    let credential_bearing = cred.is_some();
     if let Some(cred) = cred {
+        if transfer.is_some_and(|guard| !guard.current()) {
+            return Err(ProxyError::Cancelled);
+        }
         let length = cred.username.len() + 1 + cred.password.len();
         let mut raw = Zeroizing::new(Vec::with_capacity(length));
         raw.extend_from_slice(cred.username.as_bytes());
@@ -335,7 +395,11 @@ async fn http_connect(
         request.extend_from_slice(b"\r\n");
     }
     request.extend_from_slice(b"\r\n");
-    write(stream, &request, cancel).await?;
+    if credential_bearing {
+        write_credential(stream, &request, cancel, transfer).await?;
+    } else {
+        write(stream, &request, cancel).await?;
+    }
     drop(request);
     // Byte-at-a-time reads deliberately do not overread bytes from a server
     // greeting coalesced after the header; bounded to 8 KiB inclusive.
@@ -422,6 +486,7 @@ async fn socks_connect(
     target: &ProxyEndpoint,
     cred: Option<ProxyCredential>,
     cancel: &CancellationToken,
+    transfer: Option<&EphemeralProxyTransfer>,
 ) -> Result<(), ProxyError> {
     let method = if cred.is_some() { 2 } else { 0 };
     // Offer exactly one method, no implicit downgrade/upgrade.
@@ -435,6 +500,9 @@ async fn socks_connect(
         return Err(ProxyError::MethodRejected);
     }
     if let Some(cred) = cred {
+        if transfer.is_some_and(|guard| !guard.current()) {
+            return Err(ProxyError::Cancelled);
+        }
         let len = 3 + cred.username.len() + cred.password.len();
         let mut auth = Zeroizing::new(Vec::with_capacity(len));
         auth.push(1);
@@ -442,7 +510,7 @@ async fn socks_connect(
         auth.extend_from_slice(cred.username.as_bytes());
         auth.push(cred.password.len() as u8);
         auth.extend_from_slice(cred.password.as_bytes());
-        write(stream, &auth, cancel).await?;
+        write_credential(stream, &auth, cancel, transfer).await?;
         drop(auth);
         read(stream, &mut reply).await?;
         if reply[0] != 1 {
@@ -596,6 +664,79 @@ mod tests {
         assert_eq!(endpoint("dns.example.", 22).authority(), "dns.example.:22");
         assert!(ProxyCredential::new("x\r\ny".into(), "p".into()).is_err());
         assert!(ProxyCredential::new("x".into(), "p".repeat(256)).is_err());
+    }
+
+    #[tokio::test]
+    async fn guarded_http_stale_witness_never_dials_or_builds_credential_request() {
+        use crate::ephemeral_proxy_transfer::TransferPhase;
+        let (listener, proxy) = listen().await;
+        let guard = EphemeralProxyTransfer::new(|| false);
+        let receipt = guard.receipt();
+        assert_eq!(
+            connect_with_limit(
+                &proxy,
+                &endpoint("target.invalid", 22),
+                ProxyKind::HttpConnect,
+                Some(ProxyCredential::new("fixture".into(), "synthetic".into()).unwrap()),
+                &CancellationToken::new(),
+                LIMIT,
+                Some(&guard),
+            )
+            .await
+            .unwrap_err(),
+            ProxyError::Cancelled
+        );
+        assert!(
+            timeout(Duration::from_millis(60), listener.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(receipt.snapshot().phase, TransferPhase::NotDispatched);
+        assert!(receipt.snapshot().revoked);
+    }
+
+    #[tokio::test]
+    async fn guarded_socks_epoch_aba_after_method_negotiation_never_sends_auth() {
+        use crate::ephemeral_proxy_transfer::TransferPhase;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        // The epoch stand-in is monotonic like GPUI's opaque witness.
+        // This exercises actual SOCKS negotiation, not a mock writer.
+        for changes in [1, 2, 3] {
+            let (listener, proxy) = listen().await;
+            let epoch = Arc::new(AtomicU64::new(1));
+            let actor_epoch = epoch.clone();
+            let guard = EphemeralProxyTransfer::new(move || epoch.load(Ordering::Acquire) == 1);
+            let receipt = guard.receipt();
+            let task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                expect(&mut stream, &[5, 1, 2]).await;
+                // Revoke before sending method acceptance. Multiple
+                // revisions represent distinct invalidations including ABA.
+                actor_epoch.fetch_add(changes, Ordering::AcqRel);
+                stream.write_all(&[5, 2]).await.unwrap();
+                closed(&mut stream).await;
+            });
+            assert_eq!(
+                connect_with_limit(
+                    &proxy,
+                    &endpoint("target.invalid", 22),
+                    ProxyKind::Socks5,
+                    Some(ProxyCredential::new("fixture".into(), "synthetic".into()).unwrap()),
+                    &CancellationToken::new(),
+                    LIMIT,
+                    Some(&guard),
+                )
+                .await
+                .unwrap_err(),
+                ProxyError::Cancelled
+            );
+            join(task).await;
+            assert_eq!(receipt.snapshot().phase, TransferPhase::NotDispatched);
+            assert!(receipt.snapshot().revoked);
+        }
     }
 
     #[tokio::test]
@@ -1073,7 +1214,8 @@ mod tests {
                 ProxyKind::HttpConnect,
                 None,
                 &CancellationToken::new(),
-                Duration::from_millis(120)
+                Duration::from_millis(120),
+                None,
             )
             .await
             .unwrap_err(),

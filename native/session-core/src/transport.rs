@@ -1,8 +1,10 @@
 use std::{
+    future::{Future, poll_fn},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -23,6 +25,7 @@ use tokio::{
 use crate::{
     AttemptInputs, AttemptSecret, Fingerprint, Input, KeyPassphrase, PasteError, RemoteDirectories,
     Status, Target, TargetAuth,
+    ephemeral_proxy_transfer::{EphemeralProxyTransfer, TransferPhase},
     proxy::{ProxyAuthMode, ProxyError},
     remote_cwd::Observer,
     terminal_encoding::{MAX_WIRE_CHUNK, OutputDecoder, TerminalEncoding},
@@ -227,7 +230,7 @@ async fn authenticate_with_guard(
     secret: Option<AttemptSecret>,
     guard: Option<&test_connection::TestGate>,
 ) -> std::result::Result<(), StartError> {
-    authenticate_budgeted(connection, user, auth, secret, guard, None).await
+    authenticate_budgeted(connection, user, auth, secret, guard, None, None).await
 }
 
 struct AuthBudget {
@@ -258,6 +261,28 @@ impl AuthBudget {
         Ok(())
     }
 }
+// The check precedes every poll which could transfer a credential to
+// the russh task. Once russh accepted it, cancelling the caller cannot
+// retract the request; the receipt deliberately remains possibly submitted.
+async fn guarded_auth_poll<F: Future>(
+    future: F,
+    transfer: Option<&EphemeralProxyTransfer>,
+) -> std::result::Result<F::Output, StartError> {
+    if transfer.is_none() {
+        return Ok(future.await);
+    }
+    tokio::pin!(future);
+    poll_fn(|cx| {
+        if transfer.is_some_and(|guard| !guard.current()) {
+            return Poll::Ready(Err(
+                "单次高级代理凭据审核已撤销，认证可能已提交；未重试。".into()
+            ));
+        }
+        future.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
 async fn authenticate_budgeted(
     connection: &mut SshClient,
     user: String,
@@ -265,7 +290,11 @@ async fn authenticate_budgeted(
     secret: Option<AttemptSecret>,
     guard: Option<&test_connection::TestGate>,
     budget: Option<&AuthBudget>,
+    ephemeral: Option<&EphemeralProxyTransfer>,
 ) -> std::result::Result<(), StartError> {
+    if ephemeral.is_some_and(|g| !g.current()) {
+        return Err("单次高级代理凭据审核已撤销，未启动 SSH 认证。".into());
+    }
     if let Some(budget) = budget {
         budget.check()?;
     }
@@ -276,10 +305,13 @@ async fn authenticate_budgeted(
                 None => None,
                 _ => return Err("认证方式已变化，请重新打开连接。".into()),
             };
+            if ephemeral.is_some_and(|g| !g.current()) {
+                return Err("单次高级代理凭据审核已撤销，未读取私钥。".into());
+            }
             if guard.is_some_and(|g| !g.permit_key_read()) {
                 return Err("连接测试已取消。".into());
             }
-            let key = load_key(&identity, phrase).await?;
+            let key = guarded_auth_poll(load_key(&identity, phrase), ephemeral).await??;
             // 解密是同步计算；让期间到达的取消/期限先于认证请求。
             tokio::task::yield_now().await;
             if let Some(budget) = budget {
@@ -304,10 +336,16 @@ async fn authenticate_budgeted(
                     budget.check()?;
                 }
             }
-            let result = connection
-                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                .await
-                .map_err(|_| "SSH 公钥认证失败。")?;
+            if ephemeral.is_some_and(|g| !g.admit_ssh_handoff()) {
+                return Err("单次高级代理凭据审核已撤销，SSH 认证可能已提交；未重试。".into());
+            }
+            let result = guarded_auth_poll(
+                connection
+                    .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)),
+                ephemeral,
+            )
+            .await?
+            .map_err(|_| "SSH 公钥认证失败。")?;
             if result.success() {
                 Ok(())
             } else {
@@ -331,10 +369,15 @@ async fn authenticate_budgeted(
                     budget.check()?;
                 }
             }
-            let result = connection
-                .authenticate_password(user, password.into_protocol_secret())
-                .await
-                .map_err(|_| "SSH 密码认证未完成。")?;
+            if ephemeral.is_some_and(|g| !g.admit_ssh_handoff()) {
+                return Err("单次高级代理凭据审核已撤销，SSH 认证可能已提交；未重试。".into());
+            }
+            let result = guarded_auth_poll(
+                connection.authenticate_password(user, password.into_protocol_secret()),
+                ephemeral,
+            )
+            .await?
+            .map_err(|_| "SSH 密码认证未完成。")?;
             password_result(result)
         }
         (TargetAuth::Password, Some(AttemptSecret::KeyPassphrase(_))) => {
@@ -433,6 +476,7 @@ async fn connect_authenticated_with_dispatches(
         remote_forward,
         x11,
         cancel,
+        None,
     )
     .await?;
 
@@ -499,6 +543,7 @@ async fn connect_pinned(
     remote_forward: Option<local_forward::remote::RemoteDispatch>,
     x11: Option<x11_transport::IncomingDispatch>,
     cancel: &tokio_util::sync::CancellationToken,
+    transfer: Option<&EphemeralProxyTransfer>,
 ) -> std::result::Result<SshClient, StartError> {
     let config = pinned_client_config(keepalive);
     let rejected = Arc::new(Mutex::new(None));
@@ -509,10 +554,15 @@ async fn connect_pinned(
         x11,
     };
     let result = if let Some(route) = target.proxy.as_ref() {
-        let stream = route
-            .stream(&target.address, proxy, cancel)
-            .await
-            .map_err(|e| proxy_start_error(route.auth_mode, e))?;
+        let stream = match transfer {
+            Some(transfer) => {
+                route
+                    .stream_guarded(&target.address, proxy, cancel, Some(transfer))
+                    .await
+            }
+            None => route.stream(&target.address, proxy, cancel).await,
+        }
+        .map_err(|e| proxy_start_error(route.auth_mode, e))?;
         client::connect_stream(config, stream, pin).await
     } else {
         client::connect(config, target.address.as_str(), pin).await
@@ -531,6 +581,7 @@ async fn connect_advanced(
     options: crate::ssh_advanced::AdvancedOptions,
     via_proxy: bool,
     cancel: &tokio_util::sync::CancellationToken,
+    transfer: Option<&EphemeralProxyTransfer>,
 ) -> std::result::Result<SshClient, StartError> {
     // Explicit route selection, never infer or fall back to a different route.
     let admitted = if via_proxy {
@@ -541,7 +592,7 @@ async fn connect_advanced(
     if !admitted {
         return Err("高级 SSH 路由、可信指纹、编码或凭据不匹配；未发起连接。".into());
     }
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || transfer.is_some_and(|guard| !guard.current()) {
         return Err("连接已取消。".into());
     }
     let AttemptInputs { proxy, ssh } = inputs;
@@ -560,6 +611,7 @@ async fn connect_advanced(
             None,
             None,
             cancel,
+            transfer,
         ),
     )
     .await;
@@ -576,7 +628,7 @@ async fn connect_advanced(
         Ok(Err(error)) => return Err(error),
         Err(_) => return Err(handshake_timeout.into()),
     };
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || transfer.is_some_and(|guard| !guard.current()) {
         let _ = timeout(
             CLOSE_LIMIT,
             connection.disconnect(Disconnect::ByApplication, "", ""),
@@ -600,12 +652,18 @@ async fn connect_advanced(
             ssh,
             None,
             Some(&budget),
+            transfer,
         ),
     )
     .await;
     let result = match authenticated {
         Ok(result) if !budget.expired() => result,
         _ => Err(budget.timeout_error()),
+    };
+    let result = if transfer.is_some_and(|guard| !guard.current()) {
+        Err("单次高级代理审核已撤销，认证可能已提交；连接已停止。".into())
+    } else {
+        result
     };
     if let Err(error) = result {
         let _ = timeout(
@@ -618,10 +676,17 @@ async fn connect_advanced(
     Ok(connection)
 }
 
+pub(super) struct AdvancedProxyAttempt {
+    pub(super) target: Target,
+    pub(super) inputs: AttemptInputs,
+    pub(super) options: crate::ssh_advanced::AdvancedOptions,
+    pub(super) transfer: Option<EphemeralProxyTransfer>,
+}
+
 pub(super) enum ConnectionRoute {
     Regular(Box<(Target, AttemptInputs, Option<Target>)>),
     AdvancedDirect(Box<(Target, AttemptInputs, crate::ssh_advanced::AdvancedOptions)>),
-    AdvancedProxy(Box<(Target, AttemptInputs, crate::ssh_advanced::AdvancedOptions)>),
+    AdvancedProxy(Box<AdvancedProxyAttempt>),
     Vault(Box<crate::vault_worker::ReviewedPasswordAttempt>),
     X11(Box<ReviewedX11Attempt>),
 }
@@ -672,12 +737,18 @@ async fn connect(
         }
         ConnectionRoute::AdvancedDirect(attempt) => {
             let (target, inputs, options) = *attempt;
-            let connection = connect_advanced(target, inputs, options, false, cancel).await?;
+            let connection = connect_advanced(target, inputs, options, false, cancel, None).await?;
             (jump::SessionOwner::direct(connection), None, None)
         }
         ConnectionRoute::AdvancedProxy(attempt) => {
-            let (target, inputs, options) = *attempt;
-            let connection = connect_advanced(target, inputs, options, true, cancel).await?;
+            let AdvancedProxyAttempt {
+                target,
+                inputs,
+                options,
+                transfer,
+            } = *attempt;
+            let connection =
+                connect_advanced(target, inputs, options, true, cancel, transfer.as_ref()).await?;
             (jump::SessionOwner::direct(connection), None, None)
         }
         ConnectionRoute::Vault(attempt) => {
@@ -845,16 +916,28 @@ pub(super) async fn run(
     mut cancelled: oneshot::Receiver<()>,
 ) -> Status {
     let vault = matches!(&attempt, ConnectionRoute::Vault(_));
+    let transfer_receipt = match &attempt {
+        ConnectionRoute::AdvancedProxy(attempt) => attempt
+            .transfer
+            .as_ref()
+            .map(EphemeralProxyTransfer::receipt),
+        _ => None,
+    };
     let start_limit = match &attempt {
-        ConnectionRoute::AdvancedDirect(attempt) | ConnectionRoute::AdvancedProxy(attempt) => {
+        ConnectionRoute::AdvancedDirect(attempt) => {
             attempt.2.connect_timeout() + attempt.2.auth_timeout() + START_LIMIT + CLOSE_LIMIT * 3
+        }
+        ConnectionRoute::AdvancedProxy(attempt) => {
+            attempt.options.connect_timeout()
+                + attempt.options.auth_timeout()
+                + START_LIMIT
+                + CLOSE_LIMIT * 3
         }
         _ => START_LIMIT,
     };
     let encoding = match &attempt {
-        ConnectionRoute::AdvancedDirect(attempt) | ConnectionRoute::AdvancedProxy(attempt) => {
-            attempt.2.encoding()
-        }
+        ConnectionRoute::AdvancedDirect(attempt) => attempt.2.encoding(),
+        ConnectionRoute::AdvancedProxy(attempt) => attempt.options.encoding(),
         _ => TerminalEncoding::Utf8,
     };
     let mut codec = match PtyCodec::new(encoding) {
@@ -869,8 +952,25 @@ pub(super) async fn run(
         tokio::select! {
             biased;
             _ = &mut cancelled => {
+                if let Some(receipt) = &transfer_receipt {
+                    receipt.revoke();
+                }
                 cancel.cancel();
                 if vault {timeout(CLOSE_LIMIT + CLOSE_LIMIT, &mut future).await} else {return Status::Closed(None);}
+            },
+            _ = async {
+                match &transfer_receipt {
+                    Some(receipt) => receipt.wait_revoked().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                cancel.cancel();
+                let phase = transfer_receipt.as_ref().expect("revocation receipt").snapshot().phase;
+                return Status::Failed(match phase {
+                    TransferPhase::NotDispatched => "单次高级代理审核已撤销，未提交代理或 SSH 凭据。",
+                    TransferPhase::ProxyPossiblySubmitted => "单次高级代理审核已撤销，代理凭据可能已提交；未提交 SSH 认证。",
+                    TransferPhase::SshPossiblySubmitted => "单次高级代理审核已撤销，代理和 SSH 认证可能已提交；未重试。",
+                }.into());
             },
             result = timeout(start_limit, &mut future) => result,
         }

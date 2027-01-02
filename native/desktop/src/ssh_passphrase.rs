@@ -314,6 +314,32 @@ impl SshView {
         if prompt.fields().any(|field| field.read(cx).is_composing()) {
             return;
         }
+        // Capture the opaque, non-rearming GPUI epoch before reading
+        // any secret. This is only revocation evidence, never authorization.
+        // The current prompt reset/focus transition invalidates this strict
+        // witness; therefore the production entry remains hard disabled
+        // until a transaction-specific self-transition bridge is proven.
+        let transfer = if self.session.is_ephemeral_advanced_proxy() {
+            if !crate::workspace::EPHEMERAL_PROXY_LAUNCH_PROVEN {
+                self.retire_ephemeral_proxy_attempt(window, cx);
+                return;
+            }
+            let Some(witness) = window.interaction_scope_witness(cx) else {
+                self.retire_ephemeral_proxy_attempt(window, cx);
+                return;
+            };
+            if !witness.is_current() {
+                self.retire_ephemeral_proxy_attempt(window, cx);
+                return;
+            }
+            Some(
+                session_core::ephemeral_proxy_transfer::EphemeralProxyTransfer::new(move || {
+                    witness.is_current()
+                }),
+            )
+        } else {
+            None
+        };
         let mut inputs = AttemptInputs::new();
         if let (Some(user), Some(password)) = (&prompt.proxy_user, &prompt.proxy_password) {
             let username = user.read(cx).text().to_string();
@@ -362,7 +388,15 @@ impl SshView {
             mixed.is_some_and(|review| self.retry_mixed_ui(review, proof, window, cx, inputs))
         } else if self.session.is_saved_advanced() {
             advanced.is_some_and(|review| {
-                self.retry_advanced_ui(ticket.generation, review, proof, window, cx, inputs)
+                self.retry_advanced_ui(
+                    ticket.generation,
+                    review,
+                    proof,
+                    window,
+                    cx,
+                    inputs,
+                    transfer,
+                )
             })
         } else if let Some((gate, viewport)) = &restored {
             self.session.retry_restored_with_inputs(
