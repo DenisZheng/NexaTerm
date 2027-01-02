@@ -1438,3 +1438,6 @@ mod navigation_gate_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod logical_modifier_model;
