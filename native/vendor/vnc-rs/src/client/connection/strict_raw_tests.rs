@@ -377,3 +377,61 @@ async fn strict_raw_join_waits_for_decoder_after_partial_rectangle() {
         0
     );
 }
+
+#[test]
+fn reviewed_ascii_text_validation_is_bounded_and_exact() {
+    for bad in ["", "a\n", "a\r", "\t", "\0", "\u{7f}", "é", "中"] {
+        assert!(ReviewedAsciiText::from_reviewed_text(bad.into()).is_err());
+    }
+    assert!(ReviewedAsciiText::from_reviewed_text("x".repeat(1025)).is_err());
+    assert!(ReviewedAsciiText::from_reviewed_text("x".repeat(1024)).is_ok());
+}
+
+#[tokio::test]
+async fn strict_raw_text_has_exact_ascii_wire_and_no_generic_bypass() {
+    let (client, mut peer) = open().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    for result in [
+        client
+            .input(X11Event::CopyText("invalid generic route".into()))
+            .await,
+        client
+            .input_strict_raw(
+                X11Event::CopyText("invalid strict route".into()),
+                deadline,
+                || true,
+            )
+            .await,
+        client
+            .send_reviewed_ascii_text_strict_raw(
+                ReviewedAsciiText::from_reviewed_text("denied".into()).unwrap(),
+                deadline,
+                || false,
+            )
+            .await,
+    ] {
+        assert!(matches!(result, Err(VncError::ClientNotRunning)));
+    }
+    assert!(timeout(Duration::from_millis(50), peer.read_u8())
+        .await
+        .is_err());
+    // Synthetic lease only; this vendor test does not certify an actual UI review.
+    client
+        .send_reviewed_ascii_text_strict_raw(
+            ReviewedAsciiText::from_reviewed_text("a Z~".into()).unwrap(),
+            deadline,
+            || true,
+        )
+        .await
+        .unwrap();
+    let mut wire = [0; 12];
+    timeout(WAIT, peer.read_exact(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&wire, b"\x06\0\0\0\0\0\0\x04a Z~");
+    assert!(timeout(Duration::from_millis(50), peer.read_u8())
+        .await
+        .is_err());
+    client.close_and_join_raw_workers().await.unwrap();
+}

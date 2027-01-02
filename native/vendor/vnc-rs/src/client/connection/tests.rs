@@ -531,3 +531,37 @@ async fn update_completion_follows_pixels_including_empty_updates_but_not_trunca
     }
     client.close().await.unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn strict_raw_text_rechecks_live_lease_after_partial_write() {
+    let (client, mut server) = duplex(1);
+    let (input, input_rx) = channel(1);
+    let (bridge, _packets) = channel(1);
+    let (_stop, stopped) = oneshot::channel();
+    let (written, done) = oneshot::channel();
+    let live = Arc::new(AtomicBool::new(true));
+    let worker_live = live.clone();
+    input
+        .send(ClientMsg::StrictInput(
+            super::super::messages::StrictInput {
+                message: Box::new(ClientMsg::ClientCutText("one-shot".into())),
+                live: Box::new(move || worker_live.load(Ordering::Acquire)),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+                written,
+            },
+        ))
+        .await
+        .unwrap();
+    let task = async_connection_process_loop(client, input_rx, bridge, stopped);
+    tokio::pin!(task);
+    assert!(futures::poll!(task.as_mut()).is_pending());
+    live.store(false, Ordering::Release);
+    assert_eq!(server.read_u8().await.unwrap(), 6);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(done.await.is_err());
+    assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+}

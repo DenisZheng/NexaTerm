@@ -66,6 +66,29 @@ impl ImageRect {
     }
 }
 
+/// One-shot, bounded, printable ASCII text explicitly reviewed by the caller.
+/// RFB ClientCutText specifies Latin-1; ASCII is identical on this UTF-8
+/// encoding path. No local clipboard access or implicit keyboard paste.
+/// This type cannot be cloned or printed in diagnostics.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct ReviewedAsciiText(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReviewedAsciiText {
+    pub const MAX_BYTES: usize = 1024;
+
+    /// The caller must present the exact text for review and obtain explicit
+    /// consent before constructing this value. It provides data validation,
+    /// not a UI consent or session authorization proof.
+    pub fn from_reviewed_text(text: String) -> Result<Self, VncError> {
+        ensure_limit("strict client text", text.len(), Self::MAX_BYTES)?;
+        if text.is_empty() || !text.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(VncError::General("Invalid strict client text".into()));
+        }
+        Ok(Self(text))
+    }
+}
+
 /// The framebuffer size is shared between the decoder, which learns of resizes,
 /// and the input path, which sizes refresh requests; pack it into one atomic.
 fn pack_screen((width, height): (u16, u16)) -> u32 {
@@ -526,6 +549,11 @@ impl VncClient {
             if inner.closed {
                 return Err(VncError::ClientNotRunning);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if inner.strict_raw_tasks.is_some() {
+                // Generic input lacks a current-owner/frame/input-lease guard.
+                return Err(VncError::ClientNotRunning);
+            }
             inner.input_ch.clone()
         };
         // Do not hold the client mutex while backpressure waits: close needs it.
@@ -549,6 +577,22 @@ impl VncClient {
             return Err(VncError::ClientNotRunning);
         }
         self.write_strict_raw_event(event, deadline, live).await
+    }
+
+    /// Explicit one-shot ClientCutText on the opt-in strict Raw connection.
+    /// The caller must bind live() to the exact interactive owner, generation,
+    /// current reviewed frame and active input lease. Do not call from a generic
+    /// clipboard event or on a view-only session. Completion certifies only the
+    /// local write/flush; any error is unconfirmed, never authorization to replay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn send_reviewed_ascii_text_strict_raw(
+        &self,
+        text: ReviewedAsciiText,
+        deadline: tokio::time::Instant,
+        live: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(), VncError> {
+        self.write_strict_raw_event(X11Event::CopyText(text.0), deadline, live)
+            .await
     }
 
     /// Incremental refresh admitted only while the exact live lease remains
@@ -1089,6 +1133,49 @@ where
     .await
 }
 
+// Check lease/deadline before each underlying write and flush poll, including
+// resumed writes after backpressure. Already accepted bytes cannot be recalled.
+#[cfg(not(target_arch = "wasm32"))]
+struct GuardedStrictWriter<'a, S> {
+    stream: &'a mut S,
+    live: &'a (dyn Fn() -> bool + Send + Sync),
+    deadline: tokio::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStrictWriter<'_, S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if !(this.live)() || tokio::time::Instant::now() >= this.deadline {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        std::pin::Pin::new(&mut *this.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !(this.live)() || tokio::time::Instant::now() >= this.deadline {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::PermissionDenied.into()));
+        }
+        std::pin::Pin::new(&mut *this.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        // Strict messages must never shut down the shared transport.
+        std::task::Poll::Ready(Err(std::io::ErrorKind::PermissionDenied.into()))
+    }
+}
+
 async fn async_connection_process_loop<S>(
     mut stream: S,
     mut input_ch: Receiver<ClientMsg>,
@@ -1132,8 +1219,13 @@ where
                             biased;
                             _ = &mut stop_ch => break,
                             result = tokio::time::timeout_at(input.deadline, async {
-                                input.message.write(&mut stream).await?;
-                                stream.flush().await?;
+                                let mut writer = GuardedStrictWriter {
+                                    stream: &mut stream,
+                                    live: &*input.live,
+                                    deadline: input.deadline,
+                                };
+                                input.message.write(&mut writer).await?;
+                                writer.flush().await?;
                                 Ok::<(), VncError>(())
                             }) => result,
                         };
