@@ -21,6 +21,11 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 mod request_controller;
 
+// Kept private pending a genuine visible Workspace owner admission. This
+// controller uses actual pane task and writer receipts, not fabricated samples.
+#[allow(dead_code, reason = "awaiting Workspace visible-owner admission")]
+pub(super) mod live_controller;
+
 const MAX_OPERATION: Duration = Duration::from_secs(45);
 
 pub(super) struct MonitorGrant {
@@ -81,7 +86,6 @@ impl MonitorGrant {
         // This is the exact request cancellation token retained by the
         // eventual authorized writer (child of accepted connection/epoch).
         // Local UI can cancel only this request; not a new service owner.
-        #[cfg(test)]
         let terminal = {
             let terminal = Arc::new(AtomicBool::new(false));
             permit.terminal = Some(terminal.clone());
@@ -89,7 +93,6 @@ impl MonitorGrant {
         };
         let binding = Arc::new(Binding {
             key: call.key().ok_or(PolicyError::InvalidBody)?,
-            #[cfg(test)]
             terminal,
             generation: permit.generation,
             nonce: permit.nonce,
@@ -140,7 +143,6 @@ impl MonitorGrant {
 
 struct Binding {
     key: RequestKey,
-    #[cfg(test)]
     terminal: Arc<AtomicBool>,
     generation: u64,
     nonce: u64,

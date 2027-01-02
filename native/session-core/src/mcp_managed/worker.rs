@@ -6,6 +6,7 @@
 use super::{
     BearerSecret, ManagedReview, PolicyError,
     bound::{BoundPresentation, BoundService, StartError, StoppedReceipt},
+    deferred_monitor::MonitorGrant,
 };
 use crate::profiles::mcp_export::{LiveReviewError, ManagedCatalogReview};
 use std::{
@@ -133,6 +134,17 @@ impl Worker {
         confirmed: bool,
         prepare: impl FnOnce() -> Result<Prepared, LiveReviewError> + Send + 'static,
     ) -> Result<TaskId, Admission> {
+        self.start_with_monitor(confirmed, prepare, None)
+    }
+
+    // Private lane only: actual worker transports a reviewed grant, but no
+    // public production constructor or caller can install one yet.
+    fn start_with_monitor(
+        &mut self,
+        confirmed: bool,
+        prepare: impl FnOnce() -> Result<Prepared, LiveReviewError> + Send + 'static,
+        monitor: Option<Arc<MonitorGrant>>,
+    ) -> Result<TaskId, Admission> {
         if !confirmed {
             return Err(Admission::Declined);
         }
@@ -166,7 +178,8 @@ impl Worker {
                 else {
                     return Final::RuntimeUnavailable;
                 };
-                let final_receipt = runtime.block_on(run(prepared, worker_cancel, receive, send));
+                let final_receipt =
+                    runtime.block_on(run(prepared, worker_cancel, receive, send, monitor));
                 // The worker is not finished until its actual runtime has
                 // retired, including a canceled pre-ready startup actor.
                 drop(runtime);
@@ -340,11 +353,12 @@ async fn run(
     cancel: CancellationToken,
     mut commands: async_mpsc::Receiver<Command>,
     events: SyncSender<Event>,
+    monitor: Option<Arc<MonitorGrant>>,
 ) -> Final {
     let started = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Final::CancelledBeforeReady,
-        result = BoundService::start(review,true) => result,
+        result = BoundService::start_worker(review,true,monitor) => result,
     };
     let (service, presentation) = match started {
         Ok(s) => s,
@@ -533,6 +547,110 @@ mod tests {
         let mut out = Vec::new();
         stream.read_to_end(&mut out).unwrap();
         out
+    }
+    #[test]
+    fn private_worker_monitor_lane_is_cap_one_and_rotation_retires_request() {
+        let (mut worker, id, ready, mut inbox) = {
+            let mut found = None;
+            for _ in 0..4 {
+                let mut worker = Worker::default();
+                let p = port();
+                let (grant, inbox) = MonitorGrant::fixture("fixture-a".into(), WAIT);
+                let id = worker
+                    .start_with_monitor(
+                        true,
+                        move || Ok((synthetic(p), Arc::new(|| Ok(())))),
+                        Some(grant),
+                    )
+                    .unwrap();
+                let end = Instant::now() + WAIT;
+                loop {
+                    if let Some(Event::Ready(ready)) = worker.take_event(id) {
+                        found = Some((worker, id, ready, inbox));
+                        break;
+                    }
+                    if let Some(final_receipt) = worker.take_finished(id) {
+                        assert!(matches!(
+                            final_receipt,
+                            Final::StartFailed(StartError::BindFailed)
+                        ));
+                        break;
+                    }
+                    assert!(Instant::now() < end);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found.expect("fixture bind")
+        };
+        worker.copy(id, ready.generation).unwrap();
+        let Event::Token { secret, .. } = wait_event(&mut worker, id) else {
+            panic!("missing token");
+        };
+        secret.disclose(|token| {
+            let rpc = |session: Option<&str>, body: &[u8]| {
+                let mut stream = TcpStream::connect(ready.endpoint).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut head = zeroize::Zeroizing::new(format!(
+                    "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\n",
+                    ready.endpoint, token, body.len()
+                ));
+                if let Some(session) = session {
+                    head.push_str(&format!("MCP-Session-Id: {session}\r\n"));
+                }
+                head.push_str("\r\n");
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+                stream
+            };
+            let mut init = rpc(None, &serde_json::to_vec(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":crate::mcp_protocol::PROTOCOL_VERSION,
+                    "capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}
+                }
+            })).unwrap());
+            let read = |stream: &mut TcpStream| {
+                let mut bytes = Vec::new();
+                if let Err(error) = stream.read_to_end(&mut bytes) {
+                    assert!(matches!(error.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe));
+                }
+                bytes
+            };
+            let init = String::from_utf8(read(&mut init)).unwrap();
+            let session = init.lines().find_map(|line| line.strip_prefix("MCP-Session-Id: ")).unwrap();
+            let mut notice = rpc(Some(session), br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+            assert!(read(&mut notice).starts_with(b"HTTP/1.1 202 "));
+            let mut listed = rpc(Some(session), br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+            assert!(!String::from_utf8_lossy(&read(&mut listed)).contains("server_monitor"));
+            let mut pending = rpc(Some(session), br#"{"jsonrpc":"2.0","id":"live","method":"tools/call","params":{"name":"server_monitor","arguments":{"connection_id":"fixture-a"}}}"#);
+            let end = Instant::now() + WAIT;
+            let request = loop {
+                match inbox.try_recv() {
+                    Ok(request) => break request,
+                    Err(async_mpsc::error::TryRecvError::Empty) => {}
+                    Err(async_mpsc::error::TryRecvError::Disconnected) => panic!("private lane retired early"),
+                }
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(request.fixture_identity().0, ready.generation);
+            assert_eq!(request.fixture_identity().2, session);
+            assert_eq!(request.selected(), "fixture-a");
+            let cancellation = request.cancellation();
+            assert!(!cancellation.is_cancelled());
+            assert!(matches!(inbox.try_recv(), Err(async_mpsc::error::TryRecvError::Empty)));
+            worker.rotate(id, ready.generation).unwrap();
+            assert!(matches!(wait_event(&mut worker, id), Event::Rotated { .. }));
+            let bytes = read(&mut pending);
+            assert!(!String::from_utf8_lossy(&bytes).contains("hostname"));
+            assert!(cancellation.is_cancelled());
+            drop(request);
+        }).unwrap();
+        assert!(worker.cancel(id));
+        assert!(matches!(wait_final(&mut worker, id), Final::Stopped { .. }));
+        assert!(TcpStream::connect(ready.endpoint).is_err());
     }
     #[test]
     fn worker_exact_ready_copy_rotation_generation_and_join() {

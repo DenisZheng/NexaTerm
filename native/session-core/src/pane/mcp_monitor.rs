@@ -55,6 +55,7 @@ pub enum MonitorError {
     Probe(ProbeError),
 }
 
+#[derive(Clone)]
 struct Binding {
     row: SavedProfile,
     generation: u64,
@@ -68,6 +69,15 @@ impl Binding {
         }
         let connection = pane.mcp_monitor_connection(row, self.generation)?;
         Arc::ptr_eq(&self.shell, connection.shell_ready.as_ref()?).then_some(connection)
+    }
+}
+
+/// Exact direct live shell witness retained by the private MCP writer owner.
+/// Does not grant dispatch or disclosure, and cannot survive a reconnect.
+pub(crate) struct MonitorOwnerWitness(Binding);
+impl MonitorOwnerWitness {
+    pub(crate) fn matches(&self, pane: &PaneSession, row: &SavedProfile) -> bool {
+        self.0.connection(pane, row).is_some()
     }
 }
 
@@ -135,6 +145,10 @@ impl PaneSession {
 }
 
 impl MonitorReview {
+    pub(crate) fn owner_witness(&self) -> MonitorOwnerWitness {
+        MonitorOwnerWitness(self.binding.clone())
+    }
+
     pub fn script(&self) -> &'static str {
         self.review.script()
     }

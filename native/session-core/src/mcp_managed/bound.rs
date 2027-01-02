@@ -144,9 +144,19 @@ impl BoundService {
         review: ManagedReview,
         explicitly_approved: bool,
     ) -> Result<(Self, BoundPresentation), StartError> {
+        Self::start_worker(review, explicitly_approved, None).await
+    }
+    // Only a private worker lane may install a reviewed one-shot grant.
+    // Public start always passes None; no public schema or GUI activation.
+    pub(super) async fn start_worker(
+        review: ManagedReview,
+        explicitly_approved: bool,
+        monitor: Option<Arc<super::deferred_monitor::MonitorGrant>>,
+    ) -> Result<(Self, BoundPresentation), StartError> {
         Self::start_inner(
             review,
             explicitly_approved,
+            monitor,
             #[cfg(test)]
             Hooks::default(),
         )
@@ -155,6 +165,7 @@ impl BoundService {
     async fn start_inner(
         review: ManagedReview,
         explicitly_approved: bool,
+        monitor: Option<Arc<super::deferred_monitor::MonitorGrant>>,
         #[cfg(test)] hooks: Hooks,
     ) -> Result<(Self, BoundPresentation), StartError> {
         if !explicitly_approved {
@@ -179,12 +190,7 @@ impl BoundService {
             return Err(StartError::BindFailed);
         }
         let life = Arc::new(TransportLife::new(endpoint));
-        // No live monitor grant constructor is wired into production.
-        // Only private synthetic tests may install a fake local decision lane.
-        #[cfg(test)]
-        let monitor = hooks.monitor.clone();
-        #[cfg(not(test))]
-        let monitor = None;
+
         let (owner, gateway, inner) = review
             .approve_inner(true, Some(life.clone()), monitor)
             .map_err(StartError::Policy)?;
@@ -629,7 +635,14 @@ mod tests {
         // test won the tiny release/bind gap. Production start never retries.
         for _ in 0..4 {
             let endpoint = pick_endpoint();
-            match BoundService::start_inner(review(endpoint), true, hooks.clone()).await {
+            match BoundService::start_inner(
+                review(endpoint),
+                true,
+                hooks.monitor.clone(),
+                hooks.clone(),
+            )
+            .await
+            {
                 Ok(service) => return service,
                 Err(StartError::BindFailed) => continue,
                 Err(error) => panic!("fixture startup failed: {error:?}"),
@@ -650,7 +663,12 @@ mod tests {
                 start: Some(gate.clone()),
                 ..Hooks::default()
             };
-            let mut start = tokio::spawn(BoundService::start_inner(review(endpoint), true, hooks));
+            let mut start = tokio::spawn(BoundService::start_inner(
+                review(endpoint),
+                true,
+                hooks.monitor.clone(),
+                hooks,
+            ));
             tokio::select! {
                 biased;
                 _ = gate.entered.notified() => return (endpoint, start),
@@ -1744,7 +1762,9 @@ mod tests {
                     )
                     .unwrap();
                 let (review, witness) = draft.prepare(true).unwrap();
-                match BoundService::start_inner(review, true, hooks.clone()).await {
+                match BoundService::start_inner(review, true, hooks.monitor.clone(), hooks.clone())
+                    .await
+                {
                     Ok((service, presentation)) => {
                         started = Some((service, presentation, witness));
                         break;
@@ -1825,6 +1845,86 @@ mod tests {
             assert!(service.status().unwrap().busy);
             witness.verify().unwrap();
             store.verify_records(std::slice::from_ref(&row)).unwrap();
+            if matches!(case, Case::Success | Case::WriterRetirement) {
+                use super::super::deferred_monitor::live_controller::LiveController;
+                let mut controller = LiveController::begin(request, &pane, &row).unwrap();
+                assert_eq!(
+                    controller.script(&pane, &row),
+                    Some(ProbeReview::new().script())
+                );
+                assert!(controller.dispatch(true, &pane, &row));
+                assert_eq!(
+                    time::timeout(TEST_TIMEOUT, events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    *fixed
+                );
+                time::timeout(TEST_TIMEOUT, async {
+                    loop {
+                        if let Some(result) = controller.poll_task(&pane, &row) {
+                            assert!(result);
+                            break;
+                        }
+                        time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let shown = controller.preview(&pane, &row).unwrap().to_owned();
+                assert!(shown.contains(HOST));
+                assert!(!shown.contains("UNEXPORTED-source"));
+                assert!(shown.len() <= MAX_DISCLOSURE_BYTES);
+                assert!(!controller.retired(&pane, &row));
+                let mut byte = [0u8; 1];
+                assert!(
+                    time::timeout(Duration::from_millis(30), stream.read(&mut byte))
+                        .await
+                        .is_err()
+                );
+                witness.verify().unwrap();
+                store.verify_records(std::slice::from_ref(&row)).unwrap();
+                assert!(controller.approve(true, &pane, &row));
+                if case == Case::WriterRetirement {
+                    time::timeout(TEST_TIMEOUT, gate.entered.notified())
+                        .await
+                        .unwrap();
+                    assert!(!controller.retired(&pane, &row));
+                    controller.cancel();
+                    let bytes = read_closed(&mut stream).await;
+                    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    assert_eq!(bytes.len(), end);
+                    assert!(!String::from_utf8_lossy(&bytes).contains(HOST));
+                } else {
+                    let bytes = read_closed(&mut stream).await;
+                    let (_, body) = response(&bytes);
+                    let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    assert_eq!(value["id"], "actual");
+                    assert_eq!(value["result"]["content"][0]["text"], shown);
+                    assert_eq!(value["result"]["isError"], false);
+                    let repeat = send(
+                        endpoint,
+                        &rpc_packet(
+                            &service,
+                            &token,
+                            Some(&session),
+                            &call("repeat", id.as_str()),
+                        ),
+                    )
+                    .await;
+                    let repeat: serde_json::Value =
+                        serde_json::from_slice(response(&repeat).1).unwrap();
+                    assert_eq!(repeat["result"]["isError"], true);
+                    assert!(matches!(
+                        requests.try_recv(),
+                        Err(mpsc::error::TryRecvError::Empty)
+                    ));
+                }
+                wait_not_busy(&service).await;
+                assert!(controller.retired(&pane, &row));
+                service.stop().await.unwrap();
+                continue;
+            }
             let review = pane
                 .prepare_mcp_monitor(
                     &row,
