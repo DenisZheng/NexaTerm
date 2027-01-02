@@ -322,7 +322,7 @@ Inter-| Receive | Transmit
 en0: 1000 0 0 0 0 0 0 0 2000 0 0 0 0 0 0 0
 MXEND	net_dev
 MXBEGIN	processes
-100 1 fixture 12.3 2.5 64 S process name
+100 1 fixture 12.3 2.5 64 S Wed Dec 30 12:34:56 2026 process name
 MXEND	processes
 ".as_slice())?;
                 }

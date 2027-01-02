@@ -10,7 +10,8 @@ mod detail;
 #[path = "remote_monitor/mcp_probe.rs"]
 pub mod mcp_probe;
 pub use detail::{
-    DetailedSnapshot, DiskRate, NetworkRate, detailed_command, from_detailed_outcome,
+    DetailedSnapshot, DiskRate, NetworkRate, Process, detailed_command, filter_processes,
+    from_detailed_outcome,
 };
 
 const SCRIPT: &str = r#"LC_ALL=C; export LC_ALL

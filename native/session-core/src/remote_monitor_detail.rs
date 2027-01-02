@@ -43,7 +43,7 @@ done
 printf 'MXEND\tnet_sys\nMXBEGIN\tnet_dev\n'
 cat /proc/net/dev 2>/dev/null || true
 printf 'MXEND\tnet_dev\nMXBEGIN\tprocesses\n'
-ps -eo pid=,ppid=,user=,pcpu=,pmem=,rss=,stat=,comm= --sort=-pcpu 2>/dev/null | head -n 80
+ps -eo pid=,ppid=,user=,pcpu=,pmem=,rss=,stat=,lstart=,comm= --sort=-pcpu 2>/dev/null | head -n 80
 printf 'MXEND\tprocesses\n'"#;
 
 const DETAILED: [&str; 18] = [
@@ -137,6 +137,9 @@ pub struct Process {
     pub ppid: u32,
     pub user: String,
     pub command: String,
+    /// Start timestamp as observed in this ps sample (second resolution).
+    /// Never a stable kernel identity or authority to send a signal.
+    pub observed_start: String,
     pub cpu_percent: f64,
     pub memory_percent: f64,
     pub rss_bytes: u64,
@@ -728,6 +731,79 @@ fn parse_network(addrs: &[&str], sys: &[&str], dev: &[&str]) -> ParseResult<Vec<
     }
     Ok(result.into_values().collect())
 }
+/// Filters a captured sample locally; no additional remote request.
+pub fn filter_processes<'a>(
+    processes: &'a [Process],
+    query: &str,
+    hot_only: bool,
+) -> Vec<&'a Process> {
+    let query: String = query
+        .trim()
+        .chars()
+        .take(128)
+        .collect::<String>()
+        .to_lowercase();
+    let mut rows: Vec<_> = processes
+        .iter()
+        .filter(|p| {
+            (!hot_only || p.cpu_percent >= 1.0 || p.memory_percent >= 1.0)
+                && (query.is_empty()
+                    || p.pid.to_string().contains(&query)
+                    || p.user.to_lowercase().contains(&query)
+                    || p.command.to_lowercase().contains(&query))
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| b.memory_percent.total_cmp(&a.memory_percent))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    rows
+}
+
+fn observed_process_start(fields: &[&str]) -> ParseResult<String> {
+    let [weekday, month, day, clock, year] = fields else {
+        return bad();
+    };
+    if !matches!(
+        *weekday,
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) || !matches!(
+        *month,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    ) || !day.parse::<u8>().is_ok_and(|n| (1..=31).contains(&n))
+        || year.len() != 4
+        || !year.bytes().all(|b| b.is_ascii_digit())
+    {
+        return bad();
+    }
+    let time: Vec<_> = clock.split(':').collect();
+    if time.len() != 3
+        || time.iter().enumerate().any(|(i, field)| {
+            field.len() != 2
+                || !field.bytes().all(|b| b.is_ascii_digit())
+                || !field
+                    .parse::<u8>()
+                    .is_ok_and(|n| n <= if i == 0 { 23 } else { 59 })
+        })
+    {
+        return bad();
+    }
+    Ok(fields.join(" "))
+}
+
 fn parse_processes(lines: &[&str]) -> ParseResult<Vec<Process>> {
     let mut result = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -735,7 +811,7 @@ fn parse_processes(lines: &[&str]) -> ParseResult<Vec<Process>> {
         if result.len() >= 80 {
             return bad();
         }
-        let (f, command) = head_fields(line, 7).ok_or(MonitorError::InvalidOutput)?;
+        let (f, command) = head_fields(line, 12).ok_or(MonitorError::InvalidOutput)?;
         let pid = f[0].parse().map_err(|_| MonitorError::InvalidOutput)?;
         let ppid = f[1].parse().map_err(|_| MonitorError::InvalidOutput)?;
         if pid == 0 || !seen.insert(pid) || command.is_empty() {
@@ -753,6 +829,7 @@ fn parse_processes(lines: &[&str]) -> ParseResult<Vec<Process>> {
             ppid,
             user: f[2].into(),
             command: command.into(),
+            observed_start: observed_process_start(&f[7..12])?,
             cpu_percent,
             memory_percent,
             rss_bytes,
@@ -767,8 +844,29 @@ mod tests {
     use super::*;
     fn fixture(uptime: &str, read: u64, write: u64, rx: u64, tx: u64) -> String {
         format!(
-            "MXBEGIN\thost\nhostname\tfixture\nuptime\t{uptime}\nuname\tLinux 6.1 x86_64\nMXEND\thost\nMXBEGIN\tos_release\nPRETTY_NAME=\"Fixture Linux\"\nMXEND\tos_release\nMXBEGIN\tcpu_stat\ncpu 10 0 10 80\ncpu0 10 0 10 80\nMXEND\tcpu_stat\nMXBEGIN\tloadavg\n0.1 0.2 0.3\nMXEND\tloadavg\nMXBEGIN\tmeminfo\nMemTotal: 1024 kB\nMXEND\tmeminfo\nMXBEGIN\tlscpu\nModel name: Fixture CPU\nSocket(s): 1\nCore(s) per socket: 2\nMXEND\tlscpu\nMXBEGIN\tcpuinfo\ncpu MHz: 1200\nMXEND\tcpuinfo\nMXBEGIN\tcpu_freq\nscaling_cur_freq\t0\t1500000\nbase_frequency\t0\t1200000\ncpuinfo_max_freq\t0\t2500000\nMXEND\tcpu_freq\nMXBEGIN\ttemp\n40000\n55000\nMXEND\ttemp\nMXBEGIN\tgpu\n0, \"Fixture, GPU\", 55, 128, 512, 40, 15.5\nMXEND\tgpu\nMXBEGIN\tdf\nFilesystem 1-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 100 800 12% /some path\nMXEND\tdf\nMXBEGIN\tlsblk\nNAME=\"sda\" TYPE=\"disk\" SIZE=\"1000\" MODEL=\"Fixture Disk\" TRAN=\"sata\"\nMXEND\tlsblk\nMXBEGIN\tdiskstats\n8 0 sda 1 0 {read} 3 1 0 {write} 5 0 10 5\nMXEND\tdiskstats\nMXBEGIN\tnet_route\ndefault via 192.0.2.1 dev en0\nMXEND\tnet_route\nMXBEGIN\tnet_addr\n2: en0 inet 192.0.2.2/24 scope global en0\nMXEND\tnet_addr\nMXBEGIN\tnet_sys\nen0\t2\tup\t1000\nMXEND\tnet_sys\nMXBEGIN\tnet_dev\nInter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\nen0: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\nMXEND\tnet_dev\nMXBEGIN\tprocesses\n100 1 fixture 123.4 2.5 64 S process name\nMXEND\tprocesses\n"
+            "MXBEGIN\thost\nhostname\tfixture\nuptime\t{uptime}\nuname\tLinux 6.1 x86_64\nMXEND\thost\nMXBEGIN\tos_release\nPRETTY_NAME=\"Fixture Linux\"\nMXEND\tos_release\nMXBEGIN\tcpu_stat\ncpu 10 0 10 80\ncpu0 10 0 10 80\nMXEND\tcpu_stat\nMXBEGIN\tloadavg\n0.1 0.2 0.3\nMXEND\tloadavg\nMXBEGIN\tmeminfo\nMemTotal: 1024 kB\nMXEND\tmeminfo\nMXBEGIN\tlscpu\nModel name: Fixture CPU\nSocket(s): 1\nCore(s) per socket: 2\nMXEND\tlscpu\nMXBEGIN\tcpuinfo\ncpu MHz: 1200\nMXEND\tcpuinfo\nMXBEGIN\tcpu_freq\nscaling_cur_freq\t0\t1500000\nbase_frequency\t0\t1200000\ncpuinfo_max_freq\t0\t2500000\nMXEND\tcpu_freq\nMXBEGIN\ttemp\n40000\n55000\nMXEND\ttemp\nMXBEGIN\tgpu\n0, \"Fixture, GPU\", 55, 128, 512, 40, 15.5\nMXEND\tgpu\nMXBEGIN\tdf\nFilesystem 1-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 100 800 12% /some path\nMXEND\tdf\nMXBEGIN\tlsblk\nNAME=\"sda\" TYPE=\"disk\" SIZE=\"1000\" MODEL=\"Fixture Disk\" TRAN=\"sata\"\nMXEND\tlsblk\nMXBEGIN\tdiskstats\n8 0 sda 1 0 {read} 3 1 0 {write} 5 0 10 5\nMXEND\tdiskstats\nMXBEGIN\tnet_route\ndefault via 192.0.2.1 dev en0\nMXEND\tnet_route\nMXBEGIN\tnet_addr\n2: en0 inet 192.0.2.2/24 scope global en0\nMXEND\tnet_addr\nMXBEGIN\tnet_sys\nen0\t2\tup\t1000\nMXEND\tnet_sys\nMXBEGIN\tnet_dev\nInter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\nen0: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0\nMXEND\tnet_dev\nMXBEGIN\tprocesses\n100 1 fixture 123.4 2.5 64 S Wed Dec 30 12:34:56 2026 process name\nMXEND\tprocesses\n"
         )
+    }
+    #[test]
+    fn process_start_and_local_filters() {
+        let rows = parse_processes(&[
+            "12 1 alice 3.0 0.5 64 S Wed Dec 30 12:34:56 2026 Shell Worker",
+            "13 1 bob 0.2 1.1 64 S Wed Dec 30 12:34:57 2026 Other",
+            "14 1 alice 0.1 0.1 64 S Wed Dec 30 12:34:58 2026 Idle",
+        ])
+        .unwrap();
+        assert_eq!(rows[0].observed_start, "Wed Dec 30 12:34:56 2026");
+        assert_eq!(filter_processes(&rows, "ALICE", false).len(), 2);
+        assert_eq!(filter_processes(&rows, " shelL ", true)[0].pid, 12);
+        assert_eq!(filter_processes(&rows, "13", true)[0].pid, 13);
+        assert_eq!(filter_processes(&rows, "", true).len(), 2);
+        assert!(filter_processes(&rows, "Idle", true).is_empty());
+        for line in [
+            "12 1 alice 3.0 0.5 64 S Wed Dec 30 25:34:56 2026 shell",
+            "12 1 alice 3.0 0.5 64 S Wed Dec 99 12:34:56 2026 shell",
+        ] {
+            assert!(parse_processes(&[line]).is_err());
+        }
     }
     #[test]
     fn detailed_metrics_rates_checked_and_missing() {
