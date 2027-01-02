@@ -1286,6 +1286,20 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// Provenance supplied only by a trusted platform input callback. A positive
+/// value is a backend assertion, not cryptographic proof of physical input;
+/// platforms without a proven supported direct-key path must use Unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlatformInputOrigin {
+    /// No supported direct physical-key proof. Includes programmatic input,
+    /// text/IME, replay, injected/ambiguous and all unmodified backends.
+    #[default]
+    Unknown,
+    /// Backend has separately verified its supported direct physical keydown
+    /// path. Never infer from key shape, characters, or a generic dispatch.
+    VerifiedPhysicalKey,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1357,6 +1371,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+    /// Optional, object-safe origin callback. Existing backends and clients
+    /// retain their input API; the default forwards every event as Unknown.
+    /// Only a trusted backend with a separately verified direct path may
+    /// override this. Never tag text commits, replay, repeat or generic input.
+    fn on_input_with_origin(
+        &self,
+        mut callback: Box<dyn FnMut(PlatformInput, PlatformInputOrigin) -> DispatchEventResult>,
+    ) {
+        self.on_input(Box::new(move |event| {
+            callback(event, PlatformInputOrigin::Unknown)
+        }));
+    }
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside
@@ -2278,6 +2304,7 @@ impl PlatformInputHandler {
     }
 
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
+        crate::interaction_scope::retire_key_origin();
         self.cx
             .update(|window, cx| {
                 self.handler
@@ -2292,6 +2319,7 @@ impl PlatformInputHandler {
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
     ) {
+        crate::interaction_scope::retire_key_origin();
         self.cx
             .update(|window, cx| {
                 self.handler.replace_and_mark_text_in_range(
@@ -2307,6 +2335,7 @@ impl PlatformInputHandler {
 
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn unmark_text(&mut self) {
+        crate::interaction_scope::retire_key_origin();
         self.cx
             .update(|window, cx| self.handler.unmark_text(window, cx))
             .ok();
@@ -2346,6 +2375,7 @@ impl PlatformInputHandler {
     }
 
     pub fn dispatch_input(&mut self, input: &str, window: &mut Window, cx: &mut App) {
+        crate::interaction_scope::retire_key_origin();
         self.handler.replace_text_in_range(None, input, window, cx);
     }
 

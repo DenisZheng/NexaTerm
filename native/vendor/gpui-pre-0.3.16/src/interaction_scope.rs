@@ -210,3 +210,267 @@ mod tests {
         task.join().unwrap();
     }
 }
+
+// Immediate input provenance transaction. This is a core-dispatch seam,
+// separate from the worker-safe read-only interaction witnesses above.
+// Thread-local scope deliberately covers nested dispatch across all Windows
+// and Apps on the current UI thread; an inner dispatch never restores the
+// older transaction. No event, pointer, witness, or token escapes publicly.
+use std::{cell::RefCell, marker::PhantomData, rc::Rc};
+
+struct OriginState {
+    generation: u64,
+    depth: u32,
+    active: Option<OriginCandidate>,
+}
+
+impl OriginState {
+    fn retire(&mut self) {
+        self.active = None;
+        if self.generation != 0 {
+            self.generation = self.generation.checked_add(1).unwrap_or(0);
+        }
+    }
+}
+
+thread_local! {
+    static KEY_ORIGIN: RefCell<OriginState> = const { RefCell::new(OriginState {
+        generation: 1, depth: 0, active: None,
+    }) };
+}
+
+/// Private dispatch registration lifetime. No public setter.
+pub(crate) struct OriginDispatch {
+    generation: u64,
+    outermost: bool,
+    same_thread: PhantomData<Rc<()>>,
+}
+
+pub(crate) struct OriginCandidate {
+    generation: u64,
+    window_address: usize,
+    event_address: usize,
+    interaction: InteractionScopeWitness,
+    same_thread: PhantomData<Rc<()>>,
+}
+
+pub(crate) struct BubbleOrigin(u64, PhantomData<Rc<()>>);
+
+impl OriginDispatch {
+    pub(crate) fn enter() -> Self {
+        KEY_ORIGIN.with(|state| {
+            let mut state = state.borrow_mut();
+            state.retire();
+            let outermost = state.depth == 0;
+            if let Some(depth) = state.depth.checked_add(1) {
+                state.depth = depth;
+            } else {
+                state.generation = 0;
+            }
+            Self {
+                generation: state.generation,
+                outermost,
+                same_thread: PhantomData,
+            }
+        })
+    }
+
+    // Only Window's private installed platform callback can supply a positive
+    // origin. The caller also validates event shape and painted scope before
+    // constructing this internal candidate.
+    pub(crate) fn candidate(
+        &self,
+        window_address: usize,
+        event_address: usize,
+        interaction: InteractionScopeWitness,
+    ) -> Option<OriginCandidate> {
+        KEY_ORIGIN.with(|state| {
+            let state = state.borrow();
+            (self.outermost
+                && self.generation != 0
+                && state.depth == 1
+                && state.generation == self.generation
+                && interaction.is_current())
+            .then_some(OriginCandidate {
+                generation: self.generation,
+                window_address,
+                event_address,
+                interaction,
+                same_thread: PhantomData,
+            })
+        })
+    }
+}
+impl Drop for OriginDispatch {
+    fn drop(&mut self) {
+        KEY_ORIGIN.with(|state| {
+            let mut state = state.borrow_mut();
+            state.retire();
+            state.depth = state.depth.saturating_sub(1);
+        });
+    }
+}
+
+impl BubbleOrigin {
+    pub(crate) fn enter(candidate: Option<OriginCandidate>) -> Option<Self> {
+        let candidate = candidate?;
+        KEY_ORIGIN.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.depth != 1
+                || state.generation != candidate.generation
+                || state.generation == 0
+                || state.active.is_some()
+                || !candidate.interaction.is_current()
+            {
+                return None;
+            }
+            let guard = Self(candidate.generation, PhantomData);
+            state.active = Some(candidate);
+            Some(guard)
+        })
+    }
+}
+impl Drop for BubbleOrigin {
+    fn drop(&mut self) {
+        KEY_ORIGIN.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.generation == self.0 {
+                state.active = None;
+            }
+        });
+    }
+}
+
+// Retire synchronously on nested action/IME/replay/native-view paths, even
+// if they do not go through normal PlatformInput dispatch.
+pub(crate) fn retire_key_origin() {
+    KEY_ORIGIN.with(|state| state.borrow_mut().retire());
+}
+
+// Exact pointer equality only (addresses are never dereferenced); a cloned,
+// replayed, identical-value or wrong-window event has no authority. A failed
+// consumer call also consumes the available scope, a denial-only behavior.
+pub(crate) fn consume_key_origin(window_address: usize, event_address: usize) -> bool {
+    KEY_ORIGIN.with(|state| {
+        let mut state = state.borrow_mut();
+        let Some(candidate) = state.active.take() else {
+            return false;
+        };
+        state.depth == 1
+            && state.generation == candidate.generation
+            && candidate.window_address == window_address
+            && candidate.event_address == event_address
+            && candidate.interaction.is_current()
+    })
+}
+
+#[cfg(test)]
+mod origin_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn origin_exact_immediate_once_and_no_capture_authority() {
+        let window = EpochOwner::new();
+        let app = EpochOwner::new();
+        let dispatch = OriginDispatch::enter();
+        let candidate = dispatch.candidate(
+            1,
+            2,
+            InteractionScopeWitness::capture(&window, &app).unwrap(),
+        );
+        assert!(!consume_key_origin(1, 2));
+        let _bubble = BubbleOrigin::enter(candidate).unwrap();
+        assert!(consume_key_origin(1, 2));
+        assert!(!consume_key_origin(1, 2));
+    }
+
+    #[test]
+    fn origin_wrong_event_window_and_epoch_are_denial_only() {
+        let window = EpochOwner::new();
+        let app = EpochOwner::new();
+        for (win, event) in [(2, 2), (1, 3)] {
+            let dispatch = OriginDispatch::enter();
+            let candidate = dispatch.candidate(
+                1,
+                2,
+                InteractionScopeWitness::capture(&window, &app).unwrap(),
+            );
+            let _bubble = BubbleOrigin::enter(candidate).unwrap();
+            assert!(!consume_key_origin(win, event));
+            assert!(!consume_key_origin(1, 2));
+        }
+        let dispatch = OriginDispatch::enter();
+        let candidate = dispatch.candidate(
+            1,
+            2,
+            InteractionScopeWitness::capture(&window, &app).unwrap(),
+        );
+        let _bubble = BubbleOrigin::enter(candidate).unwrap();
+        app.invalidate();
+        assert!(!consume_key_origin(1, 2));
+    }
+
+    #[test]
+    fn origin_nested_dispatch_never_restores_outer_or_grants_inner() {
+        let window = EpochOwner::new();
+        let app = EpochOwner::new();
+        let outer = OriginDispatch::enter();
+        let candidate = outer.candidate(
+            1,
+            2,
+            InteractionScopeWitness::capture(&window, &app).unwrap(),
+        );
+        let _bubble = BubbleOrigin::enter(candidate).unwrap();
+        {
+            let inner = OriginDispatch::enter();
+            // Other window, direct platform route still cannot grant nested.
+            assert!(
+                inner
+                    .candidate(
+                        3,
+                        4,
+                        InteractionScopeWitness::capture(&window, &app).unwrap()
+                    )
+                    .is_none()
+            );
+            assert!(!consume_key_origin(1, 2));
+        }
+        assert!(!consume_key_origin(1, 2));
+        assert!(
+            outer
+                .candidate(
+                    1,
+                    2,
+                    InteractionScopeWitness::capture(&window, &app).unwrap()
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn origin_capture_reentry_and_unwind_destroy_candidate_without_restore() {
+        let window = EpochOwner::new();
+        let app = EpochOwner::new();
+        let outer = OriginDispatch::enter();
+        let candidate = outer.candidate(
+            1,
+            2,
+            InteractionScopeWitness::capture(&window, &app).unwrap(),
+        );
+        let _ = std::panic::catch_unwind(|| {
+            let _nested = OriginDispatch::enter();
+            panic!("synthetic unwind in capture");
+        });
+        assert!(BubbleOrigin::enter(candidate).is_none());
+        drop(outer);
+        let fresh = OriginDispatch::enter();
+        let candidate = fresh.candidate(
+            1,
+            2,
+            InteractionScopeWitness::capture(&window, &app).unwrap(),
+        );
+        let _bubble = BubbleOrigin::enter(candidate).unwrap();
+        retire_key_origin();
+        assert!(!consume_key_origin(1, 2));
+    }
+}

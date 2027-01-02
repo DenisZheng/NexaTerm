@@ -3,8 +3,10 @@
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
+use crate::PlatformInputOrigin;
 use crate::interaction_scope::{
-    EpochOwner, EpochState, InteractionOwnerWitness, InteractionScopeWitness,
+    BubbleOrigin, EpochOwner, EpochState, InteractionOwnerWitness, InteractionScopeWitness,
+    OriginCandidate, OriginDispatch, consume_key_origin, retire_key_origin,
 };
 #[cfg(feature = "profiler")]
 use crate::profiler;
@@ -2541,11 +2543,13 @@ impl Window {
                     .log_err();
             }
         }));
-        platform_window.on_input({
+        platform_window.on_input_with_origin({
             let mut cx = cx.to_async();
-            Box::new(move |event| {
+            Box::new(move |event, origin| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        window.dispatch_platform_event(event, origin, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -3047,6 +3051,24 @@ impl Window {
             .flatten()
     }
 
+    /// Consume the backend's positive provenance only for this exact original
+    /// borrowed keydown, during its immediate bubble dispatch. A true result
+    /// is a synchronous backend assertion, not hardware attestation or
+    /// permission to send input. Separately check application scope, consent,
+    /// recipients and eligibility. Never cache it as an authorization.
+    /// Public dispatch, nested dispatch, capture, observers, replay, IME and
+    /// repeated/ambiguous input cannot supply a positive result.
+    pub fn consume_verified_physical_key(&self, event: &KeyDownEvent, cx: &App) -> bool {
+        if event.is_held || event.prefer_character_input || !self.interaction_witness_eligible(cx) {
+            retire_key_origin();
+            return false;
+        }
+        consume_key_origin(
+            self as *const Self as usize,
+            event as *const KeyDownEvent as usize,
+        )
+    }
+
     fn interaction_witness_eligible(&self, cx: &App) -> bool {
         self.app_interaction_epoch
             .same(&cx.interaction_epoch.state())
@@ -3242,6 +3264,7 @@ impl Window {
 
     /// Dispatch the given action on the currently focused element.
     pub fn dispatch_action(&mut self, action: Box<dyn Action>, cx: &mut App) {
+        retire_key_origin();
         let focus_id = self.focused(cx).map(|handle| handle.id);
 
         let window = self.handle;
@@ -3264,6 +3287,7 @@ impl Window {
         context_stack: Vec<KeyContext>,
         cx: &mut App,
     ) {
+        retire_key_origin();
         cx.keystroke_observers.clone().retain(move |callback| {
             (callback)(
                 &KeystrokeEvent {
@@ -6627,6 +6651,7 @@ impl Window {
     /// Dispatch a given keystroke as though the user had typed it.
     /// You can create a keystroke with Keystroke::parse("").
     pub fn dispatch_keystroke(&mut self, keystroke: Keystroke, cx: &mut App) -> bool {
+        retire_key_origin();
         let keystroke = keystroke.with_simulated_ime();
         let result = self.dispatch_event(
             PlatformInput::KeyDown(KeyDownEvent {
@@ -6667,8 +6692,27 @@ impl Window {
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
-    #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        self.dispatch_platform_event(event, PlatformInputOrigin::Unknown, cx)
+    }
+
+    /// This is not a public origin setter. Only the installed platform
+    /// callback can supply backend provenance; public dispatch is Unknown.
+    #[profiling::function]
+    fn dispatch_platform_event(
+        &mut self,
+        event: PlatformInput,
+        origin: PlatformInputOrigin,
+        cx: &mut App,
+    ) -> DispatchEventResult {
+        let origin_dispatch = OriginDispatch::enter();
+        // Capture entry epochs before any modality refresh, draw or callback.
+        // A change during that dispatch never authorizes the new owner/frame.
+        let entry_interaction = if origin == PlatformInputOrigin::VerifiedPhysicalKey {
+            self.interaction_scope_witness(cx)
+        } else {
+            None
+        };
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
@@ -6811,7 +6855,7 @@ impl Window {
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
-            self.dispatch_key_event(any_key_event, cx);
+            self.dispatch_key_event(any_key_event, entry_interaction, &origin_dispatch, cx);
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
@@ -7098,10 +7142,33 @@ impl Window {
         }
     }
 
-    fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+    fn dispatch_key_event(
+        &mut self,
+        event: &dyn Any,
+        entry_interaction: Option<InteractionScopeWitness>,
+        origin_dispatch: &OriginDispatch,
+        cx: &mut App,
+    ) {
         if self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }
+
+        // The entry epochs were captured before any draw or dispatch. Do not
+        // substitute a newly painted scope if focus/owner/layout has changed.
+        // The original borrowed event identity is established only here.
+        let mut authority = entry_interaction.and_then(|interaction| {
+            let key = event
+                .downcast_ref::<KeyDownEvent>()
+                .filter(|key| !key.is_held && !key.prefer_character_input)?;
+            if !self.interaction_witness_eligible(cx) {
+                return None;
+            }
+            origin_dispatch.candidate(
+                self as *const Self as usize,
+                key as *const KeyDownEvent as usize,
+                interaction,
+            )
+        });
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
@@ -7158,6 +7225,7 @@ impl Window {
                 InputPreference::KeyBindings,
                 dispatch_path,
                 self.context_stack(),
+                None,
                 cx,
             );
             return;
@@ -7179,12 +7247,16 @@ impl Window {
                 input_preference,
                 dispatch_path,
                 self.context_stack(),
+                None,
                 cx,
             );
             return;
         }
 
         let mut currently_pending = self.pending_input.take().unwrap_or_default();
+        if !currently_pending.keystrokes.is_empty() {
+            authority = None;
+        }
         if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
             currently_pending = PendingInput::default();
         }
@@ -7196,6 +7268,7 @@ impl Window {
         );
 
         if !match_result.to_replay.is_empty() {
+            authority = None;
             self.replay_pending_input(match_result.to_replay, cx);
             cx.propagate_event = true;
         }
@@ -7240,6 +7313,11 @@ impl Window {
             return;
         }
 
+        // A binding/action path is not the immediate unambiguous route,
+        // including a binding that propagates instead of stopping.
+        if !match_result.bindings.is_empty() {
+            authority = None;
+        }
         // Interceptors or replayed actions may have changed whether the input handler accepts text.
         let input_preference = self.input_preference(event, cx);
         if input_preference == InputPreference::KeyBindings {
@@ -7265,6 +7343,7 @@ impl Window {
             input_preference,
             dispatch_path,
             match_result.context_stack,
+            authority,
             cx,
         );
         self.pending_input_changed(cx);
@@ -7318,6 +7397,10 @@ impl Window {
         self.replay_pending_input(to_replay, cx)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep origin local to original key dispatch"
+    )]
     fn finish_dispatch_key_event(
         &mut self,
         event: &dyn Any,
@@ -7325,9 +7408,10 @@ impl Window {
         input_preference: InputPreference,
         dispatch_path: SmallVec<[DispatchNodeId; 32]>,
         context_stack: Vec<KeyContext>,
+        authority: Option<OriginCandidate>,
         cx: &mut App,
     ) {
-        self.dispatch_key_down_up_event(event, &dispatch_path, cx);
+        self.dispatch_key_down_up_event(event, &dispatch_path, authority, cx);
         if !cx.propagate_event {
             return;
         }
@@ -7365,6 +7449,7 @@ impl Window {
         &mut self,
         event: &dyn Any,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
+        authority: Option<OriginCandidate>,
         cx: &mut App,
     ) {
         // Capture phase
@@ -7379,7 +7464,9 @@ impl Window {
             }
         }
 
-        // Bubble phase
+        // Bubble phase: the lifetime ends before keystroke observers and
+        // text input. Capturing, nested calls and unwind cannot restore it.
+        let _origin = BubbleOrigin::enter(authority);
         for node_id in dispatch_path.iter().rev() {
             // Handle low level key events
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
@@ -7526,6 +7613,7 @@ impl Window {
     }
 
     fn replay_pending_input(&mut self, replays: SmallVec<[Replay; 1]>, cx: &mut App) {
+        retire_key_origin();
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
@@ -7551,7 +7639,7 @@ impl Window {
                 }
             }
 
-            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+            self.dispatch_key_down_up_event(&event, &dispatch_path, None, cx);
             if !cx.propagate_event {
                 continue 'replay;
             }
@@ -7580,6 +7668,7 @@ impl Window {
         action: &dyn Action,
         cx: &mut App,
     ) {
+        retire_key_origin();
         self.dispatch_action_on_node_inner(node_id, action, cx);
 
         if !cx.propagate_event
@@ -9011,7 +9100,9 @@ mod tests {
 
     use smallvec::SmallVec;
 
+    use crate::PlatformInputOrigin;
     use crate::executor::TaskExt as _;
+    use crate::interaction_scope::{InteractionScopeWitness, OriginDispatch, consume_key_origin};
     use crate::{
         AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
@@ -9113,6 +9204,142 @@ mod tests {
                 assert_eq!(window.focus_generation, 0);
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn key_origin_real_capture_bubble_and_public_dispatch(cx: &mut TestAppContext) {
+        // The real TestWindow backend returns false from is_active(), so do
+        // not cheat public painted/active eligibility or claim a hardware
+        // fixture. For the single positive test, inject only the internal
+        // candidate directly into the actual capture/bubble dispatcher.
+        struct OriginView {
+            focus: FocusHandle,
+            observed: Rc<RefCell<Vec<(&'static str, bool)>>>,
+            nested: Rc<Cell<bool>>,
+        }
+        impl Render for OriginView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.focus)
+                    .capture_key_down({
+                        let seen = self.observed.clone();
+                        let nested = self.nested.clone();
+                        move |event, window, cx| {
+                            seen.borrow_mut().push((
+                                "capture",
+                                consume_key_origin(
+                                    window as *const Window as usize,
+                                    event as *const KeyDownEvent as usize,
+                                ),
+                            ));
+                            if nested.replace(false) {
+                                // Nested public key dispatch (same value) must
+                                // invalidate the outer candidate permanently.
+                                window.dispatch_event(PlatformInput::KeyDown(event.clone()), cx);
+                            }
+                        }
+                    })
+                    .on_key_down({
+                        let seen = self.observed.clone();
+                        move |event, window, _| {
+                            let window_address = window as *const Window as usize;
+                            let event_address = event as *const KeyDownEvent as usize;
+                            seen.borrow_mut().push((
+                                "bubble",
+                                consume_key_origin(window_address, event_address),
+                            ));
+                            seen.borrow_mut()
+                                .push(("again", consume_key_origin(window_address, event_address)));
+                        }
+                    })
+            }
+        }
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let nested = Rc::new(Cell::new(false));
+        let window = cx.add_window(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            OriginView {
+                focus,
+                observed: observed.clone(),
+                nested: nested.clone(),
+            }
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let event = KeyDownEvent {
+                    keystroke: Keystroke::parse("a").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                let node = window.focus_node_id_in_rendered_frame(window.focus);
+                let path = window.rendered_frame.dispatch_tree.dispatch_path(node);
+                {
+                    let dispatch = OriginDispatch::enter();
+                    let candidate = dispatch.candidate(
+                        window as *const Window as usize,
+                        &event as *const KeyDownEvent as usize,
+                        InteractionScopeWitness::capture(
+                            &window.interaction_epoch,
+                            &cx.interaction_epoch,
+                        )
+                        .unwrap(),
+                    );
+                    cx.propagate_event = true;
+                    window.dispatch_key_down_up_event(&event, &path, candidate, cx);
+                }
+                assert_eq!(
+                    &*observed.borrow(),
+                    &[("capture", false), ("bubble", true), ("again", false)]
+                );
+                observed.borrow_mut().clear();
+                window.dispatch_event(PlatformInput::KeyDown(event.clone()), cx);
+                assert_eq!(
+                    &*observed.borrow(),
+                    &[("capture", false), ("bubble", false), ("again", false)]
+                );
+                observed.borrow_mut().clear();
+                window.dispatch_platform_event(
+                    PlatformInput::KeyDown(event.clone()),
+                    PlatformInputOrigin::VerifiedPhysicalKey,
+                    cx,
+                );
+                // Default TestWindow has no active/painted eligibility witness.
+                assert_eq!(
+                    &*observed.borrow(),
+                    &[("capture", false), ("bubble", false), ("again", false)]
+                );
+                observed.borrow_mut().clear();
+                {
+                    let dispatch = OriginDispatch::enter();
+                    let candidate = dispatch.candidate(
+                        window as *const Window as usize,
+                        &event as *const KeyDownEvent as usize,
+                        InteractionScopeWitness::capture(
+                            &window.interaction_epoch,
+                            &cx.interaction_epoch,
+                        )
+                        .unwrap(),
+                    );
+                    nested.set(true);
+                    cx.propagate_event = true;
+                    window.dispatch_key_down_up_event(&event, &path, candidate, cx);
+                }
+                assert_eq!(
+                    &*observed.borrow(),
+                    &[
+                        ("capture", false),
+                        ("capture", false),
+                        ("bubble", false),
+                        ("again", false),
+                        ("bubble", false),
+                        ("again", false),
+                    ]
+                );
+                assert!(!window.consume_verified_physical_key(&event, cx));
+            })
+            .unwrap();
     }
 
     #[gpui::test]

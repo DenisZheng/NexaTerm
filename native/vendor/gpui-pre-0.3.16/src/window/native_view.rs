@@ -336,6 +336,7 @@ impl Window {
         event: KeyDownEvent,
         cx: &mut App,
     ) -> bool {
+        crate::interaction_scope::retire_key_origin();
         let Some(view) = self
             .native_views
             .iter()

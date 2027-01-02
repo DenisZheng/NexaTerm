@@ -3234,6 +3234,7 @@ impl App {
     /// Dispatch an action to the currently active window or global action handler
     /// See [`crate::Action`] for more information on how actions work
     pub fn dispatch_action(&mut self, action: &dyn Action) {
+        crate::interaction_scope::retire_key_origin();
         if let Some(active_window) = self.active_window() {
             active_window
                 .update(self, |_, window, cx| {

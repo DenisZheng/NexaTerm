@@ -53,3 +53,38 @@ identity/version added relative to that native seed). The source swap
 then removes only the registry source/checksum records of these two
 GPUI crate identities. The original archives remain independently pinned
 by the hashes above.
+
+
+## Optional core input provenance seam (follow-up)
+
+This follow-up changes only the already pinned gpui-pre core. The historical
+statement above that the interaction-witness patch provided no input-origin
+claim remains accurate for that earlier patch. This new seam preserves
+`KeyDownEvent` and `PlatformInput` layouts, constructors and all existing
+`PlatformWindow::on_input` implementations. The optional object-safe
+`on_input_with_origin` default forwards every event as Unknown. No platform
+implementation has been changed or enabled.
+
+Only the private installed Window platform callback can pass a backend
+origin into the core dispatch path. Public event/keystroke dispatch is
+Unknown. Positive backend assertions have a single synchronous original
+borrowed keydown bubble scope and retain no authority in pending keymaps,
+capture, action/observer, text/IME, native-view or replay routes. Nested
+dispatch across windows/apps retires the older scope permanently; checked
+generation, current painted interaction epochs and exact window/event
+address equality are required, with one-time consumption and no pointer
+dereference. The new public consumer provides no origin setter or reusable
+permission. These are compatible API changes, not physical/hardware trust
+proof, and no backend, native MultiExec, RDP or VNC is activated. Compromised
+or dishonest backend/process behavior is outside this API's authority
+contract. Real backend origin verification, independent injection/IME
+acceptance, and caller-specific recipient/consent checks remain required.
+
+Core source tests cover immediate capture/bubble dispatch, public/nested
+reentry, epoch retirement and scope lifetime. TestWindow itself reports
+inactive and therefore cannot establish a positive public hardware witness;
+the positive internal test explicitly exercises private dispatcher
+candidate plumbing only. This does not establish actual GUI/device delivery
+or cross-platform hardware provenance. The 469-file source manifest updates
+patched hashes/sizes only; original archive checksums, package versions,
+features, locks, notices and platform crates are unchanged.
