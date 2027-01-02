@@ -111,6 +111,7 @@ struct SavedJumpPane {
 struct SavedAdvancedPane {
     target: crate::profiles::SavedProfile,
     options: crate::ssh_advanced::AdvancedOptions,
+    ephemeral_proxy: bool,
     review_id: u128,
     review: Option<crate::profiles::ReviewedSavedAdvanced>,
 }
@@ -273,6 +274,7 @@ impl PaneSession {
         pane.saved_advanced = Some(Box::new(SavedAdvancedPane {
             target: review.target().clone(),
             options: review.options(),
+            ephemeral_proxy: review.is_ephemeral_proxy(),
             review_id: rand::random::<u128>(),
             review: Some(review),
         }));
@@ -293,6 +295,7 @@ impl PaneSession {
             pane.saved_advanced = Some(Box::new(SavedAdvancedPane {
                 target: row.clone(),
                 options,
+                ephemeral_proxy: false,
                 review_id,
                 review: None,
             }));
@@ -439,6 +442,12 @@ impl PaneSession {
         self.saved_advanced.is_some()
     }
 
+    pub fn is_ephemeral_advanced_proxy(&self) -> bool {
+        self.saved_advanced
+            .as_ref()
+            .is_some_and(|saved| saved.ephemeral_proxy)
+    }
+
     pub fn saved_advanced_profile(&self) -> Option<&crate::profiles::SavedProfile> {
         self.saved_advanced.as_ref().map(|saved| &saved.target)
     }
@@ -514,6 +523,7 @@ impl PaneSession {
         viewport: Option<Viewport>,
     ) -> bool {
         if self.mixed_saved.is_some()
+            || self.is_ephemeral_advanced_proxy()
             || self.generation != generation
             || self.saved_advanced_review_id() != Some(review_id)
             || self.pending_saved_advanced()
@@ -565,6 +575,7 @@ impl PaneSession {
         inputs: AttemptInputs,
     ) -> bool {
         if self.saved_advanced_profile() != Some(review.target())
+            || self.is_ephemeral_advanced_proxy() != review.is_ephemeral_proxy()
             || self.saved_advanced_options() != Some(review.options())
             || self.target.is_some()
             || self.batch.is_some()
@@ -3339,7 +3350,9 @@ mod tests {
         let reviewed = store
             .review_ephemeral_advanced_proxy(&row, options)
             .unwrap();
+        assert!(reviewed.is_ephemeral_proxy());
         let mut pane = PaneSession::new_parked_saved_advanced(reviewed);
+        assert!(pane.is_ephemeral_advanced_proxy());
         let review_id = pane.saved_advanced_review_id().unwrap();
         let size = Viewport::new(80, 24);
         assert!(pane.requires_proxy_credential());
@@ -3351,6 +3364,27 @@ mod tests {
         assert_eq!(pane.status(), &PaneStatus::ProxyCredentialRequired);
         assert!(pane.connection.is_none() && pane.secret.is_none());
         assert!(!pane.poll(Some(size)) && !pane.reconnect());
+        // Closing this one-shot holder never authorizes a fresh attempt,
+        // even when the same saved row/options can still be reviewed.
+        let mut closed = PaneSession::new_parked_saved_advanced(
+            store
+                .review_ephemeral_advanced_proxy(&row, options)
+                .unwrap(),
+        );
+        let closed_id = closed.saved_advanced_review_id().unwrap();
+        assert!(closed.cancel_pending_saved_advanced());
+        assert!(
+            !closed.reconnect_saved_advanced(
+                closed.generation(),
+                closed_id,
+                &store,
+                store
+                    .review_ephemeral_advanced_proxy(&row, options)
+                    .unwrap(),
+                Some(size),
+            )
+        );
+        assert!(closed.connection.is_none());
         let proxy = || ProxyCredential::new("fixture".into(), "synthetic".into()).unwrap();
         let password = || SshPassword::new("synthetic".into()).unwrap();
         let review = || {

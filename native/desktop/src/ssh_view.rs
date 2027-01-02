@@ -942,6 +942,9 @@ impl SshView {
     }
 
     pub(crate) fn saved_origin(&self) -> Option<&session_core::profiles::SavedProfile> {
+        if self.session.is_ephemeral_advanced_proxy() {
+            return None;
+        }
         self.saved_origin.as_ref()
     }
 
@@ -977,6 +980,7 @@ impl SshView {
     pub(crate) fn bind_saved_origin(&mut self, saved: session_core::profiles::SavedProfile) {
         if self.session.is_ssh()
             && !self.is_saved_x11()
+            && !self.session.is_ephemeral_advanced_proxy()
             && self.saved_origin.is_none()
             && self.temporary_origin.is_none()
         {
@@ -1251,14 +1255,9 @@ impl SshView {
         cx: &mut Context<Self>,
     ) {
         if self.is_ssh() {
-            if self
-                .session
-                .saved_advanced_profile()
-                .and_then(|row| row.profile.advanced_options())
-                .is_some_and(|policy| {
-                    policy.encoding() != session_core::terminal_encoding::TerminalEncoding::Utf8
-                })
-            {
+            if self.session.saved_advanced_options().is_some_and(|policy| {
+                policy.encoding() != session_core::terminal_encoding::TerminalEncoding::Utf8
+            }) {
                 self.notice = Some(PasteError::LegacyPathUnsupported.message());
                 cx.notify();
                 return;
@@ -1569,6 +1568,7 @@ impl Render for SshView {
             )
         } else if self.session.pending_saved_advanced()
             || (self.session.is_saved_advanced()
+                && !self.session.is_ephemeral_advanced_proxy()
                 && state.can_reconnect()
                 && self.session.generation() > 0)
         {

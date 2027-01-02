@@ -43,7 +43,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.is_window_active()
+        // Saved advanced selection is never a runtime-only launch entry.
+        // A future ephemeral entry needs its own revision/scope review.
+        if review.is_ephemeral_proxy()
+            || !window.is_window_active()
             || !self.profiles_visible()
             || !self.allows_open_connection()
             || !self.profiles.selection_idle()

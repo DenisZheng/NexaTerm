@@ -74,6 +74,7 @@ impl AdvancedLink {
 pub(super) struct AdvancedAuthReview {
     scope: RestoreScope,
     review_id: u128,
+    generation: u64,
     review: ReviewedSavedAdvanced,
 }
 
@@ -222,19 +223,24 @@ impl SshView {
                 self.session
                     .admit_saved_advanced(generation, review_id, store, Some(size))
             }
-            Ok(store) if generation > 0 && self.session.status().can_reconnect() => self
-                .session
-                .saved_advanced_profile()
-                .and_then(|row| store.review_saved_advanced(row).ok())
-                .is_some_and(|review| {
-                    self.session.reconnect_saved_advanced(
-                        generation,
-                        review_id,
-                        store,
-                        review,
-                        Some(size),
-                    )
-                }),
+            Ok(store)
+                if generation > 0
+                    && !self.session.is_ephemeral_advanced_proxy()
+                    && self.session.status().can_reconnect() =>
+            {
+                self.session
+                    .saved_advanced_profile()
+                    .and_then(|row| store.review_saved_advanced(row).ok())
+                    .is_some_and(|review| {
+                        self.session.reconnect_saved_advanced(
+                            generation,
+                            review_id,
+                            store,
+                            review,
+                            Some(size),
+                        )
+                    })
+            }
             _ => false,
         };
         if admitted {
@@ -278,6 +284,7 @@ impl SshView {
         Some(AdvancedAuthReview {
             scope,
             review_id,
+            generation: self.session.generation(),
             review,
         })
     }
@@ -290,6 +297,7 @@ impl SshView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.session.saved_advanced_review_id() == Some(review.review_id)
+            && self.session.generation() == review.generation
             && self
                 .advanced_admission(proof, window, cx)
                 .is_some_and(|(_, scope, _)| scope == review.scope)
@@ -308,6 +316,8 @@ impl SshView {
             return false;
         };
         if scope != review.scope
+            || generation != review.generation
+            || self.session.generation() != review.generation
             || self.session.saved_advanced_review_id() != Some(review.review_id)
         {
             return false;
@@ -334,7 +344,7 @@ impl SshView {
             return None;
         }
         let p = &row.profile;
-        let options = p.advanced_options()?;
+        let options = self.session.saved_advanced_options()?;
         Some(
             div()
                 .flex()
@@ -356,7 +366,14 @@ impl SshView {
                             session_core::proxy::ProxyKind::Socks5 => "SOCKS5",
                         },
                         route.address.escape_debug(),
-                        tr(cx, M::NoAuth)
+                        tr(
+                            cx,
+                            match route.auth_mode {
+                                session_core::proxy::ProxyAuthMode::NoAuth => M::NoAuth,
+                                session_core::proxy::ProxyAuthMode::UserPassword =>
+                                    M::OneTimeProxyAuth,
+                            }
+                        )
                     ))
                 }))
                 .child(div().text_xs().child(format!(

@@ -593,6 +593,13 @@ impl ReviewedSavedAdvanced {
     pub fn options(&self) -> AdvancedOptions {
         self.options
     }
+
+    /// An ordinary authenticated proxy row with a runtime-only policy.
+    /// Only the dedicated ephemeral review constructor can produce this
+    /// combination; it must never acquire persistent saved-origin semantics.
+    pub fn is_ephemeral_proxy(&self) -> bool {
+        self.target.profile.advanced_options().is_none()
+    }
 }
 
 /// A reviewed mixed pair or quad. No connection target escapes; taking the
