@@ -10,6 +10,8 @@ default = []
 native-rdp-preview = ["dep:nexaterm-rdp-gpui-bridge", "dep:rdp-first-frame-probe", "dep:tokio", "dep:rustls", "dep:zeroize", "nexaterm-rdp-gpui-bridge/reviewed-direct-dial"]
 
 native-vnc-preview = ["dep:nexaterm-vnc-gpui-bridge", "dep:tokio", "dep:rustls", "dep:zeroize", "dep:nexaterm-vnc-session-adapter", "nexaterm-vnc-gpui-bridge/reviewed-direct-dial", "tokio/rt-multi-thread"]
+# Separate compile-only host candidate; actual GUI acceptance gate remains false.
+native-vnc-reviewed-text-preview = ["native-vnc-preview", "nexaterm-vnc-gpui-bridge/reviewed-text-transport"]
 
 [dependencies]
 nexaterm-vnc-gpui-bridge = { path = "../experimental/vnc-gpui-bridge", optional = true }

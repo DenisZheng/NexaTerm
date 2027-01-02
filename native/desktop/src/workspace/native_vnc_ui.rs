@@ -22,6 +22,9 @@ use std::{
 use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "native-vnc-reviewed-text-preview")]
+mod reviewed_text;
+
 const MAX_CA_PEM_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,6 +304,8 @@ pub(super) struct VncWorkspace {
     close_all: bool,
     unknown: Option<ActionStamp>,
     notice: Option<UiMessage>,
+    #[cfg(feature = "native-vnc-reviewed-text-preview")]
+    text: reviewed_text::HostTextFlow,
 }
 impl Drop for VncWorkspace {
     fn drop(&mut self) {
@@ -331,8 +336,38 @@ impl VncWorkspace {
             && !window.has_active_dialog(cx)
             && !cx.has_active_drag()
     }
+    fn text_blocks_navigation(&self) -> bool {
+        #[cfg(feature = "native-vnc-reviewed-text-preview")]
+        {
+            self.text.blocks_navigation()
+        }
+        #[cfg(not(feature = "native-vnc-reviewed-text-preview"))]
+        {
+            false
+        }
+    }
+    fn text_blocks_removal(&self, id: VncTabId) -> bool {
+        #[cfg(feature = "native-vnc-reviewed-text-preview")]
+        {
+            self.text.blocks_removal(id)
+        }
+        #[cfg(not(feature = "native-vnc-reviewed-text-preview"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+    fn forget_text_destination(&mut self, id: VncTabId) {
+        #[cfg(feature = "native-vnc-reviewed-text-preview")]
+        self.text.forget_destination(id);
+        #[cfg(not(feature = "native-vnc-reviewed-text-preview"))]
+        let _ = id;
+    }
     fn busy(&self) -> bool {
-        self.pending.is_some() || self.cleanup.is_some() || self.unknown.is_some()
+        self.pending.is_some()
+            || self.cleanup.is_some()
+            || self.unknown.is_some()
+            || self.text_blocks_navigation()
     }
     fn can_setup(&self, window: &mut Window, cx: &mut App) -> bool {
         self.actionable(window, cx)
@@ -344,6 +379,8 @@ impl VncWorkspace {
         self.busy() || self.lane.ids().next().is_some()
     }
     fn bump_scope(&mut self) -> bool {
+        #[cfg(feature = "native-vnc-reviewed-text-preview")]
+        self.text.cancel_draft();
         self.awaiting_usage = None;
         let Some(next) = self.scope_revision.checked_add(1) else {
             return false;
@@ -522,6 +559,7 @@ impl Workspace {
         if !self.native_vnc.visible()
             || !self.native_vnc.exact_window(window)
             || self.native_vnc.close_all
+            || self.native_vnc.text_blocks_navigation()
         {
             return;
         }
@@ -1099,6 +1137,10 @@ impl Workspace {
                         {
                             Ok(id) => {
                                 self.native_vnc.titles.push((id, pending.summary.endpoint));
+                                #[cfg(feature = "native-vnc-reviewed-text-preview")]
+                                self.native_vnc
+                                    .text
+                                    .remember_destination(id, pending.summary.clone());
                                 let scoped = self.native_vnc.bump_scope();
                                 let activated =
                                     self.native_vnc.lane.activate(id, false, window, cx);
@@ -1190,6 +1232,8 @@ impl Workspace {
                 }
             }
         }
+        #[cfg(feature = "native-vnc-reviewed-text-preview")]
+        self.poll_native_vnc_text(window, cx);
         let statuses = self
             .native_vnc
             .lane
@@ -1204,12 +1248,15 @@ impl Workspace {
             // Auto-remove only exact confirmed cleanup as part of the
             // already requested window-close collector.
             for id in self.native_vnc.lane.ids().collect::<Vec<_>>() {
-                if self
-                    .native_vnc
-                    .lane
-                    .remove_closed(id, RemovePolicy::ConfirmedCleanupOnly, cx)
+                if !self.native_vnc.text_blocks_removal(id)
+                    && self.native_vnc.lane.remove_closed(
+                        id,
+                        RemovePolicy::ConfirmedCleanupOnly,
+                        cx,
+                    )
                 {
                     self.native_vnc.titles.retain(|(current, _)| *current != id);
+                    self.native_vnc.forget_text_destination(id);
                     cx.notify();
                 }
             }
@@ -1229,6 +1276,8 @@ impl Workspace {
                 }
             }
             self.native_vnc.close_all = true;
+            #[cfg(feature = "native-vnc-reviewed-text-preview")]
+            self.native_vnc.text.cancel_draft();
             self.native_vnc.awaiting_usage = None;
             self.native_vnc.setup = None;
             self.native_vnc.cancel_pending(window, cx);
@@ -1266,7 +1315,7 @@ impl Workspace {
                         Button::new("native-vnc-back")
                             .small()
                             .label(tr(cx, UiMessage::NativeDesktopReturnTerminal))
-                            .disabled(closing)
+                            .disabled(closing || self.native_vnc.text_blocks_navigation())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.native_vnc.gate.mode == mode
                                     && this.native_vnc.exact_window(window)
@@ -1316,11 +1365,11 @@ impl Workspace {
             let closed = matches!(status, Some(PaneStatus::Closed(_)));
             div().flex().items_center().gap_1()
                 .child(Button::new(SharedString::from(format!("vnc-tab-{id:?}"))).small().ghost()
-                    .selected(active).label(endpoint.to_string()).disabled(!actionable || self.native_vnc.setup.is_some() || self.native_vnc.pending.is_some() || closed)
+                    .selected(active).label(endpoint.to_string()).disabled(!actionable || self.native_vnc.setup.is_some() || self.native_vnc.pending.is_some() || self.native_vnc.text_blocks_navigation() || closed)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.native_vnc.gate.mode == mode && this.native_vnc.actionable(window, cx)
                             && this.native_vnc.setup.is_none()
-                            && this.native_vnc.pending.is_none() && matches!(this.native_vnc.lane.status(id, cx), Some(PaneStatus::Live)) {
+                            && this.native_vnc.pending.is_none() && !this.native_vnc.text_blocks_navigation() && matches!(this.native_vnc.lane.status(id, cx), Some(PaneStatus::Live)) {
                             this.native_vnc.bump_scope();
                             this.native_vnc.lane.activate(id, false, window, cx); cx.notify();
                         }
@@ -1341,13 +1390,17 @@ impl Workspace {
                         if event.is_keyboard() || !this.native_vnc.visible() || !this.native_vnc.exact_window(window)
                             || !window.is_window_active() || window.has_active_dialog(cx) || this.native_vnc.lane.status(id, cx) != status { return; }
                         if closed {
-                            if this.native_vnc.lane.remove_closed(id, RemovePolicy::ConfirmedCleanupOnly, cx) {
+                            if !this.native_vnc.text_blocks_removal(id)
+                                && this.native_vnc.lane.remove_closed(id, RemovePolicy::ConfirmedCleanupOnly, cx) {
                                 this.native_vnc.titles.retain(|(current, _)| *current != id);
+                                this.native_vnc.forget_text_destination(id);
                             }
                         } else {
                             if this.native_vnc.awaiting_usage.as_ref().is_some_and(|usage| usage.id == id) {
                                 this.native_vnc.awaiting_usage = None;
                             }
+                            #[cfg(feature = "native-vnc-reviewed-text-preview")]
+                            this.native_vnc.text.cancel_draft();
                             this.native_vnc.lane.request_close(id, window, cx);
                         }
                         cx.notify();
@@ -1359,14 +1412,20 @@ impl Workspace {
                             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                                 if !event.is_keyboard() && this.native_vnc.visible() && this.native_vnc.exact_window(window)
                                     && window.is_window_active() && !window.has_active_dialog(cx) && this.native_vnc.lane.status(id, cx) == status
+                                    && !this.native_vnc.text_blocks_removal(id)
                                     && this.native_vnc.lane.remove_closed(id, RemovePolicy::ReviewedUnconfirmed, cx) {
-                                    this.native_vnc.titles.retain(|(current, _)| *current != id); cx.notify();
+                                    this.native_vnc.titles.retain(|(current, _)| *current != id);
+                                    this.native_vnc.forget_text_destination(id); cx.notify();
                                 }
                             }))
                     ))
                 })
         }).collect::<Vec<_>>();
         root = root.child(div().flex().flex_wrap().gap_2().p_2().children(tabs));
+        #[cfg(feature = "native-vnc-reviewed-text-preview")]
+        if let Some(panel) = self.render_native_vnc_text(window, cx) {
+            root = root.child(panel);
+        }
         if let Some(setup) = &self.native_vnc.setup {
             let stamp = setup.stamp;
             let reviewed = setup
