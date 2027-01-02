@@ -109,6 +109,30 @@ impl InteractionScopeWitness {
     }
 }
 
+/// Read-only, opaque revocation observation for the explicit interaction-owner
+/// transitions of one Window and App. Unlike `InteractionScopeWitness`,
+/// ordinary View notifications, repaint scheduling and cursor animation do
+/// not invalidate it. It does not attest that the rendered layout stays valid.
+///
+/// A consumer must synchronously call `Window::invalidate_interaction_scope`
+/// before every application-owned recipient, layout, ownership, or overlay
+/// change. An application that cannot account for all such changes must not
+/// use this witness for an operation that depends on stable ownership.
+/// Never use it to substitute for positive authorization or input provenance.
+/// An operation that races invalidation cannot be recalled.
+pub struct InteractionOwnerWitness(InteractionScopeWitness);
+
+impl InteractionOwnerWitness {
+    pub(crate) fn capture(window: &EpochOwner, app: &EpochOwner) -> Option<Self> {
+        InteractionScopeWitness::capture(window, app).map(Self)
+    }
+
+    /// Check immediately before every separately guarded operation.
+    pub fn is_current(&self) -> bool {
+        self.0.is_current()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +151,23 @@ mod tests {
         app.invalidate();
         assert!(!next.is_current());
         assert!(!stale.is_current());
+    }
+
+    #[test]
+    fn explicit_owner_observation_is_independent_from_paint_but_not_app() {
+        let paint = EpochOwner::new();
+        let owner = EpochOwner::new();
+        let app = EpochOwner::new();
+        let paint_witness = InteractionScopeWitness::capture(&paint, &app).unwrap();
+        let owner_witness = InteractionOwnerWitness::capture(&owner, &app).unwrap();
+        paint.invalidate();
+        assert!(!paint_witness.is_current());
+        assert!(owner_witness.is_current());
+        app.invalidate();
+        assert!(!owner_witness.is_current());
+        let next = InteractionOwnerWitness::capture(&owner, &app).unwrap();
+        drop(owner);
+        assert!(!next.is_current());
     }
 
     #[test]

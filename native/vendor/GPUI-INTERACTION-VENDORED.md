@@ -1,8 +1,8 @@
 # GPUI interaction invalidation seam (candidate; no native consumer)
 
 The two directories next to this file are the original published crates
-from the existing locked GPUI dependency graph, with one reviewed additive
-source patch. Their exact archive SHA-256 values match the previous Cargo
+from the existing locked GPUI dependency graph, with reviewed additive
+source patches. Their exact archive SHA-256 values match the previous Cargo
 lock records:
 
 | Published crate | Original archive SHA-256 |
@@ -16,6 +16,18 @@ interaction seam produces tree `a05f5f82fb62219db3a5344e6cf6379e03924d71`
 and source-patch SHA-256
 `f83025d9c1d5df76200dd390a71748558e6948d4caa1a40dd4afe5cd4e8b9598`.
 These tree IDs use the two original crate directories as the root.
+A subsequent source-only patch (full repository tree
+`72c2836fbfede10c4ca494784fb390f43811b566` to
+`64e3d809628347519c10fcde6ac9de187bc70ea4`, excluding this record and manifest) has SHA-256
+`47d7126c87bfca8957ea4f6206b8e6cf55b8340b58df0a485f414e4ac139f8cd`. It adds a separate explicit-owner
+revocation observation, retaining the original conservative paint-sensitive
+witness unchanged. Ordinary invalidation/repaint no longer retires the
+new owner observation; every explicit ownership invalidation and terminal
+retirement revokes both. Capture still requires a clean painted, active,
+visible window. This observation cannot prove application-owned layout or
+overlay stability: every owner-affecting mutation must explicitly revoke
+it before changing state, and consumers lacking such evidence must remain
+disabled. No input origin, permission, or consumer activation is added.
 `GPUI-INTERACTION-SOURCE-MANIFEST.tsv` lists every original/patched file,
 mode and content hash; no original archive file was removed. All original
 crate manifests/locks, resources, notices and Apache-2.0 license files

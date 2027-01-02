@@ -42,7 +42,7 @@ mod input;
 mod inspector;
 mod interaction_scope;
 mod interactive;
-pub use interaction_scope::InteractionScopeWitness;
+pub use interaction_scope::{InteractionOwnerWitness, InteractionScopeWitness};
 mod key_dispatch;
 mod keymap;
 mod path_builder;

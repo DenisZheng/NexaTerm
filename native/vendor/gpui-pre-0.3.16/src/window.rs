@@ -3,7 +3,9 @@
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
-use crate::interaction_scope::{EpochOwner, EpochState, InteractionScopeWitness};
+use crate::interaction_scope::{
+    EpochOwner, EpochState, InteractionOwnerWitness, InteractionScopeWitness,
+};
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
@@ -1467,6 +1469,7 @@ enum InputModality {
 /// Holds the state for a specific window.
 pub struct Window {
     interaction_epoch: EpochOwner,
+    interaction_owner_epoch: EpochOwner,
     app_interaction_epoch: EpochState,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
@@ -1977,6 +1980,7 @@ impl Window {
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         let interaction_epoch = EpochOwner::new();
+        let interaction_owner_epoch = EpochOwner::new();
         let app_interaction_epoch = cx.interaction_epoch.state();
         let invalidator = WindowInvalidator::new(handle.window_id(), interaction_epoch.state());
         let active = Rc::new(Cell::new(platform_window.is_active()));
@@ -2683,6 +2687,7 @@ impl Window {
 
         Ok(Window {
             interaction_epoch,
+            interaction_owner_epoch,
             app_interaction_epoch,
             handle,
             invalidator,
@@ -3000,6 +3005,7 @@ impl Window {
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.interaction_epoch.retire();
+        self.interaction_owner_epoch.retire();
         self.removed = true;
     }
 
@@ -3008,6 +3014,7 @@ impl Window {
     /// authority, enable input, or restore a retired epoch.
     pub fn invalidate_interaction_scope(&self) {
         self.interaction_epoch.invalidate();
+        self.interaction_owner_epoch.invalidate();
     }
 
     /// Observe the current window and application invalidation epochs from
@@ -3016,26 +3023,46 @@ impl Window {
     /// input origin, consent and recipient. A dirty/drawing/hidden window
     /// or a current/suspended drag does not yield a witness.
     pub fn interaction_scope_witness(&self, cx: &App) -> Option<InteractionScopeWitness> {
-        if !self
-            .app_interaction_epoch
+        self.interaction_witness_eligible(cx)
+            .then(|| {
+                InteractionScopeWitness::capture(&self.interaction_epoch, &cx.interaction_epoch)
+            })
+            .flatten()
+    }
+
+    /// Observe the exact explicit owner-transition epochs. Capture has the
+    /// same painted-window eligibility as `interaction_scope_witness`, but
+    /// subsequent paint-only dirtiness does not revoke it. All application
+    /// recipient/layout/overlay ownership mutation paths must call
+    /// `invalidate_interaction_scope` before changing state; a consumer
+    /// without that proof must not treat this witness as a stable scope.
+    pub fn interaction_owner_witness(&self, cx: &App) -> Option<InteractionOwnerWitness> {
+        self.interaction_witness_eligible(cx)
+            .then(|| {
+                InteractionOwnerWitness::capture(
+                    &self.interaction_owner_epoch,
+                    &cx.interaction_epoch,
+                )
+            })
+            .flatten()
+    }
+
+    fn interaction_witness_eligible(&self, cx: &App) -> bool {
+        self.app_interaction_epoch
             .same(&cx.interaction_epoch.state())
-            || self.removed
-            || !self.focus_enabled
-            || self.focus.is_none()
-            || self.focus != self.rendered_frame.focus
-            || !self.is_window_active()
-            || !self.platform_window.is_active()
-            || !self.is_visible()
-            || !self.platform_window.visibility().is_visible()
-            || self.invalidator.is_dirty()
-            || !self.invalidator.not_drawing()
-            || draw_in_progress()
-            || self.has_active_prompt()
-            || cx.interaction_drag_in_progress()
-        {
-            return None;
-        }
-        InteractionScopeWitness::capture(&self.interaction_epoch, &cx.interaction_epoch)
+            && !self.removed
+            && self.focus_enabled
+            && self.focus.is_some()
+            && self.focus == self.rendered_frame.focus
+            && self.is_window_active()
+            && self.platform_window.is_active()
+            && self.is_visible()
+            && self.platform_window.visibility().is_visible()
+            && !self.invalidator.is_dirty()
+            && self.invalidator.not_drawing()
+            && !draw_in_progress()
+            && !self.has_active_prompt()
+            && !cx.interaction_drag_in_progress()
     }
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
@@ -3704,6 +3731,7 @@ impl Window {
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
         self.interaction_epoch.retire();
+        self.interaction_owner_epoch.retire();
         self.platform_window.show_window_menu(position)
     }
 
@@ -3834,6 +3862,7 @@ impl Window {
     pub fn show_character_palette(&self) {
         // The native palette's lifetime is not observable from Window.
         self.interaction_epoch.retire();
+        self.interaction_owner_epoch.retire();
         self.platform_window.show_character_palette();
     }
 
@@ -7771,6 +7800,7 @@ impl Window {
                 // by Window. Fail closed for future witnesses in this
                 // window rather than guess when a new grant is safe.
                 self.interaction_epoch.retire();
+                self.interaction_owner_epoch.retire();
                 self.platform_window
                     .prompt(level, message, detail, &answers)
                     .unwrap_or_else(|| {
@@ -9114,6 +9144,53 @@ mod tests {
                 assert!(!current.is_current());
                 let before_close = InteractionScopeWitness::capture(
                     &window.interaction_epoch,
+                    &cx.interaction_epoch,
+                )
+                .unwrap();
+                window.remove_window();
+                assert!(!before_close.is_current());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn explicit_owner_epoch_survives_paint_only_dirtiness_and_revokes_before_aba(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, _| EmptyView);
+        window
+            .update(cx, |_, window, cx| {
+                let a = cx.focus_handle();
+                let b = cx.focus_handle();
+                window.focus(&a, cx);
+                // Test the internal invalidation paths, not public eligibility
+                // of this deliberately unrendered focus.
+                let paint = InteractionScopeWitness::capture(
+                    &window.interaction_epoch,
+                    &cx.interaction_epoch,
+                )
+                .unwrap();
+                let owner = InteractionOwnerWitness::capture(
+                    &window.interaction_owner_epoch,
+                    &cx.interaction_epoch,
+                )
+                .unwrap();
+                window.invalidator.set_dirty(true);
+                assert!(!paint.is_current());
+                assert!(owner.is_current());
+                window.focus(&b, cx);
+                assert!(!owner.is_current());
+                window.focus(&a, cx);
+                assert!(!owner.is_current());
+                let current = InteractionOwnerWitness::capture(
+                    &window.interaction_owner_epoch,
+                    &cx.interaction_epoch,
+                )
+                .unwrap();
+                window.invalidate_interaction_scope();
+                assert!(!current.is_current());
+                let before_close = InteractionOwnerWitness::capture(
+                    &window.interaction_owner_epoch,
                     &cx.interaction_epoch,
                 )
                 .unwrap();
